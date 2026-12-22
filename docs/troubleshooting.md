@@ -2472,7 +2472,10 @@ seal marker at position <n> (ADR-0003: sealed volumes are immutable)`.
   and `--force` does not release them.
 - **`--resume` says the staged slices were released**: every unit has a fully read back copy on
   another volume. The record is closed and the source's cartridge is free: `volume init <LABEL>`
-  and a normal write reuse it.
+  and a normal write reuse it. Nothing was written to NEW, and the command says so: it prints
+  `closed without writing` with that reason, never "complete", and under `--json` its `status`
+  is `closed_without_writing` with the sentence in `reason` (`completed` only when the new
+  volume was written and read back). It exits 0: the record is closed and nothing is owed.
 - **"cannot take the rewrite's staged slices"** (from `--resume`): the write to NEW sealed and
   its confirm then failed, so NEW is quarantined, or its seal is recorded with no session left
   to resume. A sealed tape is never written again, so the rewrite cannot finish on that

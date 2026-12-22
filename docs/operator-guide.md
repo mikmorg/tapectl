@@ -2456,6 +2456,13 @@ source is retired or its cartridge erased, a stop exits 4 and `tapectl volume
 rewrite --resume <NEW>` finishes it
 ([Troubleshooting](troubleshooting.md#the-write-family-0-2-3-4-5-6-or-75)).
 
+`volume rewrite --json` has `status` `"completed"` when the new volume was
+written and read back. A `--resume` that found nothing left to write (every
+staged slice already has a copy read back in full elsewhere, or the staging
+was released) closes the rewrite's record and writes no volume: its `status`
+is `"closed_without_writing"`, with the sentence that says why in `reason`,
+and it exits 0.
+
 Every other command reports what it finds in its output only, and exits 0
 whatever that is: `report fire-risk` exits 0 with units at risk, and gives
 `at_risk` under `--json`. `unit check-integrity`'s counts are in its `--json`

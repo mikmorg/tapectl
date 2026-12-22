@@ -1182,6 +1182,80 @@ fn returned_to_service_json(cleared: bool, counts_as_copy: bool) -> bool {
     cleared && counts_as_copy
 }
 
+/// `volume rewrite`'s `--json` document for a run that returned.
+///
+/// Review 16 WP-1 (ruled 2026-12-22): a `--resume` that found nothing left
+/// to write and closed its record wrote no volume, so its `status` is
+/// `closed_without_writing`, not `completed`, and `reason` (present only
+/// then) is the library's sentence: where the copies are and what is left
+/// to do with the cartridge. The exit code is 0 either way: the record is
+/// closed and nothing is owed.
+fn rewrite_done_json(report: &crate::volume::rewrite::RewriteReport) -> serde_json::Value {
+    let mut base = serde_json::json!({
+        "source": report.source,
+        "destination": report.destination,
+        "status": if report.closed_without_writing.is_some() {
+            "closed_without_writing"
+        } else {
+            "completed"
+        },
+        "consent": report.consent.as_str(),
+        "slices": report.slices,
+        "bytes": report.bytes,
+        "reclaimed_bytes": report.reclaimed_bytes,
+        "resumed": report.resumed,
+    });
+    if let (Some(why), Some(obj)) = (&report.closed_without_writing, base.as_object_mut()) {
+        obj.insert("reason".into(), why.as_str().into());
+    }
+    match &report.release {
+        Some(release) => staging_release_json(base, release),
+        None => base,
+    }
+}
+
+/// What `volume rewrite` prints on stdout for a run that returned, before
+/// the staging release's own lines. A `--resume` that closed its record
+/// without writing (review 16 WP-1) says that and why: no volume was written,
+/// so nothing is "complete", "sealed and fully read back" or "the copy of
+/// record".
+fn rewrite_done_lines(report: &crate::volume::rewrite::RewriteReport) -> Vec<String> {
+    if let Some(why) = &report.closed_without_writing {
+        return vec![
+            format!(
+                "volume rewrite \"{}\" -> \"{}\" closed without writing: nothing was written \
+                 to \"{}\", and the rewrite's record is closed",
+                report.source, report.destination, report.destination
+            ),
+            format!("  {why}"),
+        ];
+    }
+    let mut lines = vec![format!(
+        "volume rewrite \"{}\" -> \"{}\" complete: {}{}, sealed and fully read back{}",
+        report.source,
+        report.destination,
+        crate::render::plural(report.slices as i64, "slice", "slices"),
+        if report.bytes > 0 {
+            format!(" ({})", crate::util::format_bytes_binary(report.bytes))
+        } else {
+            String::new()
+        },
+        if report.resumed { " (resumed)" } else { "" },
+    )];
+    if report.reclaimed_bytes > 0 {
+        lines.push(format!(
+            "  freed on the cartridge: {} (reclaimable and purged versions)",
+            crate::util::format_bytes_binary(report.reclaimed_bytes)
+        ));
+    }
+    lines.push(format!(
+        "  \"{}\" is retired and erased; the window is closed — the new volume is the copy of \
+         record",
+        report.source
+    ));
+    lines
+}
+
 /// `base` with the release's keys added (issue #440), the names
 /// `collection run --json` already uses where they mean the same thing.
 /// Always present so a scripted consumer never branches on whether a key
@@ -3696,45 +3770,11 @@ pub fn run(
                 }
             };
             if json_output {
-                let mut base = serde_json::json!({
-                    "source": report.source,
-                    "destination": report.destination,
-                    "status": "completed",
-                    "consent": report.consent.as_str(),
-                    "slices": report.slices,
-                    "bytes": report.bytes,
-                    "reclaimed_bytes": report.reclaimed_bytes,
-                    "resumed": report.resumed,
-                });
-                if let Some(release) = &report.release {
-                    base = staging_release_json(base, release);
-                }
-                crate::render::print_json(&base);
+                crate::render::print_json(&rewrite_done_json(&report));
             } else {
-                println!(
-                    "volume rewrite \"{}\" -> \"{}\" complete: {}{}, sealed and fully read \
-                     back{}",
-                    report.source,
-                    report.destination,
-                    crate::render::plural(report.slices as i64, "slice", "slices"),
-                    if report.bytes > 0 {
-                        format!(" ({})", crate::util::format_bytes_binary(report.bytes))
-                    } else {
-                        String::new()
-                    },
-                    if report.resumed { " (resumed)" } else { "" },
-                );
-                if report.reclaimed_bytes > 0 {
-                    println!(
-                        "  freed on the cartridge: {} (reclaimable and purged versions)",
-                        crate::util::format_bytes_binary(report.reclaimed_bytes)
-                    );
+                for line in rewrite_done_lines(&report) {
+                    println!("{line}");
                 }
-                println!(
-                    "  \"{}\" is retired and erased; the window is closed — the new volume is \
-                     the copy of record",
-                    report.source
-                );
                 if let Some(release) = &report.release {
                     print_staging_release(&report.destination, release);
                 }
@@ -5802,6 +5842,67 @@ fn abort_json(label: &str, seal: &write::AbortSeal) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review 16 WP-1: a `volume rewrite --resume` that found nothing left to
+    /// write and closed its record wrote no volume. It does not print
+    /// "complete", "sealed and fully read back", "erased" or "copy of
+    /// record", and its `--json` status is not `completed`; it says the
+    /// library's reason. A rewrite that did write keeps its words.
+    #[test]
+    fn a_rewrite_resume_that_closed_its_record_does_not_claim_a_written_volume() {
+        use crate::volume::rewrite::{Consent, RewriteReport};
+        let report = |closed: Option<&str>| RewriteReport {
+            source: "L6-0001".into(),
+            destination: "L6-0002".into(),
+            consent: Consent::CopiesElsewhere,
+            slices: 1,
+            bytes: 0,
+            reclaimed_bytes: 0,
+            resumed: true,
+            release: None,
+            closed_without_writing: closed.map(str::to_string),
+        };
+        let why = "the staged slices of the rewrite of \"L6-0001\" were released because every \
+                   one has a fully read back copy on volume(s) L6-0009, so there is nothing to \
+                   write to \"L6-0002\" and the record is closed";
+        let closed = report(Some(why));
+        let text = rewrite_done_lines(&closed).join("\n");
+        for false_claim in [
+            "complete",
+            "sealed and fully read back",
+            "copy of record",
+            "is retired and erased",
+        ] {
+            assert!(!text.contains(false_claim), "{false_claim:?} in: {text}");
+        }
+        assert!(text.contains("closed without writing"), "{text}");
+        assert!(text.contains(why), "{text}");
+        assert!(
+            text.contains("L6-0001") && text.contains("L6-0002"),
+            "{text}"
+        );
+        let json = rewrite_done_json(&closed);
+        assert_eq!(json["status"], "closed_without_writing", "{json}");
+        assert_eq!(json["reason"], why, "{json}");
+        assert_eq!(json["source"], "L6-0001");
+        assert_eq!(json["destination"], "L6-0002");
+        assert_eq!(json["resumed"], true);
+
+        // Positive control: the rewrite that wrote its destination.
+        let done = report(None);
+        let text = rewrite_done_lines(&done).join("\n");
+        assert!(
+            text.contains("complete: 1 slice, sealed and fully read back (resumed)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("the new volume is the copy of record"),
+            "{text}"
+        );
+        let json = rewrite_done_json(&done);
+        assert_eq!(json["status"], "completed", "{json}");
+        assert!(json.get("reason").is_none(), "{json}");
+    }
 
     /// review10 A8 (item 360 Q99): `writable: false` only on the one outcome
     /// whose volume cannot be written again; the others keep their four keys.
