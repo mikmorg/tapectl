@@ -2267,16 +2267,19 @@ where the tape is restored:
   `--delay-directory-restore` can lose a folder's time, and for an ordinary
   user the files of a folder recorded without write permission.
 
-  `bsdtar`: the same, and as root every extended attribute. An ordinary
-  user gives it `-p` (RESTORE.sh does), or it restores no ACL and no
-  extended attribute; and it drops a setuid or setgid bit, silently, where
-  the file's owner or group is not theirs.
+  `bsdtar`: the same, and as root every extended attribute. But it does
+  not keep the time of a folder that already exists, so the unit's top
+  folder gets the time of the restore. An ordinary user gives it `-p`
+  (RESTORE.sh does), or it restores no ACL and no extended attribute; and
+  it drops a setuid or setgid bit, silently, where the file's owner or
+  group is not theirs.
 
   BusyBox `tar`: owner, group and permission bits as root; for an ordinary
   user a new file's or folder's permission bits less the umask, without
   setuid or setgid, and it stops at a file in a folder recorded without
   write permission. Times to the whole second; a folder's is lost when
-  something is put in it afterwards. No ACL, no extended attribute.
+  something is put in it afterwards. As root it leaves a symbolic link
+  owned by root. No ACL, no extended attribute.
 
 The extra things a restore may lose are named at its end: "The tar used"
 and "What it does not restore". A restore is judged by the per-file check
@@ -4239,16 +4242,19 @@ where the tape is restored:
   `--delay-directory-restore` can lose a folder's time, and for an ordinary
   user the files of a folder recorded without write permission.
 
-  `bsdtar`: the same, and as root every extended attribute. An ordinary
-  user gives it `-p` (RESTORE.sh does), or it restores no ACL and no
-  extended attribute; and it drops a setuid or setgid bit, silently, where
-  the file's owner or group is not theirs.
+  `bsdtar`: the same, and as root every extended attribute. But it does
+  not keep the time of a folder that already exists, so the unit's top
+  folder gets the time of the restore. An ordinary user gives it `-p`
+  (RESTORE.sh does), or it restores no ACL and no extended attribute; and
+  it drops a setuid or setgid bit, silently, where the file's owner or
+  group is not theirs.
 
   BusyBox `tar`: owner, group and permission bits as root; for an ordinary
   user a new file's or folder's permission bits less the umask, without
   setuid or setgid, and it stops at a file in a folder recorded without
   write permission. Times to the whole second; a folder's is lost when
-  something is put in it afterwards. No ACL, no extended attribute.
+  something is put in it afterwards. As root it leaves a symbolic link
+  owned by root. No ACL, no extended attribute.
 
 The extra things a restore may lose are named at its end: "The tar used"
 and "What it does not restore". A restore is judged by the per-file check
@@ -6172,7 +6178,7 @@ fn layout3_recovery_md_operator_catalog_db_section() {
 /// by its hash, not its text (it is long, and the file in the tree is the text): a change to
 /// it is a change to every tape's heir path, a CTO decision, and proved in the `tapectl-u26`
 /// container as uid 1000 and by the gate's heir legs before this moves.
-const RESTORE_SH_SHA256: &str = "33ba8f8060d60492f0afeccd49bb4ffad90407ff1ffa259f78dfcd5367823d61";
+const RESTORE_SH_SHA256: &str = "c9dd729c2b3f4d7a8fb52d0040b8ee453f4afd0240acca62cb4ec87c2181de8f";
 
 #[test]
 fn layout3_restore_sh_sha256() {
