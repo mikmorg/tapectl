@@ -1440,8 +1440,10 @@ it.)
 | BusyBox tar 1.36.1, 1.37.0, 1.38.0 | yes | yes, as root, except a symbolic link's (1.37.0, 1.38.0) | no | no | no, once something is put in the folder | the same |
 
 Sources: T0.1 and T0.7 (`docs/research/2026-11-17-t01-…`, `…-t07-…`). The heir's readers
-stay wide (item 273's reading): GNU tar of any version, bsdtar and BusyBox tar, which is
-held to content only. File 1 says which tar the heir has and what it does not restore, and
+stay wide (item 273's reading): GNU tar of any version, bsdtar and BusyBox tar, of which
+only the files' content is relied on. Where a tar does not restore a file's ACL, the file's
+group bits are the ACL's mask (the pax header's mode), which can be wider than the recorded
+group entry. File 1 says which tar the heir has and what it does not restore, and
 RESTORE.sh says which tar it found.
 
 ### 7.4 RESTORE.sh (D10)
