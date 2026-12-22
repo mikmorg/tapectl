@@ -186,9 +186,10 @@ pub struct Shape {
     /// FIFO ([`LATE_PIPE`]).
     pub late_links: bool,
     /// Add to each BIG unit's root what an incomplete restore leaves in a
-    /// folder that is then archived: a `.tapectl-damaged-files.txt`
-    /// ([`LIST_MEMBER`]).
-    pub list_member: bool,
+    /// folder that is then archived: a `.tapectl-damaged-files.txt`, of an
+    /// older unit ([`LIST_MEMBER`], `Some(false)`) or with the header this
+    /// very unit's list has, naming [`LIST_OWN_PATHS`] (`Some(true)`).
+    pub list_member: Option<bool>,
 }
 
 /// The list a `list_member` shape archives, and what it holds.
@@ -196,6 +197,10 @@ pub const LIST_MEMBER: (&str, &str) = (
     ".tapectl-damaged-files.txt",
     "#tapectl-damaged-files\t1\tunit=older\tuuid=0b7c0f7e-2a39-4d0e-9a53-5d0f7f7f7f7f\tversion=3\nolder/file.bin\n",
 );
+
+/// What the archived list of a `list_member: Some(true)` shape names: no path
+/// of the unit.
+pub const LIST_OWN_PATHS: &str = "gone/before.bin\nolder/file.bin\n";
 
 /// The FIFO a `late_links` shape adds.
 pub const LATE_PIPE: &str = "inner/zz-pipe";
@@ -281,7 +286,7 @@ impl Shape {
             unit_edit: None,
             root_mode: ROOT_MODE,
             late_links: false,
-            list_member: false,
+            list_member: None,
         }
     }
     /// One big unit of tenant A, compressed.
@@ -304,7 +309,7 @@ impl Shape {
             unit_edit: None,
             root_mode: ROOT_MODE,
             late_links: false,
-            list_member: false,
+            list_member: None,
         }
     }
 }
@@ -440,7 +445,7 @@ fn make_unit(
         // A folder whose name holds a backslash.
         files.push(("dir\\one/leaf.txt".to_string(), text(700, seed + 33)));
         files.push(("notes.txt".to_string(), text(40_000, seed + 31)));
-        if shape.list_member {
+        if shape.list_member.is_some() {
             files.push((LIST_MEMBER.0.to_string(), LIST_MEMBER.1.into()));
         }
         if control {
@@ -516,6 +521,20 @@ fn make_unit(
         None,
     )
     .unwrap();
+    if big && shape.list_member == Some(true) {
+        let uuid: String = h
+            .conn
+            .query_row("SELECT uuid FROM units WHERE name = ?1", [name], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let own = format!(
+            "#tapectl-damaged-files\t1\tunit={name}\tuuid={uuid}\tversion=1\n{LIST_OWN_PATHS}"
+        );
+        fs::write(dir.join(LIST_MEMBER.0), &own).unwrap();
+        let f = files.iter_mut().find(|f| f.0 == LIST_MEMBER.0).unwrap();
+        f.1 = own.into();
+    }
     // The unit's root is a member (ADR-0012 item 306): give it a mode and a
     // time of its own, so a restore that gives it back is told from one that
     // leaves it as it made it.

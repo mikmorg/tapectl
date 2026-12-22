@@ -311,11 +311,11 @@ pub mod site {
         site: LATER_UNIT_LIST_PATHS,
         n: 1,
     };
-    /// Under `--no-file-check`, the later unit's read of its list (the fifth
+    /// Under `--no-file-check`, the later unit's read of its list (the fourth
     /// such grep of the run).
     pub const LATER_NFC_GREP: Nth = Nth {
         site: NONEMPTY_PIPED,
-        n: 5,
+        n: 4,
     };
     /// The repair's read of its list (`--paths-from`), by sed and by grep.
     pub const REPAIR_SED: Nth = Nth {

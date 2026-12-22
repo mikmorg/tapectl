@@ -12041,15 +12041,13 @@ fn a_merged_list_that_cannot_be_made_anew_ends_the_run() {
 }
 
 /// #611 (ADR-0012 items 313, 324): a continuation under `--no-file-check`
-/// feeds every path the unit's damaged-file list names, read into
-/// `failed.paths` by `sed | grep` behind a `|| true` (grep ends 1 when the
-/// list names no path): a `sed` that failed left the list read short, and
-/// the later unit was said to name no path to restore, its list kept as it
-/// was, while the run counted none of its paths. Now `sed` ending 4 or grep
-/// ending 2 on the later unit's list ends the run with the work directory's
-/// FATAL naming `failed.paths`; a list that names no path (grep's 1) is kept,
-/// as before. Each list is written and counted (write_held): the later
-/// unit's read is the fifth grep of the run.
+/// feeds every path the unit's damaged-file list names. A `sed | grep` behind
+/// a `|| true` (grep ends 1 when the list names no path) that failed left the
+/// list read short, and the run counted none of its paths. Now `sed` ending 4
+/// or grep ending 2 on the later unit's list ends the run with the work
+/// directory's FATAL naming `list.old`; a list that names no path (grep's 1)
+/// is kept, as before. Each list is written and counted (write_held): the later
+/// unit's read is the fourth grep of the run.
 #[test]
 fn a_continued_units_list_read_short_under_no_file_check_ends_the_run() {
     let mut bad = Vec::new();
@@ -12067,15 +12065,7 @@ fn a_continued_units_list_read_short_under_no_file_check_ends_the_run() {
         let before = b_list(&dest);
         h.inject(&fault);
         let o = twin_continue(&h, &dest, true);
-        fatal_leg(
-            &mut bad,
-            &h,
-            &o,
-            &before,
-            what,
-            NAMES_WORDS,
-            "/failed.paths",
-        );
+        fatal_leg(&mut bad, &h, &o, &before, what, NAMES_WORDS, "/list.old");
     }
     // A list that names no path: the note, the list kept.
     let what = "the later unit's list names no path";
@@ -12900,8 +12890,8 @@ fn round3_the_lists_of_a_path_restore_end_the_run_when_lost() {
 /// Round 3: a continuation's lists. `wanted.rows.new` (the rows left once a
 /// first name already here is skipped, moved over the held `wanted.rows`)
 /// lost: nothing was fed, the listed files left the list, RESTORE COMPLETE.
-/// `failed.paths` (under `--no-file-check`, written by grep, which BusyBox
-/// ends 0 after a refused write) lost: the unit named no path to restore.
+/// The paths its list names (under `--no-file-check`, written by grep, which
+/// BusyBox ends 0 after a refused write) lost: the unit named no path to restore.
 /// N1: `other.rows` removed between its write and its count ended the run
 /// with a bare status 1. Each now ends with die_io's FATAL. The controls:
 /// the continuation restores what the list names.
@@ -12943,7 +12933,7 @@ fn round3_the_lists_of_a_continuation_end_the_run_when_lost() {
             cut_short("the list of the rows to feed"),
         ),
         (
-            "failed.paths refused (grep)",
+            "list.old refused (grep)",
             true,
             false,
             faults::refused(site::NONEMPTY, when::WRITE, act::LOST_WRITE),
@@ -13643,7 +13633,7 @@ fn the_damaged_listing_prints_forty_paths_and_counts_the_rest() {
         let script = format!(
             "set -euo pipefail\nexport LC_ALL=C\n{parts}\n\
              say() {{ printf '%s\\n' \"$*\"; }}\n\
-             DEST_FULL=\"\" NOT_MADE_N=0 UNSET_N=0\n\
+             DEST_FULL=\"\" NOT_MADE_N=0 UNSET_N=0 U_LIST_MEMBER=0\n\
              print_damaged {p} {n} LIST\n",
             p = paths.display()
         );
@@ -15794,66 +15784,179 @@ fn a_special_file_is_there_only_as_its_own_kind() {
     assert!(listed.is_empty(), "{listed:?}");
 }
 
-/// H6: a folder an incomplete restore left, archived as it stood, holds that
-/// run's `.tapectl-damaged-files.txt`. It is a file of the unit: restored,
-/// said, and neither removed at the end of a whole restore nor written over
-/// with this run's list. What is damaged is printed,
-/// every path, and the way on named: the same command with --overwrite.
-#[test]
-fn a_units_own_damaged_file_list_is_neither_removed_nor_written_over() {
-    let mut shape = Shape::two();
-    shape.list_member = true;
-    let t = &Tape::build(&shape);
-    let (name, text) = heir::LIST_MEMBER;
-    let h = walker(t);
-    let kb = key(&h, Who::TenantB);
-    let to = h.dest("whole");
-    let o = walk(&h, &["--restore", "--key", &kb, "--to", dest_str(&to)]);
-    assert_eq!(o.code, 0, "{}", o.all());
-    assert_eq!(
-        std::fs::read_to_string(to.join(name)).ok().as_deref(),
-        Some(text),
-        "the unit's own file is there after a whole restore: {}",
-        o.all()
-    );
-    assert_restored(t, UNIT_B, &to);
-    assert!(
-        o.stderr
-            .contains("holds a file of its own named .tapectl-damaged-files.txt"),
-        "{}",
-        o.all()
-    );
+/// A tape of two units; the big one's root holds an archived damaged-file
+/// list, another unit's or (`own`) one with this very unit's header.
+fn with_an_archived_list(own: bool) -> &'static Tape {
+    static T: [OnceLock<Tape>; 2] = [OnceLock::new(), OnceLock::new()];
+    T[own as usize].get_or_init(|| {
+        let mut shape = Shape::two();
+        shape.list_member = Some(own);
+        Tape::build(&shape)
+    })
+}
 
-    let rows = list_rows(&h, &kb, UNIT_B);
-    let bad = if row(&rows, name).1 == 2 { 3 } else { 2 };
-    h.flip(slice_pos(t, UNIT_B, bad), 300);
-    let to = h.dest("damaged");
-    let args = ["--restore", "--key", &kb, "--to", dest_str(&to)];
-    let o = walk(&h, &args);
-    assert_eq!(o.code, 1, "{}", o.all());
-    assert_eq!(std::fs::read_to_string(to.join(name)).unwrap(), text);
-    let left: Vec<&Row> = rows.iter().filter(|r| r.0 == "f" && r.1 == bad).collect();
-    assert!(!left.is_empty(), "control: {rows:?}");
-    for r in left {
+/// Ctrl-C while the script reads tape file `pos`.
+fn stopped_at(h: &Heir, args: &[&str], pos: usize) -> heir::Out {
+    let held = faults::held_read(pos);
+    // What an earlier held read of this drive left.
+    let _ = std::fs::remove_file(h.root.path().join("state/dd.slow"));
+    let env = [&held.env()[..], &[NO_DEVICE]].concat();
+    let mut r = h.spawn(args, &env);
+    held.wait(h, &mut r);
+    r.send("INT", false);
+    held.release(h);
+    let o = r.finish();
+    assert_eq!(o.code, 130, "{}", o.all());
+    o
+}
+
+/// H6: a folder an incomplete restore left, archived as it stood, holds that
+/// run's `.tapectl-damaged-files.txt`: a file of the unit. A whole restore
+/// leaves it there. A run that leaves damage writes its own list over it, says
+/// so, and names it on that list, so the run that finishes the list restores
+/// it; that run removes nothing. With the file check and without it, and also
+/// where the archived list has this unit's own header.
+#[test]
+fn a_units_own_damaged_file_list_is_restored_by_the_run_that_finishes_this_ones() {
+    let name = heir::LIST_MEMBER.0;
+    for (own, check) in [(false, true), (false, false), (true, true), (true, false)] {
+        let what = format!("own header {own}, check {check}");
+        let t = with_an_archived_list(own);
+        let h = walker(t);
+        let kb = key(&h, Who::TenantB);
+        let to = h.dest("whole");
+        let o = walk(&h, &["--restore", "--key", &kb, "--to", dest_str(&to)]);
+        assert_eq!(o.code, 0, "{what}: {}", o.all());
+        assert_restored(t, UNIT_B, &to);
+
+        let rows = list_rows(&h, &kb, UNIT_B);
+        let bad = if row(&rows, name).1 == 2 { 3 } else { 2 };
+        h.flip(slice_pos(t, UNIT_B, bad), 300);
+        let to = h.dest("damaged");
+        let args = ["--restore", "--key", &kb, "--to", dest_str(&to)];
+        let more: &[&str] = if check { &[] } else { &["--no-file-check"] };
+        let mut o = walk(&h, &[&args[..], more].concat());
+        assert_eq!(o.code, 1, "{what}: {}", o.all());
+        let listed = damaged_list(&to);
+        for r in rows.iter().filter(|r| r.0 == "f" && r.1 == bad) {
+            assert!(listed.contains(&r.3), "{what}: {} in {listed:?}", r.3);
+        }
+        assert!(listed.contains(&name.to_string()), "{what}: {listed:?}");
         assert!(
-            o.stdout.lines().any(|l| l.trim() == r.3),
-            "{} is printed: {}",
-            r.3,
+            !listed.contains(&"older/file.bin".to_string()),
+            "{what}: this run's list, not the archived one: {listed:?}"
+        );
+        let said = "This run's list lies in its place and names it too";
+        assert_eq!(o.stderr.matches(said).count(), 1, "{what}: {}", o.all());
+        if !check {
+            assert!(
+                printed_commands(&o.stdout).is_empty(),
+                "{what}: {}",
+                o.all()
+            );
+            o = walk(&h, &[&args[..], &["--overwrite"]].concat());
+            assert_eq!(o.code, 1, "{what}, the slice is bad: {}", o.all());
+        }
+        let cmds = printed_commands(&o.stdout);
+        assert_eq!(cmds.len(), 1, "{what}: {}", o.all());
+        mend(t, &h);
+        let o = run_printed(&h, &cmds[0], &kb);
+        assert_eq!(o.code, 0, "{what}: {}", o.all());
+        assert!(
+            o.stdout
+                .contains("is finished with (the unit holds a file of that name itself")
+                && !o.stdout.contains("is removed: nothing is left"),
+            "{what}: {}",
             o.all()
         );
+        assert_restored(t, UNIT_B, &to);
     }
-    assert!(
-        o.stdout.contains("no damaged-file list of them is written")
-            && o.stdout
-                .contains("run the same command again with --overwrite"),
-        "{}",
-        o.all()
-    );
-    assert!(!o.stdout.contains("--paths-from"), "{}", o.stdout);
-    mend(t, &h);
-    let o = walk(&h, &[&args[..], &["--overwrite"]].concat());
-    assert_eq!(o.code, 0, "{}", o.all());
-    assert_restored(t, UNIT_B, &to);
+}
+
+/// H6 and a Ctrl-C. In a first run it leaves the archived list where it was
+/// restored, which is no list of this restore, whatever its header says: the
+/// same command is refused and `--overwrite` restores the unit whole. In a run
+/// that goes on from this script's list, and in a repair, tar may have put the
+/// archived file over it: the list is put back, and the same command goes on.
+#[test]
+fn a_stopped_run_over_a_units_own_damaged_file_list_is_gone_on_with() {
+    let name = heir::LIST_MEMBER.0;
+    for own in [false, true] {
+        let t = with_an_archived_list(own);
+        let h = walker(t);
+        let kb = key(&h, Who::TenantB);
+        let rows = list_rows(&h, &kb, UNIT_B);
+        let held = row(&rows, name).1;
+        let slices = unit_slices(t, UNIT_B);
+        assert!(held + 1 < slices, "control: {rows:?}");
+        let last = slice_pos(t, UNIT_B, slices);
+        let to = h.dest("first");
+        let args = ["--restore", "--key", &kb, "--to", dest_str(&to)];
+        stopped_at(&h, &args, last);
+        assert!(to.join(name).is_file(), "control: tar wrote it");
+        let o = walk(&h, &args);
+        assert_eq!(o.code, 1, "{own}: {}", o.all());
+        assert!(
+            o.stderr
+                .contains("holds no damaged-file list of this unit and version")
+                && o.stderr.contains("give --overwrite"),
+            "{own}: {}",
+            o.all()
+        );
+        let o = walk(&h, &[&args[..], &["--overwrite"]].concat());
+        assert_eq!(o.code, 0, "{own}: {}", o.all());
+        assert_restored(t, UNIT_B, &to);
+
+        let to = h.dest("again");
+        let args = ["--restore", "--key", &kb, "--to", dest_str(&to)];
+        h.flip(slice_pos(t, UNIT_B, held), 300);
+        h.flip(last, 300);
+        let o = walk(&h, &args);
+        assert_eq!(o.code, 1, "{own}: {}", o.all());
+        let list = to.join(name);
+        let before = std::fs::read(&list).unwrap();
+        mend(t, &h);
+        let repair = [&args[..], &["--paths-from", dest_str(&list)]].concat();
+        for args in [&args[..], &repair] {
+            stopped_at(&h, args, last);
+            assert_eq!(
+                String::from_utf8_lossy(&std::fs::read(&list).unwrap()),
+                String::from_utf8_lossy(&before),
+                "{own}: the list is back"
+            );
+        }
+        let o = walk(&h, &args);
+        assert_eq!(o.code, 0, "{own}: {}", o.all());
+        assert_restored(t, UNIT_B, &to);
+    }
+}
+
+/// H6 across two cartridges, among three units: the first ends inside the big
+/// unit, whose archived list has its own header. `quit` leaves this script's
+/// list over it; the command that goes on, on the cartridge that holds the
+/// rest, ends complete with the unit's own file back.
+#[test]
+fn a_units_own_damaged_file_list_comes_back_from_the_second_cartridge() {
+    let mut shape = Shape::two();
+    shape.units.push((UNIT_C.into(), TENANT_A, false));
+    shape.copies = 2;
+    shape.warning_in_slice = Some(1);
+    shape.warn_tape = 0;
+    shape.list_member = Some(true);
+    let t = Tape::build_series(&shape);
+    let h = Heir::of_series(&[&t[0], &t[1]]);
+    let to = h.dest("r");
+    let ke = key(&h, Who::Escrow);
+    let o = quit_in_the_second_of_three(&h, &ke, &to);
+    let line = printed_command(&o.stdout);
+    let listed = damaged_list(&to.join(UNIT_B));
+    assert!(listed.contains(&heir::LIST_MEMBER.0.into()), "{listed:?}");
+    h.load(&t[1].label);
+    let o = run_printed(&h, &line, &ke);
+    assert_eq!(o.code, 0, "{line}\n{}", o.all());
+    for unit in [UNIT_A, UNIT_B, UNIT_C] {
+        assert_restored(&t[1], unit, &to.join(unit));
+    }
 }
 
 /// HMT-2: `--find` says when an envelope no copy of which reads was not
