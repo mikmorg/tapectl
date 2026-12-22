@@ -2933,6 +2933,10 @@ pub(crate) struct MediumEnd {
     pub(crate) refusal_run: u32,
     pub(crate) refused_blocks_land: bool,
     pub(crate) filemarks_refused_from: Option<u64>,
+    /// The refused filemark fails with EIO, st's errno for a WRITE FILEMARKS
+    /// the drive refuses (review 16 WP-14), and not the ENOSPC only st's own
+    /// flush of a held block gives.
+    pub(crate) filemarks_refused_with_eio: bool,
     /// Refusals armed for the next block writes.
     armed: u32,
 }
@@ -2988,7 +2992,13 @@ impl MediumEnd {
     /// retried by the store (W3).
     pub(crate) fn write_filemark(&mut self, stored: u64) -> io::Result<()> {
         if self.filemarks_refused_from.is_some_and(|at| stored >= at) {
-            return Err(io::Error::from_raw_os_error(nix::libc::ENOSPC));
+            return Err(io::Error::from_raw_os_error(
+                if self.filemarks_refused_with_eio {
+                    nix::libc::EIO
+                } else {
+                    nix::libc::ENOSPC
+                },
+            ));
         }
         self.filemark_landed();
         Ok(())
@@ -3105,6 +3115,13 @@ impl MemStore {
     /// medium.
     pub fn with_filemarks_refused_from(mut self, bytes: u64) -> Self {
         self.end.filemarks_refused_from = Some(bytes);
+        self
+    }
+
+    /// [`Self::with_filemarks_refused_from`], the refusal being EIO: what st
+    /// returns for a WRITE FILEMARKS the drive refuses (review 16 WP-14).
+    pub fn with_filemarks_refused_with_eio(mut self) -> Self {
+        self.end.filemarks_refused_with_eio = true;
         self
     }
 

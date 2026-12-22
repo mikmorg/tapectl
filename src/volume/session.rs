@@ -13648,6 +13648,40 @@ mod tests {
             assert!(rows(&s).iter().all(|(_, w, _)| w == "aborted"));
         }
 
+        /// Review 16 WP-14: the test above refuses the filemark with ENOSPC,
+        /// which st gives a filemark ioctl only from its own flush of a held
+        /// block. A WRITE FILEMARKS the DRIVE refuses comes back as EIO. That
+        /// one is never retried either (W3), and it is a drive error, not a
+        /// full medium: the session is left `interrupted` (#408), the entry
+        /// not recorded, nothing sealed. (`volume-format-v3.md` W6 says a
+        /// refused filemark aborts; with the kernel's errno it interrupts.
+        /// This test states what the code does, it does not rule on W6.)
+        #[test]
+        fn a_filemark_the_drive_refuses_with_eio_is_never_retried_and_interrupts() {
+            let s = three_units();
+            let k = slice_at(&s, 1, 0);
+            let mut store = warning_in(&s, k)
+                .with_filemarks_refused_from(bytes_before(&s, k) + SBS)
+                .with_filemarks_refused_with_eio();
+            let (s, outcome) = execute(s, &mut store);
+            assert!(
+                matches!(outcome, ExecuteOutcome::Interrupted(_)),
+                "a drive error at a filemark interrupts"
+            );
+            assert!(
+                rows(&s).iter().all(|(_, w, _)| w != "aborted" && w != "completed"),
+                "{:?}",
+                rows(&s)
+            );
+            assert_eq!(
+                store.files.len() as u32,
+                k,
+                "the entry whose filemark was refused is not recorded, and nothing after it"
+            );
+            assert!(warning_events(&s).is_empty());
+            assert_eq!(volume(&s).0, "initialized", "nothing sealed");
+        }
+
         /// THE hazard item 114 exists for: a block st reported refused was in
         /// fact written, so slice K holds one block twice. A full confirm
         /// hashes K against File 3 and finds it: `ContentHashMismatch`,
