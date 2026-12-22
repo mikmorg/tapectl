@@ -10008,7 +10008,10 @@ fn a_restore_checked_in_pieces_writes_the_same_list_and_words_as_one_checked_who
             .filter(|l| {
                 l.starts_with("File check:") || l.starts_with("DAMAGED:") || l.starts_with("  ")
             })
-            .map(|l| l.replace(dest_str(&dest), "DEST"))
+            .map(|l| {
+                l.replace(dest_str(&dest), "DEST")
+                    .replace(dest_str(h.root.path()), "HERE")
+            })
             .collect();
         outs.push((list, words));
     }
@@ -11164,9 +11167,11 @@ fn leave_out_first_slice(h: &Heir, unit: &str) {
 }
 
 /// What a run of `twins()` into `dest` decided: the verdict lines (the
-/// destination named DEST) and each unit's damaged-file list (None: none).
+/// destination named DEST, the directory it and the script are in HERE: a
+/// printed command names both) and each unit's damaged-file list (None: none).
 fn twin_outcome(o: &heir::Out, dest: &Path) -> (i32, Vec<String>, Vec<Option<String>>) {
     let d = dest.to_str().unwrap();
+    let here = dest.parent().unwrap().to_str().unwrap();
     let lines = o
         .stdout
         .lines()
@@ -11176,7 +11181,7 @@ fn twin_outcome(o: &heir::Out, dest: &Path) -> (i32, Vec<String>, Vec<Option<Str
                 || l.starts_with("DAMAGED:")
                 || l.starts_with("  ")
         })
-        .map(|l| l.replace(d, "DEST"))
+        .map(|l| l.replace(d, "DEST").replace(here, "HERE"))
         .collect();
     let lists = [UNIT_A, UNIT_B]
         .iter()
@@ -14645,7 +14650,7 @@ fn a_command_that_cannot_be_printed_safely_is_said_so() {
 
 /// Item 363 (Q2): a destination that fills on a later unit does not hide the
 /// damage an earlier unit of the run left on its list: the end names that
-/// unit and `--paths-from`, and "Nothing on the tape is wrong" is said of the
+/// unit and prints its own `--paths-from` command, and "Nothing on the tape is wrong" is said of the
 /// unit that filled alone.
 #[test]
 fn a_full_destination_after_a_damaged_unit_still_names_that_units_damage() {
@@ -14678,11 +14683,19 @@ fn a_full_destination_after_a_damaged_unit_still_names_that_units_damage() {
         "{}",
         o.all()
     );
+    let named = after
+        .find(&format!(" of unit(s) {UNIT_A}, "))
+        .unwrap_or_else(|| panic!("the end names {UNIT_A}'s damage: {}", o.all()));
+    let own = to.join(UNIT_A);
     assert!(
-        after.lines().any(|l| l.starts_with("RESTORE INCOMPLETE: ")
-            && l.contains(UNIT_A)
-            && l.contains("--paths-from")),
-        "the end names {UNIT_A}'s damage: {}",
+        after[named..]
+            .lines()
+            .nth(1)
+            .is_some_and(|l| l.ends_with(&format!(
+                " --restore --key KEY --paths-from {0}/.tapectl-damaged-files.txt --to {0}",
+                own.display()
+            ))),
+        "and its own repair, on the next line: {}",
         o.all()
     );
 }
@@ -15126,4 +15139,170 @@ fn a_folder_with_a_sibling_sorted_before_its_contents_keeps_its_time() {
         .modified()
         .unwrap();
     assert!(time < before, "the time of the restore: {}", o.all());
+}
+
+// ---- review 16 (ADR-0012, Q-PIN5): what the script prints, run as printed ----
+
+/// A device no host has: these walks fake `mt` and `mt-st` both, and name no
+/// drive that could exist.
+const NO_DEVICE: (&str, &str) = ("TAPE_DEVICE", "/dev/nonexistent-nst9");
+
+fn walker(t: &Tape) -> Heir {
+    let h = Heir::of(t);
+    std::fs::copy(h.bin().join("mt"), h.bin().join("mt-st")).unwrap();
+    h
+}
+
+fn walk(h: &Heir, args: &[&str]) -> heir::Out {
+    h.run_with(args, &[NO_DEVICE])
+}
+
+/// Every command `text` names for the heir to run next, each from the script's
+/// path on, in order. One that stands in a sentence is not a line to paste.
+fn printed_commands(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("TAPE_DEVICE=") && l.contains(" --restore --key KEY "))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Put another copy of the tape in the drive, whole: every tape file as it was
+/// recorded.
+fn mend(t: &Tape, h: &Heir) {
+    for (n, bytes) in t.files.iter().enumerate() {
+        h.replace(n, bytes);
+    }
+}
+
+/// H2: after a restore of several units each damaged unit has its own repair,
+/// whole: `--paths-from` with that unit's list, `--to` that unit's folder. The
+/// commands, run exactly as printed on another copy, end with every file of
+/// both units right and nothing in the folder above them. (It said "the list
+/// is the one repair: give it to --paths-from" of two lists, and with the
+/// `--to` of the run the files went into the parent, `RESTORE COMPLETE`.)
+#[test]
+fn each_damaged_unit_of_several_has_its_own_whole_repair_command() {
+    let t = two();
+    let h = walker(t);
+    h.flip(slice_pos(t, UNIT_A, 1), 300);
+    h.flip(slice_pos(t, UNIT_B, 2), 300);
+    let to = h.dest("Backup Disk");
+    let ke = key(&h, Who::Escrow);
+    let o = walk(
+        &h,
+        &["--restore", "--key", &ke, "--to", dest_str(&to), "--all"],
+    );
+    assert_eq!(o.code, 1, "{}", o.all());
+    let cmds = printed_commands(&o.stdout);
+    assert_eq!(cmds.len(), 2, "one repair for each unit: {}", o.all());
+    for (cmd, unit) in cmds.iter().zip([UNIT_A, UNIT_B]) {
+        let own = to.join(unit);
+        assert!(
+            cmd.ends_with(&format!(
+                " --paths-from '{0}/.tapectl-damaged-files.txt' --to '{0}'",
+                own.display()
+            )),
+            "{unit}: {cmd}"
+        );
+    }
+    assert!(
+        !o.stdout.contains("give it to --paths-from"),
+        "{}",
+        o.stdout
+    );
+    mend(t, &h);
+    for cmd in &cmds {
+        let o = run_printed(&h, cmd, &ke);
+        assert_eq!(o.code, 0, "{cmd}\n{}", o.all());
+        assert!(o
+            .stdout
+            .contains("RESTORE COMPLETE: the named path(s) of unit "));
+        assert!(!o.all().contains("NOT repaired"), "{}", o.all());
+    }
+    for unit in [UNIT_A, UNIT_B] {
+        assert_restored(t, unit, &to.join(unit));
+        assert!(!to.join(unit).join(".tapectl-damaged-files.txt").exists());
+    }
+    let mut top: Vec<_> = std::fs::read_dir(&to)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    top.sort();
+    assert_eq!(top, [UNIT_A, UNIT_B], "nothing beside the units' folders");
+}
+
+/// H2: a repair given a list that lies in a unit's folder under its `--to`
+/// writes into the folder above. It says so before it reads the tape (here
+/// with no cartridge in the drive), and its verdict says it again and gives
+/// the command that does repair the unit's folder; a copy of the list kept
+/// elsewhere is told apart the same way. The right command says none of it.
+#[test]
+fn a_repair_into_the_folder_above_the_list_says_so_before_the_tape_and_at_the_end() {
+    let t = two();
+    let h = walker(t);
+    h.flip(slice_pos(t, UNIT_B, 2), 300);
+    let to = h.dest("r");
+    let ke = key(&h, Who::Escrow);
+    let o = walk(
+        &h,
+        &["--restore", "--key", &ke, "--to", dest_str(&to), "--all"],
+    );
+    assert_eq!(o.code, 1, "{}", o.all());
+    let own = to.join(UNIT_B);
+    let list = own.join(".tapectl-damaged-files.txt");
+    let copy = h.root.path().join("list-on-a-stick.txt");
+    std::fs::copy(&list, &copy).unwrap();
+    mend(t, &h);
+    for given in [&list, &copy] {
+        let args = [
+            "--restore",
+            "--key",
+            &ke,
+            "--paths-from",
+            dest_str(given),
+            "--to",
+            dest_str(&to),
+        ];
+        let warned = format!("does NOT repair {}", own.display());
+        h.no_medium(true);
+        let o = walk(&h, &args);
+        assert_ne!(o.code, 0, "control: no cartridge: {}", o.all());
+        assert!(
+            o.stderr.contains("WARNING") && o.stderr.contains(&warned),
+            "before the tape is read: {}",
+            o.all()
+        );
+        h.no_medium(false);
+        let o = walk(&h, &args);
+        assert_eq!(o.code, 0, "{}", o.all());
+        assert!(o.stderr.contains(&warned), "{}", o.all());
+        let at = o
+            .stdout
+            .find("RESTORE COMPLETE")
+            .unwrap_or_else(|| panic!("{}", o.all()));
+        let end = &o.stdout[at..];
+        assert!(
+            end.contains(&format!(
+                "NOT into the folder {}, which was NOT repaired",
+                own.display()
+            )),
+            "{}",
+            o.all()
+        );
+        assert!(list.is_file(), "the unit's own list still stands");
+        // What the run wrote beside the unit's folder, out of the way.
+        for (name, _) in unit_files(t, UNIT_B) {
+            let _ = std::fs::remove_file(to.join(name));
+        }
+        let cmds = printed_commands(end);
+        assert_eq!(cmds.len(), 1, "{end}");
+        if given == &copy {
+            let o = run_printed(&h, &cmds[0], &ke);
+            assert_eq!(o.code, 0, "{}\n{}", cmds[0], o.all());
+            assert!(!o.all().contains("NOT repair"), "{}", o.all());
+        }
+    }
+    assert!(!list.exists());
+    assert_restored(t, UNIT_B, &own);
 }
