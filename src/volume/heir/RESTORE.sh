@@ -85,8 +85,7 @@ set -euo pipefail
 export LC_ALL=C
 unset TAR_OPTIONS POSIXLY_CORRECT XZ_DEFAULTS XZ_OPT || true
 
-DEVICE_DEFAULT=/dev/nst0
-DEVICE="${TAPE_DEVICE:-$DEVICE_DEFAULT}"
+DEVICE="${TAPE_DEVICE:-/dev/nst0}"
 BLOCK=524288 # 512 KiB, the fixed block size of the tape
 
 # ---- the tool table: the one list the tool checks are drawn from ----
@@ -465,7 +464,7 @@ qword() { # <word>
 if qword "$0"; then SCRIPT="bash $REPLY"; else SCRIPT="bash RESTORE.sh"; fi
 if qword "$DEVICE"; then DEVICE_WORD=$REPLY; else DEVICE_WORD=/dev/nstN; fi
 SELF=$SCRIPT
-[ "$DEVICE" = "$DEVICE_DEFAULT" ] || SELF="TAPE_DEVICE=$DEVICE_WORD $SCRIPT"
+[ "$DEVICE" = /dev/nst0 ] || SELF="TAPE_DEVICE=$DEVICE_WORD $SCRIPT"
 
 # ---- arguments ----
 
@@ -846,7 +845,7 @@ check_space() { # <what> <dir> <bytes> [<dir2> <bytes2>]
 # The user's access to the device, not the drive (review 15 UX4-3).
 die_tape_group() { # <what opening it said>
   die "cannot open $DEVICE: $1
-       This user may not use the drive: the tape device belongs to a group, usually tape (ls -l $DEVICE shows it). Nothing is wrong with the tape or the drive.
+       This user may not use the drive: the tape device belongs to a group, usually tape (ls -l $DEVICE_WORD shows it). Nothing is wrong with the tape or the drive.
        Add yourself to that group, then log out and in again: sudo usermod -aG tape \$USER
        Or run this under sudo, giving your PATH (sudo replaces it) and the device after it: sudo env PATH=\"\$PATH\" TAPE_DEVICE=$DEVICE_WORD $SCRIPT ..."
 }
@@ -1354,7 +1353,7 @@ file0_way_on() { # <the way on otherwise>
   if read_seal; then lv=$(toml_val "$WORK/seal.toml" layout_version || true); fi
   if [ "$lv" = 3 ] && [ -z "$(unknown_features "$(requires_of "$WORK/seal.toml" || true)")" ]; then
     printf '%s' "But the seal marker at the end of this tape states layout_version = 3 and requires no feature this script does not know, which is what this script reads: File 0 may be damaged. This script refuses on File 0's word all the same, and so does the RESTORE.sh in this tape's File 2 if it is this script.
-       Restore by hand, by the steps of File 1: mt -f $DEVICE rewind; mt -f $DEVICE fsf 1; dd if=$DEVICE bs=512k | tr -d '\\0' | less"
+       Restore by hand, by the steps of File 1: mt -f $DEVICE_WORD rewind; mt -f $DEVICE_WORD fsf 1; dd if=$DEVICE_WORD bs=512k | tr -d '\\0' | less"
   else
     printf '%s' "$1"
   fi
@@ -1363,7 +1362,7 @@ file0_way_on() { # <the way on otherwise>
 die_other_layout() { # <magic> <layout_version>
   die "this is a tapectl volume of Layout $(safe_str "${2:-unknown}") (magic $(safe_str "${1:-none}")), label $(safe_str "$LABEL"). This RESTORE.sh reads Layout 3 only.
        $(file0_way_on "Read it with the tapectl that wrote it, or with the RESTORE.sh in its own File 2:
-         mt -f $DEVICE rewind; mt -f $DEVICE fsf 2; dd if=$DEVICE bs=512k | tr -d '\\0' > RESTORE-OLD.sh")"
+         mt -f $DEVICE_WORD rewind; mt -f $DEVICE_WORD fsf 2; dd if=$DEVICE_WORD bs=512k | tr -d '\\0' > RESTORE-OLD.sh")"
 }
 
 # $1 is a TOML text with a `requires` list; the feature names it holds.
@@ -1451,8 +1450,9 @@ check_requires() { # <what> <file>
 AGE_RAN=0
 AGE_CANNOT=""
 age_cannot_run() { # <status> <words>
-  local path machine words
+  local path machine words bit="chmod +x on it"
   path=$(command -v age 2>/dev/null || echo age)
+  if qword "$path"; then bit="chmod +x $REPLY"; fi
   machine=$(uname -m 2>/dev/null || echo unknown)
   words=$(printf '%s' "$2" | head -n 1)
   # No execute bit, or a noexec mount (a stick a desktop mounted): bash finds
@@ -1461,7 +1461,7 @@ age_cannot_run() { # <status> <words>
   case "$1 $words" in
   "126 "*[Pp]"ermission denied"*)
     AGE_CANNOT="the age at $(safe_str "$path") may not be run here (status 126: $(safe_str "${words:0:160}")): the file has no execute bit, or it lies on a file system mounted noexec (a USB stick as a desktop mounts it often is). Nothing on the tape has been called damaged.
-       Give it the execute bit (chmod +x $(safe_str "$path")), or copy it to this computer's own disk and give it the bit there (cp it into ~/kit, then chmod 755 ~/kit/age); put its directory first on PATH (PATH=/that/directory:\$PATH) and run the same command again.$(sudo_path_hint)"
+       Give it the execute bit ($bit), or copy it to this computer's own disk and give it the bit there (cp it into ~/kit, then chmod 755 ~/kit/age); put its directory first on PATH (PATH=/that/directory:\$PATH) and run the same command again.$(sudo_path_hint)"
     return 0
     ;;
   esac
@@ -1532,10 +1532,10 @@ check_seal_claims() { # [valid]
     if [ -z "$(toml_val "$WORK/file0.txt" magic)" ] || [ -z "$(toml_val "$WORK/file0.txt" layout_version)" ]; then
       die "the seal marker at the end of this tape states layout_version $(safe_str "$lv"), and File 0 states no magic or no layout_version: this is read as a tapectl volume of Layout $(safe_str "$lv"). This RESTORE.sh reads Layout 3 only.
        Read it with the tapectl that wrote it, or with the RESTORE.sh in its own File 2:
-         mt -f $DEVICE rewind; mt -f $DEVICE fsf 2; dd if=$DEVICE bs=512k | tr -d '\\0' > RESTORE-OLD.sh"
+         mt -f $DEVICE_WORD rewind; mt -f $DEVICE_WORD fsf 2; dd if=$DEVICE_WORD bs=512k | tr -d '\\0' > RESTORE-OLD.sh"
     elif [ "${1:-}" = valid ]; then
       die "the seal marker at the end of this tape states layout_version $(safe_str "$lv"), and File 0 states Layout 3: the two ends of the tape disagree. This RESTORE.sh refuses a tape whose seal marker states another layout, and reads Layout 3 only.
-       If it is a tapectl volume of Layout $(safe_str "$lv"), read it with the tapectl that wrote it. If the seal marker is the damaged file, restore by hand, by the steps of File 1: mt -f $DEVICE rewind; mt -f $DEVICE fsf 1; dd if=$DEVICE bs=512k | tr -d '\\0' | less"
+       If it is a tapectl volume of Layout $(safe_str "$lv"), read it with the tapectl that wrote it. If the seal marker is the damaged file, restore by hand, by the steps of File 1: mt -f $DEVICE_WORD rewind; mt -f $DEVICE_WORD fsf 1; dd if=$DEVICE_WORD bs=512k | tr -d '\\0' | less"
     fi
   fi
   check_requires "the seal marker" "$WORK/seal.toml"
@@ -1797,8 +1797,8 @@ establish() {
     fi
   fi
   die "$none
-       The manual way, with no script: mt -f $DEVICE rewind; then for each file
-       mt -f $DEVICE fsf N; dd if=$DEVICE bs=512k | tr -d '\\0' | less
+       The manual way, with no script: mt -f $DEVICE_WORD rewind; then for each file
+       mt -f $DEVICE_WORD fsf N; dd if=$DEVICE_WORD bs=512k | tr -d '\\0' | less
        File 1 (mt fsf 1) is the system guide that says how to go on."
 }
 
@@ -2379,14 +2379,28 @@ print_holders() { # <prefix>
 }
 
 eject_first() {
-  echo ">>> First eject the cartridge now in the drive: its eject button, or mt -f $DEVICE offline in another" >&2
+  echo ">>> First eject the cartridge now in the drive: its eject button, or mt -f $DEVICE_WORD offline in another" >&2
   echo ">>> terminal, which is safe while this waits (no tape device is held open)." >&2
+}
+
+# The command that says which tapes hold the unit, in REPLY, its name quoted
+# whole as a shell reads it back (a name may be 200 bytes, and safe_str cuts
+# at 120: r28-delta printed-3). A name with a control byte is not printed as
+# a command, as continue_command prints none.
+where_command() { # <unit>
+  if qword "$1"; then
+    REPLY="$SELF --where $REPLY --key KEY"
+  else
+    REPLY="(no command is printed: the unit's name holds a control byte, which a terminal does not show as it was typed) --where with the name of unit $(safe_str "$1"), and --key KEY,"
+  fi
 }
 
 # What the prompt for the next cartridge says: the slice needed, the tapes the
 # index names for it, how to answer.
 ask_cartridge() { # <slice>
-  local k=$1 f="$WORK/env.$U_POS/index/units.tsv"
+  local k=$1 f="$WORK/env.$U_POS/index/units.tsv" where
+  where_command "$U_NAME"
+  where=$REPLY
   {
     echo ""
     echo ">>> Unit $(safe_str "$U_NAME") (version $U_VER) needs slice $k of $NSL next: ${SL_ENC[$k]} bytes, sha256 ${SL_SHAE[$k]}"
@@ -2395,9 +2409,9 @@ ask_cartridge() { # <slice>
       print_holders ">>>"
     elif [ -f "$f" ]; then
       echo ">>> No tape the index in this tape's envelope names holds slice $k (an index never names a tape"
-      echo ">>> written after its own tape): $SELF --where $(safe_str "$U_NAME") --key KEY on the newest tape you hold names them."
+      echo ">>> written after its own tape): $where on the newest tape you hold names them."
     else
-      echo ">>> This tape's envelope carries no index, so no tape is named: $SELF --where $(safe_str "$U_NAME") --key KEY"
+      echo ">>> This tape's envelope carries no index, so no tape is named: $where"
       echo ">>> on the newest tape you hold may name them."
     fi
     eject_first
@@ -2724,10 +2738,10 @@ tar_init() {
     ;;
   *bsdtar* | *libarchive*)
     TAR_FLAGS=(-p)
-    TAR_LOSES="owner and group, and the extended attributes other than user.*, only when this script runs as root; an ACL or extended attribute it cannot set is reported by tar and not restored"
+    TAR_LOSES="owner and group, and the extended attributes other than user.*, only when this script runs as root; an ACL or extended attribute it cannot set is reported by tar and not restored; for an ordinary user a setuid or setgid bit too, silently, where the recorded owner or group is not theirs"
     ;;
   *[Bb]usy[Bb]ox*)
-    TAR_LOSES="no ACL, no extended attribute, no sub-second time and no folder's time, silently; owner, group and the whole permission bits only when this script runs as root (as an ordinary user a new file or folder gets its recorded permission bits less your umask, and not setuid or setgid, and a folder that was there keeps its own; this tar also stops at a file in a folder recorded without write permission)"
+    TAR_LOSES="no ACL, no extended attribute, no sub-second time, and no time of a folder that something is put in afterwards, silently; owner, group and the whole permission bits only when this script runs as root (as an ordinary user a new file or folder gets its recorded permission bits less your umask, and not setuid or setgid, and a folder that was there keeps its own; this tar also stops at a file in a folder recorded without write permission)"
     ;;
   *)
     TAR_NAME="${v:-a tar that does not say its version (BusyBox?)}"
@@ -3960,6 +3974,9 @@ report_absent() { # <damaged paths file>
   if [ -s "$WORK/absent.other" ]; then
     ranges=$(ranges_of "$WORK/absent.other")
     say "NOT ON THIS CARTRIDGE: slices $ranges of $NSL of unit $(safe_str "$U_NAME") (version $U_VER). Read from this tape's MANIFEST: it gives those slices no place on this tape, or a place after the end its seal marker states. Their files are on the damaged-file list."
+    local where
+    where_command "$U_NAME"
+    where=$REPLY
     if holders_of; then
       say "The index in this tape's envelope names these other tapes as holding the unit, with the slices each holds:"
       print_holders "  "
@@ -3969,12 +3986,12 @@ report_absent() { # <damaged paths file>
         BEGIN { while ((getline l < ENVIRON["U_H"]) > 0) { split(l, f, "\t"); for (i = f[2] + 0; i <= f[3] + 0; i++) held[i] = 1 } }
         { if (!(($1 + 0) in held)) printf "%s%s", (c++ ? ", " : ""), $1 }')
       if [ -n "$none" ]; then
-        say "No tape the index names holds slice(s) $none (an index never names a tape written after its own tape): $SELF --where $(safe_str "$U_NAME") --key KEY on the newest tape you hold names them."
+        say "No tape the index names holds slice(s) $none (an index never names a tape written after its own tape): $where on the newest tape you hold names them."
       fi
     elif [ -f "$WORK/env.$U_POS/index/units.tsv" ]; then
-      say "No tape the index in this tape's envelope names holds the slices (an index never names a tape written after its own tape): $SELF --where $(safe_str "$U_NAME") --key KEY on the newest tape you hold names them."
+      say "No tape the index in this tape's envelope names holds the slices (an index never names a tape written after its own tape): $where on the newest tape you hold names them."
     else
-      say "This tape's envelope carries no index, so no tape is named: $SELF --where $(safe_str "$U_NAME") --key KEY on the newest tape you hold may name them."
+      say "This tape's envelope carries no index, so no tape is named: $where on the newest tape you hold may name them."
     fi
   fi
   # Hard-linked names whose first name lies in a slice not read: the first 20

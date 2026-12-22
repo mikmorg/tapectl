@@ -1067,8 +1067,8 @@ box has its own: File 0 of that tape gives it (`total_files`, and
   reads each slice after it is decrypted ("Compressed units"). RESTORE.sh
   checks for it before it reads a slice of such a unit
 - Which `tar`: the one your system has. A GNU tar (any version) or `bsdtar`
-  restores what a tape holds; a BusyBox `tar` restores file CONTENT and less
-  of the rest, and says nothing about what it left out ("What a restore on
+  restores nearly all a tape holds; a BusyBox `tar` restores file CONTENT and
+  less of the rest, and says nothing about what it left out ("What a restore on
   another computer does"). RESTORE.sh says which tar it used and what that
   tar does not restore, at the end of every restore
 - Only for finding the drive and checking a key, never for the restore
@@ -1450,21 +1450,24 @@ where the tape is restored:
   `nscd` answers for it. RESTORE.sh prints it after each unit it restores,
   headed "Who the ids were", and it is the file `tables/NAME.ids.tsv` in
   your envelope. It is information: a restore shows it and never acts on it.
-- Each of these tars restores a file's contents and its time as an ordinary
-  user (BusyBox's the time to the whole second); which restores what else:
+- Each of these tars restores a file's contents and time as an ordinary
+  user; which restores what else:
 
-  GNU tar, any version: content, permission bits, times (a folder's too
-  when the unit is read in one run), owner and group by number as root,
-  ACLs, and of the extended attributes those named `user.*` only.
-  `bsdtar` the same, and as root the other extended attributes too; an
-  ordinary user gives it `-p` (RESTORE.sh does), or it restores no ACL and
-  no extended attribute.
+  GNU tar: permission bits, times (a folder's too when the unit is read in
+  one run), owner and group by number as root, ACLs, and of the extended
+  attributes those named `user.*` only. One too old for `--xattrs` and
+  `--acls` restores no ACL and no extended attribute.
 
-  BusyBox `tar`: owner, group and permission bits as root. As an ordinary
-  user a new file or folder gets its permission bits less your umask, and
-  not setuid or setgid; and it stops at a file in a folder recorded without
-  write permission. It restores no folder's time, no ACL and no extended
-  attribute.
+  `bsdtar`: the same, and as root every extended attribute. An ordinary
+  user gives it `-p` (RESTORE.sh does), or it restores no ACL and no
+  extended attribute; and it drops a setuid or setgid bit, silently, where
+  the file's owner or group is not theirs.
+
+  BusyBox `tar`: owner, group and permission bits as root; for an ordinary
+  user a new file's or folder's permission bits less the umask, without
+  setuid or setgid, and it stops at a file in a folder recorded without
+  write permission. Times to the whole second; a folder's is lost when
+  something is put in it afterwards. No ACL, no extended attribute.
 
 The extra things a restore may lose are named at its end: "The tar used"
 and "What it does not restore". A restore is judged by the per-file check
@@ -2230,8 +2233,8 @@ exact size with `truncate` instead, never with `tr`.
    the tar stream, so tar needs nothing more). `LC_ALL=C` keeps file names as
    they are, and a `TAR_OPTIONS` in your environment must be empty. With GNU
    tar the flags are these (numbers, not names, for owner and group; with
-   another tar, drop the flags it refuses: "What a restore on another
-   computer does"):
+   another tar, or an old one, drop the flags it refuses: "What a restore on
+   another computer does"):
 
        mkdir -p /destination
        cat $(ls slice.*.tar | sort -t. -k2,2n) | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls -f - -C /destination
@@ -5477,37 +5480,29 @@ verify any entry by hashing the file it describes.
         }
     }
 
-    /// r27-delta: what `bsdtar -x` restores, as libarchive's bsdtar.c and
-    /// archive_write_disk_posix.c do it (3.6.2 and 3.8.5): root has `-p` on by
-    /// default and every namespace of extended attribute is set; an ordinary
-    /// user needs `-p` for the ACLs and the extended attributes.
+    /// r27-delta and r28-delta: what each tar restores. bsdtar from libarchive's
+    /// bsdtar.c and archive_write_disk_posix.c (3.6.2 and 3.8.5): root has `-p`
+    /// on by default and every namespace of extended attribute is set; an
+    /// ordinary user needs `-p`, and set_mode drops setuid and setgid where
+    /// the owner or group is not the recorded one, without a word. BusyBox
+    /// measured with 1.37.0 as an ordinary user, and archival/tar.c and
+    /// data_extract_all.c of 1.30.1 and 1.36.1 (root gets the owner and the
+    /// whole mode). An old GNU tar as RESTORE.sh's own tar_init says.
     #[test]
-    fn r27_the_reader_table_says_what_bsdtar_restores() {
-        let g = flat_text(&guide17());
-        assert!(
-            g.contains(
-                "of the extended attributes those named `user.*` only. `bsdtar` the same, and as root the other extended attributes too; an ordinary user gives it `-p` (RESTORE.sh does), or it restores no ACL and no extended attribute."
-            ),
-            "{g}"
-        );
-    }
-
-    /// r27-delta: File 1 said both "permission bits, whatever the tar" and
-    /// "BusyBox tar: content only", and neither is what it does (measured with
-    /// 1.37.0 as an ordinary user, and archival/tar.c and data_extract_all.c
-    /// of 1.30.1 and 1.36.1: root gets the owner and the whole mode).
-    #[test]
-    fn r27_the_reader_table_says_what_busybox_tar_restores() {
+    fn r28_the_reader_table_says_what_each_tar_restores() {
         let g = flat_text(&guide17());
         for needle in [
-            "a BusyBox `tar` restores file CONTENT and less of the rest, and says nothing about what it left out",
-            "Each of these tars restores a file's contents and its time as an ordinary user (BusyBox's the time to the whole second)",
-            "BusyBox `tar`: owner, group and permission bits as root. As an ordinary user a new file or folder gets its permission bits less your umask, and not setuid or setgid; and it stops at a file in a folder recorded without write permission. It restores no folder's time, no ACL and no extended attribute.",
+            "A GNU tar (any version) or `bsdtar` restores nearly all a tape holds; a BusyBox `tar` restores file CONTENT and less of the rest, and says nothing about what it left out",
+            "GNU tar: permission bits, times (a folder's too when the unit is read in one run), owner and group by number as root, ACLs, and of the extended attributes those named `user.*` only. One too old for `--xattrs` and `--acls` restores no ACL and no extended attribute.",
+            "`bsdtar`: the same, and as root every extended attribute. An ordinary user gives it `-p` (RESTORE.sh does), or it restores no ACL and no extended attribute; and it drops a setuid or setgid bit, silently, where the file's owner or group is not theirs.",
+            "BusyBox `tar`: owner, group and permission bits as root; for an ordinary user a new file's or folder's permission bits less the umask, without setuid or setgid, and it stops at a file in a folder recorded without write permission. Times to the whole second; a folder's is lost when something is put in it afterwards. No ACL, no extended attribute.",
+            "(numbers, not names, for owner and group; with another tar, or an old one, drop the flags it refuses: \"What a restore on another computer does\")",
         ] {
             assert!(g.contains(needle), "{needle:?}: {g}");
         }
-        assert!(!g.contains("whatever the tar;"), "{g}");
-        assert!(!g.contains("content only"), "{g}");
+        for gone in ["whatever the tar;", "content only", "GNU tar, any version"] {
+            assert!(!g.contains(gone), "{gone:?}: {g}");
+        }
     }
 
     /// M-tape-facts: what File 1 says about the file count, the last file, the

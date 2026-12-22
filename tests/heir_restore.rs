@@ -6746,7 +6746,13 @@ fn prompt_driver(dir: &Path) -> std::path::PathBuf {
         tapectl::volume::heir::RESTORE_SH.contains(traps),
         "the script's own trap lines"
     );
-    let functions = shipped_functions(&["eject_first", "ask_cartridge", "swap_for"]);
+    let functions = shipped_functions(&[
+        "qword",
+        "where_command",
+        "eject_first",
+        "ask_cartridge",
+        "swap_for",
+    ]);
     assert!(functions.contains(PROMPT_LAST), "the prompt's last line");
     let driver = dir.join("prompt.sh");
     std::fs::write(
@@ -6758,7 +6764,7 @@ fn prompt_driver(dir: &Path) -> std::path::PathBuf {
              recheck_drive() {{ :; }}\n\
              accept_cartridge() {{ return 1; }}\n\
              {functions}\
-             DEVICE=/dev/null SELF=./RESTORE.sh U_NAME=unit U_VER=1 NSL=2 GAVE_UP=0 WORK=/nonexistent U_POS=0\n\
+             DEVICE=/dev/null DEVICE_WORD=/dev/null SELF=./RESTORE.sh U_NAME=unit U_VER=1 NSL=2 GAVE_UP=0 WORK=/nonexistent U_POS=0\n\
              SL_ENC=(0 10 20)\nSL_SHAE=(- aa bb)\n\
              swap_for 2 || exit 7\nexit 0\n"
         ),
@@ -14950,5 +14956,75 @@ fn file_1_finishes_a_stopped_restore_by_the_command_it_printed() {
     assert!(
         text.contains("finished by the") && text.contains("command its last lines print"),
         "File 1 names the printed command"
+    );
+}
+
+// ---- r28-delta: words of a printed command ----
+
+/// Run `body` after the named parts of the shipped script, under `LC_ALL=C`.
+fn with_parts(names: &[&str], body: &str) -> String {
+    let o = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            "set -euo pipefail\nexport LC_ALL=C\n{}\n{body}",
+            script_parts(names)
+        ))
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "{}",
+        String::from_utf8_lossy(&o.stderr).into_owned()
+    );
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+/// r28-delta printed-3: the `--where` command names the unit whole (a name may
+/// be 200 bytes and `safe_str` cuts at 120), and one with a control byte is
+/// not printed as a command. Every `--where` of a unit comes from it.
+#[test]
+fn a_printed_where_command_names_a_long_unit_whole() {
+    let long = format!("{}/{}/{}", "a".repeat(60), "b".repeat(60), "c".repeat(60));
+    let names = ["safe_str", "qword", "where_command"];
+    let out = with_parts(
+        &names,
+        &format!("SELF='bash R.sh'; where_command {long}; printf '%s' \"$REPLY\""),
+    );
+    assert_eq!(out, format!("bash R.sh --where {long} --key KEY"));
+    let out = with_parts(
+        &names,
+        "SELF='bash R.sh'; where_command $'a\\001b'; printf '%s' \"$REPLY\"",
+    );
+    assert!(
+        out.contains("no command is printed: ") && out.contains("control byte"),
+        "{out}"
+    );
+    assert!(!out.contains("bash R.sh"), "{out}");
+    let text = tapectl::volume::heir::RESTORE_SH;
+    assert!(!text.contains("--where $(safe_str"), "a cut name");
+    assert!(
+        text.matches("where_command \"$U_NAME\"").count() == 2,
+        "the prompt and the end of a run"
+    );
+}
+
+/// r28-delta printed-2: the `chmod +x` for an age with no execute bit names
+/// its path as a shell reads it back (a kit on a stick named `HEIR KIT`).
+#[test]
+fn the_printed_chmod_quotes_the_path_of_the_age() {
+    let dir = tempfile::tempdir().unwrap();
+    let kit = dir.path().join("HEIR KIT");
+    std::fs::create_dir(&kit).unwrap();
+    std::fs::write(kit.join("age"), "#!/bin/sh\n").unwrap();
+    let out = with_parts(
+        &["safe_str", "qword", "sudo_path_hint", "age_cannot_run"],
+        &format!(
+            "command() {{ printf '%s\\n' '{}'; }}\nSUDO_USER=\nage_cannot_run 126 'bash: age: Permission denied'\nprintf '%s' \"$AGE_CANNOT\"",
+            kit.join("age").display()
+        ),
+    );
+    assert!(
+        out.contains(&format!("(chmod +x '{}')", kit.join("age").display())),
+        "{out}"
     );
 }

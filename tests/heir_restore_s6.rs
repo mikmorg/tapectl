@@ -5422,8 +5422,10 @@ fn busybox_tar_does_what_the_script_says_of_it() {
         );
     };
     sh(
-        "mkdir -p src/new src/there out/there; echo x >src/wide; echo x >src/set\n\
+        "mkdir -p src/full; echo x >src/full/f; touch -d '2001-06-01 01:02:03' src/full\n\
+        mkdir -p src/new src/there out/there; echo x >src/wide; echo x >src/set\n\
         chmod 666 src/wide; chmod 4711 src/set; chmod 777 src/new; chmod 700 src/there\n\
+        touch -d '2001-06-01 01:02:03' src/new\n\
         tar -C src --format=pax -cf a.tar ./; chmod 755 out/there\n\
         umask 027; \"$1\" tar -x -f - -C out <a.tar",
     );
@@ -5432,6 +5434,12 @@ fn busybox_tar_does_what_the_script_says_of_it() {
     assert_eq!(mode_of(&out.join("set")), 0o710, "no setuid");
     assert_eq!(mode_of(&out.join("new")), 0o750, "a new folder");
     assert_eq!(mode_of(&out.join("there")), 0o755, "a folder that is there");
+    let year = |p: &str| {
+        let t = std::fs::metadata(out.join(p)).unwrap().modified().unwrap();
+        t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() / 31_557_600 + 1970
+    };
+    assert_eq!(year("new"), 2001, "an empty folder keeps its time");
+    assert!(year("full") > 2001, "one with a file put in it does not");
     sh(
         "mkdir -p ro/shut ro-out; echo x >ro/shut/in; chmod 555 ro/shut\n\
         tar -C ro -cf ro.tar ./; ! \"$1\" tar -x -f - -C ro-out <ro.tar 2>/dev/null",

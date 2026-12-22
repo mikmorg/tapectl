@@ -3295,10 +3295,11 @@ Said before anything is read from the tape, when `--to` is a folder you may not 
 (with `--work DIR`, only when it is another user's: `cannot restore into …`; one of
 your own then ends a restore of several units at the first, `cannot create DIR/NAME in
 DIR: the folder is not writable by this user`). Give another `--to`, or make it
-writable; a folder of the unit ends at the mode the archive records all the same. The
-one `--to` without owner write that the script opens itself is the root of a unit it
-restored short, with the damaged-file list still in it: it gives that folder its mode
-back at the end.
+writable; a folder of the unit ends at the mode the archive records all the same. Without
+`--work`, the one `--to` without owner write that the script opens itself is the root of
+a unit it restored short, with the damaged-file list still in it. With `--work`
+elsewhere it opens one of your own for a restore of one unit too. Either way it gives
+the folder its mode back at the end, or the one the archive records.
 
 ### RESTORE.sh: `--path`: `… is already in <dest>`
 
