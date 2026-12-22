@@ -5248,15 +5248,16 @@ mod tests {
             fake.fail_erase.set(false);
             let (to, kept) = printed(&at_erase.to_string());
             assert_eq!((to.as_str(), kept), ("NEW", keep), "{at_erase}");
-            // The same rewrite asked for again names the one under way.
-            let again = rewrite(&s.w.conn, &s.w.config, &fake, &o).unwrap_err();
-            assert_eq!(printed(&again.to_string()).1, keep, "{again}");
 
             fake.fail_write.set(true);
             let at_write = resume(&s.w.conn, &s.w.config, &fake, &to, kept).unwrap_err();
             fake.fail_write.set(false);
             let (to, kept) = printed(&at_write.to_string());
             assert_eq!((to.as_str(), kept), ("NEW", keep), "{at_write}");
+            // NEW is in the catalog now: the same rewrite asked for again is
+            // refused and names the way too.
+            let again = rewrite(&s.w.conn, &s.w.config, &fake, &o).unwrap_err();
+            assert_eq!(printed(&again.to_string()).1, keep, "{again}");
 
             resume(&s.w.conn, &s.w.config, &fake, &to, kept).unwrap();
             assert_eq!(volume_status(&s.w.conn, "NEW"), "sealed");
