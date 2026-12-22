@@ -1808,7 +1808,7 @@ fn cmd_run(
             req.batch,
             packed.batches.len(),
             " Nothing was initialized.",
-            staged_write_when_nothing_is_pending(conn, req, true, packed.batches.len())?,
+            staged_write_when_nothing_is_pending(conn, config, req, true, packed.batches.len())?,
         ));
     };
     if dry_run {
@@ -1870,19 +1870,29 @@ fn cmd_run(
         Err(e) => {
             // Whether the run again would find its batch: planned as that
             // run plans it. A plan that fails says nothing, and the run again
-            // is named as before.
-            let batch_pending = collection::plan::plan_for_run_moving_to(
-                conn,
-                config,
+            // is named as before. It walks the whole collection, so it is
+            // asked only where its answer is used (review 16 S4): a stop
+            // with nothing open on the volume and sets waiting to be written.
+            let batch_pending = || {
+                collection::plan::plan_for_run_moving_to(
+                    conn,
+                    config,
+                    lib,
+                    device,
+                    &[req.label.to_string()],
+                    req.policy_aware,
+                    req.move_to,
+                )
+                .map(|(packed, _)| packed.batches.get(req.batch).is_some())
+                .unwrap_or(true)
+            };
+            let left = LeftInitialized {
                 lib,
-                device,
-                &[req.label.to_string()],
-                req.policy_aware,
-                req.move_to,
-            )
-            .map(|(packed, _)| packed.batches.get(req.batch).is_some())
-            .unwrap_or(true);
-            match run_left_initialized(conn, lib, req, batch_pending, &init, &e, json_output) {
+                req,
+                init: &init,
+                error: &e,
+            };
+            match run_left_initialized(conn, config, &left, batch_pending, json_output) {
                 Some(doc) => Err(TapectlError::with_json(doc, e)),
                 None => Err(e),
             }
@@ -1963,34 +1973,50 @@ pub(crate) fn insert_write_keys(
     crate::cli::volume::insert_move_json(doc, moved);
 }
 
-/// Whether a stage set is staged with a slice on disk: what `volume write`
-/// would write now, whatever collection it came from.
-fn anything_staged(conn: &Connection) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM stage_sets ss
-           JOIN stage_slices sl ON sl.stage_set_id = ss.id
-          WHERE ss.status = 'staged' AND sl.staging_path IS NOT NULL)",
-        [],
-        |r| r.get(0),
-    )?)
+/// Whether a stage set is waiting for a write: staged with a slice on disk
+/// and still owed a copy, whatever collection it came from. "Owed" is
+/// `stage list --owing`'s test ([`crate::cli::stage::stage_set_rows`]): a
+/// set stays `staged` after its copies are written until `stage clean`
+/// releases it, and such a set waits for nothing (review 16 S5).
+fn anything_owed_a_write(conn: &Connection, config: &Config) -> Result<bool> {
+    let held = crate::cli::stage::stage_set_rows(conn, config, crate::cli::stage::Shown::Held)?;
+    for row in held.iter().filter(|r| r.owing) {
+        let on_disk: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM stage_slices
+              WHERE stage_set_id = ?1 AND staging_path IS NOT NULL)",
+            [row.id],
+            |r| r.get(0),
+        )?;
+        if on_disk {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
-/// [`write_of_what_is_staged`] when no batch is pending and something is
-/// staged, for [`no_such_batch`]; `None` otherwise.
+/// [`write_of_what_is_staged`] when no batch is pending and a staged set is
+/// owed a write, for [`no_such_batch`]; `None` otherwise.
 fn staged_write_when_nothing_is_pending(
     conn: &Connection,
+    config: &Config,
     req: &RunRequest<'_>,
     init: bool,
     batches: usize,
 ) -> Result<Option<String>> {
-    Ok((batches == 0 && anything_staged(conn)?).then(|| write_of_what_is_staged(req, init)))
+    Ok((batches == 0 && anything_owed_a_write(conn, config)?)
+        .then(|| write_of_what_is_staged(req, init)))
 }
 
 /// `tapectl volume write LABEL` with `--init` when asked and the flags of
 /// the run `req` that `volume write` shares: the write of what is staged
 /// (review 16 WP-5).
 fn write_of_what_is_staged(req: &RunRequest<'_>, init: bool) -> String {
-    let mut command = format!("tapectl volume write {}", req.label);
+    // Each operand as one shell word (review 16 S5): a location named
+    // `mums house` pasted bare is two words, and the second a stray operand.
+    let mut command = format!(
+        "tapectl volume write {}",
+        crate::unit::shell_word(req.label)
+    );
     if init {
         command.push_str(" --init");
     }
@@ -1998,7 +2024,7 @@ fn write_of_what_is_staged(req: &RunRequest<'_>, init: bool) -> String {
         command.push_str(" --full-confirm");
     }
     if let Some(to) = req.move_to {
-        command.push_str(&format!(" --move-to {to}"));
+        command.push_str(&format!(" --move-to {}", crate::unit::shell_word(to)));
     }
     command
 }
@@ -2025,11 +2051,23 @@ fn left_initialized_next(
             write_of_what_is_staged(req, false)
         ),
         crate::volume::write::StoppedWrite::NothingOpen => format!(
-            "Next: `tapectl collection run {collection} --label {label}` (without --init, which \
-             would be refused: the volume exists)."
+            "Next: `tapectl collection run {} --label {}` (without --init, which would be \
+             refused: the volume exists).",
+            crate::unit::shell_word(collection),
+            crate::unit::shell_word(label)
         ),
         _ => "The error says what to run next.".to_string(),
     }
+}
+
+/// The run [`run_left_initialized`] speaks of: its collection, its request,
+/// the init that succeeded and the error that stopped the rest.
+#[derive(Clone, Copy)]
+struct LeftInitialized<'a> {
+    lib: &'a crate::config::CollectionConfig,
+    req: &'a RunRequest<'a>,
+    init: &'a crate::volume::write::Initialized,
+    error: &'a TapectlError,
 }
 
 /// What a run whose `--init` succeeded says when the rest of it stopped
@@ -2040,13 +2078,17 @@ fn left_initialized_next(
 /// collection.
 fn run_left_initialized(
     conn: &Connection,
-    lib: &crate::config::CollectionConfig,
-    req: &RunRequest<'_>,
-    batch_pending: bool,
-    init: &crate::volume::write::Initialized,
-    error: &TapectlError,
+    config: &Config,
+    left: &LeftInitialized<'_>,
+    batch_pending: impl FnOnce() -> bool,
     json_output: bool,
 ) -> Option<serde_json::Value> {
+    let LeftInitialized {
+        lib,
+        req,
+        init,
+        error,
+    } = *left;
     let label = req.label;
     let fact = format!(
         "volume \"{label}\" was initialized by this run (id={}) and stays initialized, \
@@ -2055,13 +2097,13 @@ fn run_left_initialized(
     );
     let stopped = crate::volume::write::stopped_write(conn, label)
         .unwrap_or(crate::volume::write::StoppedWrite::Other);
-    let next = left_initialized_next(
-        &lib.name,
-        req,
-        stopped,
-        batch_pending,
-        anything_staged(conn).unwrap_or(false),
-    );
+    // The plan of the run again is asked only where `left_initialized_next`
+    // reads it (review 16 S4): elsewhere the error names the next command,
+    // or nothing waits and the run again is named whatever it would find.
+    let staged = anything_owed_a_write(conn, config).unwrap_or(false);
+    let batch_pending =
+        !(stopped == crate::volume::write::StoppedWrite::NothingOpen && staged) || batch_pending();
+    let next = left_initialized_next(&lib.name, req, stopped, batch_pending, staged);
     eprintln!("{fact} {next}");
     json_output.then(|| {
         let mut doc = crate::cli::volume::left_initialized_json(label, init, error);
@@ -2238,7 +2280,7 @@ fn run_batch(
             batch_idx,
             batches.len(),
             "",
-            staged_write_when_nothing_is_pending(conn, req, false, batches.len())?,
+            staged_write_when_nothing_is_pending(conn, config, req, false, batches.len())?,
         ));
     };
     // ADR-0012 item 113: the units of this batch planned past the fill
@@ -3813,5 +3855,216 @@ mod run_tests {
             true,
         );
         assert_eq!(open, "The error says what to run next.");
+    }
+
+    /// Review 16 S4: the plan of the run again walks the whole collection,
+    /// so a stopped run asks for it only where its answer is read: nothing
+    /// open on the volume, and sets waiting for a write. With nothing staged
+    /// it is never asked.
+    #[test]
+    fn a_stopped_run_plans_again_only_when_the_answer_is_used() {
+        let error = TapectlError::Other("the run stopped".into());
+        let lib = |h: &Home| h.config.collections[0].clone();
+
+        // Initialized, nothing staged: the run again is named unasked.
+        let h = home(2);
+        let drive = MemDrive::new(&h);
+        let init = drive.init("RUN1").unwrap();
+        let req = request("RUN1", true, None);
+        let collection = lib(&h);
+        let left = LeftInitialized {
+            lib: &collection,
+            req: &req,
+            init: &init,
+            error: &error,
+        };
+        let doc = run_left_initialized(
+            &h.conn,
+            &h.config,
+            &left,
+            || panic!("nothing is staged: the plan is not read"),
+            true,
+        );
+        assert!(doc.is_some());
+
+        // Its batch staged and the write stopped: asked, once.
+        let h = home(2);
+        let mut drive = MemDrive::new(&h);
+        drive.write_fails = true;
+        run(&h, &drive, &request("RUN1", true, None), false).unwrap_err();
+        let init = Initialized {
+            volume_id: one(&h.conn, "SELECT id FROM volumes WHERE label = 'RUN1'"),
+            ..init
+        };
+        let collection = lib(&h);
+        let left = LeftInitialized {
+            lib: &collection,
+            req: &req,
+            init: &init,
+            error: &error,
+        };
+        let asked = std::cell::Cell::new(0);
+        run_left_initialized(
+            &h.conn,
+            &h.config,
+            &left,
+            || {
+                asked.set(asked.get() + 1);
+                false
+            },
+            false,
+        );
+        assert_eq!(asked.get(), 1);
+    }
+
+    /// The words a POSIX shell makes of a printed command line.
+    fn shell_words(command: &str) -> Vec<String> {
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("printf '%s\\n' {command}"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{command}");
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Review 16 S5: a label or a location that is not one bare shell word is
+    /// quoted in the commands a stopped run names, so the line pasted into a
+    /// shell is the command meant: `--move-to mums house` would be a stray
+    /// operand, and clap would refuse it.
+    #[test]
+    fn a_stopped_runs_commands_quote_a_location_of_two_words() {
+        use clap::Parser;
+        use write::StoppedWrite;
+        let mut req = request("RUN1", true, Some("mums house"));
+        req.confirm = RunConfirm::FullEvery;
+        let command = write_of_what_is_staged(&req, true);
+        assert_eq!(
+            command,
+            "tapectl volume write RUN1 --init --full-confirm --move-to 'mums house'"
+        );
+        let words = shell_words(&command);
+        assert_eq!(words.last().map(String::as_str), Some("mums house"));
+        let cli = crate::cli::Cli::try_parse_from(&words).expect("the pasted line parses");
+        match cli.command {
+            crate::cli::Commands::Volume {
+                command: crate::cli::volume::VolumeCommands::Write { label, move_to, .. },
+            } => {
+                assert_eq!(label.as_deref(), Some("RUN1"));
+                assert_eq!(move_to.as_deref(), Some("mums house"));
+            }
+            _ => panic!("not a volume write: {command}"),
+        }
+        // Positive control: bare, the same line is refused.
+        let bare: Vec<&str> = "tapectl volume write RUN1 --init --move-to mums house"
+            .split_whitespace()
+            .collect();
+        assert!(crate::cli::Cli::try_parse_from(&bare).is_err());
+
+        let next = left_initialized_next("my keep", &req, StoppedWrite::NothingOpen, true, true);
+        assert!(
+            next.contains("`tapectl collection run 'my keep' --label RUN1`"),
+            "{next}"
+        );
+    }
+
+    /// Review 16 WP-5, followed to its end (S5): a run stages its batch and
+    /// its write stops; the run again names the write of what is staged, and
+    /// that command, parsed by the CLI and run with what it parsed to, seals
+    /// the volume with both units. After it the sets are still `staged`
+    /// (nothing released them) and owed no copy, so nothing "waits for its
+    /// write": a further run names no write. Below the copy floor the same
+    /// sets do wait, and the write of the next copy is named.
+    #[test]
+    fn the_write_a_stopped_run_names_is_run_and_then_nothing_waits() {
+        use clap::Parser;
+        for min_copies in [1, 2] {
+            let h = home(min_copies);
+            let mut drive = MemDrive::new(&h);
+            drive.write_fails = true;
+            run(&h, &drive, &request("RUN1", true, Some("vault")), false).unwrap_err();
+            assert!(anything_owed_a_write(&h.conn, &h.config).unwrap());
+            let again = run(&h, &drive, &request("RUN1", false, Some("vault")), false)
+                .unwrap_err()
+                .to_string();
+            assert!(again.contains("waiting for their write"), "{again}");
+            let named = crate::cli::remedy_commands::named_commands(&again, &[]);
+            let command = named
+                .iter()
+                .find(|c| c.starts_with("tapectl volume write"))
+                .expect(&again);
+
+            // The command as printed, through the CLI's parser, to the
+            // library's `volume write`.
+            let cli = crate::cli::Cli::try_parse_from(shell_words(command)).unwrap();
+            let crate::cli::Commands::Volume {
+                command:
+                    crate::cli::volume::VolumeCommands::Write {
+                        label,
+                        full_confirm,
+                        move_to,
+                        init,
+                        ..
+                    },
+            } = cli.command
+            else {
+                panic!("not a volume write: {command}")
+            };
+            assert!(!init, "the volume exists: {command}");
+            assert_eq!(move_to.as_deref(), Some("vault"));
+            drive.write_fails = false;
+            drive
+                .write(
+                    label.as_deref().unwrap(),
+                    full_confirm,
+                    WriteScope {
+                        moved_to: move_to,
+                        ..write::StagedScope::Every.into()
+                    },
+                )
+                .expect("the write the run named goes through");
+            assert_eq!(
+                one::<String>(&h.conn, "SELECT status FROM volumes WHERE label = 'RUN1'"),
+                "sealed"
+            );
+            assert_eq!(
+                count(
+                    &h.conn,
+                    "SELECT COUNT(*) FROM writes w JOIN volumes v ON v.id = w.volume_id
+                      WHERE v.label = 'RUN1' AND w.status = 'completed'"
+                ),
+                2,
+                "both units are on the tape"
+            );
+            assert_eq!(
+                count(
+                    &h.conn,
+                    "SELECT COUNT(*) FROM stage_sets WHERE status = 'staged'"
+                ),
+                2,
+                "nothing released them"
+            );
+
+            let after = run(&h, &drive, &request("RUN2", true, None), false)
+                .unwrap_err()
+                .to_string();
+            assert!(after.contains("batch 0 does not exist"), "{after}");
+            let owed = anything_owed_a_write(&h.conn, &h.config).unwrap();
+            assert_eq!(owed, min_copies == 2, "one copy of {min_copies}");
+            assert_eq!(
+                after.contains("waiting for their write"),
+                owed,
+                "min_copies={min_copies}: {after}"
+            );
+            assert_eq!(
+                after.contains("`tapectl volume write RUN2 --init`"),
+                owed,
+                "min_copies={min_copies}: {after}"
+            );
+        }
     }
 }
