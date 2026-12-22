@@ -2754,6 +2754,67 @@ pub(crate) mod tests {
         );
     }
 
+    /// Review 16 RR-2: a file the repair fills inside a folder that was NOT
+    /// lost moves that folder's modification time (a rename into it), and
+    /// nothing gave the time back: only a folder that was itself lost got
+    /// its recorded metadata. The repair now keeps the time of every folder
+    /// it writes into and puts it back when it is done.
+    ///
+    /// The real command reaches this state: `restore unit` of a version with
+    /// a second staging, a damaged chunk under a file in a sub-folder.
+    #[test]
+    fn a_file_filled_inside_a_standing_folder_leaves_the_folders_recorded_time() {
+        use std::os::unix::fs::MetadataExt;
+        let mut items = files("alpha", 6, 30_000, 1);
+        for i in 0..30 {
+            items.push(Item::file(
+                &format!("sub/inner-{i:02}.bin"),
+                unlike(30_000, 100 + i),
+            ));
+        }
+        let mut h = Home::new("256K", None, 2);
+        h.unit(TENANT, UNIT, &items);
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(981_173_106);
+        fs::File::open(h.source(UNIT).join("sub"))
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        h.stage(UNIT);
+        h.volume(A);
+        h.volume(B);
+        h.write(A);
+        let one = h.stage_set(UNIT, 1);
+        restage(&mut h, "192K");
+        h.write(B);
+        // A chunk whose loss is files inside `sub` only: the folder stands.
+        let (slice, chunk, lost) = (1..slices_of(&h, one) as u64)
+            .flat_map(|s| (0..3).map(move |c| (s, c)))
+            .map(|(s, c)| (s, c, lost_in_chunk(&h, one, SLICE_256K, s, c)))
+            .find(|(_, _, lost)| {
+                !lost.is_empty() && lost.iter().all(|p| p.starts_with("sub/inner-"))
+            })
+            .expect("premise: a chunk that holds only files of the sub-folder");
+        damage_in(&mut h, A, one, slice as i64, chunk);
+        let mut bay = h.bay(A, &[Reply::Load(B)]);
+        let (r, dest) = restore_unit(&h, A, &RestoreOptions::default(), &mut bay);
+        let report = r.expect("the other copy fills what the damaged chunk lost");
+        assert_eq!(
+            report
+                .filled
+                .iter()
+                .map(|(p, _)| p.clone())
+                .collect::<BTreeSet<_>>(),
+            lost,
+            "positive control: the repair filled files inside the folder"
+        );
+        assert_restored(&h, UNIT, dest.path(), &[]);
+        assert_eq!(
+            fs::metadata(dest.path().join("sub")).unwrap().mtime(),
+            981_173_106,
+            "the folder's recorded time, after the repair wrote into it"
+        );
+    }
+
     /// Review 16 RR-3: a tar run that ended with a status other than 0 (here
     /// one tapectl cut at a damaged slice) withholds the root's recorded
     /// metadata (item 303's "after tar exits 0"), and the restore can still

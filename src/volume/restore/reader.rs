@@ -432,8 +432,21 @@ impl<'j, 'a> Reading<'j, 'a> {
             if meta.is_file() {
                 // tar sealed its folder as the run ended (review 15 B4a-2).
                 self.opened.open_parents(self.job.dest, &at);
+                // The removal moves the folder's time, which the run that
+                // just ended set: kept, and put back (review 16 RR-2).
+                let folder = at.parent().map(Path::to_path_buf);
+                let time = folder
+                    .as_ref()
+                    .and_then(|f| std::fs::metadata(f).ok())
+                    .and_then(|m| m.modified().ok());
                 if let Err(e) = std::fs::remove_file(&at) {
                     warn!(path = %at.display(), error = %e, "could not remove a partial file");
+                }
+                if let (Some(folder), Some(time)) = (folder, time) {
+                    if let Err(e) = std::fs::File::open(&folder).and_then(|f| f.set_modified(time))
+                    {
+                        warn!(folder = %folder.display(), "its recorded time could not be put back: {e}");
+                    }
                 }
             }
         }

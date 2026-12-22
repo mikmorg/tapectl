@@ -22,6 +22,10 @@ const OWNER_WX: u32 = 0o300;
 #[derive(Default)]
 pub(super) struct Opened {
     dirs: Vec<(PathBuf, u32)>,
+    /// With [`Opened::keeping_times`]: the modification time each folder
+    /// had when it was first named here, whoever the user is and whatever
+    /// its mode, to be put back when this goes.
+    times: Option<Vec<(PathBuf, std::time::SystemTime)>>,
 }
 
 fn is_root() -> bool {
@@ -29,13 +33,34 @@ fn is_root() -> bool {
 }
 
 impl Opened {
+    /// An [`Opened`] that also keeps each folder's modification time and
+    /// puts it back (review 16 RR-2). For the repair, which writes into
+    /// folders after every tar run has ended: tar gave each its recorded
+    /// time, and a file renamed into one, or the repair's hidden directory
+    /// made in the root, moves it. Not for the reader, whose later tar runs
+    /// set times of their own that an older one must not replace.
+    pub(super) fn keeping_times() -> Self {
+        Opened {
+            dirs: Vec::new(),
+            times: Some(Vec::new()),
+        }
+    }
+
     /// Open `dir` if it is a folder (never through a symbolic link) that
     /// lacks owner write or search.
     pub(super) fn open_dir(&mut self, dir: &Path) {
         let Ok(meta) = std::fs::symlink_metadata(dir) else {
             return;
         };
-        if !meta.is_dir() || is_root() {
+        if !meta.is_dir() {
+            return;
+        }
+        if let (Some(times), Ok(time)) = (&mut self.times, meta.modified()) {
+            if !times.iter().any(|(d, _)| d == dir) {
+                times.push((dir.to_path_buf(), time));
+            }
+        }
+        if is_root() {
             return;
         }
         let mode = meta.permissions().mode() & 0o7777;
@@ -87,10 +112,26 @@ impl Opened {
     /// to keep (the repair's recorded metadata of a folder it filled).
     pub(super) fn forget(&mut self, dir: &Path) {
         self.dirs.retain(|(d, _)| d != dir);
+        if let Some(times) = &mut self.times {
+            times.retain(|(d, _)| d != dir);
+        }
     }
 
-    /// Give every folder opened its mode back, the last opened first.
+    /// Give every folder its kept time back, then every folder opened its
+    /// mode, the last opened first. The times first: a folder is read to be
+    /// given one, and its own mode may not let its owner.
     pub(super) fn close(&mut self) {
+        for (dir, time) in self.times.iter_mut().flat_map(|t| t.drain(..)) {
+            // Only a folder that is still one, and whose time moved.
+            let moved = std::fs::symlink_metadata(&dir)
+                .is_ok_and(|m| m.is_dir() && m.modified().is_ok_and(|now| now != time));
+            if !moved {
+                continue;
+            }
+            if let Err(e) = std::fs::File::open(&dir).and_then(|f| f.set_modified(time)) {
+                tracing::warn!(folder = %dir.display(), "its recorded time could not be put back: {e}");
+            }
+        }
         while let Some((dir, mode)) = self.dirs.pop() {
             if let Err(e) = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)) {
                 tracing::warn!(folder = %dir.display(), "its recorded mode could not be put back: {e}");

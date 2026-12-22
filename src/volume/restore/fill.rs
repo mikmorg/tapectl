@@ -378,7 +378,9 @@ fn fill_from(
     // owner write) are opened for the repair's own directory and each file it
     // installs, and given their mode back after that directory is removed:
     // `opened` is declared first, so it is dropped last (review 15 B4a-2).
-    let mut opened = super::opened::Opened::default();
+    // It keeps the time of every folder the repair writes into, the root
+    // among them, and puts it back at the end (review 16 RR-2).
+    let mut opened = super::opened::Opened::keeping_times();
     opened.open_dir(&ex.root);
     let (dir, _name) = make_repair_dir(&ex.root, &member_names(ctx.rows))?;
     let _dir = super::RestoreScratch(dir.clone());
