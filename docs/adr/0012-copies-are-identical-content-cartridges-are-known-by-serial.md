@@ -5862,9 +5862,9 @@ clean (one medium, the rest low or nit). The coordinator put six questions to th
        started as `bash RESTORE.sh`; a live run on another host sharing `--to` is judged dead by its
        pid; a stopped run's finished units keep the single damage wording; File 1's GNU tar summary does
        not yet say only `user.*` attributes come back (for the next ruled File 1 move).
-368. **Review round 15's last heir batch; Q-PIN4.** (DRAFT, 2026-12-22: Q-PIN4 is asked and NOT YET
-     ANSWERED, and the batch is not yet proven; both lines below are filled in before this merges.)
-     - **Q-PIN4:** (the CTO's answer). The final move item 367's Q-PIN3 promised, carried by #759 with
+368. **Review round 15's last heir batch; Q-PIN4.** (2026-12-22; the CTO ratified Q-PIN4. DRAFT until
+     the batch is proven: the final pins and the proof are filled in before this merges.)
+     - **Q-PIN4:** yes. The final move item 367's Q-PIN3 promised, carried by #759 with
        Q-PIN3's own: RESTORE.sh, File 1 (LTO-8 and LTO-6) and, new here, RECOVERY.md (tenant and
        operator). File 0 and the recorded tapes do not move. (Final pins and the proof: filled in after
        the gate.)
