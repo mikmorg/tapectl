@@ -15632,6 +15632,72 @@ fn a_path_not_on_this_cartridge_names_the_command_that_restores_it() {
     }
 }
 
+/// A folder stands where the big unit's FIFO belongs, so the FIFO was read and
+/// could not be made: no other copy helps, no repair is printed for that unit
+/// (one is for the damaged one), and the advice fits: move the folder away and
+/// go on, which then ends with the FIFO made.
+#[test]
+fn a_unit_with_only_a_file_not_made_has_no_repair_beside_a_damaged_one() {
+    use std::os::unix::fs::FileTypeExt;
+    let mut shape = Shape::two();
+    shape.late_links = true;
+    let t = Tape::build(&shape);
+    let h = walker(&t);
+    let ke = key(&h, Who::Escrow);
+    h.flip(slice_pos(&t, UNIT_A, 1), 300);
+    let to = h.dest("r");
+    let pipe = to.join(UNIT_B).join(heir::LATE_PIPE);
+    std::fs::create_dir_all(pipe.join("mine")).unwrap();
+    let args = ["--restore", "--key", &ke, "--to", dest_str(&to)];
+    let o = walk(&h, &[&args[..], &["--all", "--overwrite"]].concat());
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert_eq!(
+        damaged_list(&to.join(UNIT_B)),
+        [heir::LATE_PIPE],
+        "{}",
+        o.all()
+    );
+    assert!(
+        o.stdout
+            .contains("a folder that stands where one of them belongs"),
+        "{}",
+        o.all()
+    );
+    let cmds = printed_commands(&o.stdout);
+    assert_eq!(cmds.len(), 1, "{}", o.all());
+    assert!(
+        cmds[0].ends_with(&format!(" --to {}", to.join(UNIT_A).display())),
+        "{}",
+        cmds[0]
+    );
+    // Alone: the verdict itself says to move the folder away.
+    let to = to.join(UNIT_B);
+    let args = [
+        "--restore",
+        "--key",
+        &ke,
+        "--to",
+        dest_str(&to),
+        "--unit",
+        UNIT_B,
+    ];
+    let o = walk(&h, &args);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        o.stdout
+            .contains("move away a folder that stands where one belongs"),
+        "{}",
+        o.all()
+    );
+    std::fs::remove_dir_all(&pipe).unwrap();
+    let o = walk(&h, &args);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(std::fs::symlink_metadata(&pipe)
+        .unwrap()
+        .file_type()
+        .is_fifo());
+}
+
 /// H1 for several units: tar failed in one, and a list is there of another
 /// (`beside`) or of the same one. One command is printed, tar's line first,
 /// with the check and for the units concerned alone; run on the other copy it
@@ -16245,6 +16311,17 @@ fn find_says_that_a_damaged_envelope_was_not_searched() {
         assert_eq!(o.code, code, "{}", o.all());
         assert!(!o.all().contains("NOT searched"), "control: {}", o.all());
     }
+    // The operator's envelope lists no path: --find learns nothing from it.
+    for kind in ["operator_envelope", "operator_envelope_backup"] {
+        h.flip(t.positions_of(kind)[0], 300);
+    }
+    let o = walk(&h, &["--find", "deep", "--key", &ka]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(
+        o.stderr.contains(": damaged.") && !o.all().contains("NOT searched"),
+        "{}",
+        o.all()
+    );
     let other = 1 - ka_opens;
     for kind in ["tenant_envelope", "tenant_envelope_backup"] {
         h.flip(t.positions_of(kind)[other], 300);
@@ -16252,11 +16329,19 @@ fn find_says_that_a_damaged_envelope_was_not_searched() {
     for (text, code) in [("deep", 0), ("no such path", 1)] {
         let o = walk(&h, &["--find", text, "--key", &ka]);
         assert_eq!(o.code, code, "{}", o.all());
+        let said = o
+            .stdout
+            .find("1 envelope(s) on this tape are DAMAGED (see the WARNING and NOTE lines above)")
+            .unwrap_or_else(|| panic!("{}", o.all()));
         assert!(
-            o.stdout.contains("1 envelope(s) on this tape are DAMAGED")
-                && o.stdout.contains("NOT searched")
-                && o.stdout.contains("on another copy of this tape"),
+            o.stdout[said..].contains("NOT searched")
+                && o.stdout[said..].contains("on another copy of this tape"),
             "{}",
+            o.all()
+        );
+        assert!(
+            !o.stdout[said..].contains(" --restore "),
+            "after the command, not between the finds and it: {}",
             o.all()
         );
     }

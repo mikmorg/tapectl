@@ -38,12 +38,12 @@
 #   RESTORE.sh --restore --key K --to DIR --paths-from LIST
 #                                              the one repair: LIST is the
 #                                              .tapectl-damaged-files.txt of an
-#                                              earlier restore, DIR the folder it
-#                                              lies in (the unit's own: DIR/UNIT
-#                                              after a restore of several units),
-#                                              and this tape is another copy of
-#                                              the same unit and version; only
-#                                              the listed paths are restored (and
+#                                              earlier restore, DIR the unit's
+#                                              own folder (DIR/UNIT after a
+#                                              restore of several units), and
+#                                              this tape is another copy of the
+#                                              same unit and version; only the
+#                                              listed paths are restored (and
 #                                              overwritten)
 #   RESTORE.sh --where UNIT --key K            every version of a unit and the
 #   RESTORE.sh --where --all --key K           tapes that hold it; every unit
@@ -495,7 +495,7 @@ die_usage() {
 
 # Spellings of Layout 2's script that Layout 3 does not have (item 255).
 removed_option() {
-  die_usage "$1 is not in this RESTORE.sh: Layout 3 has one repair, --paths-from LIST --to DIR (LIST is the .tapectl-damaged-files.txt of an earlier restore and DIR the folder it lies in, given on a tape that holds the same unit and version), and a unit across cartridges asks for the next cartridge at its own prompt."
+  die_usage "$1 is not in this RESTORE.sh: Layout 3 has one repair, --paths-from LIST --to DIR (LIST is the .tapectl-damaged-files.txt of an earlier restore and DIR the unit's own folder, given on a tape that holds the same unit and version), and a unit across cartridges asks for the next cartridge at its own prompt."
 }
 
 is_uint() { case ${1:-} in '' | *[!0-9]*) return 1 ;; *) return 0 ;; esac }
@@ -2157,6 +2157,7 @@ try_envelope_at() { # <position of this copy> <primary position> <true bytes> <h
 }
 
 DAMAGED_ENVELOPES=0
+UNSEARCHED=0 # of them, the tenants', whose paths --find then does not see
 OPENED="" # positions of the primaries that opened, space separated
 
 # Walk the primaries; open each the key opens. A copy that is damaged is
@@ -2170,6 +2171,7 @@ open_envelopes() {
   [ -n "$list" ] || die "the front index lists no envelope: this tape has nothing a key can open."
   OPENED=""
   DAMAGED_ENVELOPES=0
+  UNSEARCHED=0
   while IFS='|' read -r pos type; do
     rc=3
     by=""
@@ -2194,7 +2196,11 @@ open_envelopes() {
     done
     case $rc in
     0) OPENED="$OPENED $pos" ;;
-    3) DAMAGED_ENVELOPES=$((DAMAGED_ENVELOPES + 1)) ;;
+    3)
+      DAMAGED_ENVELOPES=$((DAMAGED_ENVELOPES + 1))
+      # The operator's lists no path (index/paths.tsv): --find loses nothing.
+      [ "$type" = operator_envelope ] || UNSEARCHED=$((UNSEARCHED + 1))
+      ;;
     esac
   done <<EOF
 $list
@@ -4443,7 +4449,7 @@ not_made() { # <others missing> <paths not read> <failed paths> <destination>
   [ "$n" -gt 0 ] || return 0
   NOT_MADE_N=$n
   NOT_MADE_TOTAL=$((NOT_MADE_TOTAL + n))
-  say "NOT MADE: $n folder(s), link(s) or special file(s) were read whole from the tape, but tar did not make them in $(safe_str "$4") (see tar's words above: a file system that holds no symbolic link, or a device file, which only root can make):"
+  say "NOT MADE: $n folder(s), link(s) or special file(s) were read whole from the tape, but tar did not make them in $(safe_str "$4") (see tar's words above: a file system that holds no symbolic link, a device file, which only root can make, or a folder that stands where one of them belongs):"
   awk "$AWK_INDEX_COMMON"' NR <= 10 { print "  " vis($0) }' "$WORK/notmade.paths"
   if [ "$n" -gt 10 ]; then say "  ... and $((n - 10)) more, in the damaged-file list."; fi
   if [ ${#PATHS[@]} -gt 0 ]; then
@@ -5482,7 +5488,7 @@ damage_verdicts() { # <verdict|finished|fatal> <damaged> <not made> <decompresso
   [ "$others" -gt 0 ] || return 0
   [ "$how" = verdict ] || of=" of unit(s) $oshown$when"
   if [ "$made" -ge "$others" ]; then
-    damage_line "$how" "$others ${other}path(s)$of were read whole from the tape but could not be made in the destination (NOT MADE, above). Nothing on the tape is wrong, and another copy will not help: restore to a Linux file system (ext4 or xfs), as root for a device file; $names_them."
+    damage_line "$how" "$others ${other}path(s)$of were read whole from the tape but could not be made in the destination (NOT MADE, above). Nothing on the tape is wrong, and another copy will not help: restore to a Linux file system (ext4 or xfs), as root for a device file, and move away a folder that stands where one belongs; $names_them."
     return 0
   fi
   if [ "$made" -gt 0 ]; then made_too=" $made of them were read whole but could not be made in the destination (NOT MADE, above): another copy will not help those."; fi
@@ -6469,12 +6475,13 @@ find_in_envelope() { # <position>
   fi
 }
 
-# An envelope no copy of which is whole was not searched, so what was found, or
-# not found, is not the whole answer. Whose it is is not known: it may be one
-# the key given would not have opened.
+# A tenant's envelope no copy of which is whole was not searched, so what was
+# found, or not, is not the whole answer. Whether the key given would have
+# opened it is not known.
 note_unsearched() {
-  [ "$DAMAGED_ENVELOPES" -gt 0 ] || return 0
-  say "$DAMAGED_ENVELOPES envelope(s) on this tape are DAMAGED (see the NOTE lines above), and the paths listed in them were"
+  [ "$UNSEARCHED" -gt 0 ] || return 0
+  say ""
+  say "$UNSEARCHED envelope(s) on this tape are DAMAGED (see the WARNING and NOTE lines above), and the paths listed in them were"
   say "NOT searched. If one of them may hold the unit you look for, run this again on another copy of this tape."
 }
 
@@ -6508,10 +6515,10 @@ do_find() {
     say "$((FIND_TOTAL - FIND_SHOWN)) more match(es) are not shown: this prints the first $FIND_SHOWN. Give more of"
     say "the path to narrow it."
   fi
-  note_unsearched
   note_range_holders
   say "To restore one of these from the tape that holds it:"
   say "  $SELF --restore --key KEY --unit UNIT --path PATH --to /your/destination"
+  note_unsearched
 }
 
 # ---- main ----
