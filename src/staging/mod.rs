@@ -983,9 +983,48 @@ pub(crate) fn stage_create_admitting(
                      `tapectl stage create {unit}` to stage it again."
                 )));
             }
-            Err(e)
+            Err(older_snapshot_note(conn, snapshot_id, e))
         }
     }
+}
+
+/// Review 16 WP-7: a refusal that says "Take a new snapshot" of a snapshot
+/// never staged that is not the unit's newest version. `snapshot create`
+/// answers "unchanged" there when the newest version already matches the
+/// source, and a bare `stage create` picks this older snapshot again, so the
+/// refusal also names the newer version and the delete that ends the loop.
+/// Every other error passes unchanged.
+fn older_snapshot_note(conn: &Connection, snapshot_id: i64, err: TapectlError) -> TapectlError {
+    use rusqlite::OptionalExtension;
+    let TapectlError::Other(msg) = err else {
+        return err;
+    };
+    if !msg.contains("Take a new snapshot") {
+        return TapectlError::Other(msg);
+    }
+    let newer: Option<(String, i64, i64, String)> = conn
+        .query_row(
+            "SELECT u.name, s.version, n.version, n.status
+               FROM snapshots s
+               JOIN units u ON u.id = s.unit_id
+               JOIN snapshots n ON n.unit_id = s.unit_id AND n.version > s.version
+              WHERE s.id = ?1 AND s.status = 'created'
+              ORDER BY n.version DESC LIMIT 1",
+            params![snapshot_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .unwrap_or(None);
+    let Some((unit, version, newest, status)) = newer else {
+        return TapectlError::Other(msg);
+    };
+    TapectlError::Other(format!(
+        "{msg} This is v{version} of \"{unit}\", an older snapshot that was never staged; the \
+         unit's newest version is v{newest} ({status}), and `snapshot create` makes no new \
+         version while the source still matches that one. v{version} can no longer be staged \
+         as it was recorded: delete it with `tapectl snapshot delete {unit} --version \
+         {version}`, and `stage create` then goes by v{newest}."
+    ))
 }
 
 /// What a failed `stage_create` does with its stage set's files: removes
@@ -7378,6 +7417,55 @@ mod tests {
             .unwrap();
         assert_eq!(files, recorded, "the retry records the whole file list");
         assert!(files >= 6, "positive control: {files} files");
+    }
+
+    /// Rewrites `path` with `content` and moves its mtime `secs` past now, as
+    /// an edit a while after the snapshot does (the catalog keeps whole
+    /// seconds, so an edit in the snapshot's own second would not show).
+    fn edit_later(path: &Path, content: &[u8], secs: u64) {
+        fs::write(path, content).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    /// Review 16 WP-7: an older snapshot never staged, below a newer one. A
+    /// bare `stage create` picks it, its source has changed since, and "take
+    /// a new snapshot" cannot help (the newest version is unchanged): the
+    /// refusal names the newer version and the delete that ends the loop.
+    #[test]
+    fn a_dirty_older_snapshot_below_a_newer_version_names_its_delete() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, mut config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        config.tar.binary = never_archiving_tar();
+        fs::write(src.join("f.txt"), b"first").unwrap();
+        let v1 = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        // Alone, the refusal names only the new snapshot: nothing is newer.
+        edit_later(&src.join("f.txt"), b"second, and longer", 10);
+        let alone = stage_create(&conn, &paths, &config, v1, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            alone.contains("DIRTY") && alone.contains("Take a new snapshot"),
+            "{alone}"
+        );
+        assert!(!alone.contains("snapshot delete"), "{alone}");
+
+        let v2 = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        assert_ne!(v1, v2, "the edit made a second version");
+        let msg = stage_create(&conn, &paths, &config, v1, false)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("DIRTY"), "{msg}");
+        assert!(msg.contains("v2"), "the newer version is named: {msg}");
+        crate::cli::remedy_commands::assert_names_parsing_commands(
+            &msg,
+            &[],
+            &["tapectl snapshot delete unit1 --version 1"],
+        );
     }
 
     /// `stage create` refuses a snapshot whose `files` rows are fewer than
