@@ -3802,6 +3802,7 @@ pub fn run(
                 allow_missing_escrow: *allow_missing_escrow,
                 prewrite_hash: *prewrite_hash,
                 assume_yes: yes,
+                keep_staging: *keep_staging,
             };
             let report = match (resume.as_deref(), source.as_deref(), label.as_deref()) {
                 (Some(dest), _, _) => rewrite::resume(conn, config, &steps, dest, *keep_staging)?,

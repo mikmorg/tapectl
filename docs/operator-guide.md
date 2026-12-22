@@ -3826,7 +3826,8 @@ names `tapectl volume rewrite --resume L6-0011`, which continues from where the
 catalog says it stopped and lifts the hold once the new volume has passed the
 full readback. `--with-staged` writes whatever else is staged beside the
 rewrite's slices (without it the new volume carries the rewrite's slices and
-nothing else); `--keep-staging` releases nothing afterwards.
+nothing else); `--keep-staging` releases nothing afterwards, and the `--resume` the
+error names carries it: a resume run without it releases.
 
 `report compaction-candidates --plan [--generation LTO-N]` groups the flagged
 volumes whose live data fits one destination tape (capacity times the fill

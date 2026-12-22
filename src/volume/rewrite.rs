@@ -476,6 +476,8 @@ pub(crate) struct Plan {
     /// its slices the source alone holds, and which volumes hold the rest.
     /// Keyed by `(unit, version)`; the consent says it (T5.3).
     pub partly_held: std::collections::BTreeMap<(String, i64), String>,
+    /// `--keep-staging`, for the `--resume` the consent names.
+    pub keep_staging: bool,
 }
 
 impl Plan {
@@ -535,9 +537,9 @@ impl Plan {
         ));
         facts.push(format!(
             "THE WINDOW: {}. If the rewrite stops in that window the slices stay staged and \
-             nothing will release them; `tapectl volume rewrite --resume {destination}` \
-             finishes it.",
-            window_sentence(&self.compact_dir, destination)
+             nothing will release them; `{}` finishes it.",
+            window_sentence(&self.compact_dir, destination),
+            resume_command(destination, self.keep_staging)
         ));
         facts
     }
@@ -645,8 +647,8 @@ pub(crate) fn plan(conn: &Connection, config: &Config, opts: &RewriteOptions<'_>
         return Err(TapectlError::Other(format!(
             "volume rewrite refused: a volume labelled \"{destination}\" already exists. \
              `--label` names the NEW volume `volume init` will create on the cartridge. If a \
-             rewrite onto it stopped part-way, `tapectl volume rewrite --resume \
-             {destination}` finishes it. Nothing was changed."
+             rewrite onto it stopped part-way, `{}` finishes it. Nothing was changed.",
+            resume_command(destination, opts.keep_staging)
         )));
     }
 
@@ -674,11 +676,10 @@ pub(crate) fn plan(conn: &Connection, config: &Config, opts: &RewriteOptions<'_>
         if open.state != State::Staged {
             return Err(TapectlError::Other(format!(
                 "volume rewrite refused: a rewrite of \"{source}\" onto \"{}\" is already \
-                 under way ({}). Finish it with `tapectl volume rewrite --resume {}`. Nothing \
-                 was changed.",
+                 under way ({}). Finish it with `{}`. Nothing was changed.",
                 open.destination,
                 open.state.as_str(),
-                open.destination
+                resume_command(&open.destination, opts.keep_staging)
             )));
         }
     }
@@ -878,6 +879,7 @@ pub(crate) fn plan(conn: &Connection, config: &Config, opts: &RewriteOptions<'_>
         tier2_facts,
         compact_dir,
         partly_held,
+        keep_staging: opts.keep_staging,
     })
 }
 
@@ -1223,6 +1225,19 @@ pub struct DriveRewriteSteps<'a> {
     /// The global `--yes`: it answers `volume write`'s quiet-host question
     /// and nothing else.
     pub assume_yes: bool,
+    /// `--keep-staging`, for the write's own session: its intent records it,
+    /// so a `volume resume` of an interrupted one keeps the staging too.
+    pub keep_staging: bool,
+}
+
+/// The scope of the write inside a rewrite: its stage sets
+/// ([`write::rewrite_write_scope`]), moved nowhere, with the rewrite's
+/// `--keep-staging` (#662 item 9).
+fn write_scope(only_stage_sets: Option<&[i64]>, keep_staging: bool) -> write::WriteScope {
+    write::WriteScope {
+        keep_staging,
+        ..write::rewrite_write_scope(only_stage_sets).into()
+    }
 }
 
 impl RewriteSteps for DriveRewriteSteps<'_> {
@@ -1320,7 +1335,7 @@ impl RewriteSteps for DriveRewriteSteps<'_> {
                     assume_yes: true,
                 },
             )
-            .scoped(write::rewrite_write_scope(only_stage_sets)),
+            .scoped(write_scope(only_stage_sets, self.keep_staging)),
             write::WriteDrive::device(self.device, crate::cli::volume::DEFAULT_BLOCK_SIZE),
         )
     }
@@ -1330,19 +1345,23 @@ impl RewriteSteps for DriveRewriteSteps<'_> {
             self.conn,
             self.paths,
             self.config,
-            write::ResumeRequest::new(
-                label,
-                write::WriteFlags {
-                    force: false,
-                    // The waiver the write recorded applies whatever this
-                    // says; one this invocation was given applies too (W1).
-                    allow_missing_escrow: self.allow_missing_escrow,
-                    prewrite_hash: self.prewrite_hash,
-                    full_confirm: true,
-                    // As in `write`: asked once in this invocation, not again.
-                    assume_yes: true,
-                },
-            ),
+            write::ResumeRequest {
+                keep_staging: self.keep_staging,
+                ..write::ResumeRequest::new(
+                    label,
+                    write::WriteFlags {
+                        force: false,
+                        // The waiver the write recorded applies whatever this
+                        // says; one this invocation was given applies too (W1).
+                        allow_missing_escrow: self.allow_missing_escrow,
+                        prewrite_hash: self.prewrite_hash,
+                        full_confirm: true,
+                        // As in `write`: asked once in this invocation, not
+                        // again.
+                        assume_yes: true,
+                    },
+                )
+            },
             write::WriteDrive::device(self.device, crate::cli::volume::DEFAULT_BLOCK_SIZE),
         )
         .map(|_| ())
@@ -1552,15 +1571,24 @@ fn stopped(err: TapectlError, tape_touched: bool, note: &str) -> TapectlError {
     }
 }
 
-fn resume_note(destination: &str, held: bool) -> String {
+/// The `volume rewrite --resume` a run names, with the `--keep-staging` this
+/// run was given (#662 item 9): the resume reads it from its own command
+/// line alone, so one printed without it releases what the flag was to keep.
+fn resume_command(destination: &str, keep_staging: bool) -> String {
+    let keep = if keep_staging { " --keep-staging" } else { "" };
+    format!("tapectl volume rewrite --resume {destination}{keep}")
+}
+
+fn resume_note(destination: &str, held: bool, keep_staging: bool) -> String {
+    let command = resume_command(destination, keep_staging);
     if held {
         format!(
             "The rewrite is NOT finished: its staged slices are held (nothing releases them, \
              `--force` included) until \"{destination}\" has passed a full readback. Load the \
-             cartridge and finish it with `tapectl volume rewrite --resume {destination}`."
+             cartridge and finish it with `{command}`."
         )
     } else {
-        format!("Finish it with `tapectl volume rewrite --resume {destination}`.")
+        format!("Finish it with `{command}`.")
     }
 }
 
@@ -2051,7 +2079,7 @@ pub fn resume(
                 // "refused, nothing changed" (exit 2) would be untrue; the
                 // resume is the remedy (exit 4).
                 true,
-                &resume_note(destination, true),
+                &resume_note(destination, true, keep_staging),
             ));
         }
     }
@@ -2065,7 +2093,7 @@ pub fn resume(
         // ADR-0012 item 352 (Q53): exit 4 like every refusal before the erase.
         steps
             .ensure_medium_loaded()
-            .map_err(|e| stopped(e, true, &resume_note(destination, true)))?;
+            .map_err(|e| stopped(e, true, &resume_note(destination, true, keep_staging)))?;
     }
     // W7 (ADR-0012 item 347, Q24): the quiet-host question a fresh rewrite
     // asks before its read, asked here before the erase, the init or the
@@ -2076,7 +2104,7 @@ pub fn resume(
     // rehearsal's refusal is.
     steps
         .host_preflight(&format!("volume rewrite --resume \"{destination}\""))
-        .map_err(|e| stopped(e, true, &resume_note(destination, true)))?;
+        .map_err(|e| stopped(e, true, &resume_note(destination, true, keep_staging)))?;
     finish_from(conn, config, steps, pending, keep_staging, &mut report)?;
     Ok(report)
 }
@@ -2239,7 +2267,9 @@ fn destination_cannot_be_written(
     destination: &str,
     dest: &DestinationFacts,
     stage_sets: &[i64],
+    keep_staging: bool,
 ) -> Result<TapectlError> {
+    let resume = resume_command(destination, keep_staging);
     let why = if dest.quarantined {
         "it is quarantined: its confirm or a verify found that the tape is not what was \
          written"
@@ -2285,8 +2315,8 @@ fn destination_cannot_be_written(
             "Every staged slice of the rewrite now has a copy read back in full on another \
              volume, so the hold is lifted and nothing is left to write. Release each set's \
              staging {named}: {releases}. `--force` also releases a set that is still below \
-             its copy floor, so write a copy that is still owed first. `tapectl volume rewrite \
-             --resume {destination}` then closes the rewrite's record."
+             its copy floor, so write a copy that is still owed first. `{resume}` then closes \
+             the rewrite's record."
         )
     } else {
         format!(
@@ -2295,8 +2325,8 @@ fn destination_cannot_be_written(
              cartridge with a full readback: load a blank one and run `tapectl volume write \
              <LABEL> --init --full-confirm` (it writes everything staged, these slices among \
              them). Once that tape is sealed and read back in full, and not before, release \
-             each set's staging {named}: {releases}. `tapectl volume rewrite --resume \
-             {destination}` then closes the rewrite's record."
+             each set's staging {named}: {releases}. `{resume}` then closes the rewrite's \
+             record."
         )
     };
     // Review 16 S1: a tape that sealed and whose session was then aborted
@@ -2307,6 +2337,7 @@ fn destination_cannot_be_written(
     // where resume's own gates allow it and the layout is still on disk
     // (WP-8); the verify is named unless one already passed since the abort.
     let label = crate::unit::shell_word(destination);
+    let finish_here = resume_command(&label, keep_staging);
     let reconfirm = if crate::volume::session::aborted_session_layout_on_disk(conn, dest.id)?
         && crate::volume::session::aborted_session_reconfirmable_after_verify(conn, dest.id)?
     {
@@ -2325,8 +2356,8 @@ fn destination_cannot_be_written(
             "It can still finish on this cartridge, without writing: the tape is sealed, and \
              its aborted session can be re-confirmed. {first} `tapectl volume resume {label}`, \
              which re-confirms the session against the tape and records the volume as sealed; \
-             `tapectl volume rewrite --resume {label}` then finishes the rewrite. Should the \
-             verify or the re-confirm fail, the tape is no copy, and the other way is this."
+             `{finish_here}` then finishes the rewrite. Should the verify or the re-confirm \
+             fail, the tape is no copy, and the other way is this."
         ))
     } else {
         None
@@ -2354,6 +2385,7 @@ fn short_at_the_destination(
     destination: &str,
     ended_after: Option<i64>,
     unfinished: &[i64],
+    keep_staging: bool,
 ) -> Result<TapectlError> {
     let mut units = Vec::with_capacity(unfinished.len());
     for ss in unfinished {
@@ -2399,15 +2431,20 @@ fn short_at_the_destination(
          `--force` included); a slice the rewrite did not stage never holds it open. \
          Write them onto another cartridge with a full readback: load one and run \
          `tapectl volume write <LABEL> --init --full-confirm` (it writes the staged \
-         slices that still need a copy, these among them), then `tapectl volume rewrite \
-         --resume {destination}` closes the rewrite and releases staging.",
+         slices that still need a copy, these among them), then `{}` closes the rewrite{}.",
         ended_after.map_or_else(
             || "its plan ended before the end of the slices it was given".to_string(),
             |k| format!("its tape ended after file {k}"),
         ),
         crate::render::plural(units.len() as i64, "unit", "units"),
         if units.len() == 1 { "is" } else { "are" },
-        units.join("; ")
+        units.join("; "),
+        resume_command(destination, keep_staging),
+        if keep_staging {
+            " and keeps staging"
+        } else {
+            " and releases staging"
+        },
     )))
 }
 
@@ -2516,7 +2553,7 @@ fn finish_from(
 ) -> Result<()> {
     let source = pending.source.clone();
     let destination = pending.destination.clone();
-    let note = resume_note(&destination, true);
+    let note = resume_note(&destination, true, keep_staging);
     // Item 358 Q86: past the retirement every stop carries the resume note
     // and exits 4, a catalog error in the bookkeeping included.
     let stop = |e: TapectlError| stopped(e, true, &note);
@@ -2646,6 +2683,7 @@ fn finish_from(
                 &destination,
                 dest.ended_after,
                 &dest.rest_pending,
+                keep_staging,
             )?);
         }
         if dest.sealed_not_read_back && dest.resumable_writes == 0 {
@@ -2668,7 +2706,7 @@ fn finish_from(
             && dest.status == "initialized"
             && (dest.quarantined || dest.seal_recorded)
         {
-            let e = destination_cannot_be_written(conn, &destination, &dest, &scope)?;
+            let e = destination_cannot_be_written(conn, &destination, &dest, &scope, keep_staging)?;
             let _ = record_step(
                 conn,
                 pending.source_id,
@@ -2723,6 +2761,7 @@ fn finish_from(
             &destination,
             after.ended_after,
             &after.rest_pending,
+            keep_staging,
         )?);
     }
     if !after.as_ref().is_some_and(|d| d.fully_read_back) {
@@ -5158,6 +5197,121 @@ mod tests {
         assert_eq!(staged_files(&s.w.config).len(), 3);
         // The window is closed all the same: the hold lifted by the readback.
         assert!(holds(&s.w.conn).unwrap().is_empty());
+    }
+
+    /// #662 item 9: a rewrite run with `--keep-staging` that stops prints a
+    /// `--resume` that carries the flag, wherever it stopped, and that
+    /// command, run as printed, keeps the staging. Without the flag it is the
+    /// bare command, which releases it.
+    #[test]
+    fn a_rewrite_with_keep_staging_names_it_in_the_resume_it_prints() {
+        use clap::Parser;
+        /// The one `volume rewrite --resume` `msg` names: its destination
+        /// and its `--keep-staging`, as clap reads them.
+        fn printed(msg: &str) -> (String, bool) {
+            let named: std::collections::BTreeSet<String> =
+                crate::cli::remedy_commands::named_commands(msg, &[])
+                    .into_iter()
+                    .filter(|c| c.starts_with("tapectl volume rewrite --resume"))
+                    .collect();
+            assert_eq!(named.len(), 1, "{named:?}\nin: {msg}");
+            let line = named.into_iter().next().unwrap();
+            let cli = crate::cli::Cli::try_parse_from(line.split_whitespace()).unwrap();
+            let crate::cli::Commands::Volume {
+                command:
+                    crate::cli::volume::VolumeCommands::Rewrite {
+                        resume: Some(to),
+                        keep_staging,
+                        ..
+                    },
+            } = cli.command
+            else {
+                panic!("not a rewrite --resume: {line}");
+            };
+            (to, keep_staging)
+        }
+        for keep in [true, false] {
+            let s = scene(1);
+            let fake = Fake::new(&s);
+            let mut o = opts("SRC", "NEW");
+            o.only_copy_on_staging = Some("SRC");
+            o.keep_staging = keep;
+            // The consent's facts name it before anything is done.
+            let facts = super::plan(&s.w.conn, &s.w.config, &o)
+                .unwrap()
+                .typed_facts("SRC", "NEW")
+                .join("\n");
+            assert_eq!(printed(&facts), ("NEW".to_string(), keep));
+
+            fake.fail_erase.set(true);
+            let at_erase = rewrite(&s.w.conn, &s.w.config, &fake, &o).unwrap_err();
+            fake.fail_erase.set(false);
+            let (to, kept) = printed(&at_erase.to_string());
+            assert_eq!((to.as_str(), kept), ("NEW", keep), "{at_erase}");
+            // The same rewrite asked for again names the one under way.
+            let again = rewrite(&s.w.conn, &s.w.config, &fake, &o).unwrap_err();
+            assert_eq!(printed(&again.to_string()).1, keep, "{again}");
+
+            fake.fail_write.set(true);
+            let at_write = resume(&s.w.conn, &s.w.config, &fake, &to, kept).unwrap_err();
+            fake.fail_write.set(false);
+            let (to, kept) = printed(&at_write.to_string());
+            assert_eq!((to.as_str(), kept), ("NEW", keep), "{at_write}");
+
+            resume(&s.w.conn, &s.w.config, &fake, &to, kept).unwrap();
+            assert_eq!(volume_status(&s.w.conn, "NEW"), "sealed");
+            assert_eq!(
+                staged_files(&s.w.config).len(),
+                if keep { 3 } else { 0 },
+                "keep {keep}: the printed command followed to its end"
+            );
+        }
+        // A destination that cannot be written, and one that took a part.
+        let s = scene(1);
+        let fake = Fake::new(&s);
+        fake.fail_write.set(true);
+        let mut o = opts("SRC", "NEW");
+        o.only_copy_on_staging = Some("SRC");
+        o.keep_staging = true;
+        rewrite(&s.w.conn, &s.w.config, &fake, &o).unwrap_err();
+        s.w.conn
+            .execute(
+                "UPDATE volumes SET sealed_at = datetime('now'), observed_condition =
+                 'quarantined' WHERE label = 'NEW'",
+                [],
+            )
+            .unwrap();
+        let err = resume(&s.w.conn, &s.w.config, &fake, "NEW", true).unwrap_err();
+        assert!(printed(&err.to_string()).1, "{err}");
+        for keep in [true, false] {
+            let text = short_at_the_destination(
+                &s.w.conn,
+                "NEW",
+                Some(4),
+                &[s.keepsake.stage_set_id],
+                keep,
+            )
+            .unwrap()
+            .to_string();
+            assert_eq!(printed(&text).1, keep, "{text}");
+            assert_eq!(text.contains("releases staging"), !keep, "{text}");
+        }
+    }
+
+    /// #662 item 9, the write inside: it records `--keep-staging` in its
+    /// session's intent, so the `volume resume NEW` an interrupted write
+    /// names keeps the staging too.
+    #[test]
+    fn the_write_inside_a_rewrite_records_keep_staging() {
+        for keep in [true, false] {
+            for only in [None, Some(&[7i64][..])] {
+                let scope = write_scope(only, keep);
+                assert_eq!(scope.keep_staging, keep);
+                assert_eq!(scope.staged, write::rewrite_write_scope(only));
+                assert!(!scope.keep_staging_for_locations);
+                assert_eq!((scope.moved_to, scope.for_location), (None, None));
+            }
+        }
     }
 
     // ── every other retire path keeps the absolute floor ────────────────────
