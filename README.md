@@ -134,8 +134,9 @@ output of every command.
 - **GNU tar 1.35 or later, built with ACL support** (the writer's floor: `stage create`
   refuses a tar below it and names it; Debian 13 and Ubuntu 24.04 and later ship one,
   and [docs/install.md](docs/install.md) says how to build one on an older host),
-  `mt-st`, `sg3-utils`, `acl`, `python3`,
-  `lsscsi`. From `sg3-utils`, tapectl reads the cartridge's chip and the drive's health
+  `mt-st`, `sg3-utils`, `acl`, `attr`, `gzip`, `xz-utils`, `zstd`, `python3`,
+  `lsscsi` (the installer checks for each; `attr` and the three compressors are what
+  its test step runs, and an heir needs the decompressor of a compressed staging). From `sg3-utils`, tapectl reads the cartridge's chip and the drive's health
   pages, and uses `sg_modes` and `sg_wr_mode` for Logical Block Protection (without
   them it writes without LBP and says so).
 - **`age` 1.3 or later** (the command-line tool, with `age-keygen`) is not used by

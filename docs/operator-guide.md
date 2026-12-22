@@ -2939,7 +2939,7 @@ tapectl report verify-status
 
 ### Weekly — cheap, no tape
 
-Run `tapectl audit`. It runs eleven compliance checks, including copy count,
+Run `tapectl audit`. It runs every compliance check, including copy count,
 location presence, and **verification age**. The verification-age check
 covers every unit that has a copy. Since 1.2.0 each unit has an interval: its
 archive set's `verify_interval_days`, else `[defaults] verify_interval_days`,
@@ -4176,7 +4176,7 @@ file that already exists is refused, never overwritten:
 
 ```text
 $ tapectl db backup /backup/tapectl.db
-error: db backup refuses: /mnt/backup/tapectl-20261122T014613Z.db exists: name another file (a backup never overwrites one), or a directory, where it gets a dated name
+error: db backup refuses: /backup/tapectl.db exists: name another file (a backup never overwrites one), or a directory, where it gets a dated name
 ```
 
 Either way the directory must already exist: `db backup` creates none.

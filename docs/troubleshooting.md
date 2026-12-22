@@ -79,7 +79,7 @@ error: volume not found: NOPE
 
 `status --json` is the one exception: when it cannot read the
 catalog, its own document carries `error` and `exit_code` beside the home and the
-running sessions, and nothing goes to stderr.
+running sessions. The `error:` line still goes to stderr, as for every command.
 
 A mistyped command or flag (clap's usage error) also exits 2, with two
 exceptions: when the parse has already reached `volume verify`, an error in
@@ -2963,7 +2963,7 @@ command exits 2, as for any unit not restored.
 
 ```text
 error: refusing to restore: the scratch directory <dir>/.tapectl-restore-tmp already exists. A restore that was
-killed (or lost power) leaves it behind, and it may hold DECRYPTED archive slices. Remove it
+killed (or lost power) leaves it behind, and it may hold the restored file. Remove it
 (`rm -rf <dir>/.tapectl-restore-tmp`) and run the restore again. Nothing was read from tape.
 ```
 
