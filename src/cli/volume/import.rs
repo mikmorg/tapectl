@@ -45,18 +45,23 @@ pub fn volume_import(
         dry_run,
         ..
     } = globals;
+    // Review 16 TC-3: the rule every other label passes (`volume init`,
+    // `collection`): a label reaches file names too.
+    crate::naming::validate_volume_label(label)?;
     let parsed = crate::media::parse_generation_or_error(generation)?;
     let canonical_generation = parsed.as_str();
+    // The size as parsed, in bytes, as `cartridge register` echoes it
+    // (ADR-0012 item 365 Q8), so a typo shows before it is relied on.
     let (cap_bytes, capacity_display) = match capacity {
-        Some(c) => (crate::media::parse_capacity_to_bytes(c)?, c.to_string()),
+        Some(c) => {
+            let bytes = crate::media::parse_capacity_to_bytes(c)?;
+            (bytes, crate::cli::cartridge::capacity_echo(bytes, None))
+        }
         None => {
-            let bytes = parsed.native_capacity_bytes();
+            let bytes = parsed.native_capacity_bytes() as i64;
             (
-                bytes as i64,
-                format!(
-                    "{}, the {canonical_generation} default",
-                    crate::util::format_bytes_decimal(bytes as i64)
-                ),
+                bytes,
+                crate::cli::cartridge::capacity_echo(bytes, Some(canonical_generation)),
             )
         }
     };
