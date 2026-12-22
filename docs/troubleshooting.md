@@ -1180,6 +1180,26 @@ An edit made within the same second as the snapshot leaves the modified time
 where the snapshot recorded it, and is called possible damage; `unit
 check-integrity` judges it the same way.
 
+A version that has never been staged has no recorded hash yet, so on its first
+stage a moved modified time is all there is to tell an edit at the same size
+by, and it refuses before tar starts (2.5.0; before, such an edit was staged
+under the snapshot's version). A file only touched is refused there too: with a
+recorded hash it would stage, without one tapectl cannot tell.
+
+```text
+error: DIRTY: source file changed since the snapshot: <path> — its mtime moved, and this version has never
+been staged, so no sha256 is recorded to tell an edit at the same size (<n> bytes) from a file only touched.
+Take a new snapshot (`tapectl snapshot create <unit>`) and stage that instead.
+```
+
+`snapshot create` makes the next version from the source as it is, and `stage
+create` then takes that one. When the refused snapshot is not the unit's
+newest version, `snapshot create` can answer `unchanged` (the newest already
+matches the source) and a bare `stage create` would pick the old snapshot again;
+the refusal then ends by naming that newer version and the way out, `tapectl
+snapshot delete <unit> --version <N>` of the older snapshot that can no longer
+be staged as it was recorded.
+
 A file that changes while staging reads it refuses the stage too. Each file is
 read once from disk, by tar. Before tar starts, tapectl notes each file's device,
 inode, size, modification time and change time; after tar has exited, every file
