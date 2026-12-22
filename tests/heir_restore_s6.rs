@@ -5794,3 +5794,185 @@ fn a_read_only_parent_of_several_units_is_not_opened_by_overwrite() {
         assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0, "{choice:?}");
     }
 }
+
+// ---- r29: a tar that is killed before it sets the folders ----
+
+/// A tar whose first run into `dest` is given what `feed` passes of its input
+/// (`cat`: all of it) and is then killed, as the kernel's out-of-memory killer
+/// does: it has made the folders and set none. Every other run is the real tar.
+fn tar_killed_once(h: &Heir, dest: &std::path::Path, feed: &str) {
+    let tool = |n: &str| heir::host_tool(n).unwrap().display().to_string();
+    h.put_tool(
+        "tar",
+        &format!(
+            "#!/bin/bash\ncase \"$*\" in\n  *\"-C {to} \"*)\n    if [ ! -e \"$FAKE_TAPE/fired.tar-killed\" ]; then\n      echo x >\"$FAKE_TAPE/fired.tar-killed\"\n      {mkfifo} \"$FAKE_TAPE/tar.fifo\"\n      {tar} \"$@\" -b1 <\"$FAKE_TAPE/tar.fifo\" &\n      p=$!\n      exec 3>\"$FAKE_TAPE/tar.fifo\"\n      {feed} >&3\n      {sleep} 1\n      kill -KILL $p\n      wait $p 2>/dev/null\n      kill -KILL $$\n    fi ;;\nesac\nexec {tar} \"$@\"\n",
+            to = dest.display(),
+            mkfifo = tool("mkfifo"),
+            tar = tool("tar"),
+            sleep = tool("sleep"),
+        ),
+    );
+}
+
+/// The mode of every folder of a restored unit, its root (`.`) among them, and
+/// the time of each but the root, which a list written in it moves.
+fn folders_of(at: &std::path::Path) -> std::collections::BTreeMap<String, (u32, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    [".", "inner", "dir\\one"]
+        .into_iter()
+        .filter(|d| at.join(d).is_dir())
+        .map(|d| {
+            let time = std::fs::metadata(at.join(d)).unwrap().mtime();
+            (
+                d.to_string(),
+                (mode_of(&at.join(d)), if d == "." { 0 } else { time }),
+            )
+        })
+        .collect()
+}
+
+/// Unit B of [`sealed_root`] in `dest`, restored from a tape whose slices of it
+/// are bad but for the last: its folders are not made, and the list names them.
+/// The tape is right again after it. Returns what a clean restore gives the
+/// folders, and the positions of the unit's slices.
+fn restored_short(
+    t: &Tape,
+    h: &Heir,
+    dest: &std::path::Path,
+) -> (std::collections::BTreeMap<String, (u32, i64)>, Vec<usize>) {
+    let kb = key(h, Who::TenantB);
+    let clean = h.dest("clean");
+    let o = h.run(&["--restore", "--key", &kb, "--to", dstr(&clean)]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    let want = folders_of(&clean);
+    assert_eq!(want["."].0, 0o555, "control: a root recorded read-only");
+    assert_eq!(want.len(), 3, "control: {want:?}");
+    set_mode(&clean, 0o755);
+    let of = |name: &str| t.units.iter().find(|u| u.name == name).unwrap().slices;
+    let slices = t.slice_positions()[of(heir::UNIT_A)..][..of(heir::UNIT_B)].to_vec();
+    let bad = &slices[..slices.len() - 1];
+    bad.iter().for_each(|p| h.flip(*p, 4000));
+    let o = h.run(&["--restore", "--key", &kb, "--to", dstr(dest)]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    bad.iter().for_each(|p| h.flip(*p, 4000));
+    assert!(!dest.join("inner").exists(), "control: {}", o.all());
+    assert!(
+        damaged_list(dest).iter().any(|p| p == "inner"),
+        "control: the list names the folder"
+    );
+    (want, slices)
+}
+
+/// r29-2: a run that goes on from the damaged-file list, whose tar is killed
+/// when it has written every file. The folders it made are at 0700, and the
+/// next run found them there and said RESTORE COMPLETE. They go on the list:
+/// that run is not complete and says why, and the same command again sets them.
+#[test]
+fn a_tar_killed_in_a_continuing_run_leaves_its_folders_on_the_list() {
+    let t = sealed_root();
+    for feed in ["cat", "head -c 204800"] {
+        let h = Heir::of(t);
+        let kb = key(&h, Who::TenantB);
+        let dest = h.dest("continued");
+        let _w = (Writable(dest.clone()), Writable(h.dest("clean")));
+        let (want, _) = restored_short(t, &h, &dest);
+        let args = ["--restore", "--key", &kb, "--to", dstr(&dest)];
+        tar_killed_once(&h, &dest, feed);
+        let two = h.run(&args);
+        assert!(h.fired("tar-killed") > 0, "{feed}: {}", two.all());
+        assert_eq!(
+            mode_of(&dest.join("inner")),
+            0o700,
+            "{feed}, control: tar set nothing"
+        );
+        let three = h.run(&args);
+        assert_eq!(three.code, 0, "{feed}: {}", three.all());
+        assert!(
+            three.stdout.contains("RESTORE COMPLETE"),
+            "{feed}: {}",
+            three.all()
+        );
+        assert_eq!(folders_of(&dest), want, "{feed}: {}", three.all());
+        assert!(!dest.join(".tapectl-damaged-files.txt").exists());
+        assert_restored_files(t, &dest);
+        assert_eq!(two.code, 1, "{feed}: {}", two.all());
+        for words in [
+            "NOT SET: tar was killed before it gave ",
+            "another copy will not help. To set them:\n  run the same command again: it gives tar those folders again.",
+        ] {
+            assert!(two.stdout.contains(words), "{feed}: {words}\n{}", two.all());
+        }
+        assert_eq!(
+            two.stdout.contains("restore them from another copy"),
+            feed != "cat",
+            "{feed}: nothing else is short when tar had it all: {}",
+            two.all()
+        );
+    }
+}
+
+fn assert_restored_files(t: &Tape, at: &std::path::Path) {
+    let got = heir::tree(at);
+    for (path, bytes) in unit_files(t, heir::UNIT_B) {
+        assert_eq!(got.get(path), Some(bytes), "{path}");
+    }
+}
+
+/// r29-2: the same in the first run of a unit, with the file check and without
+/// it (the command given then is the one with the check).
+#[test]
+fn a_tar_killed_in_a_first_run_leaves_its_folders_on_the_list() {
+    let t = sealed_root();
+    for check in [true, false] {
+        let h = Heir::of(t);
+        let kb = key(&h, Who::TenantB);
+        let clean = h.dest("clean");
+        let dest = h.dest("first");
+        let _w = (Writable(dest.clone()), Writable(clean.clone()));
+        let o = h.run(&["--restore", "--key", &kb, "--to", dstr(&clean)]);
+        assert_eq!(o.code, 0, "{}", o.all());
+        let want = folders_of(&clean);
+        tar_killed_once(&h, &dest, "head -c 204800");
+        let args = ["--restore", "--key", &kb, "--to", dstr(&dest)];
+        let more: &[&str] = if check { &[] } else { &["--no-file-check"] };
+        let one = h.run(&[&args[..], more].concat());
+        assert!(h.fired("tar-killed") > 0, "{check}: {}", one.all());
+        assert_eq!(mode_of(&dest.join("inner")), 0o700, "{check}, control");
+        let two = h.run(&args);
+        assert_eq!(two.code, 0, "{check}: {}", two.all());
+        assert_eq!(folders_of(&dest), want, "{check}: {}", two.all());
+        assert_restored_files(t, &dest);
+        assert_eq!(one.code, 1, "{check}: {}", one.all());
+        let way = if check {
+            "run the same command again: it gives tar"
+        } else {
+            "run the same command again without --no-file-check: it gives tar"
+        };
+        assert!(one.stdout.contains(way), "{check}: {}", one.all());
+    }
+}
+
+/// r29-2: in a restore of several, the command printed for the unit whose tar
+/// was killed is that unit's own, and sets its folders.
+#[test]
+fn a_tar_killed_in_one_unit_of_several_gives_that_units_command() {
+    let t = sealed_root();
+    let h = Heir::of(t);
+    let ko = key(&h, Who::Operator);
+    let dest = h.dest("several");
+    let clean = h.dest("clean");
+    let _w = (Writable(dest.clone()), Writable(clean.clone()));
+    let o = h.run(&["--restore", "--key", &ko, "--all", "--to", dstr(&clean)]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    let at = dest.join(heir::UNIT_B);
+    tar_killed_once(&h, &at, "head -c 204800");
+    let o = h.run(&["--restore", "--key", &ko, "--all", "--to", dstr(&dest)]);
+    assert!(h.fired("tar-killed") > 0, "{}", o.all());
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert_eq!(mode_of(&at.join("inner")), 0o700, "control");
+    let cmd = printed_command(&o);
+    let o = run_printed(&h, &cmd, &ko);
+    assert_eq!(o.code, 0, "{cmd}: {}", o.all());
+    assert_eq!(folders_of(&at), folders_of(&clean.join(heir::UNIT_B)));
+    assert_restored_files(t, &at);
+}
