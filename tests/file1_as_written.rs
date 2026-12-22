@@ -588,6 +588,13 @@ fn manual_restore(t: &Tape, who: Who, unit: &str, alg: Option<&str>) {
         };
         sh.run(&block(&manual, which), &subs);
     };
+    for which in ["slice.SLICE.tar | head -c", "FIRST_SLICE_TO_LAST"] {
+        let cmd = block(&manual, which).join("\n");
+        assert!(
+            cmd.contains("tar -x --numeric-owner -p --xattrs --acls -f - -C /destination"),
+            "one file is given what the whole unit is given: {cmd}"
+        );
+    }
     let small = format!("inner/{unit}-deep.dat");
     let d1 = h.dest("one-file");
     one_file(&mut sh, &small, &d1);
