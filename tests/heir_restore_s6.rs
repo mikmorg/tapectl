@@ -6333,7 +6333,8 @@ fn a_second_name_of_a_link_named_alone_says_to_name_the_first() {
 
 /// r30-1: a signal that comes while the script already waits for a slow tar to
 /// end: the way out waits for it too. The tar here is given most of its input
-/// two seconds after the script gave the last of it; until then the work
+/// two seconds after the signal was sent (the test says so in `tar.signalled`,
+/// however long it takes to send it on a loaded host); until then the work
 /// directory is there and the root is open, and the folders and files end as
 /// recorded.
 #[test]
@@ -6352,7 +6353,7 @@ fn a_signal_while_tar_is_waited_for_does_not_run_the_way_out_before_it() {
         h.put_tool(
             "tar",
             &format!(
-                "#!/bin/bash\ncase \"$*\" in\n  *\"-C {to} \"*)\n    {{\n      {head} -c 100000\n      {cat} >\"$FAKE_TAPE/tar.rest\"\n      echo x >\"$FAKE_TAPE/tar.input-ended\"\n      {sleep} 2\n      for w in \"{to}-work\"/.tapectl-work.*; do [ ! -d \"$w\" ] || {stat} -c %a \"{to}\" >\"$FAKE_TAPE/tar.saw\"; done\n      {cat} \"$FAKE_TAPE/tar.rest\"\n    }} | {tar} \"$@\"\n    exit ;;\nesac\nexec {tar} \"$@\"\n",
+                "#!/bin/bash\ncase \"$*\" in\n  *\"-C {to} \"*)\n    {{\n      {head} -c 100000\n      {cat} >\"$FAKE_TAPE/tar.rest\"\n      echo x >\"$FAKE_TAPE/tar.input-ended\"\n      n=0; until [ -e \"$FAKE_TAPE/tar.signalled\" ] || [ $n -ge 600 ]; do {sleep} 0.1; n=$((n + 1)); done\n      {sleep} 2\n      for w in \"{to}-work\"/.tapectl-work.*; do [ ! -d \"$w\" ] || {stat} -c %a \"{to}\" >\"$FAKE_TAPE/tar.saw\"; done\n      {cat} \"$FAKE_TAPE/tar.rest\"\n    }} | {tar} \"$@\"\n    exit ;;\nesac\nexec {tar} \"$@\"\n",
                 to = dest.display(),
                 cat = tool("cat"),
                 sleep = tool("sleep"),
@@ -6370,6 +6371,7 @@ fn a_signal_while_tar_is_waited_for_does_not_run_the_way_out_before_it() {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         r.send(sig, group);
+        std::fs::write(state.join("tar.signalled"), "").unwrap();
         let o = r.finish();
         assert_eq!(o.code, status, "{sig}: {}", o.all());
         let saw = std::fs::read_to_string(state.join("tar.saw")).unwrap_or_default();
