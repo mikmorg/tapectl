@@ -2077,6 +2077,11 @@ fn fully_read_back_holders(conn: &Connection, stage_sets: &[i64]) -> Result<Vec<
 #[derive(Debug)]
 struct DestinationFacts {
     status: String,
+    /// The volume is quarantined (`coverage::quarantined`): a confirm or a
+    /// verify proved its medium bad.
+    quarantined: bool,
+    /// `volumes.sealed_at` is set: a write session sealed this tape.
+    seal_recorded: bool,
     /// Writes of the rewrite's sets in a state `volume resume` can continue.
     resumable_writes: i64,
     /// Every one of the rewrite's sets is done: every slice of it that is
@@ -2100,14 +2105,18 @@ fn destination_facts(
     label: &str,
     stage_sets: &[i64],
 ) -> Result<Option<DestinationFacts>> {
-    let row: Option<(i64, String, Option<i64>)> = conn
+    let row: Option<(i64, String, Option<i64>, bool, bool)> = conn
         .query_row(
-            "SELECT id, status, ended_after FROM volumes WHERE label = ?1",
+            &format!(
+                "SELECT v.id, v.status, v.ended_after, v.sealed_at IS NOT NULL, {}
+                   FROM volumes v WHERE v.label = ?1",
+                coverage::quarantined("v")
+            ),
             params![label],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    let Some((id, status, ended_after)) = row else {
+    let Some((id, status, ended_after, seal_recorded, quarantined)) = row else {
         return Ok(None);
     };
     let resumable_writes: i64 = conn.query_row(
@@ -2171,6 +2180,8 @@ fn destination_facts(
         .optional()?;
     Ok(Some(DestinationFacts {
         status,
+        quarantined,
+        seal_recorded,
         resumable_writes,
         fully_read_back: fully,
         sealed_not_read_back,
@@ -2178,6 +2189,59 @@ fn destination_facts(
         rest_pending,
         ended_after,
     }))
+}
+
+/// Why `volume rewrite --resume` cannot go on at a destination that is
+/// `initialized` with its seal recorded or its condition quarantined and no
+/// session to resume (review 16 WP-3), and the way on: the held slices go
+/// onto another cartridge by an ordinary write read back in full, as
+/// [`short_at_the_destination`] names it, and `--resume` then closes the
+/// record. When every staged slice already has such a copy, the write is
+/// done and only the release is left. Exit 4, as every stop past the
+/// retirement (item 358 Q86).
+fn destination_cannot_be_written(
+    conn: &Connection,
+    destination: &str,
+    dest: &DestinationFacts,
+    stage_sets: &[i64],
+) -> Result<TapectlError> {
+    let why = if dest.quarantined {
+        "it is quarantined: its confirm or a verify found that the tape is not what was \
+         written"
+    } else {
+        "its seal is recorded and its write session ended without a passing readback"
+    };
+    let mut copied = !stage_sets.is_empty();
+    for ss in stage_sets {
+        let elsewhere: bool = conn.query_row(
+            &format!("SELECT {}", coverage::staged_slices_fully_read_back("?1")),
+            params![ss],
+            |r| r.get(0),
+        )?;
+        copied &= elsewhere;
+    }
+    let way_on = if copied {
+        format!(
+            "Every staged slice of the rewrite now has a copy read back in full on another \
+             volume, so the hold is lifted: once their staging is released (`tapectl stage \
+             clean`, which says what it keeps and why), `tapectl volume rewrite --resume \
+             {destination}` closes the rewrite's record."
+        )
+    } else {
+        format!(
+            "The rewrite's staged slices are on no volume read back in full, so they stay \
+             held (nothing releases them, `--force` included). Write them onto another \
+             cartridge with a full readback: load a blank one and run `tapectl volume write \
+             <LABEL> --init --full-confirm` (it writes everything staged, these slices among \
+             them); once that tape is sealed and read back, `tapectl volume rewrite --resume \
+             {destination}` closes the rewrite's record."
+        )
+    };
+    Ok(TapectlError::WriteInterrupted(format!(
+        "volume \"{destination}\" cannot take the rewrite's staged slices: {why}, and a tape \
+         whose seal is recorded is never written again (ADR-0003). The rewrite is NOT \
+         finished, and it cannot finish on this cartridge. {way_on}"
+    )))
 }
 
 /// Why a rewrite whose destination took only part of its sets stays open
@@ -2497,6 +2561,25 @@ fn finish_from(
                 true,
                 &note,
             ));
+        }
+        // Review 16 WP-3: a destination whose write sealed and whose confirm
+        // then failed is `initialized` with its seal recorded, quarantined
+        // or not, and no session to resume. `volume write` refuses it on
+        // every run, so it is not called, and the refusal does not name
+        // this command as what finishes the rewrite on this cartridge.
+        if dest.resumable_writes == 0
+            && dest.status == "initialized"
+            && (dest.quarantined || dest.seal_recorded)
+        {
+            let e = destination_cannot_be_written(conn, &destination, &dest, &scope)?;
+            let _ = record_step(
+                conn,
+                pending.source_id,
+                &source,
+                "rewrite_stopped",
+                serde_json::json!({"destination": destination, "error": e.to_string()}),
+            );
+            return Err(e);
         }
         let writing = if dest.resumable_writes > 0 {
             steps.resume_write(&destination)
@@ -5394,6 +5477,80 @@ mod tests {
             1
         );
         assert_eq!(volume_status(&s.w.conn, "NEW"), "sealed");
+    }
+
+    /// Review 16 WP-3: the destination's write sealed and its confirm found a
+    /// mismatch, so the volume is `initialized`, quarantined, its seal
+    /// recorded and its rows aborted. `--resume` cannot write it again, and
+    /// it does not try: no drive step runs, and the refusal does not name
+    /// `--resume` as what finishes the rewrite on this cartridge. It names
+    /// the write of the held slices onto another cartridge, after which
+    /// `--resume` closes the record. The exit stays the interrupted one (4).
+    #[test]
+    fn resume_onto_a_quarantined_destination_names_the_write_to_another_cartridge() {
+        for quarantined in [true, false] {
+            let s = scene(1);
+            let fake = Fake::new(&s);
+            fake.fail_write.set(true);
+            let mut o = opts("SRC", "NEW");
+            o.only_copy_on_staging = Some("SRC");
+            rewrite(&s.w.conn, &s.w.config, &fake, &o).unwrap_err();
+            assert_eq!(volume_status(&s.w.conn, "NEW"), "initialized");
+            // What `record_quarantine` leaves after a confirm mismatch; with
+            // the quarantine cleared, the recorded seal alone.
+            s.w.conn
+                .execute(
+                    "UPDATE volumes SET sealed_at = datetime('now'), observed_condition = ?1
+                      WHERE label = 'NEW'",
+                    params![if quarantined { "quarantined" } else { "ok" }],
+                )
+                .unwrap();
+            let before = fake.calls().len();
+
+            let err = resume(&s.w.conn, &s.w.config, &fake, "NEW", false).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                matches!(err, TapectlError::WriteInterrupted(_)),
+                "quarantined={quarantined}: {msg}"
+            );
+            assert_eq!(
+                fake.calls().len(),
+                before,
+                "quarantined={quarantined}: no drive step ran: {:?}",
+                fake.calls()
+            );
+            assert!(
+                !msg.to_lowercase().contains("finish it with"),
+                "quarantined={quarantined}: it must not name itself as the finish: {msg}"
+            );
+            assert!(
+                msg.contains(if quarantined {
+                    "quarantined"
+                } else {
+                    "seal is recorded"
+                }),
+                "quarantined={quarantined}: {msg}"
+            );
+            assert!(msg.contains("held"), "the slices stay held: {msg}");
+            crate::cli::remedy_commands::assert_names_parsing_commands(
+                &msg,
+                &[("<LABEL>", "L6-0009")],
+                &["tapectl volume write L6-0009 --init --full-confirm"],
+            );
+            let write = msg.find("tapectl volume write").unwrap();
+            let close = msg.find("tapectl volume rewrite --resume NEW").expect(&msg);
+            assert!(
+                write < close,
+                "the write, then the resume that closes: {msg}"
+            );
+            for named in crate::cli::remedy_commands::named_commands(&msg, &[]) {
+                crate::cli::remedy_commands::assert_parses(&named);
+            }
+            // Nothing changed: the slices are held and the record is open.
+            assert_eq!(holds(&s.w.conn).unwrap().len(), 2);
+            let state: String = scalar(&s.w.conn, "SELECT state FROM pending_rewrites");
+            assert_eq!(state, "initialized");
+        }
     }
 
     /// The hold lifted elsewhere: `--resume` has nothing to write and says

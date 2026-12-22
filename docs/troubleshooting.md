@@ -2473,6 +2473,13 @@ seal marker at position <n> (ADR-0003: sealed volumes are immutable)`.
 - **`--resume` says the staged slices were released**: every unit has a fully read back copy on
   another volume. The record is closed and the source's cartridge is free: `volume init <LABEL>`
   and a normal write reuse it.
+- **"cannot take the rewrite's staged slices"** (from `--resume`): the write to NEW sealed and
+  its confirm then failed, so NEW is quarantined, or its seal is recorded with no session left
+  to resume. A sealed tape is never written again, so the rewrite cannot finish on that
+  cartridge, and `--resume` alone will say the same each time. The staged slices stay held.
+  Load another blank cartridge and write them with a full readback, `tapectl volume write
+  <LABEL> --init --full-confirm` (it writes everything staged); once that tape is sealed and
+  read back, `tapectl volume rewrite --resume NEW` closes the record.
 - **"sealed but was not fully read back"**: run `tapectl volume verify NEW --full`, then
   `--resume`.
 - **The cartridge is unusable after the erase**: `volume init OTHER` on a blank cartridge, then
