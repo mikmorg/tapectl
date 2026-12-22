@@ -14701,6 +14701,57 @@ fn quit_in_the_second_of_three(h: &Heir, ke: &str, to: &Path) -> heir::Out {
     o
 }
 
+/// r27-delta heir-verdict-2: with `--no-file-check`, every finished unit whose
+/// tar ended non-zero is named when a later unit stops the run (only the first
+/// was, so the heir took the second for good). The exit status is unchanged.
+#[test]
+fn a_stopped_restore_names_every_finished_unit_whose_tar_failed() {
+    let t = &three_copies()[1];
+    let h = Heir::of(t);
+    let real = heir::host_tool("tar").unwrap();
+    let to = h.dest("r");
+    let ke = key(&h, Who::Escrow);
+    h.put_tool(
+        "tar",
+        &format!(
+            "#!/bin/bash\ncase \"$*\" in\n  *\"-C {to}/{UNIT_A}\"* | *\"-C {to}/{UNIT_B}\"*)\n    {real} \"$@\"\n    exit 2 ;;\n  *\"-C {to}/{UNIT_C}\"*)\n    cat >/dev/null\n    echo 'tar: x: Cannot write: No space left on device' >&2\n    exit 2 ;;\nesac\nexec {real} \"$@\"\n",
+            to = to.display(),
+            real = real.display()
+        ),
+    );
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &ke,
+        "--to",
+        dest_str(&to),
+        "--all",
+        "--no-file-check",
+    ]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        o.stdout.contains(&format!(
+            "RESTORE INCOMPLETE: the destination {} is full",
+            to.join(UNIT_C).display()
+        )),
+        "control: the third unit stopped it: {}",
+        o.all()
+    );
+    let verdicts: Vec<&str> = o
+        .stdout
+        .lines()
+        .filter(|l| l.contains("tar ended with a status other than 0"))
+        .collect();
+    assert_eq!(verdicts.len(), 1, "{verdicts:#?}\n{}", o.all());
+    assert!(
+        verdicts[0].contains(&format!(
+            "for unit(s) {UNIT_A}, {UNIT_B}, which this run finished before it stopped"
+        )),
+        "{}",
+        verdicts[0]
+    );
+}
+
 /// Item 363 (Q110 R2): `quit` in a restore of several names the unit it
 /// stopped in, the units it did not begin and the command that goes on, after
 /// the verdict's first sentence; that command, run on the whole copy,

@@ -142,7 +142,7 @@ FOREIGN_LOADED=0
 GAVE_UP=0        # 1 once the heir said "I do not have it" for this unit
 QUIT=0           # 1 once the heir typed quit
 TO_HELD_LIST=0   # 1 when --to held an earlier run's damaged-file list
-TAR_FAILED=0     # 1 once tar ended non-zero under --no-file-check: no check judges it, so the run is incomplete (item 301)
+TAR_FAILED=0     # how many times tar ended non-zero under --no-file-check: no check judges it, so the run is incomplete (item 301)
 DEST_FULL=""     # the destination tar said is full, once it has (HEIR-3)
 DEST_FULL_TEXT="" # tar's words for it
 NOT_MADE_N=0     # of them, the unit's being restored
@@ -3244,7 +3244,7 @@ dest_full_check() { # <destination> <tar's status as read>
 tar_status_note() { # <status>
   local st=${1:-"not known (its status file in the work directory is empty)"}
   if [ "$NO_FILE_CHECK" = 1 ]; then
-    TAR_FAILED=1
+    TAR_FAILED=$((TAR_FAILED + 1))
     note "tar ended with status $st: $(head -n 3 "$WORK/tar.err" 2>/dev/null | tr '\n' ' '). --no-file-check: no check runs, so nothing says what was restored, and the run is incomplete."
   else
     note "tar ended with status $st: $(head -n 3 "$WORK/tar.err" 2>/dev/null | tr '\n' ' '). The per-file check below decides what was restored."
@@ -4975,7 +4975,7 @@ do_restore() {
             DONE_OTHER_UNITS="${DONE_OTHER_UNITS:+$DONE_OTHER_UNITS, }$(safe_str "$name")"
           fi
         fi
-        if [ "$TAR_FAILED" != "$t0" ]; then DONE_TAR_FAILED=$(safe_str "$name"); fi
+        if [ "$TAR_FAILED" -gt "$t0" ]; then DONE_TAR_FAILED="${DONE_TAR_FAILED:+$DONE_TAR_FAILED, }$(safe_str "$name")"; fi
       fi
     done 3<"$WORK/chosen.txt"
   fi
@@ -5014,7 +5014,7 @@ do_restore() {
     damage_verdicts verdict "$DAMAGED_TOTAL" "$NOT_MADE_TOTAL" "$DECOMP_LEFT" "$DECOMP_UNITS" "$DECOMP_NAMES" "" ${DECOMP_UNIT_LIST[@]+"${DECOMP_UNIT_LIST[@]}"}
     return 1
   fi
-  if [ "$TAR_FAILED" = 1 ]; then
+  if [ "$TAR_FAILED" -gt 0 ]; then
     say "RESTORE INCOMPLETE: tar ended with a status other than 0, and --no-file-check runs no check to say what it restored. Run again without --no-file-check to learn which files are whole."
     return 1
   fi
@@ -5149,7 +5149,7 @@ done_damage() { # verdict|fatal
   [ "$1" = verdict ] || how=fatal
   damage_verdicts "$how" "$DONE_DAMAGED" "$DONE_NOT_MADE" "$DONE_DECOMP_LEFT" "$DONE_DECOMP_UNITS" "$DONE_DECOMP_NAMES" "$DONE_OTHER_UNITS" ${DONE_DECOMP_UNIT_LIST[@]+"${DONE_DECOMP_UNIT_LIST[@]}"}
   if [ -n "$DONE_TAR_FAILED" ]; then
-    damage_line "$how" "tar ended with a status other than 0 for unit $DONE_TAR_FAILED, which this run finished before it stopped, and --no-file-check runs no check to say what it restored. Run it again without --no-file-check to learn which files are whole."
+    damage_line "$how" "tar ended with a status other than 0 for unit(s) $DONE_TAR_FAILED, which this run finished before it stopped, and --no-file-check runs no check to say what it restored. Run each again without --no-file-check to learn which files are whole."
   fi
 }
 
