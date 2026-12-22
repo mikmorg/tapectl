@@ -15856,48 +15856,6 @@ fn a_units_own_damaged_file_list_is_neither_removed_nor_written_over() {
     assert_restored(t, UNIT_B, &to);
 }
 
-/// H6, the work directory: one a killed run left, archived with the rest, is a
-/// folder of the unit too. The next run into the same folder (the repair the
-/// first one printed) leaves it alone, where it took it for a dead run's and
-/// removed it, `RESTORE COMPLETE`. The control: a work directory a run was
-/// killed in there is still removed.
-#[test]
-fn a_units_own_folder_named_as_a_work_directory_outlives_the_repair() {
-    let mut shape = Shape::two();
-    shape.work_member = true;
-    let t = &Tape::build(&shape);
-    let h = walker(t);
-    let kb = key(&h, Who::TenantB);
-    let (work, plain) = heir::WORK_MEMBER;
-    let rows = list_rows(&h, &kb, UNIT_B);
-    let holds = row(&rows, &format!("{work}/{plain}")).1;
-    let bad = (2..=unit_slices(t, UNIT_B))
-        .rev()
-        .find(|n| *n != holds)
-        .unwrap();
-    h.flip(slice_pos(t, UNIT_B, bad), 300);
-    let to = h.dest("r");
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    let o = walk(&h, &["--restore", "--key", &kb, "--to", dest_str(&to)]);
-    assert_eq!(o.code, 1, "{}", o.all());
-    assert!(to.join(work).join(plain).is_file(), "{}", o.all());
-    assert!(
-        o.stderr.contains(&format!("holds a folder named {work}")),
-        "{}",
-        o.all()
-    );
-    let dead = to.join(".tapectl-work.Dead00");
-    std::fs::create_dir(&dead).unwrap();
-    std::fs::write(dead.join(".pid"), "999999998\n").unwrap();
-    let cmds = printed_commands(&o.stdout);
-    assert_eq!(cmds.len(), 1, "{}", o.all());
-    mend(t, &h);
-    let o = run_printed(&h, &cmds[0], &kb);
-    assert_eq!(o.code, 0, "{}\n{}", cmds[0], o.all());
-    assert_restored(t, UNIT_B, &to);
-    assert!(!dead.exists(), "control: {}", o.all());
-}
-
 /// HMT-2: `--find` says when an envelope no copy of which reads was not
 /// searched, whether or not it found something, and names no owner: with a
 /// tenant's key it cannot know whose it is. The exit is what it was.

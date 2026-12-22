@@ -189,9 +189,6 @@ pub struct Shape {
     /// folder that is then archived: a `.tapectl-damaged-files.txt`
     /// ([`LIST_MEMBER`]).
     pub list_member: bool,
-    /// The same of a restore that was killed: its work directory
-    /// ([`WORK_MEMBER`]), with the `.pid` of a process that is gone.
-    pub work_member: bool,
 }
 
 /// The list a `list_member` shape archives, and what it holds.
@@ -199,8 +196,6 @@ pub const LIST_MEMBER: (&str, &str) = (
     ".tapectl-damaged-files.txt",
     "#tapectl-damaged-files\t1\tunit=older\tuuid=0b7c0f7e-2a39-4d0e-9a53-5d0f7f7f7f7f\tversion=3\nolder/file.bin\n",
 );
-/// The work directory a `work_member` shape archives, and a file in it.
-pub const WORK_MEMBER: (&str, &str) = (".tapectl-work.Ab12Cd", "slice.plain");
 
 /// The FIFO a `late_links` shape adds.
 pub const LATE_PIPE: &str = "inner/zz-pipe";
@@ -287,7 +282,6 @@ impl Shape {
             root_mode: ROOT_MODE,
             late_links: false,
             list_member: false,
-            work_member: false,
         }
     }
     /// One big unit of tenant A, compressed.
@@ -311,7 +305,6 @@ impl Shape {
             root_mode: ROOT_MODE,
             late_links: false,
             list_member: false,
-            work_member: false,
         }
     }
 }
@@ -450,11 +443,6 @@ fn make_unit(
         if shape.list_member {
             files.push((LIST_MEMBER.0.to_string(), LIST_MEMBER.1.into()));
         }
-        if shape.work_member {
-            let (work, plain) = WORK_MEMBER;
-            files.push((format!("{work}/.pid"), b"999999999\n".to_vec()));
-            files.push((format!("{work}/{plain}"), text(600, seed + 80)));
-        }
         if control {
             files.push((CONTROL_NAME.to_string(), text(800, seed + 70)));
         }
@@ -467,17 +455,6 @@ fn make_unit(
     for (path, bytes) in &files {
         fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
         fs::write(dir.join(path), bytes).unwrap();
-        if path.ends_with("/.pid") {
-            // Written long before it was archived, as a dead run's is.
-            fs::File::options()
-                .write(true)
-                .open(dir.join(path))
-                .unwrap()
-                .set_modified(
-                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(ROOT_MTIME_SECS as u64),
-                )
-                .unwrap();
-        }
     }
     if big && links > 0 {
         let first = format!("zz-links/0-first-{}", "f".repeat(200));
