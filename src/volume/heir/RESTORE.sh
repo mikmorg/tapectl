@@ -4350,9 +4350,10 @@ restore_one() { # <chosen row> <destination>
 # their escaped paths, to $3. The per-file check hashes regular files alone;
 # these are judged by being there (HEIR-10: a file system that holds no
 # symbolic link drops one without a word from the check), a link by being a
-# link: a tar that was killed leaves an empty file for some (tar_unset).
+# link (a tar that was killed leaves an empty file for some, tar_unset), a FIFO
+# or a device by being one itself, not a link to one.
 others_missing() { # <table> <destination> <out> [named: the rows are the named paths']
-  local esc kind
+  local esc kind there
   if [ "${4:-}" = named ]; then
     write_held "$WORK/other.rows" "the list of the folders, links and special files named" \
       awk -F'\t' '$1 !~ /^[fh]$/ { print $1 "\t" $7 }' "$1"
@@ -4364,7 +4365,15 @@ others_missing() { # <table> <destination> <out> [named: the rows are the named 
   : >"$3" || die_io "could not write the list of the folders, links and special files not made" "$3"
   while IFS=$'\t' read -r kind esc; do
     unesc "$esc"
-    if [ ! -L "$2/$REPLY" ] && { [ "$kind" = l ] || [ ! -e "$2/$REPLY" ]; }; then
+    there=1
+    case $kind in
+    l) [ -L "$2/$REPLY" ] || there=0 ;;
+    p) [ -p "$2/$REPLY" ] && [ ! -L "$2/$REPLY" ] || there=0 ;;
+    c) [ -c "$2/$REPLY" ] && [ ! -L "$2/$REPLY" ] || there=0 ;;
+    b) [ -b "$2/$REPLY" ] && [ ! -L "$2/$REPLY" ] || there=0 ;;
+    *) [ -e "$2/$REPLY" ] || [ -L "$2/$REPLY" ] || there=0 ;;
+    esac
+    if [ "$there" = 0 ]; then
       printf '%s\n' "$esc" >>"$3" || die_io "could not write the list of the folders, links and special files not made" "$3"
     fi
   done <"$WORK/other.rows"

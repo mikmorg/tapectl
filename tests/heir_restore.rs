@@ -15695,3 +15695,45 @@ fn a_folder_whose_name_holds_no_backslash_starts_no_awk() {
     assert_eq!(listed, ["gone\\\\slash"]);
     assert_eq!(with, one + 2, "control: a backslash is unescaped by awk");
 }
+
+/// The filed item of ADR-0012 item 368: a FIFO or a device is there only when
+/// what is there is one: a regular file of its name, or a link to one, is not.
+#[test]
+fn a_special_file_is_there_only_as_its_own_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    for name in ["p-file", "c-file", "b-file", "l-file"] {
+        std::fs::write(dest.join(name), "").unwrap();
+    }
+    let made = std::process::Command::new("mkfifo")
+        .arg(dest.join("p-ok"))
+        .status();
+    assert!(made.unwrap().success());
+    std::os::unix::fs::symlink("p-ok", dest.join("p-link")).unwrap();
+    std::os::unix::fs::symlink("/dev/null", dest.join("c-link")).unwrap();
+    std::os::unix::fs::symlink("nowhere", dest.join("l-ok")).unwrap();
+    std::fs::create_dir(dest.join("d-ok")).unwrap();
+    let rows: Vec<(&str, String)> = [
+        ("p", "p-ok"),
+        ("p", "p-file"),
+        ("p", "p-link"),
+        ("c", "c-file"),
+        ("c", "c-link"),
+        ("b", "b-file"),
+        ("l", "l-ok"),
+        ("l", "l-file"),
+        ("d", "d-ok"),
+    ]
+    .map(|(k, p)| (k, p.to_string()))
+    .to_vec();
+    let (listed, _) = others_missing_run(dir.path(), &dest, &rows);
+    assert_eq!(
+        listed,
+        ["p-file", "p-link", "c-file", "c-link", "b-file", "l-file"]
+    );
+    // A device that is one, on any host: the host's own /dev/null, as root of
+    // the unit's folder.
+    let (listed, _) = others_missing_run(dir.path(), Path::new("/dev"), &[("c", "null".into())]);
+    assert!(listed.is_empty(), "{listed:?}");
+}
