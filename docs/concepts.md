@@ -876,7 +876,6 @@ stateDiagram-v2
     created --> reclaimable : snapshot mark-reclaimable
     staged --> reclaimable : snapshot mark-reclaimable
     reclaimable --> purged : snapshot purge
-    purged --> reclaimable : snapshot mark-reclaimable (status only)
     created --> [*] : snapshot delete
     staged --> [*] : snapshot delete (needs --force while its slices are staged; refused while a write session holds them)
 ```
@@ -894,9 +893,10 @@ way out of `current`, and only you set it.
 [`snapshot mark-reclaimable`](cli/snapshot.md#tapectl-snapshot-mark-reclaimable)
 also takes a version that never reached a tape (`created` or `staged`), under
 the same gate as a current one (see [Snapshot and Version](#snapshot-and-version)).
-It refuses only a version that is already `reclaimable`. Given a `purged`
-version, it sets the status back to `reclaimable`, but the per-file rows stay
-deleted.
+It refuses a version that is already `reclaimable`, and a `purged` one: a
+purged version stays purged, since its file list is gone and nothing is left
+to release (2.5.0; before, the status went back to `reclaimable` and the
+version then listed as empty).
 
 [`snapshot delete`](cli/snapshot.md#tapectl-snapshot-delete) removes a snapshot
 that has no completed write to any volume, and refuses one that has. It goes by

@@ -1749,6 +1749,60 @@ pub(crate) mod command_tests {
             );
         }
 
+        /// Review 16 CP-3 (ruled 2026-12-22): a purged version is not marked
+        /// reclaimable again. Its file list is gone, so the move gave
+        /// nothing and made `catalog list` read it as an empty version.
+        /// Refused (exit 2), with --force too; the row stays `purged` and no
+        /// event is written.
+        #[test]
+        fn mark_reclaimable_refuses_a_purged_version() {
+            let (conn, _db_file, _, _, _, _tmp) = world();
+            let config = Config::default();
+            let snap: i64 = conn
+                .query_row("SELECT id FROM snapshots", [], |r| r.get(0))
+                .unwrap();
+            crate::db::files::fixture::insert(&conn, snap, "a.txt", 5, "regular", None);
+            snapshot_mark_reclaimable(&conn, &config, "unitA", 1, true, Globals::default())
+                .unwrap();
+            snapshot_purge(&conn, "unitA", 1, false).unwrap();
+            assert_eq!(snapshot_status(&conn), "purged");
+            let events_before = events(&conn);
+
+            for force in [false, true] {
+                let err = snapshot_mark_reclaimable(
+                    &conn,
+                    &config,
+                    "unitA",
+                    1,
+                    force,
+                    Globals::default(),
+                )
+                .expect_err("a purged version is not marked again");
+                let msg = err.to_string();
+                assert!(msg.contains("v1") && msg.contains("purged"), "{msg}");
+                assert!(msg.contains("file list"), "it says what is gone: {msg}");
+                assert_eq!(
+                    exit_code_of(
+                        &[
+                            "tapectl",
+                            "--json",
+                            "snapshot",
+                            "mark-reclaimable",
+                            "unitA",
+                            "--version",
+                            "1",
+                            "--force"
+                        ],
+                        err
+                    ),
+                    crate::error::EXIT_ERROR,
+                    "refused, exit 2: {msg}"
+                );
+            }
+            assert_eq!(snapshot_status(&conn), "purged", "nothing changed");
+            assert_eq!(events(&conn), events_before, "no event");
+        }
+
         /// `snapshot purge` deletes the version's file list before it writes
         /// the status: a row changed since the question rolls that back too.
         #[test]

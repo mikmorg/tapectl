@@ -550,7 +550,7 @@ pub(crate) struct MarkReclaimable {
 }
 
 /// Read `snapshot mark-reclaimable`'s facts. Writes nothing; a snapshot
-/// already `reclaimable` is refused, the refusal the `Err`.
+/// already `reclaimable`, or `purged`, is refused, the refusal the `Err`.
 pub(crate) fn plan_mark_reclaimable(
     conn: &Connection,
     config: &crate::config::Config,
@@ -575,6 +575,15 @@ pub(crate) fn plan_mark_reclaimable(
     if status == "reclaimable" {
         return Err(TapectlError::Other(format!(
             "snapshot v{version} is already reclaimable"
+        )));
+    }
+    // Review 16 CP-3 (ruled 2026-12-22): a purged version stays purged. Its
+    // file list was removed, so `reclaimable` again would give nothing back
+    // and would make `catalog list` read it as an empty version.
+    if status == "purged" {
+        return Err(TapectlError::Other(format!(
+            "snapshot v{version} of \"{unit_name}\" is purged: it was already released and its \
+             file list removed, so there is nothing left to mark reclaimable"
         )));
     }
 
