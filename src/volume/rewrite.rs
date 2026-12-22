@@ -1970,23 +1970,50 @@ pub fn resume(
         }
         if !still_staged {
             let elsewhere = fully_read_back_holders(conn, &pending.stage_set_ids)?;
+            // Review 16 S2: past the init the cartridge carries the
+            // destination volume, and `volume init` refuses a cartridge whose
+            // volume the catalog still holds: the retire and the erase come
+            // first, and are named.
+            let on_cartridge =
+                destination_facts(conn, destination, &pending.stage_set_ids)?.map(|d| d.status);
             close(conn, pending.id, "abandoned")?;
+            let word = crate::unit::shell_word(destination);
+            let reuse = match on_cartridge.as_deref() {
+                Some("initialized") => format!(
+                    "The cartridge of \"{}\" now carries volume \"{destination}\", which holds \
+                     no copy that counts. To reuse the cartridge, give that volume up (`tapectl \
+                     volume retire {word}`), erase the tape with it in the drive (`tapectl \
+                     cartridge erase`); `tapectl volume init <LABEL>` and a normal write then \
+                     take it",
+                    pending.source
+                ),
+                Some("retired") => format!(
+                    "The cartridge of \"{}\" carries the retired volume \"{destination}\". To \
+                     reuse the cartridge, erase the tape with it in the drive (`tapectl \
+                     cartridge erase`); `tapectl volume init <LABEL>` and a normal write then \
+                     take it",
+                    pending.source
+                ),
+                _ => format!(
+                    "The cartridge of \"{}\" is retired{}; `tapectl volume init <LABEL>` and a \
+                     normal write reuse it",
+                    pending.source,
+                    if pending.state >= State::Erased {
+                        " and erased"
+                    } else {
+                        " (its tape is not yet erased: `tapectl cartridge erase`)"
+                    },
+                ),
+            };
             let why = format!(
                 "the staged slices of the rewrite of \"{}\" were released because every one has \
                  a fully read back copy on {}, so there is nothing to write to \"{destination}\" \
-                 and the record is closed. The cartridge of \"{}\" is retired{}; `tapectl \
-                 volume init <LABEL>` and a normal write reuse it",
+                 and the record is closed. {reuse}",
                 pending.source,
                 if elsewhere.is_empty() {
                     "another volume".to_string()
                 } else {
                     format!("volume(s) {}", elsewhere.join(", "))
-                },
-                pending.source,
-                if pending.state >= State::Erased {
-                    " and erased"
-                } else {
-                    " (its tape is not yet erased: `tapectl cartridge erase`)"
                 },
             );
             record_step(
@@ -2076,6 +2103,8 @@ fn fully_read_back_holders(conn: &Connection, stage_sets: &[i64]) -> Result<Vec<
 /// The destination volume's catalog facts, for the continuation.
 #[derive(Debug)]
 struct DestinationFacts {
+    /// `volumes.id`.
+    id: i64,
     status: String,
     /// The volume is quarantined (`coverage::quarantined`): a confirm or a
     /// verify proved its medium bad.
@@ -2179,6 +2208,7 @@ fn destination_facts(
         )
         .optional()?;
     Ok(Some(DestinationFacts {
+        id,
         status,
         quarantined,
         seal_recorded,
@@ -2199,7 +2229,10 @@ fn destination_facts(
 /// record. When every staged slice already has such a copy, the write is
 /// done and only the release is left; the release is `stage clean --unit U
 /// --version N --force` for each set, since the destination's `aborted` rows
-/// keep them from a bare `stage clean`. Exit 4, as every stop past the
+/// keep them from a bare `stage clean`. Where `volume resume` could still
+/// re-confirm the destination's aborted session (its layout on disk, a clean
+/// full verify recorded or still to run), that route comes first: it
+/// finishes the rewrite on this cartridge. Exit 4, as every stop past the
 /// retirement (item 358 Q86).
 fn destination_cannot_be_written(
     conn: &Connection,
@@ -2266,10 +2299,45 @@ fn destination_cannot_be_written(
              {destination}` then closes the rewrite's record."
         )
     };
+    // Review 16 S1: a tape that sealed and whose session was then aborted
+    // may be whole. `volume resume` re-confirms such a session against its
+    // frozen layout once a clean full verify is recorded after the abort
+    // (ADR-0012, 2026-09-23), and the volume then counts: the rewrite
+    // finishes on this cartridge after all, with nothing written. Named only
+    // where resume's own gates allow it and the layout is still on disk
+    // (WP-8); the verify is named unless one already passed since the abort.
+    let label = crate::unit::shell_word(destination);
+    let reconfirm = if crate::volume::session::aborted_session_layout_on_disk(conn, dest.id)?
+        && crate::volume::session::aborted_session_reconfirmable_after_verify(conn, dest.id)?
+    {
+        let verified = crate::volume::session::resume_would_reconfirm(conn, dest.id)?;
+        let first = if verified {
+            "A passing full verify is recorded since its session was aborted: with this \
+             cartridge loaded, run"
+                .to_string()
+        } else {
+            format!(
+                "With this cartridge loaded, run `tapectl volume verify {label}` (full by \
+                 default); if it reads every file back clean, run"
+            )
+        };
+        Some(format!(
+            "It can still finish on this cartridge, without writing: the tape is sealed, and \
+             its aborted session can be re-confirmed. {first} `tapectl volume resume {label}`, \
+             which re-confirms the session against the tape and records the volume as sealed; \
+             `tapectl volume rewrite --resume {label}` then finishes the rewrite. Should the \
+             verify or the re-confirm fail, the tape is no copy, and the other way is this."
+        ))
+    } else {
+        None
+    };
+    let finish = match reconfirm {
+        Some(route) => format!("The rewrite is NOT finished. {route}"),
+        None => "The rewrite is NOT finished, and it cannot finish on this cartridge.".to_string(),
+    };
     Ok(TapectlError::WriteInterrupted(format!(
         "volume \"{destination}\" cannot take the rewrite's staged slices: {why}, and a tape \
-         whose seal is recorded is never written again (ADR-0003). The rewrite is NOT \
-         finished, and it cannot finish on this cartridge. {way_on}"
+         whose seal is recorded is never written again (ADR-0003). {finish} {way_on}"
     )))
 }
 
@@ -5713,6 +5781,202 @@ mod tests {
         assert_eq!(fake.calls().len(), before, "no drive step ran");
         let outcome: String = scalar(&s.w.conn, "SELECT outcome FROM pending_rewrites");
         assert_eq!(outcome, "abandoned");
+    }
+
+    /// Review 16 S1: a destination whose session was aborted after its seal
+    /// can still finish the rewrite when `volume resume` could re-confirm it.
+    /// The refusal names that route in its order (the verify unless one has
+    /// passed since the abort, `volume resume`, then `--resume`), and the
+    /// last step is followed: with the catalog as a passing re-confirm
+    /// leaves it, `--resume` closes the rewrite as written, no drive step
+    /// run. With the frozen layout gone the route is not named.
+    #[test]
+    fn an_aborted_sealed_destination_names_the_reconfirm_route_and_resume_finishes_after_it() {
+        use crate::cli::remedy_commands::{assert_parses, named_commands};
+        for quarantined in [false, true] {
+            let s = scene(1);
+            let fake = Fake::new(&s);
+            fake.fail_write.set(true);
+            let mut o = opts("SRC", "NEW");
+            o.only_copy_on_staging = Some("SRC");
+            rewrite(&s.w.conn, &s.w.config, &fake, &o).unwrap_err();
+            destination_aborted_after_its_seal(&s, quarantined);
+            let c = &s.w.conn;
+            let new: i64 = scalar(c, "SELECT id FROM volumes WHERE label = 'NEW'");
+            let session = s.w._tmp.path().join("session-new");
+            std::fs::create_dir_all(&session).unwrap();
+            let layout = session.join(crate::volume::build::LAYOUT_SIDECAR);
+            std::fs::write(&layout, b"{}").unwrap();
+            c.execute(
+                "UPDATE writes SET session_dir = ?1 WHERE volume_id = ?2",
+                params![session.to_str().unwrap(), new],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO events (timestamp, entity_type, entity_id, entity_label, action)
+                 VALUES (datetime('now', '-30 minutes'), 'volume', ?1, 'NEW', 'write_aborted')",
+                params![new],
+            )
+            .unwrap();
+            let route = |msg: &str| -> Vec<String> {
+                named_commands(msg, &[])
+                    .into_iter()
+                    .filter(|c| {
+                        c.starts_with("tapectl volume verify")
+                            || c.starts_with("tapectl volume resume")
+                            || c.starts_with("tapectl volume rewrite")
+                    })
+                    .collect()
+            };
+
+            // No verify since the abort: the verify, the resume, `--resume`.
+            let err = resume(c, &s.w.config, &fake, "NEW", false).unwrap_err();
+            let msg = err.to_string();
+            assert!(matches!(err, TapectlError::WriteInterrupted(_)), "{msg}");
+            assert!(
+                !msg.contains("cannot finish on this cartridge"),
+                "quarantined={quarantined}: {msg}"
+            );
+            assert_eq!(
+                route(&msg)[..3],
+                [
+                    "tapectl volume verify NEW",
+                    "tapectl volume resume NEW",
+                    "tapectl volume rewrite --resume NEW"
+                ],
+                "quarantined={quarantined}: {msg}"
+            );
+            assert!(
+                msg.contains("tapectl volume write <LABEL> --init --full-confirm"),
+                "the other way stays named: {msg}"
+            );
+            for named in named_commands(&msg, &[]) {
+                assert_parses(&named);
+            }
+
+            // The layout gone: no verify brings a re-confirm back (WP-8), so
+            // the route is not named.
+            std::fs::rename(&layout, session.join("moved-away")).unwrap();
+            let gone = resume(c, &s.w.config, &fake, "NEW", false)
+                .unwrap_err()
+                .to_string();
+            assert!(gone.contains("cannot finish on this cartridge"), "{gone}");
+            assert!(!gone.contains("tapectl volume resume"), "{gone}");
+            std::fs::rename(session.join("moved-away"), &layout).unwrap();
+
+            // The verify passed (and cleared the condition): the resume is
+            // next, with no verify before it.
+            c.execute(
+                "INSERT INTO verification_sessions
+                     (volume_id, started_at, completed_at, verify_type, outcome)
+                 VALUES (?1, datetime('now', '-10 minutes'), datetime('now', '-5 minutes'),
+                         'full', 'passed')",
+                params![new],
+            )
+            .unwrap();
+            c.execute(
+                "UPDATE volumes SET observed_condition = 'ok' WHERE id = ?1",
+                params![new],
+            )
+            .unwrap();
+            assert!(crate::volume::session::resume_would_reconfirm(c, new).unwrap());
+            let msg = resume(c, &s.w.config, &fake, "NEW", false)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                route(&msg)[..2],
+                [
+                    "tapectl volume resume NEW",
+                    "tapectl volume rewrite --resume NEW"
+                ],
+                "{msg}"
+            );
+            assert!(msg.contains("A passing full verify is recorded"), "{msg}");
+
+            // What a passing re-confirm records (`volume resume`: the rows
+            // `completed`, read back in full, the volume `sealed`); then the
+            // last command of the route, run.
+            c.execute(
+                "UPDATE writes SET status = 'completed', write_verified = 1 WHERE volume_id = ?1",
+                params![new],
+            )
+            .unwrap();
+            c.execute(
+                "UPDATE volumes SET status = 'sealed' WHERE id = ?1",
+                params![new],
+            )
+            .unwrap();
+            let before = fake.calls().len();
+            let report = resume(c, &s.w.config, &fake, "NEW", false).unwrap();
+            assert!(report.closed_without_writing.is_none(), "{report:?}");
+            assert_eq!(fake.calls().len(), before, "nothing was written");
+            let outcome: String = scalar(c, "SELECT outcome FROM pending_rewrites");
+            assert_eq!(outcome, "completed");
+            assert!(holds(c).unwrap().is_empty());
+        }
+    }
+
+    /// Review 16 S2: a rewrite closed without writing after its init leaves
+    /// the destination volume on the cartridge, and `volume init` refuses a
+    /// cartridge whose volume the catalog still holds. The reason names the
+    /// retire and the erase before the init, and the retire it names goes
+    /// through, leaving the cartridge owed its erase.
+    #[test]
+    fn a_rewrite_closed_after_its_init_names_the_retire_and_the_erase_before_the_init() {
+        use crate::cli::remedy_commands::{assert_parses, named_commands, run_stage_command};
+        let s = scene(1);
+        let paths = crate::config::TapectlPaths::new(s.w._tmp.path().join("home"));
+        let fake = Fake::new(&s);
+        fake.fail_write.set(true);
+        let mut o = opts("SRC", "NEW");
+        o.only_copy_on_staging = Some("SRC");
+        rewrite(&s.w.conn, &s.w.config, &fake, &o).unwrap_err();
+        destination_aborted_after_its_seal(&s, true);
+        copy_elsewhere(&s, &s.keepsake, &[1, 2], true, "OTHER-A");
+        copy_elsewhere(&s, &s.docs, &[3], true, "OTHER-B");
+        let msg = resume(&s.w.conn, &s.w.config, &fake, "NEW", false)
+            .unwrap_err()
+            .to_string();
+        for command in named_commands(&msg, &[])
+            .iter()
+            .filter(|c| c.starts_with("tapectl stage clean"))
+        {
+            run_stage_command(command, &s.w.conn, &paths, &s.w.config).unwrap();
+        }
+        let report = resume(&s.w.conn, &s.w.config, &fake, "NEW", false).unwrap();
+        let said = report.closed_without_writing.expect("closed, not written");
+        let at = |what: &str| said.find(what).unwrap_or_else(|| panic!("{what}: {said}"));
+        let retire = at("`tapectl volume retire NEW`");
+        let erase = at("`tapectl cartridge erase`");
+        let init = at("`tapectl volume init <LABEL>`");
+        assert!(retire < erase && erase < init, "in that order: {said}");
+        assert!(!said.contains("a normal write reuse it"), "{said}");
+        for named in named_commands(&said, &[]) {
+            assert_parses(&named);
+        }
+        // The retire it names, in the state it is named in.
+        crate::cli::volume::retire::volume_retire(
+            &s.w.conn,
+            &s.w.config,
+            "NEW",
+            crate::cli::Globals {
+                yes: true,
+                ..crate::cli::Globals::default()
+            },
+        )
+        .expect("the retire the reason names goes through");
+        assert_eq!(volume_status(&s.w.conn, "NEW"), "retired");
+        let cartridge: String = scalar(
+            &s.w.conn,
+            "SELECT c.status FROM cartridges c
+               JOIN cartridge_volumes cv ON cv.cartridge_id = c.id
+               JOIN volumes v ON v.id = cv.volume_id
+              WHERE v.label = 'NEW' AND cv.unmounted_at IS NULL",
+        );
+        assert_eq!(
+            cartridge, "pending_erase",
+            "owed its erase, as the reason says"
+        );
     }
 
     /// The hold lifted elsewhere: `--resume` has nothing to write and says

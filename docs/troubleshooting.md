@@ -2498,16 +2498,28 @@ seal marker at position <n> (ADR-0003: sealed volumes are immutable)`.
   and `--force` does not release them.
 - **`--resume` says the staged slices were released**: every unit has a fully read back copy on
   another volume. The record is closed and the source's cartridge is free: `volume init <LABEL>`
-  and a normal write reuse it. Nothing was written to NEW, and the command says so: it prints
+  and a normal write reuse it. When the rewrite had already initialized NEW on that cartridge,
+  the cartridge still carries NEW and `volume init` refuses it; the reason then names what comes
+  first, `tapectl volume retire NEW` and `tapectl cartridge erase` with the cartridge loaded.
+  Nothing was written to NEW, and the command says so: it prints
   `closed without writing` with that reason, never "complete", and under `--json` its `status`
   is `closed_without_writing` with the sentence in `reason` (`completed` only when the new
   volume was written and read back). It exits 0: the record is closed and nothing is owed.
 - **"cannot take the rewrite's staged slices"** (from `--resume`): the write to NEW sealed and
   its confirm then failed, so NEW is quarantined, or its seal is recorded with no session left
-  to resume. A sealed tape is never written again, so the rewrite cannot finish on that
-  cartridge, and `--resume` alone will say the same each time. The staged slices stay held.
-  Load another blank cartridge and write them with a full readback, `tapectl volume write
-  <LABEL> --init --full-confirm` (it writes everything staged). Once that tape is sealed and
+  to resume. A sealed tape is never written again, and `--resume` alone will say the same each
+  time. The staged slices stay held. There are two ways on, and the message names the ones
+  that are open.
+  *Re-confirm the tape.* Where the message says the rewrite "can still finish on this
+  cartridge" (NEW's write session was aborted after its seal, and the session's frozen layout
+  is still on disk), nothing more is written: with the cartridge loaded, run `tapectl volume
+  verify NEW` (the message leaves this out when a full verify has passed since the abort),
+  then `tapectl volume resume NEW`, which re-confirms the session against the tape and records
+  NEW as sealed, then `tapectl volume rewrite --resume NEW`, which finishes the rewrite. If the
+  verify or the re-confirm fails, the tape is no copy; take the other way.
+  *Write the slices elsewhere.* Load another blank cartridge and write them with a full
+  readback, `tapectl volume write <LABEL> --init --full-confirm` (it writes everything
+  staged). Once that tape is sealed and
   read back in full, and not before, release the staging of each set the message names,
   `tapectl stage clean --unit <UNIT> --version <N> --force` (the message prints one line per
   set, filled in), then `tapectl volume rewrite --resume NEW` closes the record. A bare
