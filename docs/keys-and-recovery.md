@@ -1277,9 +1277,20 @@ tapectl audit
      counts as a live copy: `report copies` and `audit` count it, and a `volume
      retire` of another tape of the same units passes its copy floor on a copy
      that is gone. Restate each: `tapectl volume retire <label>` for a volume
-     retired since (then `tapectl cartridge mark-erased <barcode>` if its tape
-     was erased as well), and a full `tapectl volume verify <label>` for a
-     volume quarantined since, which quarantines it again if the medium is bad.
+     retired since, and a full `tapectl volume verify <label>` for a volume
+     quarantined since, which quarantines it again if the medium is bad. A
+     version given up since (`snapshot mark-reclaimable`) is in service again
+     too, and `volume retire` refuses a volume that holds its last copy: mark
+     it reclaimable again (`tapectl snapshot mark-reclaimable <unit> --version
+     <N>`) before you retire the volumes that held it.
+     After the retire, run `tapectl cartridge mark-erased <barcode>` only for
+     a cartridge that was erased **and not written again since**:
+     `mark-erased` records as erased whatever volume the catalog has on that
+     cartridge, so on a cartridge that carries a newer tape it would declare
+     that tape gone. Such a cartridge needs neither command for its old
+     volume: the rebuild of the newer tape (item 1) finds the old volume on
+     the same cartridge and records it as erased, and says so (`cartridge
+     <barcode> previously held volume "<label>"; it is now marked erased`).
      The catalog the import replaced is kept as `tapectl-replaced-<UTC
      stamp>.db`; when it still opens, it lists them (`sqlite3
      tapectl-replaced-<UTC stamp>.db "SELECT label, status, observed_condition
