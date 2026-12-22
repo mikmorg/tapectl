@@ -2916,7 +2916,7 @@ check_destination() {
       TO_HELD_LIST=1
       return 0
     fi
-    die "--to $(safe_str "$TO") is not empty, and no damaged-file list is in it. Restore into an empty or new directory, or give --overwrite to replace files that are there. To finish a restore that stopped: of one unit, run the same command with --overwrite$(unit_for_all); of several, run the command its last lines printed (the same command with --overwrite restores again the units it finished)."
+    die "--to $(safe_str "$TO") is not empty, and no damaged-file list is in it. Restore into an empty or new directory, or give --overwrite to replace files that are there. To finish a restore that stopped: of one unit, run the same command with --overwrite$(unit_for_all); of several, run the command its last lines printed, or, where it was stopped (Ctrl-C, kill) and printed none, the same command with --overwrite (it restores again the units it finished)."
   fi
 }
 
@@ -4242,6 +4242,7 @@ units_left() { # [absent]
   if [ "$how" = list ] && [ "$NO_FILE_CHECK" = 1 ]; then printf '\n       It is given without --no-file-check: %s.' "$GOES_ON_CHECKED"; fi
 }
 
+PART_RESTORED="A run that restored a unit whole leaves none, and neither does one that was stopped (Ctrl-C, kill), or whose tar failed under --no-file-check: its unit is then only partly restored."
 restore_one() { # <chosen row> <destination>
   local dest=$2 table pos name ver uuid idm ns sb
   unit_open "$1"
@@ -4265,16 +4266,12 @@ restore_one() { # <chosen row> <destination>
     if [ ! -w "$REPLY" ] || [ ! -x "$REPLY" ]; then die "cannot create $(safe_str "$dest") in $(safe_str "$REPLY"): $NOT_WRITABLE"; fi
     die "cannot create $(safe_str "$dest")"
   fi
-  local earlier="$dest/.tapectl-damaged-files.txt"
   if own_list "$dest"; then
     continue_unit "$dest"
     return 0
   fi
   if [ "$OVERWRITE" = 0 ] && { { [ "$dest" != "$TO" ] && [ -n "$(ls -A -- "$dest" 2>/dev/null)" ]; } || { [ "$dest" = "$TO" ] && [ "$TO_HELD_LIST" = 1 ]; }; }; then
-    if [ -f "$earlier" ]; then
-      die "$(safe_str "$dest") is not empty, and the damaged-file list in it is not this unit's and version's. Restore into an empty or new directory, or give --overwrite to replace files that are there."
-    fi
-    die "$(safe_str "$dest") is not empty and holds no damaged-file list, so it is not an earlier run of this unit that stopped short. Restore into an empty or new directory, or give --overwrite to replace files that are there.$(units_left)"
+    die "$(safe_str "$dest") is not empty and holds no damaged-file list of this unit and version. $PART_RESTORED Restore into an empty or new directory, or give --overwrite to replace files that are there.$(units_left)"
   fi
   # Space: the unit's files, and one slice twice (the cut, and its plain form).
   local files_bytes biggest=0 k
@@ -5261,16 +5258,30 @@ do_restore() {
     if [ "$(units_listed)" -gt 1 ] || [ ${#UNITS[@]} -gt 1 ]; then EACH_OWN=1; fi
     # A unit directory that is not empty and holds no list is refused before
     # any unit is touched, while the lists of its siblings are still there to
-    # be named (a unit continued first would have removed its own).
+    # be named (a unit continued first would have removed its own). It is one
+    # an earlier run restored whole, or was stopped in: that can be the last
+    # unit there alone, since they are restored in this order.
     if [ "$EACH_OWN" = 1 ] && [ "$OVERWRITE" = 0 ]; then
+      local first="" last=""
       while IFS= read -r row; do
         IFS='|' read -r _ _ name _ <<<"$row"
         ! unit_name_refused "$name" || continue
-        dest="$TO/$name"
-        if [ ! -f "$dest/.tapectl-damaged-files.txt" ] && [ -n "$(ls -A -- "$dest" 2>/dev/null)" ]; then
-          die "$(safe_str "$dest") is not empty and holds no damaged-file list, so it is not an earlier run of this unit that stopped short. Restore into an empty or new directory, or give --overwrite to replace files that are there.$(units_left absent)"
+        if has_list "$name"; then
+          last=""
+        elif [ -n "$(ls -A -- "$TO/$name" 2>/dev/null)" ]; then
+          first=${first:-$name}
+          last=$name
         fi
       done <"$WORK/chosen.txt"
+      if [ -n "$first" ]; then
+        REPLY="--unit NAME --to DIR/NAME --overwrite restores such a unit whole."
+        if [ -n "$last" ]; then
+          continue_command over "$last" || true
+          REPLY="After a stop that is $(safe_str "$last"), the last unit there. This restores it whole, over what is there (for another unit, give its name in both places):
+       $REPLY"
+        fi
+        die "$(safe_str "$TO/$first") is not empty and holds no damaged-file list of this unit and version. $PART_RESTORED $REPLY$(units_left absent)"
+      fi
     fi
     # fd 3, so that nothing a unit's restore runs can read the list from stdin.
     BEGUN=0

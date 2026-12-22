@@ -15297,6 +15297,66 @@ fn a_repair_into_the_folder_above_the_list_says_so_before_the_tape_and_at_the_en
     assert_restored(t, UNIT_B, &own);
 }
 
+/// Ctrl-C in the second of three units: the unit is partly restored and has no
+/// list. Where the first left one, the same command was refused with "it is
+/// not an earlier run of this unit that stopped short", which it was, and named
+/// the other two as all that was left: that command ended RESTORE COMPLETE with
+/// the second in part. Every command the refusal prints now, run in order, ends
+/// with every file of all three. With no list anywhere the same command is
+/// refused before the key is used, and says when to give `--overwrite`.
+#[test]
+fn a_restore_of_several_stopped_by_a_signal_is_gone_on_with_as_printed() {
+    let t = &three_copies()[1];
+    for damaged in [true, false] {
+        let h = walker(t);
+        let ke = key(&h, Who::Escrow);
+        let to = h.dest("r");
+        let args = ["--restore", "--key", &ke, "--to", dest_str(&to), "--all"];
+        if damaged {
+            h.flip(slice_pos(t, UNIT_A, 1), 300);
+        }
+        stopped_at(&h, &args, slice_pos(t, UNIT_B, unit_slices(t, UNIT_B)));
+        assert_eq!(damaged_list(&to.join(UNIT_A)).is_empty(), !damaged);
+        let got = heir::tree(&to.join(UNIT_B)).len();
+        assert!(
+            got > 0 && got < unit_files(t, UNIT_B).len(),
+            "control: {got} file(s) of {UNIT_B}"
+        );
+        mend(t, &h);
+        let o = walk(&h, &args);
+        assert_eq!(o.code, 1, "{}", o.all());
+        if damaged {
+            assert!(
+                o.stderr.contains("its unit is then only partly restored"),
+                "{}",
+                o.all()
+            );
+            let cmds = printed_commands(&o.stderr);
+            assert_eq!(cmds.len(), 2, "{}", o.all());
+            let first = format!(
+                " --unit {UNIT_B} --to {} --overwrite",
+                to.join(UNIT_B).display()
+            );
+            assert!(cmds[0].ends_with(&first), "{}", cmds[0]);
+            let rest = format!(" --unit {UNIT_A} --unit {UNIT_C} --to {}", to.display());
+            assert!(cmds[1].ends_with(&rest), "{}", cmds[1]);
+            for cmd in &cmds {
+                let o = run_printed(&h, cmd, &ke);
+                assert_eq!(o.code, 0, "{cmd}\n{}", o.all());
+            }
+        } else {
+            let words =
+                "where it was stopped (Ctrl-C, kill) and printed none, the same command with --overwrite";
+            assert!(o.stderr.contains(words), "{}", o.all());
+            let o = walk(&h, &[&args[..], &["--overwrite"]].concat());
+            assert_eq!(o.code, 0, "{}", o.all());
+        }
+        for unit in [UNIT_A, UNIT_B, UNIT_C] {
+            assert_restored(t, unit, &to.join(unit));
+        }
+    }
+}
+
 /// A repair whose list is a copy in a folder under its own `--to` is right: it
 /// is not said to go into the folder above the list.
 #[test]
