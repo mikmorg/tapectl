@@ -18164,6 +18164,16 @@ mod tests {
                             None,
                         )
                         .unwrap();
+                        // A real refusal comes after the session's start, and
+                        // only such a one counts (`lbp_refusal_seen`, to the
+                        // second). This one is written before the session, so
+                        // it is dated after it, whatever second that starts in.
+                        conn.execute(
+                            "UPDATE events SET timestamp = datetime('now', '+1 hour')
+                             WHERE action = ?1",
+                            [events::WRITE_LBP_REFUSAL],
+                        )
+                        .unwrap();
                     }
                     let paths = TapectlPaths::new(tmp.path().join("home"));
                     // Content files (after File 3, before the seal) read
