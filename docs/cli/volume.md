@@ -223,7 +223,7 @@ Verify volume contents via the keyless chain walk (seal -> front index -> conten
 
 Default tier is `--full` (integrity: hashes every content file); `--quick` opts down to navigable (seal binding + front index self-consistency only, no per-file content hashing).
 
-A full verify that was stopped part-way CONTINUES when run again: files the volume's latest readback (this command's or a write's `--full-confirm`) already read back clean are not read again, as long as the front index on the tape is the one they were checked against.
+A full verify that was stopped part-way CONTINUES when run again: files the volume's latest readback (this command's or a write's `--full-confirm`) already read back clean are not read again, as long as the front index on the tape is the one they were checked against and no `cartridge erase` has begun on the cartridge since.
 
 A full verify that passes also records the volume's write figures (bytes written, data files, write dates) when the write that sealed it could not, from the front index it read and the catalog's own rows; figures already recorded are left as they are.
 
