@@ -2242,7 +2242,9 @@ where the tape is restored:
   computer it names whoever has that number, or nobody. An ACL, or an
   extended attribute, that the destination file system will not take is
   reported by tar and not restored; BusyBox's tar restores no ACL and no
-  extended attribute, and does not say so.
+  extended attribute, and does not say so. Where an ACL is not
+  restored, the file's group bits are the ACL's mask, so its group may get
+  more than it had.
 - Of the extended attributes, GNU tar restores only those named `user.*`,
   even as root: `security.*` (a program's file capabilities, an SELinux
   label) and `trusted.*` are on the tape and are not set, and nothing says
@@ -3088,14 +3090,14 @@ Read that slice into `slice.SLICE.tar` as in step 7, then cut the file's bytes
 out of it and give them to tar (START and END are the row's, and SLICE_START
 is the second command's answer). Each cut is its own pipeline:
 
-    tail -c +$((START - SLICE_START + 1)) slice.SLICE.tar | head -c $((END - START)) | LC_ALL=C tar -x --numeric-owner -p -f - -C /destination
+    tail -c +$((START - SLICE_START + 1)) slice.SLICE.tar | head -c $((END - START)) | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls -f - -C /destination
 
 A file that runs on past the end of its slice (a long file: its `end` is
 beyond the end of its slice, which is its `start` plus the `size_bytes` of the
 slices from there) is a run of slices: read each slice of the run, and cut from
 them joined, FIRST_SLICE_TO_LAST being their names in order:
 
-    cat FIRST_SLICE_TO_LAST | tail -c +$((START - SLICE_START + 1)) | head -c $((END - START)) | LC_ALL=C tar -x --numeric-owner -p -f - -C /destination
+    cat FIRST_SLICE_TO_LAST | tail -c +$((START - SLICE_START + 1)) | head -c $((END - START)) | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls -f - -C /destination
 
 A hard link (kind `h`) needs the file it is a name for restored first (its
 row's last column names it): restore that file the same way, then the link.
@@ -4217,7 +4219,9 @@ where the tape is restored:
   computer it names whoever has that number, or nobody. An ACL, or an
   extended attribute, that the destination file system will not take is
   reported by tar and not restored; BusyBox's tar restores no ACL and no
-  extended attribute, and does not say so.
+  extended attribute, and does not say so. Where an ACL is not
+  restored, the file's group bits are the ACL's mask, so its group may get
+  more than it had.
 - Of the extended attributes, GNU tar restores only those named `user.*`,
   even as root: `security.*` (a program's file capabilities, an SELinux
   label) and `trusted.*` are on the tape and are not set, and nothing says
@@ -5063,14 +5067,14 @@ Read that slice into `slice.SLICE.tar` as in step 7, then cut the file's bytes
 out of it and give them to tar (START and END are the row's, and SLICE_START
 is the second command's answer). Each cut is its own pipeline:
 
-    tail -c +$((START - SLICE_START + 1)) slice.SLICE.tar | head -c $((END - START)) | LC_ALL=C tar -x --numeric-owner -p -f - -C /destination
+    tail -c +$((START - SLICE_START + 1)) slice.SLICE.tar | head -c $((END - START)) | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls -f - -C /destination
 
 A file that runs on past the end of its slice (a long file: its `end` is
 beyond the end of its slice, which is its `start` plus the `size_bytes` of the
 slices from there) is a run of slices: read each slice of the run, and cut from
 them joined, FIRST_SLICE_TO_LAST being their names in order:
 
-    cat FIRST_SLICE_TO_LAST | tail -c +$((START - SLICE_START + 1)) | head -c $((END - START)) | LC_ALL=C tar -x --numeric-owner -p -f - -C /destination
+    cat FIRST_SLICE_TO_LAST | tail -c +$((START - SLICE_START + 1)) | head -c $((END - START)) | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls -f - -C /destination
 
 A hard link (kind `h`) needs the file it is a name for restored first (its
 row's last column names it): restore that file the same way, then the link.
@@ -6178,7 +6182,7 @@ fn layout3_recovery_md_operator_catalog_db_section() {
 /// by its hash, not its text (it is long, and the file in the tree is the text): a change to
 /// it is a change to every tape's heir path, a CTO decision, and proved in the `tapectl-u26`
 /// container as uid 1000 and by the gate's heir legs before this moves.
-const RESTORE_SH_SHA256: &str = "c9dd729c2b3f4d7a8fb52d0040b8ee453f4afd0240acca62cb4ec87c2181de8f";
+const RESTORE_SH_SHA256: &str = "1d4c5485a652a27fff8e4a3eba0f2c4b3cf66a7a8cc2671e7dc0128678587534";
 
 #[test]
 fn layout3_restore_sh_sha256() {
