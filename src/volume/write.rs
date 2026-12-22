@@ -5751,7 +5751,8 @@ fn decide_fresh_write_contact_on(
                      cartridge and run the command again. If those bytes are really gone and \
                      the cartridge is to be reused: retire its volume(s) first (`tapectl volume \
                      retire <label>`, which refuses while one holds the only copy of a unit), \
-                     then `tapectl cartridge erase <barcode>`, or {ERASE_IN_THE_DRIVE}. \
+                     then `tapectl cartridge erase` (it erases the cartridge in the drive), or \
+                     {ERASE_IN_THE_DRIVE}. \
                      {NEVER_DEGAUSS}"
                 )));
             }
@@ -11868,6 +11869,16 @@ mod tests {
         let retire = err.find("tapectl volume retire").expect(&err);
         let erase = err.find("mt -f").expect(&err);
         assert!(retire < erase, "{err}");
+        // Review 16 WP-6: `cartridge erase` takes no positional (the
+        // cartridge is the one in the drive), so each command named parses.
+        crate::cli::remedy_commands::assert_names_parsing_commands(
+            &err,
+            &[("<label>", "L6-0001")],
+            &["tapectl volume retire L6-0001", "tapectl cartridge erase"],
+        );
+        for named in crate::cli::remedy_commands::named_commands(&err, &[]) {
+            crate::cli::remedy_commands::assert_parses(&named);
+        }
         assert!(!err.contains("say so first"), "{err}");
     }
 

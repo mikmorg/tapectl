@@ -1491,7 +1491,8 @@ serial) to a live volume: then the unreadable File 0 is that volume's, and the
 message names it. If those bytes really are gone and the cartridge is to be
 reused, retire its volume first (`tapectl volume retire <label>`, which
 refuses while the volume holds the only copy of a unit), then erase it:
-`tapectl cartridge erase <barcode>`, or in the drive.
+`tapectl cartridge erase` with that cartridge loaded (it takes no barcode: it
+erases the cartridge in the drive), or by hand in the drive.
 
 `volume resume` has no `--force`; it refuses, writes nothing, and leaves the
 session `interrupted`, so the same `volume resume` can run again once the
