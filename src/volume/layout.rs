@@ -1456,7 +1456,9 @@ where the tape is restored:
   GNU tar: permission bits, times (a folder's too when the unit is read in
   one run), owner and group by number as root, ACLs, and of the extended
   attributes those named `user.*` only. One too old for `--xattrs` and
-  `--acls` restores no ACL and no extended attribute.
+  `--acls` restores no ACL and no extended attribute; one without
+  `--delay-directory-restore` can lose a folder's time, and for an ordinary
+  user the files of a folder recorded without write permission.
 
   `bsdtar`: the same, and as root every extended attribute. An ordinary
   user gives it `-p` (RESTORE.sh does), or it restores no ACL and no
@@ -2237,7 +2239,7 @@ exact size with `truncate` instead, never with `tr`.
    another computer does"):
 
        mkdir -p /destination
-       cat $(ls slice.*.tar | sort -t. -k2,2n) | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls -f - -C /destination
+       cat $(ls slice.*.tar | sort -t. -k2,2n) | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls --delay-directory-restore -f - -C /destination
 
    With several units, give each its own directory (`/destination/UNIT`);
    two units of one name (different uuids) take `/destination/UNIT-` and the
@@ -3166,8 +3168,8 @@ fn recovery_unit_block(unit: &ManifestUnit) -> String {
         s.push_str(&format!(
             "# The slices, joined in order, are the unit's tar stream. One tar run, into the\n\
              # directory made above (numbers, not names, for owner and group; with another\n\
-             # tar than GNU tar, leave out the flags it does not know):\n\
-             cat {} | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls -f - -C /destination/{dir}\n\
+             # tar, or an old GNU tar, leave out the flags it refuses):\n\
+             cat {} | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls --delay-directory-restore -f - -C /destination/{dir}\n\
              rm -r {work}\n",
             joined.join(" "),
         ));
@@ -5493,7 +5495,7 @@ verify any entry by hashing the file it describes.
         let g = flat_text(&guide17());
         for needle in [
             "A GNU tar (any version) or `bsdtar` restores nearly all a tape holds; a BusyBox `tar` restores file CONTENT and less of the rest, and says nothing about what it left out",
-            "GNU tar: permission bits, times (a folder's too when the unit is read in one run), owner and group by number as root, ACLs, and of the extended attributes those named `user.*` only. One too old for `--xattrs` and `--acls` restores no ACL and no extended attribute.",
+            "GNU tar: permission bits, times (a folder's too when the unit is read in one run), owner and group by number as root, ACLs, and of the extended attributes those named `user.*` only. One too old for `--xattrs` and `--acls` restores no ACL and no extended attribute; one without `--delay-directory-restore` can lose a folder's time, and for an ordinary user the files of a folder recorded without write permission.",
             "`bsdtar`: the same, and as root every extended attribute. An ordinary user gives it `-p` (RESTORE.sh does), or it restores no ACL and no extended attribute; and it drops a setuid or setgid bit, silently, where the file's owner or group is not theirs.",
             "BusyBox `tar`: owner, group and permission bits as root; for an ordinary user a new file's or folder's permission bits less the umask, without setuid or setgid, and it stops at a file in a folder recorded without write permission. Times to the whole second; a folder's is lost when something is put in it afterwards. No ACL, no extended attribute.",
             "(numbers, not names, for owner and group; with another tar, or an old one, drop the flags it refuses: \"What a restore on another computer does\")",
@@ -6368,6 +6370,12 @@ verify any entry by hashing the file it describes.
         );
         for sec in [&sec_a, &sec_b] {
             assert!(
+                sec.contains(
+                    "with another\n# tar, or an old GNU tar, leave out the flags it refuses):"
+                ),
+                "{sec}"
+            );
+            assert!(
                 !sec.contains("restore.") && !sec.contains("mkdir /destination\n"),
                 "{sec}"
             );
@@ -6377,7 +6385,7 @@ verify any entry by hashing the file it describes.
             );
             assert!(
                 sec.contains(
-                    "LC_ALL=C tar -x --numeric-owner -p --xattrs --acls -f - -C /destination/"
+                    "LC_ALL=C tar -x --numeric-owner -p --xattrs --acls --delay-directory-restore -f - -C /destination/"
                 ),
                 "{sec}"
             );

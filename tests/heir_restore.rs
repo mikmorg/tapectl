@@ -15028,3 +15028,79 @@ fn the_printed_chmod_quotes_the_path_of_the_age() {
         "{out}"
     );
 }
+
+/// The stream is in byte order, so `z.txt` stands between the folder `z` and
+/// `z/h`. With the flags `tar_init` picks for the host's GNU tar, an ordinary
+/// user gets `z/h` in a folder recorded 0555, and each folder's recorded mode
+/// and time stand. A GNU tar that refuses `--delay-directory-restore` is
+/// given its other flags alone, and what that loses is said.
+#[test]
+fn tar_sets_every_folder_as_it_ends_and_an_old_gnu_tar_is_not_given_the_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = heir::host_tool("tar").unwrap();
+    let old = dir.path().join("old");
+    std::fs::create_dir(&old).unwrap();
+    std::fs::write(
+        old.join("tar"),
+        format!(
+            "#!/bin/bash\nfor a; do [ \"$a\" != --delay-directory-restore ] || {{ echo 'tar: unrecognized option' >&2; exit 64; }}; done\nexec {} \"$@\"\n",
+            real.display()
+        ),
+    )
+    .unwrap();
+    let body = format!(
+        "cd '{d}'; chmod 755 old/tar; mkdir -p s/w s/z out\n\
+         for n in w z; do echo beside >s/$n.txt; echo inside >s/$n/h; done\n\
+         touch -d @1000000000 s/w s/z; chmod 755 s/w; chmod 555 s/z\n\
+         printf '%s\\n' ./ ./w ./w.txt ./w/h ./z ./z.txt ./z/h >list\n\
+         tar -cf a.tar --format=pax -C s --no-recursion -T list; chmod 755 s/z\n\
+         tar_init; echo \"flags ${{TAR_FLAGS[*]}}\"\n\
+         tar -x -f - -C out \"${{TAR_FLAGS[@]}}\" <a.tar; echo \"rc $?\"\n\
+         cat out/z/h; stat -c '%a %Y' out/w out/z; chmod 755 out/z\n\
+         case $TAR_LOSES in *delay-directory*) echo 'not the host tar' ;; esac\n\
+         PATH=\"$PWD/old:$PATH\"; hash -r; tar_init; echo \"flags ${{TAR_FLAGS[*]}}\"\n\
+         case $TAR_LOSES in *'no --delay-directory-restore, so where'*) echo said ;; esac",
+        d = dir.path().display()
+    );
+    let out = with_parts(&["tar_init"], &body);
+    let flags = "flags --numeric-owner -p --xattrs --acls";
+    assert_eq!(
+        out,
+        format!(
+            "{flags} --delay-directory-restore\nrc 0\ninside\n755 1000000000\n555 1000000000\n{flags}\nsaid\n"
+        )
+    );
+}
+
+/// The same through a whole restore: in a unit named `inner` the files
+/// `inner-hardlink.txt` and `inner-small.txt` stand between the folder `inner`
+/// and what is in it, and the folder's time is the recorded one, not the
+/// restore's.
+#[test]
+fn a_folder_with_a_sibling_sorted_before_its_contents_keeps_its_time() {
+    let mut shape = Shape::two();
+    shape.units[0].0 = "inner".into();
+    let t = Tape::build(&shape);
+    let h = Heir::of(&t);
+    let dest = h.dest("sibling");
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let before = std::time::SystemTime::now();
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &key(&h, Who::TenantA),
+        "--to",
+        dest_str(&dest),
+    ]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(
+        dest.join("inner/inner-deep.dat").is_file() && dest.join("inner-small.txt").is_file(),
+        "control: the sibling and the contents: {}",
+        o.all()
+    );
+    let time = std::fs::metadata(dest.join("inner"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert!(time < before, "the time of the restore: {}", o.all());
+}

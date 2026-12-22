@@ -2796,8 +2796,13 @@ tar needs no list and no key:
 mkdir -p /destination
 cat /recover/stream/slice.0001 /recover/stream/slice.0002 \
   | tar -x -f - -C /destination --numeric-owner --preserve-permissions \
-        --xattrs --acls
+        --xattrs --acls --delay-directory-restore
 ```
+
+`--delay-directory-restore` sets each folder's mode and time as tar ends: the stream is
+in byte order, so a file such as `z.txt` stands between the folder `z` and what is in it,
+and without the flag `z` loses its time, or, recorded read-only, refuses its files to a
+user who is not root. With another tar, or an old GNU tar, leave out the flags it refuses.
 
 **6. Check what you got.** tar's exit status is not the verdict (a BusyBox tar
 exits 0 with files missing). The proof is each regular file's sha256 against

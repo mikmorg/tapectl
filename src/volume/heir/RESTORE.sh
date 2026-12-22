@@ -259,8 +259,8 @@ reseal() {
 # A folder tar has set has the mode the archive records. The mode kept for it
 # above is an older one, of another version restored there before or of --to
 # itself, and is dropped, so that reseal never lays it over the recorded one
-# (r27-delta heir-perm-2). tar sets a folder's mode late, for some as it ends:
-# a tar that was killed, or did not get a folder's bytes whole, may not have
+# (r27-delta heir-perm-2). tar sets a folder's mode late, all of them as it ends
+# (GNU tar by --delay-directory-restore, bsdtar by itself): a tar that was killed, or did not get a folder's bytes whole, may not have
 # set it, and the kept mode stands, or the folder would stay open (r28-delta
 # modes-1). So a mode is dropped only for a folder of the table that this run
 # was fed (from the byte TAR_FROM), and only when its last byte was given and
@@ -2734,6 +2734,16 @@ tar_init() {
       TAR_LOSES="this GNU tar has no --xattrs or --acls: no ACL and no extended attribute is restored; owner and group only as root"
     else
       TAR_LOSES="owner and group only as root; no ACL and no extended attribute"
+    fi
+    # The stream is in byte order, so a file can stand between a folder and
+    # what is in it (z, z.txt, z/h). GNU tar is then done with z at z.txt,
+    # and z/h moves its time, or cannot be made in it (z recorded without
+    # owner write, an ordinary user), unless it is told to set every folder's
+    # mode and time as it ends. bsdtar does so by itself.
+    if tar --delay-directory-restore --version >/dev/null 2>&1; then
+      TAR_FLAGS+=(--delay-directory-restore)
+    else
+      TAR_LOSES="$TAR_LOSES; this GNU tar has no --delay-directory-restore, so where a name stands between a folder and its contents in the archive, the folder's time is not restored, silently, and an ordinary user does not get the files of a folder recorded without write permission"
     fi
     ;;
   *bsdtar* | *libarchive*)
