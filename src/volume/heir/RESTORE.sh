@@ -3713,9 +3713,11 @@ tar_open() { # <destination> <the byte of the stream it is fed from, or nothing 
 tar_close() { # [tenths of a second to wait for tar]
   [ "$TAR_OPEN" = 1 ] || return 0
   exec 4>&-
-  TAR_OPEN=0
   wait_tar "${1:-6000}"
   tar_set_modes
+  # Last: a signal in the wait makes the way out wait for tar too, before it
+  # removes, reseals or deletes anything. Closing and waiting again is harmless.
+  TAR_OPEN=0
 }
 
 # A signal, or a failure, while a unit is being fed: the member tar was

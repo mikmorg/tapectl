@@ -6251,3 +6251,52 @@ fn a_link_is_present_when_it_is_a_link_whatever_its_target() {
         }
     }
 }
+
+/// r30-1: a signal that comes while the script already waits for a slow tar to
+/// end: the way out waits for it too. The tar here is given its whole input
+/// and sees the end of it two seconds late; until then the work directory is
+/// there and the root is open, and the folders end as recorded.
+#[test]
+fn a_signal_while_tar_is_waited_for_does_not_run_the_way_out_before_it() {
+    if running_as_root() {
+        eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+        return;
+    }
+    for (sig, group, status) in [("TERM", false, 143), ("INT", true, 130)] {
+        let h = Heir::of(sealed_root());
+        let (dest, args) = restored_sealed(&h, "waited");
+        let _w = Writable(dest.clone());
+        let want = folders_of(&dest);
+        h.reset_ops();
+        let tool = |n: &str| heir::host_tool(n).unwrap().display().to_string();
+        h.put_tool(
+            "tar",
+            &format!(
+                "#!/bin/bash\ncase \"$*\" in\n  *\"-C {to} \"*)\n    {{\n      {cat}\n      echo x >\"$FAKE_TAPE/tar.input-ended\"\n      {sleep} 2\n      for w in \"{to}-work\"/.tapectl-work.*; do [ ! -d \"$w\" ] || {stat} -c %a \"{to}\" >\"$FAKE_TAPE/tar.saw\"; done\n    }} | {tar} \"$@\"\n    exit ;;\nesac\nexec {tar} \"$@\"\n",
+                to = dest.display(),
+                cat = tool("cat"),
+                sleep = tool("sleep"),
+                stat = tool("stat"),
+                tar = tool("tar"),
+            ),
+        );
+        let state = h.root.path().join("state");
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut r = h.spawn_group(&args, &[]);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !state.join("tar.input-ended").exists() {
+            assert!(std::time::Instant::now() < until, "{sig}: {}", r.text());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        r.send(sig, group);
+        let o = r.finish();
+        assert_eq!(o.code, status, "{sig}: {}", o.all());
+        let saw = std::fs::read_to_string(state.join("tar.saw")).unwrap_or_default();
+        assert_eq!(
+            (saw.trim(), folders_of(&dest)),
+            ("755", want),
+            "{sig}: the work directory there and the root open until tar ended: {}",
+            o.all()
+        );
+    }
+}
