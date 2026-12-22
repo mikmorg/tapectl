@@ -3676,6 +3676,9 @@ row. It is refused, with nothing changed, for a volume whose cartridge was
 erased or marked erased, for one retired another way (`cartridge retire`, whose
 way back is `cartridge unretire`; `volume rewrite` and `volume compact-finish`),
 for one on a `retired_permanent` cartridge, and while a session holds the volume.
+A volume retired both ways, `cartridge retire` and then `volume retire`, takes both
+ways back: `cartridge unretire`, which leaves the volume retired, and then
+`volume unretire`.
 
 ## Compaction
 

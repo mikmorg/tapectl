@@ -321,6 +321,18 @@ fn plan_volume_return(conn: &Connection, vol_id: i64, label: &str) -> Result<Vol
              was changed."
         )));
     };
+    // DELTA-4 (#631): retired with its cartridge, then by `volume retire`
+    // too. That one is this command's to take back once `cartridge unretire`
+    // has taken back the cartridge's, which leaves the volume retired; a
+    // cartridge still `retired_permanent` is refused below.
+    let retired_again: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events
+                        WHERE entity_type = 'volume' AND entity_id = ?1
+                          AND action = 'retired' AND field = 'status'
+                          AND old_value = 'retired' AND details IS NULL AND id > ?2)",
+        params![vol_id, event_id],
+        |r| r.get(0),
+    )?;
     let by = match (action.as_str(), details.as_deref()) {
         ("retired", None) => None,
         ("retired", Some(d)) if d.contains("\"by\":\"volume rewrite\"") => Some(
@@ -328,6 +340,7 @@ fn plan_volume_return(conn: &Connection, vol_id: i64, label: &str) -> Result<Vol
              volume"
                 .to_string(),
         ),
+        ("retired", Some(d)) if d.contains("was retired permanently") && retired_again => None,
         ("retired", Some(d)) if d.contains("was retired permanently") => Some(
             "`cartridge retire`, with its cartridge; `tapectl cartridge unretire <barcode>` is \
              that one's way back"
@@ -404,7 +417,8 @@ fn plan_volume_return(conn: &Connection, vol_id: i64, label: &str) -> Result<Vol
                 "cartridge {barcode}, which volume \"{label}\" is on, is retired_permanent: \
                  its medium is declared unfit, and a volume on it does not return to service \
                  while it is. `tapectl cartridge unretire {barcode}` is the cartridge's way \
-                 back. Nothing was changed."
+                 back; the volume stays retired then, and `tapectl volume unretire {label}` \
+                 again returns it. Nothing was changed."
             )));
         }
         // ADR-0012 item 339 (RV-3): an erase tapectl began after the
