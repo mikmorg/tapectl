@@ -15494,3 +15494,144 @@ fn a_tar_given_nothing_is_not_said_to_have_failed() {
         assert_eq!(printed_commands(&o.stdout).len(), 1, "{}", o.all());
     }
 }
+
+const ROOM: &str = "tar: ./x: Cannot write: No space left on device";
+
+/// H5, one unit: a full destination under `--no-file-check`, with a slice left
+/// out for a reason of its own. The unit's list is there, so the way on is the
+/// same command WITHOUT `--no-file-check`: it goes on from the list and checks
+/// every file, so the file tar lost, which is on no list, comes back. What the
+/// tape could not give is not called room's. The walk ends with every file.
+#[test]
+fn a_full_destination_without_the_check_goes_on_from_the_list_with_it() {
+    let t = two();
+    let h = walker(t);
+    let kb = key(&h, Who::TenantB);
+    let (victim, bad) = a_file_and_another_slice(t, &h, &kb);
+    h.flip(slice_pos(t, UNIT_B, bad), 300);
+    let to = h.dest("r");
+    losing_tar(&h, &to, victim, ROOM);
+    let args = ["--restore", "--key", &kb, "--to", dest_str(&to)];
+    let o = walk(&h, &[&args[..], &["--no-file-check"]].concat());
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(!to.join(victim).exists(), "control");
+    let at = o
+        .stdout
+        .find("is full: ")
+        .unwrap_or_else(|| panic!("{}", o.all()));
+    let end = &o.stdout[at..];
+    for needle in [
+        "run the same command again without --no-file-check: it continues from the damaged-file list",
+        "restores each that is missing or differs, on the list or not",
+        "slice(s) of the unit were left out for another reason",
+    ] {
+        assert!(end.contains(needle), "{needle:?}\n{}", o.all());
+    }
+    real_tar(&h);
+    let o = walk(&h, &args);
+    assert_eq!(o.code, 1, "the slice is still bad: {}", o.all());
+    assert!(to.join(victim).exists(), "{}", o.all());
+    let cmds = printed_commands(&o.stdout);
+    assert_eq!(cmds.len(), 1, "{}", o.all());
+    mend(t, &h);
+    let o = run_printed(&h, &cmds[0], &kb);
+    assert_eq!(o.code, 0, "{}\n{}", cmds[0], o.all());
+    assert_restored(t, UNIT_B, &to);
+}
+
+/// H5, several units: the destination fills in the second of three. The
+/// printed command carries no `--no-file-check` (nor `--overwrite`), says
+/// what it does, and ends, run as printed, with every file of the last two.
+#[test]
+fn a_full_destination_of_several_without_the_check_prints_the_command_with_it() {
+    let t = &three_copies()[1];
+    let h = walker(t);
+    let ke = key(&h, Who::Escrow);
+    let (victim, bad) = a_file_and_another_slice(t, &h, &ke);
+    h.flip(slice_pos(t, UNIT_B, bad), 300);
+    let to = h.dest("r");
+    losing_tar(&h, &to.join(UNIT_B), victim, ROOM);
+    let o = walk(
+        &h,
+        &[
+            "--restore",
+            "--key",
+            &ke,
+            "--to",
+            dest_str(&to),
+            "--all",
+            "--no-file-check",
+        ],
+    );
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert_restored(t, UNIT_A, &to.join(UNIT_A));
+    let cmds = printed_commands(&o.stdout);
+    assert_eq!(cmds.len(), 1, "{}", o.all());
+    assert!(
+        cmds[0].ends_with(&format!(
+            " --unit {UNIT_B} --unit {UNIT_C} --to {}",
+            to.display()
+        )),
+        "{}",
+        cmds[0]
+    );
+    assert!(
+        o.stdout
+            .contains("and without --no-file-check: it checks every file of the unit"),
+        "{}",
+        o.stdout
+    );
+    real_tar(&h);
+    mend(t, &h);
+    let o = run_printed(&h, &cmds[0], &ke);
+    assert_eq!(o.code, 0, "{}\n{}", cmds[0], o.all());
+    for unit in [UNIT_A, UNIT_B, UNIT_C] {
+        assert_restored(t, unit, &to.join(unit));
+    }
+}
+
+/// The filed item of ADR-0012 item 368: the command `units_left` names for
+/// units that hold a list carries no `--no-file-check`, and says why. Here the
+/// same command is given again after a run that left one of two units with a
+/// list; as printed it ends with the file tar lost, which is on no list.
+#[test]
+fn the_units_left_are_gone_on_with_from_their_lists_with_the_check() {
+    let t = two();
+    let h = walker(t);
+    let ke = key(&h, Who::Escrow);
+    let (victim, bad) = a_file_and_another_slice(t, &h, &ke);
+    h.flip(slice_pos(t, UNIT_B, bad), 300);
+    let to = h.dest("r");
+    losing_tar(&h, &to.join(UNIT_B), victim, "tar: x: Cannot open");
+    let args = [
+        "--restore",
+        "--key",
+        &ke,
+        "--to",
+        dest_str(&to),
+        "--all",
+        "--no-file-check",
+    ];
+    let o = walk(&h, &args);
+    assert_eq!(o.code, 1, "{}", o.all());
+    real_tar(&h);
+    let o = walk(&h, &args);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        o.stderr.contains("The unit(s) left to restore here: "),
+        "control: {}",
+        o.all()
+    );
+    let cmds = printed_commands(&o.stderr);
+    assert_eq!(cmds.len(), 1, "{}", o.all());
+    assert!(!cmds[0].contains("--no-file-check"), "{}", cmds[0]);
+    assert!(
+        o.stderr.contains("It is given without --no-file-check: "),
+        "{}",
+        o.all()
+    );
+    mend(t, &h);
+    let o = run_printed(&h, &cmds[0], &ke);
+    assert_eq!(o.code, 0, "{}\n{}", cmds[0], o.all());
+    assert_restored(t, UNIT_B, &to.join(UNIT_B));
+}

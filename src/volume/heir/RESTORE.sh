@@ -391,8 +391,9 @@ stopped_in_several() {
 rerun_words() {
   if [ "$MODE" != restore ] || [ "$TAR_RAN" = 0 ] || [ -n "$PATHS_FROM" ]; then
     printf 'run the same command again'
-  elif [ ${#PATHS[@]} -eq 0 ] && [ "$(head -n 1 "$TO/.tapectl-damaged-files.txt" 2>/dev/null || true)" = "$(list_header)" ]; then
+  elif [ ${#PATHS[@]} -eq 0 ] && own_list "$TO"; then
     printf 'run the same command again'
+    if [ "$NO_FILE_CHECK" = 1 ]; then printf ' without --no-file-check'; fi
   else
     printf 'run the same command again with --overwrite%s' "$(unit_for_all)"
   fi
@@ -4024,6 +4025,18 @@ own_list() { # <directory>
     [ "$(head -n 1 "$1/.tapectl-damaged-files.txt" 2>/dev/null || true)" = "$(list_header)" ]
 }
 
+# The same of the unit $1 of this run: the one open, or one a restore of
+# several is done with.
+has_list() { # <unit>
+  if [ "$1" != "$U_NAME" ]; then
+    [ -n "${LISTED["=$1"]-}" ]
+  elif [ "$EACH_OWN" = 1 ]; then
+    own_list "$TO/$1"
+  else
+    own_list "$TO"
+  fi
+}
+
 # What a unit read in more than one run, or with some of its slices on other
 # cartridges, loses (measured, T0.7 and #567): said once when it happens.
 say_run_limits() {
@@ -4144,6 +4157,7 @@ report_absent() { # <damaged paths file>
 # the units this run chose whose directory does not exist yet (the units a
 # run that stopped did not begin). --unit NAME --to TO/NAME for one,
 # --unit A --unit B --to TO for several.
+GOES_ON_CHECKED="a run that goes on from a damaged-file list with the file check restores every file of the unit that is missing or differs, on the list or not; without the check it would restore only what the list names"
 units_left() { # [absent]
   local n row names=() shown=""
   while IFS= read -r n; do
@@ -4170,8 +4184,11 @@ units_left() { # [absent]
     done <"$WORK/chosen.txt"
   fi
   [ ${#names[@]} -gt 0 ] || return 0
-  continue_command 1 "${names[@]}" || true
+  local how=new
+  case $shown in *"holds a damaged-file list"*) how=list ;; esac
+  continue_command "$how" "${names[@]}" || true
   printf '\n       The unit(s) left to restore here: %s. To go on with them:\n       %s' "$shown" "$REPLY"
+  if [ "$how" = list ] && [ "$NO_FILE_CHECK" = 1 ]; then printf '\n       It is given without --no-file-check: %s.' "$GOES_ON_CHECKED"; fi
 }
 
 restore_one() { # <chosen row> <destination>
@@ -5326,14 +5343,19 @@ do_restore() {
 # paths again with --overwrite, and for several units the one that filled with
 # the units not begun after it (continue_lines).
 say_dest_full() {
-  local listed=0
+  local listed=0 of="" n
   FULL_SAID=1
-  # A continuation goes by the list, and only a run with the file check
-  # writes every file it did not restore on it: under --no-file-check, or
-  # with no list, the unit is restored again over what is there.
-  if [ "$NO_FILE_CHECK" = 0 ] && [ -f "$DEST_FULL/.tapectl-damaged-files.txt" ]; then listed=1; fi
-  if [ "$EACH_OWN" = 1 ]; then
-    say "RESTORE INCOMPLETE: the destination $(safe_str "$DEST_FULL") is full: $(safe_str "$DEST_FULL_TEXT"). Nothing on the tape is wrong for unit $(safe_str "$CUR_UNIT"): its files not restored are not damaged on the tape, they found no room."
+  # With the unit's list there a run goes on from it (--overwrite or not), and
+  # with the file check that run restores every file that is missing, on the
+  # list or not; with none the unit is restored again over what is there.
+  if has_list "$U_NAME"; then listed=1; fi
+  if [ "$EACH_OWN" = 1 ]; then of=" for unit $(safe_str "$CUR_UNIT")"; fi
+  # The slices left out for a reason of their own, not because tar stopped.
+  n=$(awk -F'|' '$2 !~ /^tar stopped reading/ { n++ } END { print n + 0 }' "$WORK/bad.slices" 2>/dev/null || true)
+  if is_uint "$n" && [ "$n" -gt 0 ]; then
+    say "RESTORE INCOMPLETE: the destination $(safe_str "$DEST_FULL") is full: $(safe_str "$DEST_FULL_TEXT"). Nothing on the tape is wrong$of with the files that found no room. But $n slice(s) of the unit were left out for another reason (see the WARNING above): room alone does not bring back the files in them, which are listed above."
+  elif [ "$EACH_OWN" = 1 ]; then
+    say "RESTORE INCOMPLETE: the destination $(safe_str "$DEST_FULL") is full: $(safe_str "$DEST_FULL_TEXT"). Nothing on the tape is wrong$of: its files not restored are not damaged on the tape, they found no room."
   else
     say "RESTORE INCOMPLETE: the destination $(safe_str "$DEST_FULL") is full: $(safe_str "$DEST_FULL_TEXT"). Nothing on the tape is wrong: the files not restored are not damaged on the tape, they found no room."
   fi
@@ -5350,6 +5372,8 @@ same_command_lines() { # <listed 0|1> <directory>
     say "  run the same command again with --overwrite: the named paths are restored again."
   elif [ -n "$PATHS_FROM" ]; then
     say "  run the same command again: the repair restores again what the list names."
+  elif [ "$EACH_OWN" = 0 ] && [ "$1" = 1 ] && [ "$NO_FILE_CHECK" = 1 ]; then
+    say "  run the same command again without --no-file-check: it continues from the damaged-file list in $(safe_str "$2"), checks every file of the unit, and restores each that is missing or differs, on the list or not."
   elif [ "$EACH_OWN" = 0 ] && [ "$1" = 1 ]; then
     say "  run the same command again: it continues from the damaged-file list in $(safe_str "$2"), and restores only what that list names."
   elif [ "$EACH_OWN" = 0 ]; then
@@ -5387,7 +5411,7 @@ damage_verdicts() { # <verdict|finished|fatal> <damaged> <not made> <decompresso
     damage_line "$how" "$dl path(s) of unit(s) $dshown$when are left out because the decompressor ($dnames) failed on this computer (see the slice reasons above): the tape is not at fault for them, and another copy will not help. $use, then:"
     case $how in
     verdict)
-      if [ "$NO_FILE_CHECK" = 0 ] && [ -f "$TO/.tapectl-damaged-files.txt" ]; then listed=1; fi
+      if has_list "$U_NAME"; then listed=1; fi
       same_command_lines "$listed" "$TO" || decomp_lines "  " "$@"
       ;;
     finished) decomp_lines "  " "$@" ;;
@@ -5495,7 +5519,7 @@ repair_lines() { # <indent>
   if [ "$EACH_OWN" = 1 ]; then
     for u in ${DONE_REPAIR_UNITS[@]+"${DONE_REPAIR_UNITS[@]}"}; do
       if tar_failed_in "$u"; then continue; fi
-      if [ -n "${LISTED["=$u"]-}" ]; then repair_command "$TO/$u" || true; else continue_command 0 "$u" || true; fi
+      if [ -n "${LISTED["=$u"]-}" ]; then repair_command "$TO/$u" || true; else continue_command over "$u" || true; fi
       printf '%s%s\n' "$1" "$REPLY"
     done
   elif [ -z "$MISDIRECTED" ] && [ "$TAR_FAILED" = 0 ] && own_list "$TO"; then
@@ -5561,17 +5585,22 @@ damage_line() { # <verdict|finished|fatal> <text>
   fi
 }
 
+# What a command that goes on from a list does when this run had no file check.
+checked_words() {
+  if [ "$NO_FILE_CHECK" = 1 ]; then printf ', and without --no-file-check: it checks every file of the unit, and restores each that is missing or differs, on the list or not'; fi
+}
+
 # The command that goes on with the units of a restore of several that a
 # decompressor failed in (each in DIR/NAME), and what it does, by
 # continue_command, as continue_lines gives a stopped run's.
 decomp_lines() { # <indent> <unit>...
-  local ind=$1 listed=0
+  local ind=$1 how=list u
   shift
-  if [ "$NO_FILE_CHECK" = 0 ] && [ -f "$TO/$1/.tapectl-damaged-files.txt" ]; then listed=1; fi
-  continue_command "$listed" "$@" || true
+  for u; do has_list "$u" || how=over; done
+  continue_command "$how" "$@" || true
   printf '%s%s\n' "$ind" "$REPLY"
-  if [ "$listed" = 1 ]; then
-    printf '%sIt continues each of those units from the damaged-file list in its directory.\n' "$ind"
+  if [ "$how" = list ]; then
+    printf '%sIt continues each of those units from the damaged-file list in its directory%s.\n' "$ind" "$(checked_words)"
   else
     printf '%sIt restores each of those units again over what is there (no damaged-file list names every file not restored).\n' "$ind"
   fi
@@ -5615,17 +5644,17 @@ stop_units() {
 # DIR/NAME) from the unit it stopped in, and what it does, each line after
 # $1 (item 363, Q110; R1): --unit NAME --to DIR/NAME when no unit is left
 # after that one, --unit A --unit B ... --to DIR for more. The first unit's
-# directory decides --overwrite: with this unit's damaged-file list in it (and
-# the file check on) the command continues from it, with none it restores the
-# unit again over what is there.
+# directory decides --overwrite: with this unit's damaged-file list in it the
+# command continues from it (and has the file check), with none it restores
+# the unit again over what is there.
 continue_lines() { # <indent>
-  local ind=$1 listed=0 unit=$CUR_UNIT
+  local ind=$1 how=over unit=$CUR_UNIT
   stop_units
-  if [ "$NO_FILE_CHECK" = 0 ] && [ -f "$TO/$unit/.tapectl-damaged-files.txt" ]; then listed=1; fi
-  continue_command "$listed" "${STOP_UNITS[@]}" || true
+  if has_list "$unit"; then how=list; fi
+  continue_command "$how" "${STOP_UNITS[@]}" || true
   printf '%s%s\n' "$ind" "$REPLY"
-  if [ "$listed" = 1 ]; then
-    printf '%sIt continues unit %s from the damaged-file list in its directory%s.\n' "$ind" "$(safe_str "$unit")" "${NOT_BEGUN:+, and restores the unit(s) after it, which this run did not begin}"
+  if [ "$how" = list ]; then
+    printf '%sIt continues unit %s from the damaged-file list in its directory%s%s.\n' "$ind" "$(safe_str "$unit")" "$(checked_words)" "${NOT_BEGUN:+, and restores the unit(s) after it, which this run did not begin}"
   else
     printf '%sIt restores unit %s again over what is there (no damaged-file list names every file not restored)%s.\n' "$ind" "$(safe_str "$unit")" "${NOT_BEGUN:+, and the unit(s) after it, which this run did not begin}"
   fi
@@ -5633,17 +5662,23 @@ continue_lines() { # <indent>
 
 # The command that restores units $2... of a restore of several, each in
 # DIR/NAME, in REPLY: --unit NAME --to DIR/NAME for one, --unit A --unit B
-# --to DIR for more (item 363, Q110). It carries the device (SELF),
-# every option of this run that shapes the next (--version, --work,
-# --no-space-check, --any-filesystem, --no-file-check), and --overwrite when $1 is 0 (the first
-# unit's directory holds no damaged-file list of it: it is restored again over
-# what is there) or this run was given it. When $1 is check it carries
-# --overwrite and no --no-file-check: a unit whose list is there is gone on
-# with, one with none is restored again, and every file is checked. Each word is quoted as a shell reads
-# it back (Q4). A word that holds a control byte is not printed: REPLY says
-# so instead, and it returns 1. It writes nothing: a full disk calls it.
-continue_command() { # <listed 0|1, or check> <unit>...
-  local listed=$1 cmd u
+# --to DIR for more (item 363, Q110). It carries the device (SELF) and every
+# option of this run that shapes the next (--version, run_options). $1 says
+# what the units' folders hold, and so what else it carries:
+#   list   the damaged-file list of (at least) the first: it is gone on from,
+#          and without --no-file-check. A run that goes on from a list without
+#          the check restores only what the list names, and a list written
+#          without it does not name every file that is missing;
+#   over   no list, and files: --overwrite, and --no-file-check as given;
+#   new    nothing: --no-file-check as given;
+#   check  either: --overwrite (a list is gone on from all the same), and no
+#          --no-file-check.
+# --overwrite is carried too when this run was given it. Each word is quoted
+# as a shell reads it back (Q4). A word that holds a control byte is not
+# printed: REPLY says so instead, and it returns 1. It writes nothing: a full
+# disk calls it.
+continue_command() { # <list|over|new|check> <unit>...
+  local how=$1 cmd u
   shift
   { qword "$0" && qword "$DEVICE"; } || { continue_unprintable "$@"; return 1; }
   cmd="$SELF --restore --key KEY"
@@ -5657,8 +5692,8 @@ continue_command() { # <listed 0|1, or check> <unit>...
   if [ -n "$VERSION" ]; then cmd="$cmd --version $VERSION"; fi
   run_options || { continue_unprintable "$@"; return 1; }
   cmd="$cmd$REPLY"
-  if [ "$NO_FILE_CHECK" = 1 ] && [ "$listed" != check ]; then cmd="$cmd --no-file-check"; fi
-  if [ "$listed" != 1 ] || [ "$OVERWRITE" = 1 ]; then cmd="$cmd --overwrite"; fi
+  case $how in over | new) if [ "$NO_FILE_CHECK" = 1 ]; then cmd="$cmd --no-file-check"; fi ;; esac
+  case $how in over | check) cmd="$cmd --overwrite" ;; *) if [ "$OVERWRITE" = 1 ]; then cmd="$cmd --overwrite"; fi ;; esac
   REPLY=$cmd
 }
 
