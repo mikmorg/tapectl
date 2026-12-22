@@ -778,6 +778,11 @@ kit_prepare() {
   sudo chown -R "$SVC_USER" "$1"
 }
 kit_finish()  { [ "$SVC_MODE" = 1 ] && sudo chown -R "$USER" "$1"; return 0; }
+# kit_failed RC AGAIN: `key escrow-kit` exited RC, so the step stops (steps 9
+# and 13). AGAIN says what to run once the cause is dealt with.
+kit_failed() {
+  die "key escrow-kit exited $1 (above); $2. If it refused the age it found: the kit carries only the pinned age v1.3.2 (ADR-0012 item 336), and looks for it on the PATH tapectl runs with (as the service user, the secure_path sudo gives it), where step 2 accepted any age 1.3 or newer on your own PATH. Install v1.3.2 into a directory that PATH reaches first (/usr/local/bin, say) from the tarball the refusal names, checked against its sha256, then re-run it; or make the kit yourself with \`tapectl key escrow-kit $KIT_OUT --age-dir DIR\` (DIR: the unpacked tarball's age directory) or \`--without-age\`"
+}
 # kit_dir_check DIR (review 15 #35, B9-4): kit_prepare hands DIR's whole tree
 # to the service user and kit_finish hands it back to you, each by a root
 # `chown -R`. Refused, before either: your home or a directory above it; a
@@ -2225,7 +2230,7 @@ if [ "$_kit_stale" = 0 ] && [ -f "$KIT_OUT/COVER.txt" ] && ! confirm "A kit alre
   # kit_finish runs whatever the kit command did, so a failure never leaves
   # the kit directory owned by the service user (#469).
   kerc=0; run tc key escrow-kit "$KIT_OUT" || kerc=$?; kit_finish "$KIT_OUT"
-  [ "$kerc" = 0 ] || die "key escrow-kit exited $kerc (above); fix that and re-run scripts/first-run.sh --from 9 --to 9. If it refused the age it found: the kit carries only the pinned age v1.3.2 (ADR-0012 item 336), and looks for it on the PATH tapectl runs with (as the service user, the secure_path sudo gives it), where step 2 accepted any age 1.3 or newer on your own PATH. Install v1.3.2 into a directory that PATH reaches first (/usr/local/bin, say) from the tarball the refusal names, checked against its sha256, then re-run step 9; or make the kit yourself with \`tapectl key escrow-kit $KIT_OUT --age-dir DIR\` (DIR: the unpacked tarball's age directory) or \`--without-age\`"
+  [ "$kerc" = 0 ] || kit_failed "$kerc" "fix that and re-run scripts/first-run.sh --from 9 --to 9"
   [ -r "$KIT_OUT/COVER.txt" ] || die "$KIT_OUT/COVER.txt is not readable by $USER"
 fi
 note "Print: $KIT_OUT/COVER.txt   (and/or open $KIT_OUT/escrow-kit.html and print)"
@@ -3097,8 +3102,12 @@ EOF
   ask KIT_OUT "regenerate the heir kit into" "${KIT_OUT:-$HOME/heir-kit}"
   kit_dir_check "$KIT_OUT"
   kit_prepare "$KIT_OUT"
-  run tc key escrow-kit "$KIT_OUT" && note "Reprint $KIT_OUT/COVER.txt — the catalog inside it now knows this tape."
-  kit_finish "$KIT_OUT"
+  # A failure stops the step, as step 9's does (OPS-4): "done" over a kit
+  # that does not know this tape is not done. The same step again reads
+  # nothing: the volume is sealed and its full readback recorded.
+  kerc=0; run tc key escrow-kit "$KIT_OUT" || kerc=$?; kit_finish "$KIT_OUT"
+  [ "$kerc" = 0 ] || kit_failed "$kerc" "$LABEL is sealed and read back in full, and only the kit (and what comes after it) is owed: fix that and re-run scripts/first-run.sh --from 13 --label $LABEL --kit-out $(printf %q "$KIT_OUT") with the same tape loaded, which writes nothing on it and does not read it back again"
+  note "Reprint $KIT_OUT/COVER.txt — the catalog inside it now knows this tape."
 fi
 }
 

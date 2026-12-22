@@ -466,7 +466,8 @@ struct Step13 {
 /// real one would for what step 13 reads, from `$STUB_SCEN`:
 /// `volume-info.json` (absent: "volume not found", exit 2), `init.out` and
 /// `init.rc`, `write.rc`, `resume.rc`, `verify-status.json` and
-/// `verify-status.rc`, `verify.rc`, `volumes` (the catalog's count).
+/// `verify-status.rc`, `verify.rc`, `kit.rc` (`key escrow-kit`'s),
+/// `volumes` (the catalog's count).
 const STUB_TAPECTL: &str = r#"#!/bin/bash
 S="$STUB_SCEN"
 printf '%s\n' "$*" >> "$S/calls"
@@ -497,7 +498,9 @@ case "$1 $2" in
   "volume verify") echo '{"quarantined": false}'; exit "$(rc_of verify.rc)" ;;
   "volume move") echo "volume \"$3\" moved to \"$5\"" ;;
   "audit") echo "audit: copy_count (advisory)"; exit 2 ;;
-  "key escrow-kit") mkdir -p "$3" && echo cover > "$3/COVER.txt" ;;
+  "key escrow-kit")
+    rc="$(rc_of kit.rc)"; [ "$rc" = 0 ] || { echo "error: the kit's stub refusal" >&2; exit "$rc"; }
+    mkdir -p "$3" && echo cover > "$3/COVER.txt" ;;
   *) echo "stub tapectl: unexpected: $*" >&2; exit 99 ;;
 esac
 "#;
@@ -819,6 +822,48 @@ fn a_sealed_reentry_with_a_full_readback_recorded_reads_nothing() {
     for after in ["volume move", "audit", "key escrow-kit"] {
         assert_eq!(calls_of(&calls, after).len(), 1, "{after}: {calls}");
     }
+}
+
+/// OPS-4 (#633): step 13's `key escrow-kit` fails, and the step stops, as
+/// step 9 does, where it used to end "done" with a kit that does not know the
+/// tape just written. What it prints finishes it: the same step again finds
+/// the volume sealed and read back, reads and writes nothing on the tape, and
+/// makes the kit.
+#[test]
+fn a_heir_kit_that_fails_stops_step_13_and_its_command_finishes_it() {
+    let rig = Step13::new();
+    rig.scen("init.out", &registered_line()).scen("kit.rc", "2");
+    let (o, calls) = rig.run();
+    let (out, err) = texts(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}\n{err}\n{calls}");
+    assert_eq!(calls_of(&calls, "volume write").len(), 1, "{calls}");
+    assert!(err.contains("key escrow-kit exited 2 (above)"), "{err}");
+    let again = format!("scripts/first-run.sh --from 13 --label {LABEL}");
+    assert!(err.contains(&again), "{err}");
+    assert!(err.contains("sealed and read back in full"), "{err}");
+    assert!(!out.contains("Reprint"), "{out}");
+
+    // The command it printed (`rig.run` is that command with this rig's
+    // stand-ins), in the state the write left, the kit's fault mended.
+    let rows = serde_json::json!([verify_row("full", "passed", "2026-11-04 10:00:00")]);
+    rig.scen("volume-info.json", &info_json("sealed", &["completed"]))
+        .scen("volumes", "1")
+        .scen("verify-status.json", &rows.to_string())
+        .scen("kit.rc", "0")
+        .scen("calls", "");
+    let (o, calls) = rig.run();
+    let (out, err) = texts(&o);
+    assert!(o.status.success(), "{out}\n{err}\n{calls}");
+    for none in [
+        "volume init",
+        "volume write",
+        "volume resume",
+        "volume verify",
+    ] {
+        assert!(calls_of(&calls, none).is_empty(), "{none}: {calls}");
+    }
+    assert_eq!(calls_of(&calls, "key escrow-kit").len(), 1, "{calls}");
+    assert!(out.contains("Reprint"), "{out}");
 }
 
 /// OQ15, the other way: only quick readbacks recorded (or none), or a report

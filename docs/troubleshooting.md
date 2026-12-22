@@ -3908,12 +3908,13 @@ on a different home. The first lines of every run print the `home:` and
   operator's key file to adopt; the reason is above it. tapectl 2.2.0 adopts only
   post-quantum keys: an escrow from a kit made before 2.2.0 is X25519 and cannot be
   adopted ([above](#is-an-x25519-recipient)). Nothing was created.
-- **Step 9, `key escrow-kit exited …` after it refused the age.** The kit copies only
+- **Step 9 or 13, `key escrow-kit exited …` after it refused the age.** The kit copies only
   the pinned age v1.3.2, found on the PATH tapectl runs with (as the service user,
   sudo's `secure_path`), where step 2 accepted any age 1.3 or newer on your own
   PATH. Install v1.3.2 where that PATH reaches first (`/usr/local/bin`), from the
-  tarball the refusal names, checked against its sha256, and re-run `--from 9 --to
-  9`; or make the kit by hand with `key escrow-kit KIT --age-dir DIR` (DIR: the unpacked tarball's `age` directory) or
+  tarball the refusal names, checked against its sha256, and re-run the command the
+  step printed (`--from 9 --to 9`; after step 13's write, `--from 13 --label
+  <label>`, which writes nothing more on the sealed tape); or make the kit by hand with `key escrow-kit KIT --age-dir DIR` (DIR: the unpacked tarball's `age` directory) or
   `--without-age`.
 - **`--upgrade`, `there is no upgrade from 2.0 or 2.1 to 2.2.0 or later`.** The
   installed tapectl is 2.0.x or 2.1.x, whose home holds X25519 keys (item 337).
