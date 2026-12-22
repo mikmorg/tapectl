@@ -1347,11 +1347,15 @@ reader zero-fills a lost slice, and none passes `--ignore-zeros`** (item 264).
   every restored regular file is hashed on disk** against the table, unless
   `--no-file-check` (D16).
 - **tar's command line** (T4.8, determined): `--extract --file=- --directory=<destination>
-  --numeric-owner --preserve-permissions --xattrs --acls`, and `--keep-old-files`, or
-  `--overwrite` when the restore was given `--overwrite`; never `--ignore-zeros`, never
+  --numeric-owner --preserve-permissions --xattrs --acls --delay-directory-restore`, and
+  `--keep-old-files`, or `--overwrite` when the restore was given `--overwrite`; never `--ignore-zeros`, never
   `--absolute-names`; with `LC_ALL=C` and without `TAR_OPTIONS` or `POSIXLY_CORRECT`. What
   tar could not set it says, and tapectl repeats it. The reader's tar is not held to the
-  writer's floor.
+  writer's floor. `--delay-directory-restore` makes GNU tar set every folder's mode and
+  time as it ends. The stream is in byte order, so a sibling can stand between a folder
+  and its contents (`z`, `z.txt`, `z/h`); without the flag GNU tar sets `z` at `z.txt`,
+  and `z/h` then moves its time, or, for an ordinary user and a `z` recorded without
+  owner write, cannot be made.
 - **The root's own metadata** (ADR-0012 items 303, 306): `--keep-old-files` leaves an
   existing destination's root as it is, so after tar exits 0 tapectl gives the destination
   root the root member's recorded mode, owner, times, extended attributes and ACL when the
@@ -1432,12 +1436,14 @@ it.)
 | Reader | Content | Owner and group (numeric) | xattrs | ACLs (text record) | Folders' mtimes | Hard links |
 |---|---|---|---|---|---|---|
 | GNU tar 1.30, 1.34, 1.35 | yes | yes, as root | `user.*` only with `--xattrs` (item 365, Q11 (a)) | yes, access and default | yes, in one run | yes, when the first name is read first |
-| bsdtar 3.6.2 (`-p`) | yes | yes, as root | yes | yes | yes, in one run | the same |
-| BusyBox tar 1.36.1 | yes | — | no | no | no | the same |
+| bsdtar 3.6.2, 3.8.5, 3.8.11 (`-p`) | yes | yes, as root | yes; those other than `user.*` as root only | yes | yes, in one run, except a folder that already exists, so not the unit's top folder (3.8.5, 3.8.11) | the same |
+| BusyBox tar 1.36.1, 1.37.0, 1.38.0 | yes | yes, as root, except a symbolic link's (1.37.0, 1.38.0) | no | no | no, once something is put in the folder | the same |
 
 Sources: T0.1 and T0.7 (`docs/research/2026-11-17-t01-…`, `…-t07-…`). The heir's readers
-stay wide (item 273's reading): GNU tar of any version, bsdtar and BusyBox tar, which is
-held to content only. File 1 says which tar the heir has and what it does not restore, and
+stay wide (item 273's reading): GNU tar of any version, bsdtar and BusyBox tar, of which
+only the files' content is relied on. Where a tar does not restore a file's ACL, the file's
+group bits are the ACL's mask (the pax header's mode), which can be wider than the recorded
+group entry. File 1 says which tar the heir has and what it does not restore, and
 RESTORE.sh says which tar it found.
 
 ### 7.4 RESTORE.sh (D10)
