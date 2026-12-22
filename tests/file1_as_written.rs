@@ -1242,3 +1242,125 @@ fn neither_text_names_what_is_gone_or_a_name() {
         assert!(!g.contains(uuid.as_str()), "File 1 states a unit uuid");
     }
 }
+
+/// HMT-1: how File 1 counts a unit's files in `--list` is the count RESTORE.sh
+/// checks: kinds `f` and `h` together, on a unit that has a hard link.
+#[test]
+fn file_1_counts_the_hard_links_the_file_check_counts() {
+    let t = two();
+    assert!(
+        flat(&guide(t)).contains("whose kind is `f` or `h`"),
+        "File 1 counts both kinds"
+    );
+    let h = Heir::of(t);
+    let kb = key_of(&h, Who::TenantB);
+    let o = h.run(&["--list", "--key", &kb, "--unit", UNIT_B]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    let of = |kind: &str| {
+        o.stdout
+            .lines()
+            .filter(|l| l.split_whitespace().next() == Some(kind))
+            .count()
+    };
+    let (f, hard) = (of("f"), of("h"));
+    assert!(f > 0 && hard > 0, "control: {}", o.stdout);
+    let dest = h.dest("counted");
+    let o = h.run(&["--restore", "--key", &kb, "--to", dest.to_str().unwrap()]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(
+        o.stdout.contains(&format!("File check: all {} ", f + hard)),
+        "{f} f, {hard} h: {}",
+        o.stdout
+    );
+}
+
+/// HMT-3: RESTORE.sh names the envelope a key opened, never which of several
+/// keys opened it, and File 1 says so.
+#[test]
+fn file_1_says_the_script_names_the_envelope_and_not_the_key() {
+    let t = two();
+    let g = flat(&guide(t));
+    assert!(
+        !g.contains("The keys that opened an envelope are printed"),
+        "{g}"
+    );
+    assert!(
+        g.contains("RESTORE.sh says which envelope opened, not which key opened it"),
+        "{g}"
+    );
+    let h = Heir::of(t);
+    let (ka, kb) = (key_of(&h, Who::TenantA), key_of(&h, Who::TenantB));
+    let o = h.run(&["--find-envelope", "--key", &ka, "--key", &kb]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert_eq!(
+        o.stdout.matches("opens the envelope at file ").count(),
+        2,
+        "control: {}",
+        o.stdout
+    );
+    assert!(
+        !o.all().contains(&ka) && !o.all().contains(&kb),
+        "{}",
+        o.all()
+    );
+}
+
+/// HMT-4: with File 3 unreadable the seal is "present ... complete", under a
+/// WARNING, not "NOT TRUSTED": File 1 says what that state means where the
+/// script puts it.
+#[test]
+fn file_1_puts_an_unreadable_front_index_under_the_line_restore_sh_prints() {
+    let t = two();
+    let g = flat(&section(&guide(t), "If the seal is missing or not trusted"));
+    let h = Heir::of(t);
+    h.replace(3, b"gone");
+    let o = h.run(&["--info"]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(
+        o.stdout
+            .contains("the tape is complete, every planned file is on it"),
+        "{}",
+        o.all()
+    );
+    assert!(!o.all().contains("NOT TRUSTED"), "{}", o.all());
+    assert!(
+        o.stderr.contains("is unreadable or inconsistent"),
+        "{}",
+        o.stderr
+    );
+    let complete = g.find("the tape is complete, every planned file").unwrap();
+    let early = g.find("this tape ended EARLY").unwrap();
+    let said = g
+        .find("WARNING that the front index (file 3) is unreadable or inconsistent")
+        .unwrap_or_else(|| panic!("File 1 does not say it: {g}"));
+    assert!(complete < said && said < early, "{g}");
+    assert!(!g.contains("or the front index will not read"), "{g}");
+}
+
+/// HMT-5: the size `--where` prints is what a unit takes on tape; File 1 sends
+/// the heir who chooses a disk to `--find-envelope` and `--list`.
+#[test]
+fn file_1_takes_the_size_on_disk_from_the_listing_that_prints_it() {
+    let t = compressed("gzip");
+    let g = flat(&guide(t));
+    assert!(
+        g.contains(
+            "`--find-envelope` and `--list` print a unit's size on disk (\"bytes of stream\")"
+        ),
+        "{g}"
+    );
+    assert!(!g.contains("print each unit's size"), "{g}");
+    let h = Heir::of(t);
+    let ka = key_of(&h, Who::TenantA);
+    let stream = |o: &str| -> u64 {
+        let at = o.find(" bytes of stream").unwrap_or_else(|| panic!("{o}"));
+        o[..at].rsplit(' ').next().unwrap().parse().unwrap()
+    };
+    let find = h.run(&["--find-envelope", "--key", &ka]);
+    let list = h.run(&["--list", "--key", &ka, "--unit", UNIT_A]);
+    let n = stream(&list.stdout);
+    assert!(find.stdout.contains(&n.to_string()), "{}", find.stdout);
+    let o = h.run(&["--where", UNIT_A, "--key", &ka]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(!o.stdout.contains(&n.to_string()), "{}", o.stdout);
+}

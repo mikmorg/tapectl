@@ -764,9 +764,10 @@ Unit, envelope, index, cover sheet: "Words this guide uses" says what each is.
    tape that holds it. `--find-envelope` lists the units on this tape.
    They decrypt into `$TMPDIR` (default `/tmp`; if `/tmp` is small, set
    `TMPDIR` to a directory on a real disk first: "Disk space").
-   Those listings give each unit's size, so choose the disk now: a Linux
-   filesystem (ext4 or xfs; not FAT, exFAT or NTFS) with room for the units
-   you will restore: "Disk space". If the newest tape needs a drive you do
+   Choose the disk now: a Linux filesystem (ext4 or xfs; not FAT, exFAT or
+   NTFS) with room for the units you will restore: "Disk space" says how to
+   count it. (The size `--where` prints is the bytes on tape: a compressed
+   unit takes more on disk.) If the newest tape needs a drive you do
    not have, start from the newest your drive reads, and know that the
    newest index is out of reach: get that drive, or say what may be missing
    ("The rest of the box").
@@ -966,8 +967,8 @@ key file as "unknown identity type", and RESTORE.sh refuses such an age by
 name). Then check the key as above; then try the operator key and every
 tenant key you hold, one after another or together (`--key` may be
 repeated); then ask whether this tape was written by another installation,
-whose escrow is a different key. The keys that opened an envelope are
-printed with it.
+whose escrow is a different key. RESTORE.sh says which envelope opened, not
+which key opened it: to learn which key opens what, give one key at a time.
 
 Nothing on a tape says which keys it was written for. `./RESTORE.sh --info`,
 File 0 and the front index name no recipient (the plaintext parts of a tape
@@ -1101,9 +1102,12 @@ and names any that is missing: `--info` and `--verify` need only {read_only}.
 
 `/destination` in this guide is a placeholder for an empty directory (or
 one that does not exist yet: RESTORE.sh makes it) on a disk with room.
-Choose the disk once you have listed the units you will restore
-(`--find-envelope` and `--where --all` print each unit's size), not
+Choose the disk once you have listed the units you will restore, not
 before: how much room you need depends on which units you restore.
+`--find-envelope` and `--list` print a unit's size on disk ("bytes of
+stream"), for the units of the tape in the drive. `--where` prints another
+number, the bytes the unit takes on tape: a compressed unit takes more than
+that on disk, and it may be many times more.
 
 The disk needs a filesystem that keeps what the archive holds: file names
 exactly as they were, files of 4 GiB and more, symbolic links and Unix
@@ -1779,6 +1783,10 @@ tape as a whole:
 - "present ... the tape is complete, every planned file is on it": the seal
   marker (the last file) is there and agrees with the front index. The
   write finished and the two ends of the tape match. Carry on.
+  Under a WARNING that the front index (file 3) is unreadable or
+  inconsistent, the map was read from the seal marker's own copy of it, and
+  the two ends were not compared. Carry on then too: each file is still
+  checked against its hash, and `--verify` shows which files read well.
 - "present ... this tape ended EARLY, after file N": a SEALED tape that ended
   early, which every tape may do. A unit with a slice after file N is on
   this tape in part only: "Where the tape ended".
@@ -1790,11 +1798,11 @@ tape as a whole:
   last data slices. What was written before the break is intact and checks
   against the index.
 - "present but NOT TRUSTED": a seal marker is there, but it does not match
-  the front index (or counts more files than File 0's plan), or the front
-  index will not read. One of the plain-text files was damaged or replaced
-  since the write, and neither can vouch for the other. The tape is read as
-  unsealed, and what you can check yourself is each file against the hash
-  the front index lists for it, which is what follows.
+  the front index (or counts more files than File 0's plan). One of the
+  plain-text files was damaged or replaced since the write, and neither can
+  vouch for the other. The tape is read as unsealed, and what you can check
+  yourself is each file against the hash the front index lists for it, which
+  is what follows.
 
 In both cases go file by file, because each file is checked against its
 own recorded hash: `./RESTORE.sh --verify` prints PASS or FAIL for every
@@ -1887,9 +1895,10 @@ A restore went right only if all of these hold:
    what tar said and decides by the hashes. A restore with `--no-file-check`
    has no verdict.
 3. The count matches the file table. The regular files a unit's table lists
-   are the lines of `--list` whose kind is `f`; that number should equal the
-   N of "File check: all N". For a few files, compare sizes and a checksum
-   with any record of your own.
+   are the lines of `--list` whose kind is `f` or `h` (a hard link is a
+   second name of a regular file, and is checked too); that number should
+   equal the N of "File check: all N". For a few files, compare sizes and a
+   checksum with any record of your own.
 4. After `--all`, every unit your key opens was restored: "RESTORE COMPLETE:
    N unit(s) restored" names N, and every unit that `./RESTORE.sh
    --find-envelope --key YOUR_KEY.age.key` lists (once for each unit and
