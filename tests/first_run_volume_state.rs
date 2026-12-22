@@ -386,7 +386,7 @@ fn a_planned_session_is_cleared_and_written_again_under_the_same_label() {
         "the branch names the abort: {planned}"
     );
     assert!(
-        planned.contains("--from 13 --label $LABEL"),
+        planned.contains("re-run this step with the SAME label: \\`$(again13)\\`"),
         "the branch names the same label: {planned}"
     );
     assert!(
@@ -467,7 +467,7 @@ struct Step13 {
 /// `volume-info.json` (absent: "volume not found", exit 2), `init.out` and
 /// `init.rc`, `write.rc`, `resume.rc`, `verify-status.json` and
 /// `verify-status.rc`, `verify.rc`, `kit.rc` (`key escrow-kit`'s),
-/// `volumes` (the catalog's count).
+/// `volumes` (the catalog's count), `locations.json` (`location list`'s).
 const STUB_TAPECTL: &str = r#"#!/bin/bash
 S="$STUB_SCEN"
 printf '%s\n' "$*" >> "$S/calls"
@@ -476,7 +476,7 @@ rc_of() { cat "$S/$1" 2>/dev/null || echo 0; }
 case "$1 $2" in
   "--version "*) echo "tapectl 1.9.0 (a step-13 stub)" ;;
   "catalog stats") echo "{\"volumes\": $(cat "$S/volumes" 2>/dev/null || echo 0)}" ;;
-  "location list") echo '[]' ;;
+  "location list") cat "$S/locations.json" 2>/dev/null || echo '[]' ;;
   "drive status")
     case " $* " in *" --json "*) echo '{"tape_node":{"cartridge":"loaded"}}' ;; *) echo "drive: a cartridge is loaded" ;; esac ;;
   "host check") echo "host check: quiet" ;;
@@ -562,13 +562,12 @@ impl Step13 {
     }
     /// `first-run.sh --from 13 --to 13 --auto`; the output, and the stub's calls.
     fn run(&self) -> (Output, String) {
-        let path = format!(
-            "{}:{}",
-            self.p("bin").display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let out = Command::new("bash")
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/first-run.sh"))
+        self.run_at("fr-rack", &[])
+    }
+    /// [`Self::run`] with this `--location`, and `more` flags.
+    fn run_at(&self, location: &str, more: &[&str]) -> (Output, String) {
+        let mut c = Command::new("bash");
+        c.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/first-run.sh"))
             .args(["--no-service-user", "--auto", "--from", "13", "--to", "13"])
             .args(["--work-dir"])
             .arg(self.p("work"))
@@ -576,14 +575,27 @@ impl Step13 {
             .arg(self.p("home"))
             .args(["--tapectl"])
             .arg(self.p("bin/tapectl"))
-            .args([
-                "--device",
-                "/dev/null",
-                "--label",
-                LABEL,
-                "--location",
-                "fr-rack",
-            ])
+            .args(["--device", "/dev/null", "--label", LABEL])
+            .args(["--location", location])
+            .args(more);
+        self.spawn(c)
+    }
+    /// A command line the script printed, exactly as printed, typed into a
+    /// shell in the repository.
+    fn run_printed(&self, line: &str) -> (Output, String) {
+        let mut c = Command::new("bash");
+        c.args(["-c", line]);
+        self.spawn(c)
+    }
+    /// `c` with this rig's environment, from the repository.
+    fn spawn(&self, mut c: Command) -> (Output, String) {
+        let path = format!(
+            "{}:{}",
+            self.p("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let out = c
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
             .env("PATH", path)
             .env("HOME", self.p("h"))
             .env("USER", "fr-tester")
@@ -711,6 +723,15 @@ fn step_13_reads_how_the_write_ended_from_its_exit_status() {
         let (out, err) = texts(&o);
         assert_eq!(o.status.code(), Some(1), "exit {rc}: {out}\n{err}");
         assert!(err.contains(says), "exit {rc}: {err}");
+        // Every re-run named keeps this run's place: a tape that sealed
+        // (exit 3) is at it already, and would be moved without it.
+        for again in printed_reruns(&err) {
+            assert!(
+                again.contains("--location fr-rack"),
+                "exit {rc}: {again}\nin: {err}"
+            );
+        }
+        assert_eq!(printed_reruns(&err).is_empty(), rc == "6", "{err}");
         for none in ["volume verify", "key escrow-kit", "volume move", "audit"] {
             assert!(
                 calls_of(&calls, none).is_empty(),
@@ -824,34 +845,68 @@ fn a_sealed_reentry_with_a_full_readback_recorded_reads_nothing() {
     }
 }
 
+/// Each `first-run.sh --from 13` command in `text`, cut where the script's
+/// quoting or prose ends it.
+fn printed_reruns(text: &str) -> Vec<String> {
+    text.match_indices("scripts/first-run.sh")
+        .map(|(at, _)| {
+            let rest = &text[at..];
+            let end = ["`", " with the same tape", "\n"]
+                .iter()
+                .filter_map(|e| rest.find(e))
+                .min()
+                .unwrap_or(rest.len());
+            rest[..end].to_string()
+        })
+        .filter(|c| c.contains("--from 13"))
+        .collect()
+}
+
 /// OPS-4 (#633): step 13's `key escrow-kit` fails, and the step stops, as
 /// step 9 does, where it used to end "done" with a kit that does not know the
-/// tape just written. What it prints finishes it: the same step again finds
-/// the volume sealed and read back, reads and writes nothing on the tape, and
-/// makes the kit.
+/// tape just written. The command it prints is run exactly as printed: it
+/// finds the volume sealed and read back, reads and writes nothing on the
+/// tape, and makes the kit. It keeps this run's place, which is not the
+/// step's default (the catalog's first), so the tape is moved nowhere else;
+/// and its profile word, without which a host with a recorded profile
+/// refuses it.
 #[test]
 fn a_heir_kit_that_fails_stops_step_13_and_its_command_finishes_it() {
+    let place = "the far rack";
     let rig = Step13::new();
-    rig.scen("init.out", &registered_line()).scen("kit.rc", "2");
-    let (o, calls) = rig.run();
+    std::fs::write(rig.p("state/tapectl/profile"), "/srv/host.profile\n").unwrap();
+    rig.scen("init.out", &registered_line())
+        .scen("kit.rc", "2")
+        .scen(
+            "locations.json",
+            r#"[{"name": "home"}, {"name": "the far rack"}]"#,
+        );
+    let (o, calls) = rig.run_at(place, &["--profile", "none"]);
     let (out, err) = texts(&o);
     assert_eq!(o.status.code(), Some(1), "{out}\n{err}\n{calls}");
     assert_eq!(calls_of(&calls, "volume write").len(), 1, "{calls}");
     assert!(err.contains("key escrow-kit exited 2 (above)"), "{err}");
-    let again = format!("scripts/first-run.sh --from 13 --label {LABEL}");
-    assert!(err.contains(&again), "{err}");
     assert!(err.contains("sealed and read back in full"), "{err}");
     assert!(!out.contains("Reprint"), "{out}");
+    let again = printed_reruns(&err);
+    assert_eq!(again.len(), 1, "{again:?}\nin: {err}");
+    let again = &again[0];
+    assert!(
+        again.contains(&format!("--from 13 --label {LABEL}")),
+        "{again}"
+    );
+    assert!(again.contains(r"--location the\ far\ rack"), "{again}");
+    assert!(again.contains("--kit-out "), "{again}");
+    assert!(again.contains("--profile none"), "{again}");
 
-    // The command it printed (`rig.run` is that command with this rig's
-    // stand-ins), in the state the write left, the kit's fault mended.
+    // As printed, in the state the write left, the kit's fault mended.
     let rows = serde_json::json!([verify_row("full", "passed", "2026-11-04 10:00:00")]);
     rig.scen("volume-info.json", &info_json("sealed", &["completed"]))
         .scen("volumes", "1")
         .scen("verify-status.json", &rows.to_string())
         .scen("kit.rc", "0")
         .scen("calls", "");
-    let (o, calls) = rig.run();
+    let (o, calls) = rig.run_printed(again);
     let (out, err) = texts(&o);
     assert!(o.status.success(), "{out}\n{err}\n{calls}");
     for none in [
@@ -862,6 +917,11 @@ fn a_heir_kit_that_fails_stops_step_13_and_its_command_finishes_it() {
     ] {
         assert!(calls_of(&calls, none).is_empty(), "{none}: {calls}");
     }
+    assert_eq!(
+        calls_of(&calls, "volume move"),
+        [format!("volume move {LABEL} --to {place}")],
+        "the tape stays where the first run recorded it: {calls}"
+    );
     assert_eq!(calls_of(&calls, "key escrow-kit").len(), 1, "{calls}");
     assert!(out.contains("Reprint"), "{out}");
 }

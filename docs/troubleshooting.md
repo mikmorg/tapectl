@@ -2036,7 +2036,8 @@ again.
   `volume write`.
 
 Under `scripts/first-run.sh`, re-run step 13 with the same label
-(`--from 13 --label <label>`): it finds the interrupted session, offers the
+(`--from 13 --label <label>`, and the `--location` it had, as the command the
+stopped step printed carries them): it finds the interrupted session, offers the
 resume, which keeps the write's full readback and move, and then runs the
 audit, shelf and Heir Kit steps the first run never reached (`docs/install.md`,
 §5).
@@ -3913,8 +3914,8 @@ on a different home. The first lines of every run print the `home:` and
   sudo's `secure_path`), where step 2 accepted any age 1.3 or newer on your own
   PATH. Install v1.3.2 where that PATH reaches first (`/usr/local/bin`), from the
   tarball the refusal names, checked against its sha256, and re-run the command the
-  step printed (`--from 9 --to 9`; after step 13's write, `--from 13 --label
-  <label>`, which writes nothing more on the sealed tape); or make the kit by hand with `key escrow-kit KIT --age-dir DIR` (DIR: the unpacked tarball's `age` directory) or
+  step printed (`--from 9 --to 9`; after step 13's write, `--from 13` with that
+  run's label and place, which writes nothing more on the sealed tape); or make the kit by hand with `key escrow-kit KIT --age-dir DIR` (DIR: the unpacked tarball's `age` directory) or
   `--without-age`.
 - **`--upgrade`, `there is no upgrade from 2.0 or 2.1 to 2.2.0 or later`.** The
   installed tapectl is 2.0.x or 2.1.x, whose home holds X25519 keys (item 337).
