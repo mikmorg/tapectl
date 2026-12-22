@@ -643,7 +643,7 @@ fn guide_drive_basics() -> String {
          also replaces your `PATH` with the system's, which drops a newer `age` \
          you put first on it (the Heir Kit's). Give all three after sudo, with \
          `env`: `sudo env PATH=\"$PATH\" TAPE_DEVICE=/dev/nst0 TMPDIR=/tmp \
-         ./RESTORE.sh --info`. (`sudo \
+         bash ./RESTORE.sh --info`. (`sudo \
          --preserve-env=TAPE_DEVICE` keeps the device alone; sudo 1.8.21 or \
          later has it, and Debian 10 has 1.8.27.) What the script writes is then \
          owned by root.",
@@ -1456,7 +1456,9 @@ where the tape is restored:
   GNU tar, any version: content, permission bits, times (a folder's too
   when the unit is read in one run), owner and group by number as root,
   ACLs, and of the extended attributes those named `user.*` only.
-  `bsdtar` the same. BusyBox `tar`: content only.
+  `bsdtar` the same, and as root the other extended attributes too; an
+  ordinary user gives it `-p` (RESTORE.sh does), or it restores no ACL and
+  no extended attribute. BusyBox `tar`: content only.
 
 The extra things a restore may lose are named at its end: "The tar used"
 and "What it does not restore". A restore is judged by the per-file check
@@ -5461,12 +5463,27 @@ verify any entry by hashing the file it describes.
             "`sudo usermod -aG tape YOUR_USER`, then log in again). Running the commands with `sudo` works too, but sudo hides your `TAPE_DEVICE` and `TMPDIR` from the script, which then reads `/dev/nst0` and `/tmp` whatever you set",
             "`--preserve-env` cannot keep `TMPDIR` (the system's dynamic loader removes it from a set-user-ID program such as sudo before sudo starts: ld.so(8))",
             "sudo also replaces your `PATH` with the system's, which drops a newer `age` you put first on it (the Heir Kit's)",
-            "Give all three after sudo, with `env`: `sudo env PATH=\"$PATH\" TAPE_DEVICE=/dev/nst0 TMPDIR=/tmp ./RESTORE.sh --info`",
+            "Give all three after sudo, with `env`: `sudo env PATH=\"$PATH\" TAPE_DEVICE=/dev/nst0 TMPDIR=/tmp bash ./RESTORE.sh --info`",
             "(`sudo --preserve-env=TAPE_DEVICE` keeps the device alone; sudo 1.8.21 or later has it, and Debian 10 has 1.8.27.)",
             "What the script writes is then owned by root",
         ] {
             assert!(load.contains(needle), "{needle:?}: {load}");
         }
+    }
+
+    /// r27-delta: what `bsdtar -x` restores, as libarchive's bsdtar.c and
+    /// archive_write_disk_posix.c do it (3.6.2 and 3.8.5): root has `-p` on by
+    /// default and every namespace of extended attribute is set; an ordinary
+    /// user needs `-p` for the ACLs and the extended attributes.
+    #[test]
+    fn r27_the_reader_table_says_what_bsdtar_restores() {
+        let g = flat_text(&guide17());
+        assert!(
+            g.contains(
+                "of the extended attributes those named `user.*` only. `bsdtar` the same, and as root the other extended attributes too; an ordinary user gives it `-p` (RESTORE.sh does), or it restores no ACL and no extended attribute. BusyBox `tar`: content only."
+            ),
+            "{g}"
+        );
     }
 
     /// M-tape-facts: what File 1 says about the file count, the last file, the
