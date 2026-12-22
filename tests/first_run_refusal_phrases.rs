@@ -306,3 +306,40 @@ fn step_14_names_no_step_13_run_when_no_tape_is_owed() {
     let owed = &rest[..rest.find("\nfi\n").expect("the other branch ends")];
     assert!(owed.contains("--from 13 --label ${NEXT_LABEL}"), "{owed}");
 }
+
+/// Review 16 CSD-2: step 13's subset advice names the write by hand. A
+/// re-run of the step after `stage create` of a subset can only stage every
+/// remaining unit (yes) or stop (no), so "then re-run this step" alone was
+/// advice that could not write the subset.
+#[test]
+fn step_13_subset_advice_names_the_write_by_hand() {
+    let script = read("scripts/first-run.sh");
+    let at = script.find("To do a subset instead").expect("the advice");
+    let advice = &script[at..];
+    let advice = &advice[..advice.find('\n').unwrap()];
+    let spans: Vec<&str> = advice.split('`').skip(1).step_by(2).collect();
+    let write = spans
+        .iter()
+        .find(|s| s.starts_with("tapectl volume write"))
+        .unwrap_or_else(|| panic!("the advice names the write: {advice}"));
+    assert!(
+        write.contains("--init") && write.contains("--full-confirm"),
+        "{write}"
+    );
+    let stage = advice.find("tapectl stage create <unit>").expect(advice);
+    let wrote = advice.find("tapectl volume write").unwrap();
+    let rerun = advice.find("--from 13 --label <LABEL>").expect(advice);
+    assert!(
+        stage < wrote && wrote < rerun,
+        "stage, write, then the re-run: {advice}"
+    );
+    for span in spans.iter().filter(|s| s.starts_with("tapectl ")) {
+        assert_printed_command_parses(span);
+    }
+    // The re-run finds a sealed volume and runs only the post-write block:
+    // the state the advice relies on is one step 13 reads.
+    assert!(
+        read("scripts/lib/volume-state.sh").contains("print(\"sealed\")"),
+        "step 13 knows a sealed volume"
+    );
+}
