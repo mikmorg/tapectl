@@ -15307,6 +15307,170 @@ fn a_repair_into_the_folder_above_the_list_says_so_before_the_tape_and_at_the_en
     assert_restored(t, UNIT_B, &own);
 }
 
+/// A regular file of `UNIT_B` and a slice that does not hold it.
+fn a_file_and_another_slice(t: &Tape, h: &Heir, key_file: &str) -> (&'static str, usize) {
+    let victim = "inner/mid-3.dat";
+    let rows = list_rows(h, key_file, UNIT_B);
+    let holds = row(&rows, victim).1;
+    let other = if holds == 2 { 3 } else { 2 };
+    assert!(other <= unit_slices(t, UNIT_B), "control: {rows:?}");
+    (victim, other)
+}
+
+/// tar for the restore into `under`: the real one, then `victim` is lost and
+/// it ends 2, with `words` on its standard error.
+fn losing_tar(h: &Heir, under: &Path, victim: &str, words: &str) {
+    let real = heir::host_tool("tar").unwrap();
+    h.put_tool(
+        "tar",
+        &format!(
+            "#!/bin/bash\ncase \"$*\" in\n  *\"-C {under}/{work}\"*) exec {real} \"$@\" ;;\n  *\"-C {under}\"*)\n    {real} \"$@\"\n    rm -f -- '{under}/{victim}'\n    echo '{words}' >&2\n    exit 2 ;;\nesac\nexec {real} \"$@\"\n",
+            under = under.display(),
+            work = work::DIR,
+            real = real.display()
+        ),
+    );
+}
+
+fn real_tar(h: &Heir) {
+    h.link_tool("tar", &heir::host_tool("tar").unwrap());
+}
+
+const TAR_FAILED_SAID: &str = "RESTORE INCOMPLETE: tar ended with a status other than 0";
+
+/// H1: one unit, `--no-file-check`, a slice damaged AND a tar that failed: the
+/// verdict says both, tar's first, and names the run with the file check
+/// before any repair. The walk (that run on the same copy, then the repair it
+/// prints on the other) ends with every file. (The tar failure was said only
+/// when nothing was listed: the repair of the list ended `RESTORE COMPLETE`
+/// with tar's file missing.)
+#[test]
+fn a_tar_that_failed_is_in_the_verdict_beside_the_damaged_paths() {
+    let t = two();
+    let h = walker(t);
+    let kb = key(&h, Who::TenantB);
+    let (victim, bad) = a_file_and_another_slice(t, &h, &kb);
+    h.flip(slice_pos(t, UNIT_B, bad), 300);
+    let to = h.dest("r");
+    losing_tar(&h, &to, victim, "tar: x: Cannot open: Permission denied");
+    let mut args = vec!["--restore", "--key", &kb, "--to", dest_str(&to)];
+    let o = walk(&h, &[&args[..], &["--no-file-check"]].concat());
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(!to.join(victim).exists(), "control");
+    let tar_at = o
+        .stdout
+        .find(TAR_FAILED_SAID)
+        .unwrap_or_else(|| panic!("tar's failure is in no verdict: {}", o.all()));
+    let dam_at = o.stdout.find("are damaged or left out").unwrap();
+    assert!(tar_at < dam_at, "{}", o.stdout);
+    assert!(
+        o.stdout[tar_at..]
+            .contains("Run the same command again without --no-file-check and with --overwrite"),
+        "{}",
+        o.stdout
+    );
+    assert!(
+        printed_commands(&o.stdout).is_empty(),
+        "no repair is named before that run: {}",
+        o.stdout
+    );
+    real_tar(&h);
+    args.push("--overwrite");
+    let o = walk(&h, &args);
+    assert_eq!(o.code, 1, "the slice is still bad: {}", o.all());
+    assert!(to.join(victim).exists(), "{}", o.all());
+    let cmds = printed_commands(&o.stdout);
+    assert_eq!(cmds.len(), 1, "{}", o.all());
+    mend(t, &h);
+    let o = run_printed(&h, &cmds[0], &kb);
+    assert_eq!(o.code, 0, "{}\n{}", cmds[0], o.all());
+    assert_restored(t, UNIT_B, &to);
+}
+
+/// H1 for several units: tar failed in one that listed nothing, another holds
+/// a list. Both commands are printed, tar's first; run in order on the other
+/// copy they end with both units whole.
+#[test]
+fn the_unit_tar_failed_in_is_named_beside_another_units_repair() {
+    let t = two();
+    let h = walker(t);
+    let ke = key(&h, Who::Escrow);
+    h.flip(slice_pos(t, UNIT_A, 1), 300);
+    let to = h.dest("r");
+    losing_tar(
+        &h,
+        &to.join(UNIT_B),
+        "notes.txt",
+        "tar: x: Cannot open: Permission denied",
+    );
+    let o = walk(
+        &h,
+        &[
+            "--restore",
+            "--key",
+            &ke,
+            "--to",
+            dest_str(&to),
+            "--all",
+            "--no-file-check",
+        ],
+    );
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(!to.join(UNIT_B).join("notes.txt").exists(), "control");
+    assert!(
+        o.stdout
+            .contains(&format!("{TAR_FAILED_SAID} for unit(s) {UNIT_B}, ")),
+        "{}",
+        o.all()
+    );
+    let cmds = printed_commands(&o.stdout);
+    assert_eq!(cmds.len(), 2, "{}", o.all());
+    assert!(
+        cmds[0].ends_with(&format!(
+            " --unit {UNIT_B} --to {} --overwrite",
+            to.join(UNIT_B).display()
+        )),
+        "{}",
+        cmds[0]
+    );
+    assert!(cmds[1].contains(" --paths-from "), "{}", cmds[1]);
+    real_tar(&h);
+    mend(t, &h);
+    for cmd in &cmds {
+        let o = run_printed(&h, cmd, &ke);
+        assert_eq!(o.code, 0, "{cmd}\n{}", o.all());
+    }
+    for unit in [UNIT_A, UNIT_B] {
+        assert_restored(t, unit, &to.join(unit));
+    }
+}
+
+/// H1 at `quit`: the run that stopped says tar's failure too.
+#[test]
+fn a_tar_that_failed_is_said_when_the_heir_quits() {
+    let t = &three_copies()[0];
+    let h = Heir::of(t);
+    let ke = key(&h, Who::Escrow);
+    let to = h.dest("r");
+    losing_tar(&h, &to, "empty", "tar: x: Cannot open: Permission denied");
+    let o = h.run_prompted(
+        &[
+            "--restore",
+            "--key",
+            &ke,
+            "--unit",
+            UNIT_B,
+            "--to",
+            dest_str(&to),
+            "--no-file-check",
+        ],
+        |_, _| Some("quit".to_string()),
+    );
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(o.stdout.contains("RESTORE STOPPED at your request"));
+    assert!(o.stdout.contains(TAR_FAILED_SAID), "{}", o.all());
+}
+
 /// The note under H1: a tar given no member at all ends 2 with "This does not
 /// look like a tar archive". That is said of nothing: with every slice of the
 /// unit left out, neither the note nor the verdict speaks of tar.
