@@ -390,7 +390,9 @@ cleanup() {
   reseal || true
   exit "$rc"
 }
-trap cleanup EXIT
+# The cleanup is the EXIT trap from the main part on (the end of the script),
+# once every function it calls is defined: an exit before that (--help, a
+# usage error, a missing tool) has made nothing to clean.
 trap 'exit 130' INT
 trap 'exit 129' HUP
 trap 'exit 143' TERM
@@ -5987,6 +5989,7 @@ do_find() {
 
 # ---- main ----
 
+trap cleanup EXIT
 case $MODE in
 restore) do_restore ;;
 *)
