@@ -172,6 +172,7 @@ ABSENT_HOW=fresh # which restore says what to do about slices not in the drive: 
 ABSENT_DEST=""
 RUN_UNITS=1      # how many units this run restores
 TAR_OPEN=0       # 1 while tar's input (fd 4) is open
+TAR_RAN=0        # 1 once tar was started on the destination: it may hold files of this run
 TAR_FROM=""      # the byte of the unit's stream the tar run is fed from
 FED_TO=0         # the byte up to which that run was given all it was fed
 FEEDING=0        # the slice being prepared or fed
@@ -317,8 +318,7 @@ full_at_exit() { # <exit status>
       echo "       Nothing on the tape is wrong. Free space there, or give --work DIR on another disk, then go on with:" >&2
       continue_lines "       " >&2
     else
-      echo "       Nothing on the tape is wrong. Free space there, or give --work DIR on another disk, and run the same command again;" >&2
-      echo "       if that run says the directory holds no damaged-file list of this unit, give --overwrite as well." >&2
+      echo "       Nothing on the tape is wrong. Free space there, or give --work DIR on another disk, and $(rerun_words)." >&2
     fi
   elif stopped_in_several; then
     echo "       The work directory $WORK is full. Nothing on the tape is wrong. Free space there, or give --work DIR" >&2
@@ -326,7 +326,7 @@ full_at_exit() { # <exit status>
     continue_lines "       " >&2
   else
     echo "       The work directory $WORK is full. Nothing on the tape is wrong. Free space there, or give --work DIR" >&2
-    echo "       on a larger disk, and run the same command again." >&2
+    echo "       on a larger disk, and $(rerun_words)." >&2
   fi
   if stopped_in_several; then done_damage fatal; fi
 }
@@ -337,6 +337,29 @@ full_at_exit() { # <exit status>
 # --overwrite with it, which restores them again.
 stopped_in_several() {
   [ "$MODE" = restore ] && [ "$EACH_OWN" = 1 ] && [ "$BEGUN" -gt 0 ] && [ -n "$CUR_UNIT" ]
+}
+
+# How the command of a run that stopped is given again. Once tar was started
+# the destination is not empty, and a rerun is refused there without
+# --overwrite, unless the damaged-file list of the unit is in it, or the run is
+# the repair, whose list names what it replaces. Said outright: the refusal is
+# not one the heir can wait for, since a root recorded read-only with no list
+# in it is refused before it, in other words.
+rerun_words() {
+  if [ "$MODE" != restore ] || [ "$TAR_RAN" = 0 ] || [ -n "$PATHS_FROM" ]; then
+    printf 'run the same command again'
+  elif [ ${#PATHS[@]} -eq 0 ] && [ "$(head -n 1 "$TO/.tapectl-damaged-files.txt" 2>/dev/null || true)" = "$(list_header)" ]; then
+    printf 'run the same command again'
+  else
+    printf 'run the same command again with --overwrite%s' "$(unit_for_all)"
+  fi
+}
+
+# With --overwrite, --all is given up for the one unit it restores straight
+# into --to: a run given --all opens no --to that is read-only (open_to), and
+# the unit's root may be.
+unit_for_all() {
+  if [ "$ALL" = 1 ] && [ "$EACH_OWN" = 0 ]; then printf ', and with --unit NAME in place of --all'; fi
 }
 
 cleanup() {
@@ -667,8 +690,7 @@ die_io() { # <what failed> <text the tool printed> <directory written to>
       echo "       Nothing on the tape is wrong. Free space there, or give --work DIR on another disk, then go on with:" >&2
       continue_lines "       " >&2
     else
-      echo "       Nothing on the tape is wrong. Free space there, or give --work DIR on another disk, and run the same command again;" >&2
-      echo "       if that run says the directory holds no damaged-file list of this unit, give --overwrite as well." >&2
+      echo "       Nothing on the tape is wrong. Free space there, or give --work DIR on another disk, and $(rerun_words)." >&2
     fi
   elif stopped_in_several; then
     echo "       Nothing on the tape is wrong. Free space there, or give --work DIR on a larger disk" >&2
@@ -676,7 +698,7 @@ die_io() { # <what failed> <text the tool printed> <directory written to>
     continue_lines "       " >&2
   else
     echo "       Nothing on the tape is wrong. Free space there, or give --work DIR on a larger disk" >&2
-    echo "       (a directory on a file system that holds files and directories), and run the same command again." >&2
+    echo "       (a directory on a file system that holds files and directories), and $(rerun_words)." >&2
   fi
   if stopped_in_several; then done_damage fatal; fi
   : >"$WORK/fatal.flag" 2>/dev/null || true
@@ -694,8 +716,7 @@ die_dest_io() { # <what failed> <text the tool printed> <destination>
     continue_lines "       " >&2
     done_damage fatal
   else
-    echo "       Nothing on the tape is wrong. Free space there (or make it writable) and run the same command again;" >&2
-    echo "       if that run says the directory holds no damaged-file list of this unit, give --overwrite as well." >&2
+    echo "       Nothing on the tape is wrong. Free space there (or make it writable) and $(rerun_words)." >&2
   fi
   : >"$WORK/fatal.flag" 2>/dev/null || true
   exit 1
@@ -2840,7 +2861,7 @@ check_destination() {
       TO_HELD_LIST=1
       return 0
     fi
-    die "--to $(safe_str "$TO") is not empty, and no damaged-file list is in it. Restore into an empty or new directory, or give --overwrite to replace files that are there. To finish a restore that stopped: of one unit, run the same command with --overwrite; of several, run the command its last lines printed (the same command with --overwrite restores again the units it finished)."
+    die "--to $(safe_str "$TO") is not empty, and no damaged-file list is in it. Restore into an empty or new directory, or give --overwrite to replace files that are there. To finish a restore that stopped: of one unit, run the same command with --overwrite$(unit_for_all); of several, run the command its last lines printed (the same command with --overwrite restores again the units it finished)."
   fi
 }
 
@@ -3095,12 +3116,12 @@ prepare_slice() { # <slice number>
       feeder_fatal "writing slice $k into the work directory failed: $(printf '%s' "$text" | head -n 1). The work directory $WORK is full or not writable. It is on the destination's disk: the destination $(safe_str "$TO") is full, or not writable. Nothing on the tape is wrong: free space there, or give --work DIR on another disk, then go on with:
 $(continue_lines "       ")$(also=$(done_damage fatal 2>&1); [ -z "$also" ] || printf '\n%s' "$also")"
     elif work_on_dest; then
-      feeder_fatal "writing slice $k into the work directory failed: $(printf '%s' "$text" | head -n 1). The work directory $WORK is full or not writable. It is on the destination's disk: the destination $(safe_str "$TO") is full, or not writable. Nothing on the tape is wrong: free space there, or give --work DIR on another disk, and run the same command again; if that run says the directory holds no damaged-file list of this unit, give --overwrite as well."
+      feeder_fatal "writing slice $k into the work directory failed: $(printf '%s' "$text" | head -n 1). The work directory $WORK is full or not writable. It is on the destination's disk: the destination $(safe_str "$TO") is full, or not writable. Nothing on the tape is wrong: free space there, or give --work DIR on another disk, and $(rerun_words)."
     elif stopped_in_several; then
       feeder_fatal "writing slice $k into the work directory failed: $(printf '%s' "$text" | head -n 1). The work directory $WORK is full or not writable. Nothing on the tape is wrong: free space there or give --work DIR on a larger disk, then go on with:
 $(continue_lines "       ")$(also=$(done_damage fatal 2>&1); [ -z "$also" ] || printf '\n%s' "$also")"
     fi
-    feeder_fatal "writing slice $k into the work directory failed: $(printf '%s' "$text" | head -n 1). The work directory $WORK is full or not writable. Nothing on the tape is wrong: free space there or give --work DIR on a larger disk."
+    feeder_fatal "writing slice $k into the work directory failed: $(printf '%s' "$text" | head -n 1). The work directory $WORK is full or not writable. Nothing on the tape is wrong: free space there or give --work DIR on a larger disk, and $(rerun_words)."
   fi
   # age ended 0, and tee or sha256sum said something that is not a full disk (a
   # file too large for the work directory's file system, an I/O error): the
@@ -3633,6 +3654,7 @@ wait_tar() { # [tenths of a second to wait]
 
 tar_open() { # <destination> <the byte of the stream it is fed from, or nothing past the last slice>
   rm -f "$WORK/tar.rc" "$WORK/tar.err"
+  TAR_RAN=1
   TAR_FROM=$2
   FED_TO=0
   unseal "$1"
@@ -5086,7 +5108,7 @@ do_restore() {
     return 1
   fi
   if [ "$TAR_FAILED" -gt 0 ]; then
-    say "RESTORE INCOMPLETE: tar ended with a status other than 0, and --no-file-check runs no check to say what it restored. Run again without --no-file-check to learn which files are whole."
+    say "RESTORE INCOMPLETE: tar ended with a status other than 0, and --no-file-check runs no check to say what it restored. Run the same command again without --no-file-check and with --overwrite$(unit_for_all) to learn which files are whole."
     return 1
   fi
   [ -z "$TABLE_REFUSED" ] && [ -z "$NAME_REFUSED" ] && [ -z "$AWK_REFUSED" ] && [ -z "$LOST_UNITS" ] || return 1
@@ -5130,7 +5152,7 @@ same_command_lines() { # <listed 0|1> <directory>
   elif [ "$EACH_OWN" = 0 ] && [ "$1" = 1 ]; then
     say "  run the same command again: it continues from the damaged-file list in $(safe_str "$2"), and restores only what that list names."
   elif [ "$EACH_OWN" = 0 ]; then
-    say "  run the same command again with --overwrite: the unit is restored again over what is there (no damaged-file list names every file not restored)."
+    say "  run the same command again with --overwrite$(unit_for_all): the unit is restored again over what is there (no damaged-file list names every file not restored)."
   else
     return 1
   fi
@@ -5220,7 +5242,7 @@ done_damage() { # verdict|fatal
   [ "$1" = verdict ] || how=fatal
   damage_verdicts "$how" "$DONE_DAMAGED" "$DONE_NOT_MADE" "$DONE_DECOMP_LEFT" "$DONE_DECOMP_UNITS" "$DONE_DECOMP_NAMES" "$DONE_OTHER_UNITS" ${DONE_DECOMP_UNIT_LIST[@]+"${DONE_DECOMP_UNIT_LIST[@]}"}
   if [ -n "$DONE_TAR_FAILED" ]; then
-    damage_line "$how" "tar ended with a status other than 0 for unit(s) $DONE_TAR_FAILED, which this run finished before it stopped, and --no-file-check runs no check to say what it restored. Run each again without --no-file-check to learn which files are whole."
+    damage_line "$how" "tar ended with a status other than 0 for unit(s) $DONE_TAR_FAILED, which this run finished before it stopped, and --no-file-check runs no check to say what it restored. Run each again without --no-file-check, --unit NAME --to DIR/NAME --overwrite, to learn which files are whole."
   fi
 }
 
@@ -5310,8 +5332,11 @@ continue_unprintable() { # <unit>...
 # short (its damaged-file list is in it) may have been given a recorded mode
 # without owner write: it is opened to its owner, for the work directory and
 # the sweep, and given that mode back (reseal) at the unit's end, or by the
-# cleanup (r25-delta heir-res-1). No other --to is opened (r27-delta
-# heir-verdict-1). A run of several units into such a folder opens it again
+# cleanup (r25-delta heir-res-1). So is one this user owns when the run writes
+# straight into it: named paths, a repair, or one unit with --overwrite, which
+# are the commands this script prints for a unit that has no list. No other
+# --to is opened (r27-delta heir-verdict-1): not for --all, nor for several
+# units, for which it is only the parent. A run of several units into such a folder opens it again
 # for each, since each unit's end gives the mode back. Returns 1 when --to
 # cannot be written.
 open_to() {
@@ -5322,8 +5347,15 @@ open_to() {
   for f in "${TO%/}"/.tapectl-damaged-files.tx[t]; do
     [ "$f" = "${TO%/}/.tapectl-damaged-files.tx[t]" ] || there=1
   done
-  [ "$there" = 1 ] || [ -f "$TO/.tapectl-damaged-files.txt" ] || return 1
+  [ "$there" = 1 ] || [ -f "$TO/.tapectl-damaged-files.txt" ] || { [ -O "$TO" ] && writes_into_to; } || return 1
   open_dir "$TO"
+}
+
+# Does this run write straight into --to, over what may be there? With no
+# --unit and no --all the envelope must hold one unit, or the run is refused.
+writes_into_to() {
+  [ ${#PATHS[@]} -eq 0 ] && [ -z "$PATHS_FROM" ] || return 0
+  [ "$OVERWRITE" = 1 ] && [ "$ALL" = 0 ] && [ ${#UNITS[@]} -le 1 ]
 }
 
 # The nearest folder above $1 that is there, --to at the last, in REPLY.

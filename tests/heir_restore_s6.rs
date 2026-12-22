@@ -5554,3 +5554,243 @@ fn a_tar_that_dies_over_a_read_only_root_leaves_it_read_only() {
     );
     assert_eq!(mode_of(&dest), 0o555, "{}", o.all());
 }
+
+// ---- r29: the commands the script prints, over a root recorded read-only ----
+
+/// A tar that extracts all it is given into `dest` or below and then fails as
+/// it does on a full disk (or with `words` of another failure).
+fn tar_failing_in(h: &Heir, dest: &std::path::Path, words: &str) {
+    let real = heir::host_tool("tar").unwrap();
+    h.put_tool(
+        "tar",
+        &format!(
+            "#!/bin/bash\ncase \"$*\" in\n  *\"-C {to}/.tapectl\"*) ;;\n  *\"-C {to}\"*)\n    {real} \"$@\"\n    echo x >>\"$FAKE_TAPE/fired.tar-failing\"\n    echo '{words}' >&2\n    exit 2 ;;\nesac\nexec {real} \"$@\"\n",
+            to = dest.display(),
+            real = real.display()
+        ),
+    );
+}
+
+/// The command a run printed on a line of its own.
+fn printed_command(o: &heir::Out) -> String {
+    o.all()
+        .lines()
+        .map(str::trim)
+        .find(|l| l.contains("RESTORE.sh --restore --key KEY"))
+        .unwrap_or_else(|| panic!("no command is printed: {}", o.all()))
+        .to_string()
+}
+
+/// r29-1: a unit root recorded 0555 that holds no damaged-file list. Every
+/// command the script prints, or says to give again, for such a unit is run
+/// as it says, as an ordinary user with no --work: it restores, and the root
+/// ends at 0555. (Each was refused: "cannot make a work directory".)
+#[test]
+fn each_command_the_script_gives_runs_over_a_read_only_root_with_no_list() {
+    if running_as_root() {
+        eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+        return;
+    }
+    const FULL: &str = "tar: big: Cannot write: No space left on device";
+    const OTHER: &str = "tar: Exiting with failure status due to previous errors";
+    let t = sealed_root();
+    let real = heir::host_tool("tar").unwrap();
+    let large = format!("{}-large.bin", heir::UNIT_B);
+    // The unit is whole at `at`, its root 0555 and no list in it.
+    let sealed = |what: &str, at: &std::path::Path| {
+        assert_eq!(mode_of(at), 0o555, "{what}, control: the root is sealed");
+        assert!(
+            !at.join(".tapectl-damaged-files.txt").exists(),
+            "{what}, control: no list"
+        );
+    };
+    let done = |what: &str, at: &std::path::Path, o: &heir::Out| {
+        assert_eq!(o.code, 0, "{what}: {}", o.all());
+        assert!(o.stdout.contains("RESTORE COMPLETE"), "{what}: {}", o.all());
+        let got = heir::tree(at);
+        for (path, bytes) in unit_files(t, heir::UNIT_B) {
+            assert_eq!(got.get(path), Some(bytes), "{what}: {path}");
+        }
+        assert_eq!(mode_of(at), 0o555, "{what}: the root's recorded mode");
+    };
+
+    // The destination fills in the last unit of --all --no-file-check: the
+    // command printed is that unit's own, with --overwrite.
+    {
+        let what = "the last unit of several";
+        let h = Heir::of(t);
+        let ko = key(&h, Who::Operator);
+        let dest = h.dest("several");
+        let _w = Writable(dest.clone());
+        let at = dest.join(heir::UNIT_B);
+        tar_failing_in(&h, &at, FULL);
+        let o = h.run(&[
+            "--restore",
+            "--key",
+            &ko,
+            "--all",
+            "--no-file-check",
+            "--to",
+            dstr(&dest),
+        ]);
+        assert_eq!(o.code, 1, "{what}: {}", o.all());
+        assert!(h.fired("tar-failing") > 0, "{what}: {}", o.all());
+        sealed(what, &at);
+        let cmd = printed_command(&o);
+        assert!(
+            cmd.contains("--no-file-check --overwrite") && cmd.contains(dstr(&at)),
+            "{what}: {cmd}"
+        );
+        h.link_tool("tar", &real);
+        done(what, &at, &run_printed(&h, &cmd, &ko));
+    }
+
+    // One unit: what the first run is given, the words it answers with, and
+    // the arguments they ask for, all with --to.
+    struct Row<'a> {
+        what: &'a str,
+        first: Vec<&'a str>,
+        fails: Option<&'a str>,
+        says: &'a str,
+        again: Vec<&'a str>,
+    }
+    let b = ["--unit", heir::UNIT_B];
+    let rows = [
+        Row {
+            what: "a finished unit, refused without --overwrite",
+            first: b.to_vec(),
+            fails: None,
+            says: "of one unit, run the same command with --overwrite;",
+            again: [&b[..], &["--overwrite"]].concat(),
+        },
+        Row {
+            what: "the destination is full, no check",
+            first: [&b[..], &["--no-file-check"]].concat(),
+            fails: Some(FULL),
+            says: "run the same command again with --overwrite: the unit is restored again",
+            again: [&b[..], &["--no-file-check", "--overwrite"]].concat(),
+        },
+        Row {
+            what: "the only unit of the key, with no --unit",
+            first: vec!["--no-file-check"],
+            fails: Some(FULL),
+            says: "run the same command again with --overwrite: the unit is restored again",
+            again: vec!["--no-file-check", "--overwrite"],
+        },
+        Row {
+            what: "the only unit of the key, with --all",
+            first: vec!["--all", "--no-file-check"],
+            fails: Some(FULL),
+            says: "again with --overwrite, and with --unit NAME in place of --all:",
+            again: [&b[..], &["--no-file-check", "--overwrite"]].concat(),
+        },
+        Row {
+            what: "tar failed, no check",
+            first: [&b[..], &["--no-file-check"]].concat(),
+            fails: Some(OTHER),
+            says:
+                "Run the same command again without --no-file-check and with --overwrite to learn",
+            again: [&b[..], &["--overwrite"]].concat(),
+        },
+        Row {
+            what: "a named path that is there",
+            first: [&b[..], &["--path", &large]].concat(),
+            fails: None,
+            says: "Give --overwrite to replace the named files",
+            again: [&b[..], &["--path", &large, "--overwrite"]].concat(),
+        },
+    ];
+    for row in &rows {
+        let what = row.what;
+        let h = Heir::of(t);
+        let kb = key(&h, Who::TenantB);
+        let dest = h.dest("one");
+        let _w = Writable(dest.clone());
+        let base = ["--restore", "--key", &kb, "--to", dstr(&dest)];
+        if let Some(words) = row.fails {
+            tar_failing_in(&h, &dest, words);
+        } else {
+            let o = h.run(&[&base[..], &b[..]].concat());
+            assert_eq!(o.code, 0, "{what}: {}", o.all());
+            sealed(what, &dest);
+        }
+        let o = h.run(&[&base[..], &row.first[..]].concat());
+        assert_eq!(o.code, 1, "{what}: {}", o.all());
+        assert!(o.all().contains(row.says), "{what}: {}", o.all());
+        sealed(what, &dest);
+        h.link_tool("tar", &real);
+        let o = h.run(&[&base[..], &row.again[..]].concat());
+        done(what, &dest, &o);
+    }
+
+    // A named path that is gone, and the repair with its list kept elsewhere.
+    for repair in [false, true] {
+        let what = if repair { "--paths-from" } else { "--path" };
+        let h = Heir::of(t);
+        let kb = key(&h, Who::TenantB);
+        let dest = h.dest("repaired");
+        let _w = Writable(dest.clone());
+        let run = large_run(t, &h, &kb);
+        let base = ["--restore", "--key", &kb, "--to", dstr(&dest)];
+        let list = h.dest("kept").join("list.txt");
+        if repair {
+            h.flip(run[1], 4000);
+            let o = h.run(&base);
+            assert_eq!(o.code, 1, "{what}: {}", o.all());
+            h.flip(run[1], 4000);
+            set_mode(&dest, 0o755);
+            std::fs::rename(dest.join(".tapectl-damaged-files.txt"), &list).unwrap();
+            set_mode(&dest, 0o555);
+        } else {
+            let o = h.run(&base);
+            assert_eq!(o.code, 0, "{what}: {}", o.all());
+            set_mode(&dest, 0o755);
+            std::fs::remove_file(dest.join(&large)).unwrap();
+            set_mode(&dest, 0o555);
+        }
+        sealed(what, &dest);
+        let list = dstr(&list).to_string();
+        let more = if repair {
+            vec!["--paths-from", &list]
+        } else {
+            [&b[..], &["--path", &large]].concat()
+        };
+        let o = h.run(&[&base[..], &more[..]].concat());
+        done(what, &dest, &o);
+    }
+}
+
+/// r29-1, the other side: the parent of several units, or an --all into it, is
+/// not opened by --overwrite: it is a folder of the heir's own.
+#[test]
+fn a_read_only_parent_of_several_units_is_not_opened_by_overwrite() {
+    if running_as_root() {
+        eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+        return;
+    }
+    let h = Heir::of(two());
+    let ko = key(&h, Who::Operator);
+    let several = ["--unit", heir::UNIT_A, "--unit", heir::UNIT_B];
+    for choice in [&["--all"][..], &several[..]] {
+        let dest = h.dest("parent");
+        let _w = Writable(dest.clone());
+        set_mode(&dest, 0o555);
+        let base = [
+            "--restore",
+            "--key",
+            &ko,
+            "--overwrite",
+            "--to",
+            dstr(&dest),
+        ];
+        let o = h.run(&[&base[..], choice].concat());
+        assert_eq!(o.code, 1, "{choice:?}: {}", o.all());
+        assert!(
+            o.stderr.contains("FATAL: cannot make a work directory in"),
+            "{choice:?}: {}",
+            o.all()
+        );
+        assert_eq!(mode_of(&dest), 0o555, "{choice:?}");
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0, "{choice:?}");
+    }
+}
