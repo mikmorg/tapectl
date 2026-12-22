@@ -1299,12 +1299,17 @@ fn write_target_way_on(label: &str, status: &str) -> String {
                         consent point (ADR-0010)";
     match status {
         "erased" => format!("To write this cartridge again, run {INIT}."),
+        // The status is all this error knows: the cartridge's own status and
+        // the volume's condition are named as cases (review 16 nits).
         "retired" => format!(
             "To write this cartridge again, erase it first (`tapectl cartridge erase`, with it \
-             in the drive), then run {INIT}."
+             in the drive), then run {INIT}. The init refuses a cartridge retired for good \
+             (`retired_permanent`) until `tapectl cartridge unretire <BARCODE>` says it is \
+             usable after all."
         ),
         _ => format!(
-            "It is a recorded copy: leave it as it is and write what is staged to another \
+            "It is a recorded copy (a quarantined one counts as no copy, and is still never \
+             written again): leave it as it is and write what is staged to another \
              cartridge (`tapectl volume write <NEW-LABEL> --init`). To reuse this cartridge \
              instead, give the volume up first (`tapectl volume retire {label}`, which refuses \
              while it holds the only copy of a unit), erase it (`tapectl cartridge erase`, with \
@@ -1358,6 +1363,10 @@ mod tests {
             at(&msg, "`tapectl cartridge erase`") < at(&msg, "`tapectl volume init <new-label>`"),
             "{msg}"
         );
+        // The init's own refusal of a cartridge retired for good, and its
+        // way back (`binding::refuse_retired`).
+        at(&msg, "`tapectl cartridge unretire <BARCODE>`");
+        assert!(text("sealed").contains("a quarantined one counts as no copy"));
         let msg = text("erased");
         assert!(
             !msg.contains("cartridge erase") && !msg.contains("volume retire"),
