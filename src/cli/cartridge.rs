@@ -622,6 +622,7 @@ pub fn run(
                     "cartridge \"{barcode}\" already exists"
                 )));
             }
+            refuse_barcode_that_is_a_chip_serial(conn, barcode, None)?;
             // ADR-0012 amendment, 2026-09-16 (issue #197): `serial` here is
             // an unconfirmed operator CLAIM, stored in `operator_serial`
             // below -- never `serial_number`, which is written only from a
@@ -1167,6 +1168,7 @@ pub fn run(
                     "cartridge \"{new_barcode}\" already exists; choose a different barcode"
                 )));
             }
+            refuse_barcode_that_is_a_chip_serial(conn, new_barcode, Some(id))?;
             // Tier 1 (ADR-0008): no consent gate, but still honours
             // --dry-run like its peers (Retire, MarkErased).
             if dry_run {
@@ -1525,7 +1527,7 @@ struct EditOutcome {
 /// A capacity as `register` and `edit --capacity` echo it: decimal, then
 /// the exact bytes parsed, and whose default it is when it is one (ADR-0012
 /// item 365, Q8, review 15 G3-3).
-fn capacity_echo(bytes: i64, default_of: Option<&str>) -> String {
+pub(crate) fn capacity_echo(bytes: i64, default_of: Option<&str>) -> String {
     let shown = format!(
         "{} ({bytes} bytes)",
         crate::util::format_bytes_decimal(bytes)
@@ -1805,6 +1807,35 @@ fn refuse_serial_confirmed_elsewhere(conn: &Connection, serial: &str, barcode: &
         )));
     }
     Ok(())
+}
+
+/// Refuse `barcode` as a cartridge's barcode when it is ANOTHER cartridge's
+/// chip serial (review 16 TC-2): every `<CARTRIDGE>` argument is a barcode or
+/// a chip serial (item 208), so the two rows would answer to one name, and
+/// `find_cartridge` refuses that name for good, `relabel` included. `own` is
+/// the row being relabelled: its own chip serial is a barcode it may wear.
+fn refuse_barcode_that_is_a_chip_serial(
+    conn: &Connection,
+    barcode: &str,
+    own: Option<i64>,
+) -> Result<()> {
+    let other: Option<String> = conn
+        .query_row(
+            "SELECT barcode FROM cartridges WHERE serial_number = ?1 AND id IS NOT ?2",
+            params![barcode, own],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match other {
+        Some(other) => Err(TapectlError::Other(format!(
+            "\"{barcode}\" is the chip serial of cartridge \"{other}\", and a cartridge is \
+             named by its barcode or its chip serial: a second cartridge wearing it as a \
+             barcode could never be named again. If this is that cartridge, it is already \
+             registered as \"{other}\"; otherwise choose a different barcode. Nothing was \
+             changed."
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// The result of `cartridge edit --serial` (ADR-0012 amendment, 2026-09-16;
@@ -3414,6 +3445,48 @@ mod tests {
                 ..Globals::default()
             },
         )
+    }
+
+    /// Review 16 TC-2: a barcode that is ANOTHER cartridge's chip serial
+    /// would make both rows answer to one name, and `find_cartridge` then
+    /// refuses that name for good. `relabel` and `register` refuse the write
+    /// that makes it, naming the row whose serial it is. A cartridge may
+    /// still be relabelled to its own chip serial (the control).
+    #[test]
+    fn a_barcode_that_is_another_cartridges_chip_serial_is_refused() {
+        let conn = crate::db::open_memory().unwrap();
+        register(&conn, "C2", "LTO-6", None, None).unwrap();
+        register(&conn, "SER2", "LTO-6", None, None).unwrap();
+        conn.execute(
+            "UPDATE cartridges SET serial_number = 'CHIPX' WHERE barcode = 'C2'",
+            [],
+        )
+        .unwrap();
+
+        let err = relabel(&conn, "SER2", "CHIPX", false).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("CHIPX"), "{msg}");
+        assert!(msg.contains("\"C2\""), "{msg}");
+        assert!(msg.contains("chip serial"), "{msg}");
+        // A dry run refuses what the real run refuses.
+        assert!(relabel(&conn, "SER2", "CHIPX", true).is_err());
+
+        let err = register(&conn, "CHIPX", "LTO-6", None, None).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("\"C2\""), "{msg}");
+        assert!(msg.contains("chip serial"), "{msg}");
+
+        // Nothing was written, and CHIPX still names one cartridge.
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM cartridges", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(named(&conn, "CHIPX").unwrap(), "C2");
+        assert_eq!(named(&conn, "SER2").unwrap(), "SER2");
+
+        // The control: its own chip serial is a barcode it may wear.
+        relabel(&conn, "C2", "CHIPX", false).expect("its own serial");
+        assert_eq!(named(&conn, "CHIPX").unwrap(), "CHIPX");
     }
 
     #[test]
