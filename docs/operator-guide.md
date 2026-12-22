@@ -4345,9 +4345,10 @@ refuses an older age by name, with its version and path. The Heir Kit carries ag
    `--paths-from` that list on another tape of the same unit and version restores them.
    A unit that continues on another cartridge asks for the next one at a prompt.
 
-   A restore with no `--unit` or `--all` that finds one unit in
-   the first envelope your key opens restores it, and then says how many other
-   envelopes the key opened and how many other units they list. An operator or
+   A restore with no `--unit` or `--all` restores a unit only when the envelopes
+   your key opened list exactly one. With several it restores nothing and stops
+   with `FATAL: multiple units found; specify one with --unit NAME, or --all. Units:`
+   and the list (exit 1): run it again with `--unit`, or with `--all`. An operator or
    escrow key opens every tenant's envelope, so `--list`, then `--all` into a
    new directory, is how you take all of it.
 
