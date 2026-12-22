@@ -602,12 +602,13 @@ Marking a unit **tape-only**
 say "the tapes are now the only copy, and I may delete the disk copy". Because
 that is irreversible in practice, the command is gated:
 
-- A unit that was **never archived** (it has no snapshot at all) is refused
-  outright. No flag overrides this. The check reads the unit's directory, so
-  it works only while that directory is still at the unit's recorded path. If
-  the directory has moved or is gone, a never-archived unit falls through to
-  the four facts below, and its zero copies become a shortfall that `--force`
-  or `--yes` confirms. Check `snapshot list` before you confirm.
+- A unit that **no tape holds** is refused outright, and no flag overrides
+  this: not `--force`, not `--yes` (ADR-0008 Tier 3). That is a unit never
+  archived, one snapshotted or staged but never written, one whose every copy
+  is on a volume that is retired, erased or quarantined, and one whose only
+  copies are of versions given up (`reclaimable` or `purged`). The check reads
+  the catalog, so it holds whether or not the unit's directory is still at its
+  recorded path. The refusal names the write to make first.
 - A unit whose policy cannot be resolved (for example, a malformed dotfile) is
   refused. The gate does not guess at a policy.
 - Otherwise the command checks the unit against four facts: its copies against
@@ -756,13 +757,12 @@ The commands that take a copy out of service (`volume retire`,
 `volume compact-finish`, `cartridge retire` and `cartridge mark-erased`) also
 have a floor. Removing the last eligible copy of a live version is refused
 outright, and no flag reaches it. `unit mark-tape-only` and
-`snapshot mark-reclaimable` remove no copy, so they have no such floor. With
-consent, `unit mark-tape-only` marks a unit that has no copy on tape.
-`snapshot mark-reclaimable` releases a version even when the newer version
-that replaces it has no eligible copy. Their hard stops are different: a unit
-that was never archived is refused outright while its directory is still at
-its recorded path, and a version with no newer current version needs an
-explicit `--force`. See
+`snapshot mark-reclaimable` remove no copy, so their hard stops are different.
+`unit mark-tape-only` refuses a unit that no tape holds, whatever the flags;
+once one tape holds it, a shortfall below the floor is a question that consent
+answers. `snapshot mark-reclaimable` releases a version even when the newer
+version that replaces it has no eligible copy, and a version with no newer
+current version needs an explicit `--force`. See
 [Tape-only units](#tape-only-units),
 [Snapshot and Version](#snapshot-and-version) and
 [ADR-0008](adr/0008-destructive-consent-tiers.md).

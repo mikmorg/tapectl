@@ -303,7 +303,9 @@ multiplier raised names it: `(tape-only 2x)`. A unit that falls short of any of 
 dirty, is a Tier-2 shortfall ([ADR-0008](adr/0008-destructive-consent-tiers.md)): a
 terminal is asked to confirm, `--force` or the global `--yes` confirms in advance, and
 a non-interactive run without either refuses and lists the shortfalls. A unit whose
-policy cannot be resolved is refused.
+policy cannot be resolved is refused, and so is a unit that no tape holds (never
+archived, never written, or every copy on a volume retired, erased or quarantined):
+no flag passes either (Tier 3).
 
 The retire gate uses the same resolved policy. [`volume retire`](cli/volume.md#tapectl-volume-retire),
 [`cartridge retire`](cli/cartridge.md#tapectl-cartridge-retire) and
