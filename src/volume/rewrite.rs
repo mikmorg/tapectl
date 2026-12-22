@@ -2310,23 +2310,31 @@ fn destination_cannot_be_written(
         "by name (a bare `stage clean` keeps them, because \"{destination}\" still has an \
          unfinished write of them on record)"
     );
+    // Review of r31-a, F2: what the releases also do. The session reclaim
+    // behind `stage clean --force` is not scoped by `--unit`/`--version`.
+    let reach = format!(
+        "Mind what `--force` also does: it removes the kept session of every volume still \
+         waiting to be re-confirmed, \"{destination}\" included, and such a volume then counts \
+         as no copy for good. A bare `stage clean` names them: first finish each other one \
+         (`volume verify`, then `volume resume`). It also releases a set that is still below \
+         its copy floor, so write a copy that is still owed first."
+    );
     let way_on = if copied {
         format!(
             "Every staged slice of the rewrite now has a copy read back in full on another \
              volume, so the hold is lifted and nothing is left to write. Release each set's \
-             staging {named}: {releases}. `--force` also releases a set that is still below \
-             its copy floor, so write a copy that is still owed first. `{resume}` then closes \
-             the rewrite's record."
+             staging {named}: {releases}. `{resume}` then closes the rewrite's record. {reach}"
         )
     } else {
         format!(
             "The rewrite's staged slices are on no volume read back in full, so they stay \
-             held (nothing releases them, `--force` included). Write them onto another \
+             held (`--force` does not release them). Write them onto another \
              cartridge with a full readback: load a blank one and run `tapectl volume write \
              <LABEL> --init --full-confirm` (it writes everything staged, these slices among \
              them). Once that tape is sealed and read back in full, and not before, release \
              each set's staging {named}: {releases}. `{resume}` then closes the rewrite's \
-             record."
+             record. {reach} Run before that copy exists, the releases free no set and still \
+             remove those sessions."
         )
     };
     // Review 16 S1: a tape that sealed and whose session was then aborted
@@ -5834,9 +5842,15 @@ mod tests {
     /// `stage clean` the text once named releases nothing and `--resume`
     /// says the same again; each `stage clean --unit U --version N --force`
     /// the text names now is run as printed, through the CLI's own parser
-    /// and command, and the `--resume` after them closes the record. Before
-    /// the copies elsewhere are read back, the same commands release
-    /// nothing: the hold is the rewrite's, and `--force` does not lift it.
+    /// and command, and the `--resume` after them closes the record.
+    ///
+    /// Run too early, before the copies elsewhere are read back, the same
+    /// commands release no set (the hold is the rewrite's, and `--force`
+    /// does not lift it), but they are not harmless: `--force` removes the
+    /// kept session directory of every volume waiting to be re-confirmed,
+    /// NEW's and another's here, and neither can be re-confirmed after that
+    /// (review of r31-a, F2). The message says so before it is run, and what
+    /// it names still ends at a closed record.
     #[test]
     fn the_way_out_of_an_unwritable_destination_runs_to_a_closed_record() {
         use crate::cli::remedy_commands::{assert_parses, named_commands, run_stage_command};
@@ -5848,6 +5862,59 @@ mod tests {
         o.only_copy_on_staging = Some("SRC");
         rewrite(&s.w.conn, &s.w.config, &fake, &o).unwrap_err();
         destination_aborted_after_its_seal(&s, true);
+        // Another volume in the same state: sealed, its session aborted.
+        s.w.conn
+            .execute_batch(
+                "INSERT INTO volumes (label, backend_type, backend_name, media_type,
+                                      capacity_bytes, status, sealed_at, uuid)
+                 VALUES ('WAITS', 'lto', 'd', 'LTO-6', 2500000000000, 'initialized',
+                         datetime('now', '-1 day'), 'uuid-waits');",
+            )
+            .unwrap();
+        let id_of = |label: &str| -> i64 {
+            s.w.conn
+                .query_row("SELECT id FROM volumes WHERE label = ?1", [label], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        };
+        s.w.conn
+            .execute(
+                "INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+                 VALUES (?1, ?2, ?3, 'aborted')",
+                params![
+                    s.keepsake.stage_set_id,
+                    s.keepsake.snapshot_id,
+                    id_of("WAITS")
+                ],
+            )
+            .unwrap();
+        let sessions: Vec<std::path::PathBuf> = ["NEW", "WAITS"]
+            .iter()
+            .map(|label| {
+                let dir = std::path::Path::new(&s.w.config.staging.directory)
+                    .join("sessions")
+                    .join(format!("{label}-uuid"));
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join(crate::volume::build::LAYOUT_SIDECAR), b"{}").unwrap();
+                s.w.conn
+                    .execute(
+                        "UPDATE writes SET session_dir = ?1 WHERE volume_id = ?2",
+                        params![dir.to_str().unwrap(), id_of(label)],
+                    )
+                    .unwrap();
+                s.w.conn
+                    .execute(
+                        "INSERT INTO events (timestamp, entity_type, entity_id, entity_label,
+                                             action)
+                         VALUES (datetime('now', '-30 minutes'), 'volume', ?1, ?2,
+                                 'write_aborted')",
+                        params![id_of(label), label],
+                    )
+                    .unwrap();
+                dir
+            })
+            .collect();
         let staged = |c: &Connection| -> i64 {
             scalar(
                 c,
@@ -5880,11 +5947,40 @@ mod tests {
             "the write and its readback, then the release: {msg}"
         );
         assert!(msg.contains("and not before"), "{msg}");
+        assert!(msg.contains("can still finish on this cartridge"), "{msg}");
+        for says in [
+            "removes the kept session of every volume still waiting to be re-confirmed, \"NEW\" \
+             included",
+            "below its copy floor",
+            "free no set and still remove those sessions",
+        ] {
+            assert!(msg.contains(says), "{says:?} in: {msg}");
+        }
+        // The bare `stage clean` it sends the reader to keeps both sessions.
+        run_stage_command("tapectl stage clean", &s.w.conn, &paths, &s.w.config).unwrap();
+        assert!(sessions.iter().all(|d| d.is_dir()), "{sessions:?}");
         for command in releases(&msg) {
             run_stage_command(&command, &s.w.conn, &paths, &s.w.config).unwrap();
         }
-        assert_eq!(staged(&s.w.conn), 2, "held: `--force` releases nothing");
+        assert_eq!(staged(&s.w.conn), 2, "held: `--force` releases no set");
         assert_eq!(holds(&s.w.conn).unwrap().len(), 2);
+        assert!(
+            sessions.iter().all(|d| !d.exists()),
+            "and it removed both kept sessions: {sessions:?}"
+        );
+        for label in ["NEW", "WAITS"] {
+            assert!(
+                !crate::volume::session::aborted_session_layout_on_disk(&s.w.conn, id_of(label))
+                    .unwrap(),
+                "{label} can no longer be re-confirmed"
+            );
+        }
+        // What is lost is the shorter way, not the data: the write elsewhere
+        // is still named, and is followed below.
+        let msg = resume(&s.w.conn, &s.w.config, &fake, "NEW", false)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("it cannot finish on this cartridge"), "{msg}");
 
         // The write onto another cartridge, read back in full.
         copy_elsewhere(&s, &s.keepsake, &[1, 2], true, "OTHER-A");
