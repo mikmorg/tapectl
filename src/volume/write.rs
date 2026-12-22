@@ -4000,6 +4000,30 @@ fn aborted_not_adoptable(
     label: &str,
     verdict: &AbortedAdoption,
 ) -> TapectlError {
+    // Review 16 WP-8: the two verdicts a clean full verify resolves name
+    // "verify, then resume". Resume re-confirms against the session's frozen
+    // layout, so when that is gone (a forced `stage clean` reclaimed the
+    // session directory) the verify would cost hours and the resume after it
+    // would refuse: say so at once. A catalog that cannot answer says
+    // nothing, and the verdict's own text stands.
+    if matches!(
+        verdict,
+        AbortedAdoption::ConditionNotOk { .. }
+            | AbortedAdoption::NoCleanFullVerifyAfterAbort { .. }
+    ) && matches!(
+        session::aborted_session_layout_on_disk(conn, volume_id),
+        Ok(false)
+    ) {
+        return TapectlError::Other(format!(
+            "volume \"{label}\": its write session was aborted after its seal was recorded, so \
+             the tape is physically sealed, but the session's frozen layout is no longer on \
+             disk (its session directory was reclaimed, as a forced `stage clean` does), and \
+             `volume resume` re-confirms an aborted session only against that layout. No \
+             verify changes that: this aborted session cannot be re-confirmed, and the volume \
+             does not count as a copy; copy its data to another volume if it must count as \
+             one. Nothing was written."
+        ));
+    }
     match verdict {
         AbortedAdoption::NotInitialized { status } => TapectlError::VolumeNotWriteTarget {
             label: label.to_string(),
@@ -5486,17 +5510,8 @@ pub fn stopped_write(conn: &Connection, label: &str) -> Result<StoppedWrite> {
 /// directory, and resume cannot re-confirm without it. The retire path is
 /// named always; it is the reuse path for any sealed cartridge.
 fn seal_recorded_refusal(conn: &Connection, label: &str, volume_id: i64) -> Result<String> {
-    let reconfirmable = session::aborted_session_reconfirmable_after_verify(conn, volume_id)? && {
-        let dir: Option<String> = conn
-            .query_row(
-                "SELECT session_dir FROM writes WHERE volume_id = ?1 AND status = 'aborted' \
-                 AND session_dir IS NOT NULL ORDER BY id LIMIT 1",
-                params![volume_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        dir.is_some_and(|d| Path::new(&d).join(build::LAYOUT_SIDECAR).is_file())
-    };
+    let reconfirmable = session::aborted_session_reconfirmable_after_verify(conn, volume_id)?
+        && session::aborted_session_layout_on_disk(conn, volume_id)?;
     let mut msg = format!(
         "refusing to write volume \"{label}\": the catalog RECORDS its seal (a write session \
          sealed this cartridge; `volumes.sealed_at` is set). ADR-0003: sealed volumes are \
@@ -10476,6 +10491,7 @@ mod tests {
     fn volume_resume_of_an_aborted_sealed_quarantined_session_names_volume_verify() {
         let (conn, _tenant_id, stage_set_id) = escrow_check_fixture();
         seed_aborted_session(&conn, stage_set_id, "L6-AQ", true, "quarantined", true);
+        let _frozen = freeze_layout_of_aborted_session(&conn, "L6-AQ", true);
 
         let err = resume_err(&conn, "L6-AQ");
         assert!(
@@ -10504,10 +10520,80 @@ mod tests {
     fn volume_resume_of_an_aborted_sealed_session_without_a_later_verify_names_volume_verify() {
         let (conn, _tenant_id, stage_set_id) = escrow_check_fixture();
         seed_aborted_session(&conn, stage_set_id, "L6-ANV", true, "ok", true);
+        let _frozen = freeze_layout_of_aborted_session(&conn, "L6-ANV", true);
 
         let msg = resume_err(&conn, "L6-ANV").to_string();
         assert!(msg.contains("no passing FULL verify"), "{msg}");
         assert!(msg.contains("tapectl volume verify L6-ANV"), "{msg}");
+    }
+
+    /// Gives `label`'s aborted session a session directory, with its frozen
+    /// layout sidecar in it or (`sidecar` false) reclaimed, as a forced
+    /// `stage clean` leaves it. The directory lives as long as the guard.
+    fn freeze_layout_of_aborted_session(
+        conn: &Connection,
+        label: &str,
+        sidecar: bool,
+    ) -> tempfile::TempDir {
+        let dir = tempfile::TempDir::new().unwrap();
+        if sidecar {
+            std::fs::write(dir.path().join(build::LAYOUT_SIDECAR), b"{}").unwrap();
+        }
+        let changed = conn
+            .execute(
+                "UPDATE writes SET session_dir = ?1
+                  WHERE status = 'aborted'
+                    AND volume_id = (SELECT id FROM volumes WHERE label = ?2)",
+                params![dir.path().to_str().unwrap(), label],
+            )
+            .unwrap();
+        assert!(changed > 0, "{label} has an aborted session");
+        dir
+    }
+
+    /// Review 16 WP-8: an aborted, sealed session whose frozen layout is no
+    /// longer on disk (a forced `stage clean` reclaimed its session
+    /// directory) cannot be re-confirmed, verify or not: `volume resume`
+    /// reads that layout. So the refusal does not send the operator to a
+    /// full verify (hours) and back to a resume that then refuses; it says
+    /// at once that this session cannot be re-confirmed.
+    #[test]
+    fn volume_resume_of_an_aborted_sealed_session_without_its_frozen_layout_names_no_verify() {
+        for (label, condition, session_dir) in [
+            ("L6-GQ", "quarantined", true),
+            ("L6-GOK", "ok", true),
+            ("L6-NOQ", "quarantined", false),
+            ("L6-NOK", "ok", false),
+        ] {
+            let (conn, _tenant_id, stage_set_id) = escrow_check_fixture();
+            seed_aborted_session(&conn, stage_set_id, label, true, condition, true);
+            let _dir = session_dir.then(|| freeze_layout_of_aborted_session(&conn, label, false));
+
+            let msg = resume_err(&conn, label).to_string();
+            assert!(
+                msg.contains("cannot be re-confirmed"),
+                "{label}: the verdict is said at once: {msg}"
+            );
+            assert!(msg.contains("frozen layout"), "{label}: and why: {msg}");
+            assert!(
+                !msg.contains("tapectl volume verify") && !msg.contains("` again"),
+                "{label}: no verify-then-resume, which would refuse after hours: {msg}"
+            );
+            for named in crate::cli::remedy_commands::named_commands(&msg, &[]) {
+                crate::cli::remedy_commands::assert_parses(&named);
+            }
+            let status: String = conn
+                .query_row(
+                    "SELECT status FROM writes WHERE volume_id = (SELECT id FROM volumes WHERE label = ?1)",
+                    params![label],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                status, "aborted",
+                "{label}: a refused resume touches nothing"
+            );
+        }
     }
 
     /// No recorded abort: refused rather than guessed, and no command is

@@ -1952,6 +1952,28 @@ pub fn aborted_session_reconfirmable_after_verify(
     ))
 }
 
+/// Whether the frozen layout of this volume's `aborted` session is still on
+/// disk: its session directory's `layout.json`, which `volume resume` reads
+/// to re-confirm the session. A forced `stage clean` reclaims that directory,
+/// and no verify brings it back, so every text that would name "verify, then
+/// resume" asks this first (issue #330; review 16 WP-8). A session with no
+/// recorded directory has none.
+pub(crate) fn aborted_session_layout_on_disk(conn: &Connection, volume_id: i64) -> Result<bool> {
+    let dir: Option<String> = conn
+        .query_row(
+            "SELECT session_dir FROM writes WHERE volume_id = ?1 AND status = 'aborted' \
+             AND session_dir IS NOT NULL ORDER BY id LIMIT 1",
+            params![volume_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(dir.is_some_and(|d| {
+        std::path::Path::new(&d)
+            .join(crate::volume::build::LAYOUT_SIDECAR)
+            .is_file()
+    }))
+}
+
 impl PlannedSession {
     /// `PlannedSession -> ExecuteOutcome`, checking for interruption via the
     /// real process-global signal flag. See [`Self::execute_checking`] for
