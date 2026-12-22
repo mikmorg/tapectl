@@ -15515,6 +15515,23 @@ fn a_full_destination_without_the_check_goes_on_from_the_list_with_it() {
     let o = walk(&h, &[&args[..], &["--no-file-check"]].concat());
     assert_eq!(o.code, 1, "{}", o.all());
     assert!(!to.join(victim).exists(), "control");
+    // The slices the WARNING gives a reason of their own: the damaged one, and
+    // the rest of the long member it is part of.
+    let reasons: Vec<&str> = o
+        .stderr
+        .lines()
+        .filter(|l| l.starts_with("         slice "))
+        .collect();
+    let other = reasons
+        .iter()
+        .filter(|l| !l.contains("tar stopped"))
+        .count();
+    assert!(
+        reasons
+            .iter()
+            .any(|l| l.contains(&format!("slice {bad}: "))),
+        "control: {reasons:?}"
+    );
     let at = o
         .stdout
         .find("is full: ")
@@ -15523,7 +15540,7 @@ fn a_full_destination_without_the_check_goes_on_from_the_list_with_it() {
     for needle in [
         "run the same command again without --no-file-check: it continues from the damaged-file list",
         "restores each that is missing or differs, on the list or not",
-        "slice(s) of the unit were left out for another reason",
+        &format!("But {other} slice(s) of the unit were left out for another reason"),
     ] {
         assert!(end.contains(needle), "{needle:?}\n{}", o.all());
     }
@@ -15634,6 +15651,45 @@ fn the_units_left_are_gone_on_with_from_their_lists_with_the_check() {
     let o = run_printed(&h, &cmds[0], &ke);
     assert_eq!(o.code, 0, "{}\n{}", cmds[0], o.all());
     assert_restored(t, UNIT_B, &to.join(UNIT_B));
+}
+
+/// H5 where the unit a run stopped in has no list and one after it, not begun,
+/// holds a list of an earlier run: the command carries `--overwrite` for the
+/// first and no `--no-file-check` for the other, and ends, run as printed,
+/// with every file of both.
+#[test]
+fn a_stopped_run_goes_on_with_the_check_for_a_later_units_list() {
+    let t = two();
+    let h = walker(t);
+    let ke = key(&h, Who::Escrow);
+    h.flip(slice_pos(t, UNIT_B, 2), 300);
+    let to = h.dest("r");
+    let args = ["--restore", "--key", &ke, "--to", dest_str(&to), "--all"];
+    let o = walk(&h, &args);
+    assert_eq!(o.code, 1, "control: {}", o.all());
+    assert!(!damaged_list(&to.join(UNIT_B)).is_empty(), "{}", o.all());
+    std::fs::remove_dir_all(to.join(UNIT_A)).unwrap();
+    let fault = faults::copy_full(work::PLAIN_CUT);
+    h.inject(&fault);
+    let o = walk(&h, &[&args[..], &["--no-file-check"]].concat());
+    h.assert_fired(&fault, "the plain cut fills");
+    let cmds = printed_commands(&o.stderr);
+    assert_eq!(cmds.len(), 1, "{}", o.all());
+    assert!(
+        cmds[0].ends_with(&format!(
+            " --unit {UNIT_A} --unit {UNIT_B} --to {} --overwrite",
+            to.display()
+        )),
+        "{}",
+        cmds[0]
+    );
+    h.link_tool(fault.tool(), &heir::host_tool(fault.tool()).unwrap());
+    mend(t, &h);
+    let o = run_printed(&h, &cmds[0], &ke);
+    assert_eq!(o.code, 0, "{}\n{}", cmds[0], o.all());
+    for unit in [UNIT_A, UNIT_B] {
+        assert_restored(t, unit, &to.join(unit));
+    }
 }
 
 /// The functions `others_missing` needs, over `rows` (kind, path) in `dest`,

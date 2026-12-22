@@ -5651,13 +5651,17 @@ checked_words() {
 # decompressor failed in (each in DIR/NAME), and what it does, by
 # continue_command, as continue_lines gives a stopped run's.
 decomp_lines() { # <indent> <unit>...
-  local ind=$1 how=list u
+  local ind=$1 how=list u with=0
   shift
-  for u; do has_list "$u" || how=over; done
+  for u; do if has_list "$u"; then with=1; else how=over; fi; done
+  # Some with a list, some without: --overwrite, and the check for the lists.
+  if [ "$how" = over ] && [ "$with" = 1 ]; then how=check; fi
   continue_command "$how" "$@" || true
   printf '%s%s\n' "$ind" "$REPLY"
   if [ "$how" = list ]; then
     printf '%sIt continues each of those units from the damaged-file list in its directory%s.\n' "$ind" "$(checked_words)"
+  elif [ "$how" = check ]; then
+    printf '%sIt continues each of those units whose directory holds its damaged-file list, restores each other one again over what is there, and checks every file.\n' "$ind"
   else
     printf '%sIt restores each of those units again over what is there (no damaged-file list names every file not restored).\n' "$ind"
   fi
@@ -5705,9 +5709,16 @@ stop_units() {
 # command continues from it (and has the file check), with none it restores
 # the unit again over what is there.
 continue_lines() { # <indent>
-  local ind=$1 how=over unit=$CUR_UNIT
+  local ind=$1 how=over unit=$CUR_UNIT u
   stop_units
-  if has_list "$unit"; then how=list; fi
+  if has_list "$unit"; then
+    how=list
+  else
+    # A unit not begun may hold a list of an earlier run: the check is for it.
+    for u in "${STOP_UNITS[@]:1}"; do
+      if [ -f "$TO/$u/.tapectl-damaged-files.txt" ]; then how=check; fi
+    done
+  fi
   continue_command "$how" "${STOP_UNITS[@]}" || true
   printf '%s%s\n' "$ind" "$REPLY"
   if [ "$how" = list ]; then
