@@ -529,8 +529,8 @@ pub enum TapectlError {
         "volume \"{label}\" is {status} and is not a write target (ADR-0012): only a volume \
          that `volume init` left `initialized` can be written, and a sealed volume is never \
          written again (ADR-0003). `--force` does not apply — this is a fact about the catalog \
-         row, not a risk judgement. To write this cartridge again, run `tapectl volume init \
-         <new-label>` on it; the File 0 check is the consent point (ADR-0010)."
+         row, not a risk judgement. {}",
+        write_target_way_on(.label, .status)
     )]
     VolumeNotWriteTarget { label: String, status: String },
 
@@ -1288,9 +1288,91 @@ fn x25519_refusal(what: &str, shown: &str, home: bool) -> String {
     }
 }
 
+/// What [`TapectlError::VolumeNotWriteTarget`] names as the way on, by the
+/// volume's status (review 16 WP-11). `volume init` takes the cartridge of an
+/// erased volume at once, that of a retired one only after its erase, and
+/// refuses a sealed tape whatever the flags: a sealed volume is a recorded
+/// copy, so the write goes to another cartridge, and reusing this one starts
+/// with giving the volume up.
+fn write_target_way_on(label: &str, status: &str) -> String {
+    const INIT: &str = "`tapectl volume init <new-label>` on it; the File 0 check is the \
+                        consent point (ADR-0010)";
+    match status {
+        "erased" => format!("To write this cartridge again, run {INIT}."),
+        "retired" => format!(
+            "To write this cartridge again, erase it first (`tapectl cartridge erase`, with it \
+             in the drive), then run {INIT}."
+        ),
+        _ => format!(
+            "It is a recorded copy: leave it as it is and write what is staged to another \
+             cartridge (`tapectl volume write <NEW-LABEL> --init`). To reuse this cartridge \
+             instead, give the volume up first (`tapectl volume retire {label}`, which refuses \
+             while it holds the only copy of a unit), erase it (`tapectl cartridge erase`, with \
+             it in the drive), then run {INIT}."
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review 16 WP-11: the refusal of a volume that is not a write target
+    /// names a way on its status allows. `volume init` on a sealed tape is
+    /// refused, and on a retired one until it is erased; only an erased
+    /// cartridge takes the init at once.
+    #[test]
+    fn a_volume_that_is_not_a_write_target_names_a_remedy_its_status_allows() {
+        let text = |status: &str| {
+            TapectlError::VolumeNotWriteTarget {
+                label: "L6-0001".into(),
+                status: status.into(),
+            }
+            .to_string()
+        };
+        let at = |msg: &str, what: &str| {
+            msg.find(what)
+                .unwrap_or_else(|| panic!("{what:?} is not in: {msg}"))
+        };
+        for status in ["sealed", "active"] {
+            let msg = text(status);
+            assert!(
+                msg.contains(&format!("is {status} and is not a write target")),
+                "{msg}"
+            );
+            let retire = at(&msg, "`tapectl volume retire L6-0001`");
+            let erase = at(&msg, "`tapectl cartridge erase`");
+            let init = at(&msg, "`tapectl volume init <new-label>`");
+            assert!(
+                retire < erase && erase < init,
+                "{status}: in that order: {msg}"
+            );
+            assert!(
+                msg.contains("`tapectl volume write <NEW-LABEL> --init`"),
+                "{status}: the write goes to another cartridge: {msg}"
+            );
+        }
+        let msg = text("retired");
+        assert!(!msg.contains("volume retire"), "{msg}");
+        assert!(
+            at(&msg, "`tapectl cartridge erase`") < at(&msg, "`tapectl volume init <new-label>`"),
+            "{msg}"
+        );
+        let msg = text("erased");
+        assert!(
+            !msg.contains("cartridge erase") && !msg.contains("volume retire"),
+            "{msg}"
+        );
+        at(&msg, "`tapectl volume init <new-label>`");
+        for status in ["sealed", "active", "retired", "erased"] {
+            let msg = text(status);
+            let named = crate::cli::remedy_commands::named_commands(&msg, &[]);
+            assert!(!named.is_empty(), "{msg}");
+            for command in named {
+                crate::cli::remedy_commands::assert_parses(&command);
+            }
+        }
+    }
 
     /// Review 15 X3-3: `.at` names the step and the path, keeps the kind,
     /// and prints the OS's words once.
