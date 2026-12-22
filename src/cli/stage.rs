@@ -880,7 +880,7 @@ fn write_in_flight_remedy(label: Option<&str>, status: Option<String>) -> String
 /// The snapshot `stage create NAME [--version V]` stages: the unit's latest
 /// unstaged snapshot, or version `V` when no stage set of it has live slices
 /// (issue #53's re-stage, with the refusals that name what to do instead).
-fn snapshot_to_stage(
+pub(crate) fn snapshot_to_stage(
     conn: &Connection,
     config: &Config,
     name: &String,

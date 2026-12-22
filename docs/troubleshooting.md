@@ -1194,11 +1194,17 @@ Take a new snapshot (`tapectl snapshot create <unit>`) and stage that instead.
 
 `snapshot create` makes the next version from the source as it is, and `stage
 create` then takes that one. When the refused snapshot is not the unit's
-newest version, `snapshot create` can answer `unchanged` (the newest already
-matches the source) and a bare `stage create` would pick the old snapshot again;
-the refusal then ends by naming that newer version and the way out, `tapectl
-snapshot delete <unit> --version <N>` of the older snapshot that can no longer
-be staged as it was recorded.
+newest version in service (`created`, `staged` or `current`), `snapshot create`
+can answer `unchanged` (that newest version already matches the source) and a
+bare `stage create` would pick the old snapshot again; the refusal then ends by
+naming that newer version and the way out, `tapectl snapshot delete <unit>
+--version <N>` of the older snapshot that can no longer be staged as it was
+recorded. It also says what comes after the delete: `tapectl stage create
+<unit>` takes the newer version when that one is still `created`, and nothing
+more is needed when it is already staged. `source file missing` on such an
+older snapshot ends the same way. A version above it that was released
+(`reclaimable`) does not count: `snapshot create` compares the source with the
+newest version in service, so there it makes a new one, as the refusal says.
 
 A file that changes while staging reads it refuses the stage too. Each file is
 read once from disk, by tar. Before tar starts, tapectl notes each file's device,

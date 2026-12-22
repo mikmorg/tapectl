@@ -992,18 +992,27 @@ pub(crate) fn stage_create_admitting(
     }
 }
 
-/// Review 16 WP-7: a refusal that says "Take a new snapshot" of a snapshot
-/// never staged that is not the unit's newest version. `snapshot create`
-/// answers "unchanged" there when the newest version already matches the
-/// source, and a bare `stage create` picks this older snapshot again, so the
-/// refusal also names the newer version and the delete that ends the loop.
-/// Every other error passes unchanged.
+/// Review 16 WP-7: a refusal that says "Take a new snapshot", or that a
+/// source file is missing, of a snapshot never staged that is not the unit's
+/// newest version in service. `snapshot create` answers "unchanged" there
+/// when that newest version already matches the source, and a bare `stage
+/// create` picks this older snapshot again, so the refusal also names the
+/// newer version and the delete that ends the loop. Every other error passes
+/// unchanged.
+///
+/// The newer version is the newest LIVE one (`created`, `staged`,
+/// `current`), the one `snapshot create` compares the source with
+/// ([`crate::unit::content_match::latest_live_snapshot`]): above a
+/// `reclaimable` or `purged` one alone, `snapshot create` does mint, and the
+/// refusal's own advice holds. What comes after the delete depends on that
+/// version: one still `created` is what `stage create` stages next, and one
+/// already staged leaves nothing to stage (review 16 S3).
 fn older_snapshot_note(conn: &Connection, snapshot_id: i64, err: TapectlError) -> TapectlError {
     use rusqlite::OptionalExtension;
     let TapectlError::Other(msg) = err else {
         return err;
     };
-    if !msg.contains("Take a new snapshot") {
+    if !msg.contains("Take a new snapshot") && !msg.starts_with("source file missing") {
         return TapectlError::Other(msg);
     }
     let newer: Option<(String, i64, i64, String)> = conn
@@ -1012,6 +1021,7 @@ fn older_snapshot_note(conn: &Connection, snapshot_id: i64, err: TapectlError) -
                FROM snapshots s
                JOIN units u ON u.id = s.unit_id
                JOIN snapshots n ON n.unit_id = s.unit_id AND n.version > s.version
+                AND n.status IN ('created', 'staged', 'current')
               WHERE s.id = ?1 AND s.status = 'created'
               ORDER BY n.version DESC LIMIT 1",
             params![snapshot_id],
@@ -1022,12 +1032,22 @@ fn older_snapshot_note(conn: &Connection, snapshot_id: i64, err: TapectlError) -
     let Some((unit, version, newest, status)) = newer else {
         return TapectlError::Other(msg);
     };
+    let stop = if msg.ends_with('.') { "" } else { "." };
+    let word = crate::unit::shell_word(&unit);
+    let then = if status == "created" {
+        format!("`tapectl stage create {word}` then goes by v{newest}.")
+    } else {
+        format!(
+            "v{newest} is already staged, so nothing more is needed: after the delete a bare \
+             `stage create` no longer picks v{version}."
+        )
+    };
     TapectlError::Other(format!(
-        "{msg} This is v{version} of \"{unit}\", an older snapshot that was never staged; the \
-         unit's newest version is v{newest} ({status}), and `snapshot create` makes no new \
-         version while the source still matches that one. v{version} can no longer be staged \
-         as it was recorded: delete it with `tapectl snapshot delete {unit} --version \
-         {version}`, and `stage create` then goes by v{newest}."
+        "{msg}{stop} This is v{version} of \"{unit}\", an older snapshot that was never staged; \
+         the unit's newest version in service is v{newest} ({status}), and `snapshot create` \
+         makes no new version while the source still matches that one. v{version} can no \
+         longer be staged as it was recorded: delete it with `tapectl snapshot delete {word} \
+         --version {version}`. {then}"
     ))
 }
 
@@ -7480,8 +7500,134 @@ mod tests {
         crate::cli::remedy_commands::assert_names_parsing_commands(
             &msg,
             &[],
+            &[
+                "tapectl snapshot delete unit1 --version 1",
+                "tapectl stage create unit1",
+            ],
+        );
+        assert!(msg.contains("then goes by v2"), "v2 is `created`: {msg}");
+    }
+
+    /// Review 16 S3: what the note promises after the delete is followed in
+    /// each state it is printed in. Below a version already staged, a bare
+    /// `stage create` picks the older snapshot; the note says nothing more is
+    /// to stage, and after the delete it names a bare `stage create` finds no
+    /// unstaged snapshot. Below a version only `reclaimable`, `snapshot
+    /// create` does mint, so there is no note and the refusal's own advice
+    /// is run instead. A source file gone since an older snapshot gets the
+    /// same note as a changed one.
+    #[test]
+    fn the_older_snapshot_note_says_what_comes_after_the_delete_and_it_does() {
+        let bare = |conn: &Connection, config: &Config| {
+            crate::cli::stage::snapshot_to_stage(conn, config, &"unit1".to_string(), None)
+        };
+        let status = |conn: &Connection, id: i64| -> String {
+            conn.query_row(
+                "SELECT status FROM snapshots WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        // v1 `created` and changed since, v2 staged.
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        fs::write(src.join("f.txt"), b"first").unwrap();
+        fs::write(src.join("gone.txt"), b"here at v1").unwrap();
+        let v1 = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        edit_later(&src.join("f.txt"), b"second, and longer", 10);
+        let v2 = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        stage_create(&conn, &paths, &config, v2, false).expect("the newest version stages");
+        assert_eq!(status(&conn, v2), "staged");
+        assert_eq!(
+            bare(&conn, &config).unwrap(),
+            v1,
+            "a bare `stage create` picks the older snapshot"
+        );
+        let msg = stage_create(&conn, &paths, &config, v1, false)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.starts_with("DIRTY"), "{msg}");
+        assert!(
+            msg.contains("v2 is already staged, so nothing more is needed"),
+            "{msg}"
+        );
+        assert!(!msg.contains("then goes by"), "{msg}");
+        let named = crate::cli::remedy_commands::named_commands(&msg, &[]);
+        assert!(
+            !named.iter().any(|c| c.starts_with("tapectl stage create")),
+            "nothing is to stage, so no stage command is named: {named:?}"
+        );
+        crate::cli::remedy_commands::assert_names_parsing_commands(
+            &msg,
+            &[],
             &["tapectl snapshot delete unit1 --version 1"],
         );
+        crate::cli::snapshot::snapshot_delete(&conn, "unit1", 1, false, true).unwrap();
+        let after = bare(&conn, &config).unwrap_err().to_string();
+        assert!(
+            after.contains("no unstaged snapshot"),
+            "v1 is no longer picked and nothing is to stage: {after}"
+        );
+        assert_eq!(status(&conn, v2), "staged");
+
+        // The same below a version `created`, by a missing file: v3 (the file
+        // still there) is never staged, v4 is taken after the file went.
+        let mut config = config;
+        let real_tar = config.tar.binary.clone();
+        config.tar.binary = never_archiving_tar();
+        edit_later(&src.join("f.txt"), b"third time", 20);
+        let v3 = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        fs::remove_file(src.join("gone.txt")).unwrap();
+        let v4 = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        assert_ne!(v3, v4);
+        let msg = stage_create(&conn, &paths, &config, v3, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.starts_with("source file missing: gone.txt. This is v3"),
+            "{msg}"
+        );
+        crate::cli::remedy_commands::assert_names_parsing_commands(
+            &msg,
+            &[],
+            &[
+                "tapectl snapshot delete unit1 --version 3",
+                "tapectl stage create unit1",
+            ],
+        );
+        assert!(msg.contains("then goes by v4"), "{msg}");
+        crate::cli::snapshot::snapshot_delete(&conn, "unit1", 3, false, true).unwrap();
+        config.tar.binary = real_tar;
+        let next = bare(&conn, &config).unwrap();
+        assert_eq!(next, v4, "`stage create` goes by v4");
+        stage_create(&conn, &paths, &config, next, false).expect("and v4 stages");
+
+        // Above it only a `reclaimable` version: `snapshot create` compares
+        // with the newest version in service, so it mints, and the refusal
+        // stands as it is.
+        config.tar.binary = never_archiving_tar();
+        edit_later(&src.join("f.txt"), b"fifth", 30);
+        let v5 = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        edit_later(&src.join("f.txt"), b"sixth!", 40);
+        let v6 = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        conn.execute(
+            "UPDATE snapshots SET status = 'reclaimable' WHERE id IN (?1, ?2, ?3)",
+            params![v6, v4, v2],
+        )
+        .unwrap();
+        let msg = stage_create(&conn, &paths, &config, v5, false)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.starts_with("DIRTY"), "{msg}");
+        assert!(
+            !msg.contains("snapshot delete") && !msg.contains("older snapshot"),
+            "v5 is the newest version in service: {msg}"
+        );
+        let v7 = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        assert_ne!(v7, v6, "`snapshot create`, as the refusal says, mints");
+        assert_eq!(bare(&conn, &config).unwrap(), v7);
     }
 
     /// Review 16 WP-12, with WP-7 (ruled together): a file edited at the
