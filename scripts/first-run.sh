@@ -2446,7 +2446,7 @@ EOF
           run tc config add discovery.watch_roots "$UP" \
             || note "could not add $UP to watch_roots — add it by hand and run: tapectl unit discover"
         fi
-        run tc unit discover || note "(unit discover found nothing — check watch_roots in $CFG)"
+        run tc unit discover || note "(unit discover did not adopt every folder: its error lines above say which and why; it scans watch_roots in $CFG)"
       else
         note "(unit init failed — see above)"
       fi
