@@ -186,6 +186,7 @@ TAR_OPEN=0       # 1 while tar's input (fd 4) is open
 TAR_RAN=0        # 1 once tar was started on the destination: it may hold files of this run
 TAR_FROM=""      # the byte of the unit's stream the tar run is fed from
 FED_TO=0         # the byte up to which that run was given all it was fed
+TAR_FED=0        # 1 once that run was given anything: tar's words for an empty input ("This does not look like a tar archive", status 2) say nothing
 FEEDING=0        # the slice being prepared or fed
 SENT_K=()        # the slices of the unit open whose bytes this run began to give tar
 INFLIGHT_DEST="" # where, and from which table, a signal's cleanup looks for a partial member
@@ -3224,6 +3225,7 @@ $(continue_lines "       ")$(also=$(done_damage fatal 2>&1); [ -z "$also" ] || p
 send_slice() { # <slice number>
   local rc=0
   SENT_K[$1]=1
+  TAR_FED=1
   cat "$WORK/slice.plain" >&4 || rc=$?
   [ "$rc" != 0 ] || FED_TO=$((SL_OFF[$1] + SL_SIZE[$1]))
   rm -f "$WORK/slice.plain"
@@ -3707,6 +3709,7 @@ tar_open() { # <destination> <the byte of the stream it is fed from, or nothing 
   TAR_RAN=1
   TAR_FROM=$2
   FED_TO=0
+  TAR_FED=0
   unseal "$1"
   # 64 KiB kept for tar's words and status, given back when tar ends
   # (tar_extract): bash's own printf, so no tool's failure stops the run. A
@@ -4233,7 +4236,7 @@ restore_one() { # <chosen row> <destination>
     state=$(cat "$WORK/feed.state" 2>/dev/null || echo "gone ?")
     tarrc=$(cat "$WORK/tar.rc" 2>/dev/null || echo "?")
     if [ "$tarrc" != 0 ]; then
-      tar_status_note "$tarrc"
+      [ "$TAR_FED" = 0 ] || tar_status_note "$tarrc"
       dest_full_check "$dest" "$tarrc"
     fi
     case $state in
@@ -4539,6 +4542,7 @@ emit_part() { # <member> <slice>
   [ "$from" -ge "$off" ] || from=$off
   [ "$to" -le $((off + SL_SIZE[k])) ] || to=$((off + SL_SIZE[k]))
   SENT_K[$k]=1
+  TAR_FED=1
   { tail -c +$((from - off + 1)) "$WORK/slice.plain" || true; } | head -c $((to - from)) >&4 || rc=$?
   [ "$rc" != 0 ] || FED_TO=$to
   return "$rc"
@@ -4835,7 +4839,7 @@ restore_paths() { # <destination> <how>
     state=$(cat "$WORK/feed.state" 2>/dev/null || echo "gone ?")
     tarrc=$(cat "$WORK/tar.rc" 2>/dev/null || echo "?")
     if [ "$tarrc" != 0 ]; then
-      tar_status_note "$tarrc"
+      [ "$TAR_FED" = 0 ] || tar_status_note "$tarrc"
       dest_full_check "$dest" "$tarrc"
     fi
     case $state in

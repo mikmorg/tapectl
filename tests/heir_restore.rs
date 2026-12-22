@@ -15306,3 +15306,27 @@ fn a_repair_into_the_folder_above_the_list_says_so_before_the_tape_and_at_the_en
     assert!(!list.exists());
     assert_restored(t, UNIT_B, &own);
 }
+
+/// The note under H1: a tar given no member at all ends 2 with "This does not
+/// look like a tar archive". That is said of nothing: with every slice of the
+/// unit left out, neither the note nor the verdict speaks of tar.
+#[test]
+fn a_tar_given_nothing_is_not_said_to_have_failed() {
+    let t = two();
+    assert_eq!(unit_slices(t, UNIT_A), 1, "control");
+    for check in [true, false] {
+        let h = walker(t);
+        h.flip(slice_pos(t, UNIT_A, 1), 300);
+        let to = h.dest("r");
+        let ka = key(&h, Who::TenantA);
+        let mut args = vec!["--restore", "--key", &ka, "--to", dest_str(&to)];
+        if !check {
+            args.push("--no-file-check");
+        }
+        let o = walk(&h, &args);
+        assert_eq!(o.code, 1, "{}", o.all());
+        assert!(o.stdout.contains("are damaged or left out"), "{}", o.all());
+        assert!(!o.all().contains("tar ended with"), "{}", o.all());
+        assert_eq!(printed_commands(&o.stdout).len(), 1, "{}", o.all());
+    }
+}
