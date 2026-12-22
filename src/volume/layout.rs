@@ -1069,8 +1069,8 @@ box has its own: File 0 of that tape gives it (`total_files`, and
 - Which `tar`: the one your system has. A GNU tar (any version) or `bsdtar`
   restores what a tape holds; a BusyBox `tar` restores file CONTENT and less
   of the rest, and says nothing about what it left out ("What a restore on
-  another computer does"). RESTORE.sh says which tar it used and what that tar does not
-  restore, at the end of every restore
+  another computer does"). RESTORE.sh says which tar it used and what that
+  tar does not restore, at the end of every restore
 - Only for finding the drive and checking a key, never for the restore
   itself: `ls`, `lsscsi` (package lsscsi), `lspci` (pciutils), `dmesg`
   (util-linux), `lsmod` and `modprobe` (kmod), `sudo` (sudo) and `usermod`
