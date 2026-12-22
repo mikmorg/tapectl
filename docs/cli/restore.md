@@ -15,7 +15,7 @@ tapectl restore [OPTIONS] <COMMAND>
 - [`unit`](#tapectl-restore-unit) — Restore a unit from a volume
 - [`volume`](#tapectl-restore-volume) — Restore several units from one volume in one pass over the tape
 - [`file`](#tapectl-restore-file) — Restore a single file from a unit
-- [`raw-volume`](#tapectl-restore-raw-volume) — Dump every file off a tape verbatim, using only the tape itself (no catalog)
+- [`raw-volume`](#tapectl-restore-raw-volume) — Dump every file off a tape verbatim, using only what the tape itself says
 
 ### tapectl restore unit
 
@@ -181,9 +181,11 @@ tapectl restore file --unit photos 2024/beach.jpg --from L6-0001 --to /srv/resto
 
 ### tapectl restore raw-volume
 
-Dump every file off a tape verbatim, using only the tape itself (no catalog).
+Dump every file off a tape verbatim, using only what the tape itself says.
 
-Dump every file off a tape verbatim, using only what is on the tape itself (no database needed): the files the heir path reads, without RESTORE.sh. --positions and --only narrow it to the files named (a full cartridge is a terabyte; RESTORE.sh alone is `--only restore_sh`)
+Dump every file off a tape verbatim, using only what is on the tape itself: the files the heir path reads, without RESTORE.sh. The catalog need not know the tape and is not asked about it, but the command needs an initialized home, any one, and records the dump there. Where there is none it is refused, and the refusal names how to make one; the tape's own RESTORE.sh needs neither a home nor tapectl.
+
+--positions and --only narrow it to the files named (a full cartridge is a terabyte; RESTORE.sh alone is `--only restore_sh`)
 
 A file that does not read is recorded and the dump goes on to the next; the command then names the `--positions` form that tries the files not dumped again. A destination that will not take the bytes (a full or failing --to) is no fault of the tape's: it stops the dump.
 
