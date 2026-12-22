@@ -626,8 +626,10 @@ pub fn clean_staging(
                 // (the crash came before its row); and, for either
                 // status, a `.age` whose path an older, interrupted clean
                 // nulled without unlinking it. The prefix carries the stage
-                // set id, so nothing live can match it, and the set is
-                // released below either way.
+                // set id, which `stage create` takes above every id a file
+                // in staging is already named for (review 16 CP-1), so
+                // nothing live and nothing of another catalog's making can
+                // match it, and the set is released below either way.
                 let plaintext_orphans: Vec<PathBuf> =
                     find_prefix_orphans(&tx, staging_dir, *stage_set_id)?
                         .into_iter()
@@ -1569,8 +1571,12 @@ pub fn reclaim_session_dirs_and_lockfiles(
 /// ADR-0012 item 365): what a process killed between [`clean_staging`]'s
 /// commit and its unlinks (a second Ctrl-C, SIGKILL, a power loss) left
 /// behind, named by nothing. A cleaned set never gets new files under its
-/// own prefix (the prefix carries its id, and ids are never reused), so
-/// nothing live can match; a path a row names again (a read-back) is kept.
+/// own prefix: the prefix carries its id, and `stage create` never hands
+/// out an id the catalog has used (`stage_set_id_high_water`) NOR one a
+/// file in staging is named for (`staging::highest_stage_set_id_named_in`;
+/// a catalog put back by `db import` has forgotten ids that files still
+/// carry, review 16 CP-1). So nothing live can match; a path a row names
+/// again (a read-back) is kept.
 /// Clone directories keep their own age rule ([`reclaim_recovery_read_dirs`]).
 /// One read of the staging directory and one statement, then one lookup per
 /// file found.
