@@ -2761,8 +2761,8 @@ fn keep_owner_and_time(meta: &fs::Metadata, dest: &Path) -> Vec<String> {
         .is_ok_and(|now| (now.uid(), now.gid()) == (meta.uid(), meta.gid()));
     if !owned_as_recorded {
         if let Err(e) = std::os::unix::fs::lchown(dest, Some(meta.uid()), Some(meta.gid())) {
-            let not_ours_to_give = e.raw_os_error() == Some(nix::libc::EPERM)
-                && !nix::unistd::geteuid().is_root();
+            let not_ours_to_give =
+                e.raw_os_error() == Some(nix::libc::EPERM) && !nix::unistd::geteuid().is_root();
             if !not_ours_to_give {
                 not_kept.push(format!(
                     "the copy's owner could not be set to {}:{}: {e}",

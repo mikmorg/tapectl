@@ -2798,7 +2798,10 @@ mod tests {
         );
         assert_eq!(status_of(&conn, "cartridges", other), "available");
         assert_eq!(
-            (status_of(&conn, "cartridges", c).as_str(), open_mounts(&conn, c)),
+            (
+                status_of(&conn, "cartridges", c).as_str(),
+                open_mounts(&conn, c)
+            ),
             ("pending_erase", 1),
             "the row the volume is on stays bound: why the edit is not offered here"
         );

@@ -1572,7 +1572,10 @@ mod tests {
             );
             // And never an exclusion: the folder is the unit's content.
             assert!(
-                report.problems.iter().all(|p| !p.message.contains("exclude")),
+                report
+                    .problems
+                    .iter()
+                    .all(|p| !p.message.contains("exclude")),
                 "dry_run={dry_run}: {errors:?}"
             );
         }

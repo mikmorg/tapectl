@@ -3022,7 +3022,10 @@ pub(crate) mod tests {
             report.tar_said
         );
         assert!(
-            report.tar_said.iter().any(|l| l.contains("something went wrong")),
+            report
+                .tar_said
+                .iter()
+                .any(|l| l.contains("something went wrong")),
             "positive control: tar's own line is among them: {:?}",
             report.tar_said
         );

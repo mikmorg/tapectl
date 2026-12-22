@@ -6154,7 +6154,10 @@ mod tests {
             .query_row("SELECT MAX(id) FROM stage_sets", [], |r| r.get(0))
             .unwrap();
         assert_eq!(failed, 10, "one above the highest id named in staging");
-        assert!(ours(failed).is_empty(), "the failed set's own slices are gone");
+        assert!(
+            ours(failed).is_empty(),
+            "the failed set's own slices are gone"
+        );
         untouched("after a failed stage");
 
         // The stage itself, at the first try.
@@ -6189,7 +6192,11 @@ mod tests {
             });
         }
         assert_eq!(status(failed), "cleaned");
-        assert_eq!(status(staged), "cleaned", "positive control: forced, it went");
+        assert_eq!(
+            status(staged),
+            "cleaned",
+            "positive control: forced, it went"
+        );
         assert!(ours(staged).is_empty(), "and its slices with it");
     }
 
