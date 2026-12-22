@@ -843,6 +843,27 @@ pub(super) fn run(
     } else {
         None
     };
+    // Review 16 RR-3: a root withheld while it stands is said, never
+    // silent. tar skipped `./` under --keep-old-files without a word, so
+    // "what tar could not set it says" does not cover it, and the restore
+    // can still end whole (the repair fills what a cut run lost).
+    if job.repair_of.is_none() && reading.root.is_some() && !lost.contains_key(".") {
+        let status = reading
+            .runs
+            .iter()
+            .find_map(|r| match r.exit_code {
+                Some(0) => None,
+                Some(c) => Some(format!("status {c}")),
+                None => Some("a signal".to_string()),
+            })
+            .unwrap_or_else(|| "a status other than 0".to_string());
+        let line = format!(
+            "the destination's own mode, owner and times were not set: tar ended with {status}"
+        );
+        warn!("{line}");
+        progress::log(&line);
+        tar_said.push(line);
+    }
     Ok(Outcome {
         lost,
         restored,

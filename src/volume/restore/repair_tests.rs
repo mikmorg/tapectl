@@ -2754,6 +2754,56 @@ pub(crate) mod tests {
         );
     }
 
+    /// Review 16 RR-3: a tar run that ended with a status other than 0 (here
+    /// one tapectl cut at a damaged slice) withholds the root's recorded
+    /// metadata (item 303's "after tar exits 0"), and the restore can still
+    /// end whole once the repair fills the cut member. It no longer does so
+    /// without a word: one line says the destination's own mode, owner and
+    /// times were not set. A clean restore says no such thing (the control).
+    ///
+    /// The real command reaches this state: `restore unit` into an empty
+    /// destination, a damaged slice inside a member longer than a slice, and
+    /// a second staging of the version.
+    #[test]
+    fn a_root_withheld_after_a_failed_tar_run_is_said() {
+        const NOT_SET: &str = "the destination's own mode, owner and times were not set";
+        let mut items = files("alpha", 3, 30_000, 1);
+        items.push(Item::file("big.bin", unlike(700_000, 55)));
+        let (mut h, one, _two) = two_stagings_of(&items);
+        // The control: nothing damaged, nothing withheld, nothing said.
+        let mut bay = h.bay(A, &[]);
+        let (r, _dest) = restore_unit(&h, A, &RestoreOptions::default(), &mut bay);
+        let clean = r.unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            !clean.tar_said.iter().any(|l| l.contains(NOT_SET)),
+            "{:?}",
+            clean.tar_said
+        );
+
+        let big = stage_files::load(&h.conn, one)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.path == "big.bin")
+            .expect("the long member");
+        damage_in(&mut h, A, one, big.slice as i64 + 1, 1);
+        let mut bay = h.bay(A, &[Reply::Load(B)]);
+        let (r, dest) = restore_unit(&h, A, &RestoreOptions::default(), &mut bay);
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_restored(&h, UNIT, dest.path(), &[]);
+        assert!(
+            report.filled.iter().any(|(p, _)| p == "big.bin"),
+            "positive control: the cut member was filled: {:?}",
+            report.filled
+        );
+        let said: Vec<&String> = report
+            .tar_said
+            .iter()
+            .filter(|l| l.contains(NOT_SET))
+            .collect();
+        assert_eq!(said.len(), 1, "{:?}", report.tar_said);
+        assert!(said[0].contains("tar ended with status 2"), "{}", said[0]);
+    }
+
     /// A tar that extracts what the stream holds, then takes `gone` back out
     /// of the destination and says what tar says when a disk fills (`said`,
     /// none for a short file with no word from tar), exiting 2: a full
