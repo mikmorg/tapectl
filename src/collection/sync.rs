@@ -570,7 +570,7 @@ impl DirSync<'_> {
             &[],
             self.lib.archive_set.as_deref(),
         )
-        .map_err(fail)?;
+        .map_err(|e| fail(nested_with_its_way_out(self.conn, self.lib, &abs_str, e)))?;
         if self.dry_run {
             self.writable(dir, &abs_str)?;
             self.overlay.created.push((name.clone(), abs_str.clone()));
@@ -891,6 +891,26 @@ fn depth_way_out(conn: &Connection, lib: &CollectionConfig, abs_str: &str) -> Op
     }
 }
 
+/// A nested refusal with [`depth_way_out`]'s way out after it, when there is
+/// one; any other error as it is. Both branches of a sync's registration
+/// (with a dotfile and without) refuse a nested folder through this.
+fn nested_with_its_way_out(
+    conn: &Connection,
+    lib: &CollectionConfig,
+    abs_str: &str,
+    e: TapectlError,
+) -> TapectlError {
+    match e {
+        TapectlError::NestedUnit(conflict) => {
+            TapectlError::NestedUnit(match depth_way_out(conn, lib, abs_str) {
+                Some(way_out) => format!("{conflict}. {way_out}"),
+                None => conflict,
+            })
+        }
+        other => other,
+    }
+}
+
 /// Every check registering a unit with no dotfile at all (`dotfiles =
 /// false`, path-keyed identity) makes. Skips with a clear error on a name
 /// collision rather than a raw `UNIQUE` violation, mirroring
@@ -912,17 +932,8 @@ fn plan_path_keyed_unit(
     // one, is refused: neither could ever be snapshotted, and no command
     // removes a unit. A `unit_depth` raised on a synced collection is how
     // such a folder is walked.
-    if let Err(e) = crate::unit::nesting::check_nesting(conn, abs_str) {
-        return Err(match e {
-            TapectlError::NestedUnit(conflict) => {
-                TapectlError::NestedUnit(match depth_way_out(conn, lib, abs_str) {
-                    Some(way_out) => format!("{conflict}. {way_out}"),
-                    None => conflict,
-                })
-            }
-            other => other,
-        });
-    }
+    crate::unit::nesting::check_nesting(conn, abs_str)
+        .map_err(|e| nested_with_its_way_out(conn, lib, abs_str, e))?;
     // Path-keyed units have no dotfile to read an archive set from, but the
     // `CollectionConfig` itself carries one — and the dotfile-backed branch
     // of the same `collection sync` already passes `lib.archive_set` through
@@ -1534,67 +1545,76 @@ mod tests {
     /// branch refuses it, in the dry run and the real run alike: a unit
     /// nested in another can never be snapshotted, and no command removes
     /// one.
+    ///
+    /// The refusal names its way out, in both kinds of collection, and the
+    /// way out is taken here: the depth set back, the sync is clean.
     #[test]
     fn a_path_keyed_folder_inside_a_registered_unit_is_refused_as_nested() {
-        let conn = db::open_memory().unwrap();
-        seed_tenant(&conn, "media");
-        let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(root.path().join("showA/s01")).unwrap();
-        std::fs::create_dir_all(root.path().join("showA/s02")).unwrap();
+        for dotfiles in [false, true] {
+            let conn = db::open_memory().unwrap();
+            seed_tenant(&conn, "media");
+            let root = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(root.path().join("showA/s01")).unwrap();
+            std::fs::create_dir_all(root.path().join("showA/s02")).unwrap();
 
-        let mut lib = test_lib(root.path(), "media");
-        lib.dotfiles = false;
-        let (report, _) = sync_collection(&conn, &lib, false, &[]).unwrap();
-        assert_eq!(report.created, 1, "the control: showA registers at depth 1");
+            let mut lib = test_lib(root.path(), "media");
+            lib.dotfiles = dotfiles;
+            let (report, _) = sync_collection(&conn, &lib, false, &[]).unwrap();
+            assert_eq!(report.created, 1, "the control: showA registers at depth 1");
 
-        lib.unit_depth = 2;
-        for dry_run in [true, false] {
-            let (report, errors) = sync_collection(&conn, &lib, dry_run, &[]).unwrap();
-            assert_eq!(report.created, 0, "dry_run={dry_run}");
-            assert_eq!(report.refused_folders(), 2, "dry_run={dry_run}: {errors:?}");
-            assert!(
-                report
-                    .problems
-                    .iter()
-                    .all(|p| p.severity == Severity::Warning
-                        && p.message.contains("nested unit")
-                        && p.message.contains("testlib/showA")),
-                "dry_run={dry_run}: {errors:?}"
+            lib.unit_depth = 2;
+            for dry_run in [true, false] {
+                let said = format!("dotfiles={dotfiles} dry_run={dry_run}");
+                let (report, errors) = sync_collection(&conn, &lib, dry_run, &[]).unwrap();
+                assert_eq!(report.created, 0, "{said}");
+                assert_eq!(report.refused_folders(), 2, "{said}: {errors:?}");
+                assert!(
+                    report
+                        .problems
+                        .iter()
+                        .all(|p| p.severity == Severity::Warning
+                            && p.message.contains("nested unit")
+                            && p.message.contains("testlib/showA")),
+                    "{said}: {errors:?}"
+                );
+                assert_eq!(unit_count(&conn), 1, "{said}");
+                // The way out is named: the depth the units were registered at.
+                assert!(
+                    report.problems.iter().all(|p| p.message.contains(
+                        "`tapectl config set 'collections[testlib].unit_depth' 1`, then \
+                         `tapectl collection sync`"
+                    )),
+                    "{said}: {errors:?}"
+                );
+                // And never an exclusion: the folder is the unit's content.
+                assert!(
+                    report
+                        .problems
+                        .iter()
+                        .all(|p| !p.message.contains("exclude")),
+                    "{said}: {errors:?}"
+                );
+            }
+            // `status` and `audit` read this list for "in no unit, `collection
+            // sync` registers them": a folder inside a unit is neither.
+            assert_eq!(
+                unregistered_folders(&conn, &lib).unwrap(),
+                Vec::<PathBuf>::new(),
+                "dotfiles={dotfiles}: a folder inside a registered unit is not one no unit holds"
             );
-            assert_eq!(unit_count(&conn), 1, "dry_run={dry_run}");
-            // The way out is named: the depth the units were registered at.
-            assert!(
-                report.problems.iter().all(|p| p.message.contains(
-                    "`tapectl config set 'collections[testlib].unit_depth' 1`, then `tapectl \
-                     collection sync`"
-                )),
-                "dry_run={dry_run}: {errors:?}"
+            // The way out, taken: the depth set back, the sync is clean.
+            lib.unit_depth = 1;
+            let (report, errors) = sync_collection(&conn, &lib, false, &[]).unwrap();
+            assert_eq!(
+                (report.created, report.refused_folders()),
+                (0, 0),
+                "dotfiles={dotfiles}: {errors:?}"
             );
-            // And never an exclusion: the folder is the unit's content.
             assert!(
-                report
-                    .problems
-                    .iter()
-                    .all(|p| !p.message.contains("exclude")),
-                "dry_run={dry_run}: {errors:?}"
+                report.problems.is_empty(),
+                "dotfiles={dotfiles}: {errors:?}"
             );
         }
-        // `status` and `audit` read this list for "in no unit, `collection
-        // sync` registers them": a folder inside a unit is neither.
-        assert_eq!(
-            unregistered_folders(&conn, &lib).unwrap(),
-            Vec::<PathBuf>::new(),
-            "a folder inside a registered unit is not one no unit holds"
-        );
-        // The way out, taken: the depth set back, the sync is clean.
-        lib.unit_depth = 1;
-        let (report, errors) = sync_collection(&conn, &lib, false, &[]).unwrap();
-        assert_eq!(
-            (report.created, report.refused_folders()),
-            (0, 0),
-            "{errors:?}"
-        );
-        assert!(report.problems.is_empty(), "{errors:?}");
     }
 
     /// Seed an archive set and return its id.
