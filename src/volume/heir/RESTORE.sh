@@ -4495,14 +4495,12 @@ not_set() { # <failed paths> <destination>
 # one, by their offsets, as a path restore feeds them), so a file that passes
 # is never rewritten, and the list follows the merge rule of the repair.
 continue_unit() { # <destination>
-  local dest=$1 k
+  local dest=$1 asked="restored again (the cartridge a file needs is asked for, as the repair asks)" how
   # An earlier run's tar sealed what it was given (review 15 B10-1).
   unseal "$dest"
-  if [ "$NO_FILE_CHECK" = 1 ]; then
-    note "$(safe_str "$dest") holds the damaged-file list of an earlier run of unit $(safe_str "$U_NAME") version $U_VER: this run adds to it. With --no-file-check nothing says which files are whole, so every file the list names is restored again (the cartridge a file needs is asked for, as the repair asks)."
-  else
-    note "$(safe_str "$dest") holds the damaged-file list of an earlier run of unit $(safe_str "$U_NAME") version $U_VER: this run adds to it. Only the files that do not already pass the table's sha256 are restored (the cartridge a file needs is asked for, as the repair asks); a file that passes is left alone."
-  fi
+  how="Only the files that do not already pass the table's sha256 are ${asked/ again/}; a file that passes is left alone."
+  if [ "$NO_FILE_CHECK" = 1 ]; then how="With --no-file-check nothing says which files are whole, so every file the list names is $asked."; fi
+  note "$(safe_str "$dest") holds the damaged-file list of an earlier run of unit $(safe_str "$U_NAME") version $U_VER: this run adds to it. $how"
   : >"$WORK/failed.paths"
   NOT_MADE_N=0
   if [ "$NO_FILE_CHECK" = 0 ]; then file_check "$U_TABLE" "$dest" "$WORK/failed.paths"; fi
@@ -5041,11 +5039,9 @@ restore_paths() { # <destination> <how>
   [ "$ndam" -eq 0 ] || decomp_tally paths "$WORK/damaged.paths"
   if [ "$ndam" -eq 0 ] && [ "$NO_FILE_CHECK" = 0 ]; then DEST_FULL=""; fi
   if [ "$NO_FILE_CHECK" = 1 ] && [ "$how" != path ] && [ "$merged" = 0 ] && [ "$LIST_LEFT" -gt 0 ]; then
-    if [ "$LIST_EXISTED" = 1 ]; then
-      say "The damaged-file list in $dest is kept with $LIST_LEFT path(s): --no-file-check judges nothing, so no path leaves it. The same run without --no-file-check removes each path that passes."
-    else
-      say "The damaged-file list in $dest is written with $LIST_LEFT path(s): --no-file-check checked none of them, so none is known whole. The same run without --no-file-check removes each path that passes."
-    fi
+    held="written with $LIST_LEFT path(s): --no-file-check checked none of them, so none is known whole"
+    if [ "$LIST_EXISTED" = 1 ]; then held="kept with $LIST_LEFT path(s): --no-file-check judges nothing, so no path leaves it"; fi
+    say "The damaged-file list in $dest is $held. The same run without --no-file-check removes each path that passes."
   elif [ "$ndam" -eq 0 ] && [ "$how" != path ] && [ "$merged" = 0 ]; then
     if [ "$LIST_LEFT" -eq 0 ]; then
       if [ "$LIST_EXISTED" = 1 ]; then say "The damaged-file list in $dest $LIST_GONE: nothing is left to repair."; fi
@@ -5450,21 +5446,22 @@ do_restore() {
 # paths again with --overwrite, and for several units the one that filled with
 # the units not begun after it (continue_lines).
 say_dest_full() {
-  local listed=0 of="" n
+  local listed=0 of="" n full
   FULL_SAID=1
   # With the unit's list there a run goes on from it (--overwrite or not), and
   # with the file check that run restores every file that is missing, on the
   # list or not; with none the unit is restored again over what is there.
   if has_list "$U_NAME"; then listed=1; fi
   if [ "$EACH_OWN" = 1 ]; then of=" for unit $(safe_str "$CUR_UNIT")"; fi
+  full="RESTORE INCOMPLETE: the destination $(safe_str "$DEST_FULL") is full: $(safe_str "$DEST_FULL_TEXT"). Nothing on the tape is wrong$of"
   # The slices left out for a reason of their own, not because tar stopped.
   n=$(awk -F'|' '$2 !~ /^tar stopped reading/ { n++ } END { print n + 0 }' "$WORK/bad.slices" 2>/dev/null || true)
   if is_uint "$n" && [ "$n" -gt 0 ]; then
-    say "RESTORE INCOMPLETE: the destination $(safe_str "$DEST_FULL") is full: $(safe_str "$DEST_FULL_TEXT"). Nothing on the tape is wrong$of with the files that found no room. But $n slice(s) of the unit were left out for another reason (see the WARNING above): room alone does not bring back the files in them, which are listed above."
+    say "$full with the files that found no room. But $n slice(s) of the unit were left out for another reason (see the WARNING above): room alone does not bring back the files in them, which are listed above."
   elif [ "$EACH_OWN" = 1 ]; then
-    say "RESTORE INCOMPLETE: the destination $(safe_str "$DEST_FULL") is full: $(safe_str "$DEST_FULL_TEXT"). Nothing on the tape is wrong$of: its files not restored are not damaged on the tape, they found no room."
+    say "$full: its files not restored are not damaged on the tape, they found no room."
   else
-    say "RESTORE INCOMPLETE: the destination $(safe_str "$DEST_FULL") is full: $(safe_str "$DEST_FULL_TEXT"). Nothing on the tape is wrong: the files not restored are not damaged on the tape, they found no room."
+    say "$full: the files not restored are not damaged on the tape, they found no room."
   fi
   say "Free space there: a unit of many small files takes more room than its bytes (allow at least 4 KiB more for each file). Then:"
   same_command_lines "$listed" "$DEST_FULL" || continue_lines "  "
