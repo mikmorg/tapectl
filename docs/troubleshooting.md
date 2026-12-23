@@ -413,7 +413,9 @@ Its last sentence says what to do:
   ([runbook C](keys-and-recovery.md#c-the-catalog-is-gone-and-you-hold-the-operator-or-escrow-key)):
   move `keys/` out of the home and keep it, make the catalog with
   `tapectl init --operator NAME --escrow-public-key KEY` (this archive's own escrow
-  public key), and rebuild each tape. Do not answer it with a plain `init` or `setup`.
+  public key), and rebuild each tape. Do not answer it with a plain `init` or `setup`:
+  both refuse while `keys/` holds key files and there is no catalog (`refused, nothing
+  was made: …`, with the same words), whatever operator name they are given.
 - **`To start a new archive there: tapectl setup (…), or tapectl init (…),
   which mints a NEW escrow identity …`** Nothing named a home and the host has
   no home pointer, and the home holds neither keys nor a `config.toml`, so this looks like a new machine: if it is one, run

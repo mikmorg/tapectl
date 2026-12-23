@@ -925,7 +925,8 @@ is the same procedure for a service-user host.
    no command can undo that (you would have to delete the new home and start
    again). If the home is there and only its catalog is gone, first move its
    `keys/` out and keep it (`catalog rebuild --key` takes the operator's file
-   from there): `init` refuses over the operator's old key files.
+   from there): `init` and `setup` refuse a home that holds key files and no
+   catalog, whoever they belong to.
    ```bash
    tapectl init --operator alice --escrow-public-key escrow.pub
    ```

@@ -151,11 +151,9 @@ pub const ADOPTED_ALIASES: &[&str] = &[ADOPTED_ALIAS];
 
 /// Refuse when a key file is already where tenant `name`'s `aliases` would
 /// be written: a file left over from an earlier home. Callers have already
-/// established that `name` has no tenant row (or, at `init`, that there is
-/// no catalog yet). It reads only the filesystem, so `init` calls it before
-/// it creates anything and before its dry-run branch: the dry run refuses
-/// what the real run refuses, and a refused `init` leaves no catalog or
-/// config behind.
+/// established that `name` has no tenant row. (A home with key files and no
+/// catalog at all is `init`'s and `setup`'s to refuse,
+/// [`crate::startup::refuse_a_lost_catalog`].)
 pub fn refuse_stray_key_files(paths: &TapectlPaths, name: &str, aliases: &[&str]) -> Result<()> {
     for alias in aliases {
         let (pub_path, key_path) = keys::key_paths(&paths.keys_dir, name, alias);

@@ -516,7 +516,8 @@ fn the_suite_runs_with_the_system_pointer_switched_off() {
 /// Review 17 P-3: the two ways back that the "not initialized" error names
 /// for a home that has lost its catalog, followed. `db import` of a `db
 /// backup` copy ends at a working `status`. With no backup, `init` with the
-/// archive's own escrow public key is refused while the old `keys/` is in
+/// archive's own escrow public key is refused, in the words of that error,
+/// while the old `keys/` is in
 /// the way, and makes the catalog once that is moved out, the escrow
 /// identity unchanged; without it `catalog rebuild` has no catalog to use.
 #[test]
@@ -579,11 +580,35 @@ fn a_home_that_lost_its_catalog_comes_back_by_the_ways_the_error_names() {
         "--escrow-public-key",
         in_place.to_str().unwrap(),
     ]);
+    assert_eq!(out.status.code(), Some(2));
+    let way_back = said
+        .trim()
+        .strip_prefix("error: ")
+        .expect("an error line")
+        .to_string();
     assert!(
-        stderr(&out).contains("move it out of keys/ first"),
-        "why the error moves keys/ first: {}",
+        stderr(&out).contains(&way_back),
+        "one wording, not two:\n{way_back}\n{}",
         stderr(&out)
     );
+    // A plain `init`, another operator's name, a dry run and `setup`: the same.
+    for args in [
+        &["init"][..],
+        &["init", "--operator", "somebody-else"],
+        &["--dry-run", "init", "--operator", "op"],
+        &["--yes", "setup", "--mint-escrow"],
+        &["--dry-run", "setup"],
+        &["setup"],
+    ] {
+        let out = tapectl(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains(&way_back),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+        assert!(!home.join("tapectl.db").exists(), "{args:?}");
+    }
     std::fs::rename(home.join("keys"), &old).unwrap();
     ok(&[
         "init",

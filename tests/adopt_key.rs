@@ -406,36 +406,41 @@ fn init_adopts_the_operator_key_and_a_refused_init_creates_no_home() {
     );
     assert!(!home.exists());
 
-    // Refused: a key file left in keys/ at a path init would write — the
-    // adopted primary, or (minting) the primary or the backup. The home
-    // directory exists (it holds the stray file), so what must not appear
-    // is everything else: no catalog, no config. The dry run refuses
-    // exactly what the real init refuses, and neither touches the file.
+    // Refused: a key file in keys/ with no catalog, whatever its name (the
+    // operator's own, another tenant's, an escrow's, whoever `--operator`
+    // names) and whatever init would adopt: an archive's catalog is missing
+    // there, and init would mint an identity its tapes do not know. The home
+    // directory exists (it holds the file), so what must not appear is
+    // everything else: no catalog, no config. The dry run refuses exactly
+    // what the real init refuses, and neither touches the file.
     let adopt = ["--operator-key", s(&key)];
-    for (case, stray, extra) in [
+    for (case, left, extra) in [
         ("adopt", "op-primary.age.key", &adopt[..]),
+        ("adopt-another", "alice-primary.age.key", &adopt[..]),
         ("mint-primary", "op-primary.age.pub", &[][..]),
-        ("mint-backup", "op-backup.age.key", &[][..]),
+        ("mint-another", "mike-rotated-primary-2.age.key", &[][..]),
+        ("mint-escrow-only", "mike-escrow.age.pub", &[][..]),
     ] {
         for dry in [true, false] {
-            let home = tmp.path().join(format!("stray-{case}-{dry}"));
+            let home = tmp.path().join(format!("left-{case}-{dry}"));
             std::fs::create_dir_all(home.join("keys")).unwrap();
-            let stray_path = home.join("keys").join(stray);
-            std::fs::write(&stray_path, "left over\n").unwrap();
+            let left_path = home.join("keys").join(left);
+            std::fs::write(&left_path, "left over\n").unwrap();
             let mut args = vec!["init", "--operator", "op", "--no-escrow"];
             args.extend_from_slice(extra);
             if dry {
                 args.insert(0, "--dry-run");
             }
             let msg = refused(&home, &args);
-            assert!(msg.contains(&format!("{stray} already exists")), "{msg}");
+            assert!(msg.contains("whose catalog is missing"), "{msg}");
+            assert!(msg.contains("db import BACKUP"), "{msg}");
             assert!(!home.join("tapectl.db").exists(), "{case} dry={dry}");
             assert!(!home.join("config.toml").exists(), "{case} dry={dry}");
-            assert_eq!(key_files(&home), vec![stray.to_string()]);
-            assert_eq!(std::fs::read_to_string(&stray_path).unwrap(), "left over\n");
+            assert_eq!(key_files(&home), vec![left.to_string()]);
+            assert_eq!(std::fs::read_to_string(&left_path).unwrap(), "left over\n");
             // Moved out of keys/, the same init goes through.
             if !dry {
-                std::fs::remove_file(&stray_path).unwrap();
+                std::fs::remove_file(&left_path).unwrap();
                 ok(&home, &args);
             }
         }

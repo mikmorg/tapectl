@@ -31,7 +31,7 @@ use std::ffi::OsString;
 use anyhow::{bail, Context};
 
 use cli::{Cli, Commands, ConfigCommands, Globals};
-use config::{Config, TapectlPaths};
+use config::Config;
 
 fn main() {
     // Review 15 delta w2-core-1: whether stdout is a terminal is decided
@@ -354,7 +354,7 @@ fn run(
     } = cli.command
     {
         return cmd_init(
-            &paths,
+            &home,
             operator.as_deref(),
             no_escrow,
             escrow_public_key.as_deref(),
@@ -727,7 +727,7 @@ fn run(
 
 /// `tapectl init` — bootstrap everything.
 fn cmd_init(
-    paths: &TapectlPaths,
+    home: &startup::Startup,
     operator_name: Option<&str>,
     no_escrow: bool,
     escrow_public_key_arg: Option<&str>,
@@ -739,9 +739,11 @@ fn cmd_init(
         dry_run,
         ..
     } = globals;
+    let paths = &home.paths;
     if paths.is_initialized() {
         bail!("tapectl is already initialized at {}", paths.home.display());
     }
+    startup::refuse_a_lost_catalog(home)?;
 
     // #139: parse a supplied --escrow-public-key before any side effect below
     // (directories, config, database) so a bad value leaves nothing behind —
@@ -777,20 +779,6 @@ fn cmd_init(
         std::env::var("USER").ok().as_deref(),
         nix::unistd::geteuid().as_raw(),
         tenant::system_uid_min(),
-    )?;
-
-    // #424 review: a key file left in keys/ where the operator's key would be
-    // written is refused here, ahead of the dry-run branch and of every side
-    // effect, so the dry run refuses it too and a refused init leaves no
-    // catalog or config behind (the tenant code repeats the check later).
-    tenant::refuse_stray_key_files(
-        paths,
-        &op_name,
-        if adopted_operator_key.is_some() {
-            tenant::ADOPTED_ALIASES
-        } else {
-            tenant::MINTED_ALIASES
-        },
     )?;
 
     // Issue #538: a config.toml already in the home (restored before `init`

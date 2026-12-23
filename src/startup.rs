@@ -465,7 +465,7 @@ pub fn not_initialized_message(startup: &Startup) -> String {
             HomeSource::Pointer(_) => "tapectl-op".to_string(),
             _ => startup.command_word(),
         };
-        // `init` refuses over the operator's old key files.
+        // `init` refuses while key files are there ([`refuse_a_lost_catalog`]).
         let (aside, key) = if keys {
             (
                 "move keys/ out of the home and keep it, ",
@@ -530,6 +530,25 @@ pub fn not_initialized_message(startup: &Startup) -> String {
         ));
     }
     msg
+}
+
+/// Refuse to make an archive in a home that holds key files and no catalog,
+/// whatever operator is named: its catalog is missing, and a new one would
+/// come with an escrow identity none of its tapes knows. `init` and `setup`
+/// ask this before anything else is read or made, their dry runs too. The
+/// way back is [`not_initialized_message`]'s, the one wording. A
+/// `config.toml` alone passes: a recovery restores it before `init`.
+pub fn refuse_a_lost_catalog(startup: &Startup) -> crate::error::Result<()> {
+    if startup.paths.is_initialized() {
+        return Ok(());
+    }
+    match archive_remains(&startup.paths) {
+        Some((_, true)) => Err(crate::error::TapectlError::Other(format!(
+            "refused, nothing was made: {}",
+            not_initialized_message(startup)
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// What an archive left in a home that has no catalog: its keys, its

@@ -305,7 +305,7 @@ pub fn run(
     facts: &Facts,
     input: &mut dyn BufRead,
 ) -> Result<()> {
-    run_steps(startup, args, json_output, mode, facts, input).map_err(|e| match e {
+    let respelled = |e| match e {
         TapectlError::Other(msg) => {
             TapectlError::Other(startup.quoted_commands_for_this_home(&msg))
         }
@@ -313,17 +313,15 @@ pub fn run(
             TapectlError::Interrupted(startup.quoted_commands_for_this_home(&msg))
         }
         other => other,
-    })
+    };
+    refuse_who_and_where(startup, json_output, facts).map_err(respelled)?;
+    // Its commands already name this home.
+    crate::startup::refuse_a_lost_catalog(startup)?;
+    run_steps(startup, args, mode, facts, input).map_err(respelled)
 }
 
-fn run_steps(
-    startup: &Startup,
-    args: &SetupArgs,
-    json_output: bool,
-    mode: Mode,
-    facts: &Facts,
-    input: &mut dyn BufRead,
-) -> Result<()> {
+/// What no answer changes: the form asked for, the account and whose home.
+fn refuse_who_and_where(startup: &Startup, json_output: bool, facts: &Facts) -> Result<()> {
     if json_output {
         return Err(TapectlError::Other(
             "`tapectl setup` asks questions and talks to a person; it has no --json form. \
@@ -352,6 +350,16 @@ fn run_steps(
             pointer.display()
         )));
     }
+    Ok(())
+}
+
+fn run_steps(
+    startup: &Startup,
+    args: &SetupArgs,
+    mode: Mode,
+    facts: &Facts,
+    input: &mut dyn BufRead,
+) -> Result<()> {
     if mode == Mode::Ask && !facts.stdin_is_terminal {
         return Err(TapectlError::Other(
             "`tapectl setup` asks questions, and stdin is not a terminal: run it in a \
