@@ -583,8 +583,17 @@ impl VersionConflict {
             self.unit
         );
         match self.verdict.as_str() {
-            "merged" => format!("{read}; nothing was changed, and the count stands"),
-            "refused" => read,
+            "merged" => format!(
+                "{read}; nothing was changed, and the count stands: this warning ends only \
+                 when the volume is given up (`tapectl volume retire {volume}`, which says first \
+                 what that would lose)"
+            ),
+            "refused" => format!(
+                "{read}; to record it, rename the catalog's unit (`tapectl unit rename {} <new \
+                 name>`), and a `tapectl catalog rebuild` of this tape then records it; or \
+                 `tapectl volume retire {volume}` gives it up",
+                crate::unit::shell_word(&self.unit)
+            ),
             _ => format!(
                 "{read}; a later `tapectl catalog rebuild` of this tape that finds the same \
                  content records it, and `tapectl volume retire {volume}` gives it up"

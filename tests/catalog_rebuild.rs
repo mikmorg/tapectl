@@ -6475,6 +6475,17 @@ fn two_units_of_one_name_rebuild(b_first: bool) {
             "{}",
             m.fact()
         );
+        // Review of r33, S3: the action says how the mark ends, both ways
+        // (the rename is followed in
+        // `a_refused_unit_is_rebuilt_once_the_catalogs_unit_is_renamed`).
+        let way_on = m.way_on();
+        for ends in [
+            "`tapectl unit rename photos/2019 <new name>`",
+            "`tapectl catalog rebuild` of this tape",
+            &format!("`tapectl volume retire {}`", m.volume),
+        ] {
+            assert!(way_on.contains(ends), "{ends:?} in: {way_on}");
+        }
     };
     marked(&conn);
 
@@ -8181,6 +8192,15 @@ fn a_catalog_an_earlier_build_merged_is_reported_and_left_as_it_is() {
     );
     assert!(c.fact().contains("is counted as a copy"), "{}", c.fact());
     assert!(c.way_on().contains("the count stands"), "{}", c.way_on());
+    // Review of r33, S3: and how the warning ends.
+    assert!(
+        c.way_on().contains(&format!(
+            "this warning ends only when the volume is given up (`tapectl volume retire {}`",
+            c.volume
+        )),
+        "{}",
+        c.way_on()
+    );
     assert_eq!(before, row_counts(&conn), "no repair");
     assert_eq!(copies(&conn, "photos/2019"), 2, "the count stands");
     assert_eq!(stage_sets_of_v7(&conn, "photos/2019"), 2);
