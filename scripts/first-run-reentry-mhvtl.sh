@@ -1026,12 +1026,32 @@ check copy2_both_sealed_two_copies_two_places step_e1_two_copies
 step_e1_no_copy_owed() {
     grep -F "The next copy:" "$RUN/phase-C.out" >/dev/null \
         || { echo "phase C's step 14 did not ask for the next copy (the positive control)"; return 1; }
+    # While a copy is owed the write by hand is named first, and step 13 after
+    # it with its condition (review 16 S7).
+    local owed
+    owed="$(sed -n '/The next copy:/,$p' "$RUN/phase-C.out")"
+    case "$owed" in
+        *" volume write "*" --init --full-confirm --move-to "*"--from 13"*) ;;
+        *) echo "phase C's step 14 did not name the write by hand before step 13"; return 1 ;;
+    esac
     if grep -F "The next copy:" "$RUN/phase-E1.out" >/dev/null; then
         echo "step 14 asked for another copy after copy 2, with nothing owed"; return 1
     fi
     grep -F "no tape is owed now" "$RUN/phase-E1.out" >/dev/null \
         || { echo "step 14 did not say no tape is owed"; return 1; }
-    echo "step 14 after copy 1 asks for the next copy; after copy 2, says none is owed"
+    # With no tape owed, what follows those words names the write by hand for a
+    # new or changed unit, never a step-13 run: step 13 stages every unit, and
+    # `stage create` refuses a unit with nothing new (review 16 CSD-1).
+    local after
+    after="$(sed -n '/no tape is owed now/,$p' "$RUN/phase-E1.out")"
+    case "$after" in
+        *"--from 13"*) echo "step 14 named a step-13 run with no tape owed"; return 1 ;;
+    esac
+    case "$after" in
+        *" volume write "*" --init --full-confirm --move-to "*) ;;
+        *) echo "step 14 named no write by hand for a new or changed unit"; return 1 ;;
+    esac
+    echo "step 14 after copy 1 asks for the next copy; after copy 2, says none is owed and names the write by hand"
 }
 check copy2_step14_asks_for_no_third_copy step_e1_no_copy_owed
 check priority_phase_e1 assert_prio E1 "cartridge erase" "volume init" "volume write"

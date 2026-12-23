@@ -13,6 +13,7 @@ the repository, grouped by what you are trying to do.
 | [Quick start](quick-start.md) | **Start here** with one drive: install the release binary, run `tapectl setup` (it also arms the backup and audit timers), and write your first two copies. |
 | [Install](install.md) | For a host run by a service user, like home2: the installer (`scripts/first-run.sh`) step by step, host profiles, the service user, timers, reinstalling, moving hosts, [upgrading in place](install.md#10-upgrading-in-place), uninstalling. |
 | [Operator guide](operator-guide.md) | Day-to-day operation: archiving, second copies, restores, tape-only units, retiring and compacting volumes, cartridge tracking, warehouse copies, the maintenance cadence. |
+| [Before a unit is tape-only](before-tape-only.md) | One page: what to tick before a unit's originals may go. |
 | [Configuration](configuration.md) | Every `config.toml` key with its default, the per-unit `.tapectl-unit.toml`, archive sets and policy resolution, environment variables. |
 | [Keys and recovery](keys-and-recovery.md) | Primary, backup and escrow keys; who can decrypt what; the Heir Kit; restoring with tapectl, with only a key and a tape, and rebuilding a lost catalog. |
 | [Troubleshooting](troubleshooting.md) | What to do after each exit code, how confirmation works, and every refusal you are likely to meet — what it means and what to do. |

@@ -1591,6 +1591,13 @@ impl Continuation {
 /// actually read ([`record_checkpoint`]), so this holds down a chain of
 /// interruptions too.
 ///
+/// Nor is one any of whose files was read back at or before the end of a
+/// `cartridge erase` that began to write this volume's cartridge
+/// ([`last_erase_begun`]; RV3-2, #633): the tape may have been blanked since.
+/// `volume unretire` counts only a full verify started after such an erase
+/// (`destructive::volume::refuse_an_unrecorded_erase`), and a continuation,
+/// dated from its oldest read, would pass and still be refused.
+///
 /// Nor is one whose oldest read is older than the volume's resolved
 /// `verify_interval_days` ([`crate::policy::volume_verify_interval_days`];
 /// ADR-0012 2026-10-07 item 1): the readback that concludes is dated from
@@ -1643,6 +1650,16 @@ pub(crate) fn interrupted_readback(
     }
     if let Some(aborted_at) = recorded_abort_time(conn, volume_id)? {
         if rows.iter().any(|(_, _, _, at)| *at <= aborted_at) {
+            return Ok(None);
+        }
+    }
+    if let Some(erased_at) = last_erase_begun(conn, volume_id)? {
+        if rows.iter().any(|(_, _, _, at)| *at <= erased_at) {
+            tracing::info!(
+                erase = erased_at,
+                "not continuing the interrupted full readback: a cartridge erase began after \
+                 some of its reads, so every file is read again"
+            );
             return Ok(None);
         }
     }
@@ -1833,6 +1850,25 @@ fn recorded_abort_time(conn: &Connection, volume_id: i64) -> Result<Option<Strin
     )?)
 }
 
+/// When the latest `cartridge erase` that began to write this volume's
+/// cartridge ended (or began, for one that never closed), from the contacts
+/// recorded on the cartridge the volume is mounted on or on the volume itself
+/// (a chip that gave no serial). `None` when there was none.
+fn last_erase_begun(conn: &Connection, volume_id: i64) -> Result<Option<String>> {
+    Ok(conn.query_row(
+        &format!(
+            "SELECT MAX(COALESCE(cc.closed_at, cc.opened_at)) FROM cartridge_contacts cc
+             WHERE (cc.volume_id = ?1
+                    OR cc.cartridge_id IN (SELECT cartridge_id FROM cartridge_volumes
+                                            WHERE volume_id = ?1 AND unmounted_at IS NULL))
+               AND {}",
+            crate::destructive::volume::erase_began_sql("cc")
+        ),
+        params![volume_id],
+        |r| r.get(0),
+    )?)
+}
+
 /// ADR-0012's 2026-09-23 amendment, conditions 1 and 2, evaluated from
 /// recorded rows only — see [`AbortedAdoption`]. Condition 3 (File 0
 /// identity and the seal position agreeing with this session's layout) is
@@ -1950,6 +1986,34 @@ pub fn aborted_session_reconfirmable_after_verify(
                 | AbortedAdoption::NoCleanFullVerifyAfterAbort { .. }
         )
     ))
+}
+
+/// Whether the frozen layout of this volume's `aborted` session is still on
+/// disk: its session directory's `layout.json`, which `volume resume` reads
+/// to re-confirm the session. A forced `stage clean` reclaims that directory,
+/// and no verify brings it back, so every text that would name "verify, then
+/// resume" asks this first (issue #330; review 16 WP-8). A session with no
+/// recorded directory has none.
+pub(crate) fn aborted_session_layout_on_disk(conn: &Connection, volume_id: i64) -> Result<bool> {
+    Ok(aborted_session_layout_file(conn, volume_id)?.is_some_and(|file| file.is_file()))
+}
+
+/// Where the frozen layout of this volume's `aborted` session is, or was:
+/// `layout.json` in its recorded session directory, so a text that finds it
+/// gone names the path it looked at. `None` when no directory is recorded.
+pub(crate) fn aborted_session_layout_file(
+    conn: &Connection,
+    volume_id: i64,
+) -> Result<Option<std::path::PathBuf>> {
+    let dir: Option<String> = conn
+        .query_row(
+            "SELECT session_dir FROM writes WHERE volume_id = ?1 AND status = 'aborted' \
+             AND session_dir IS NOT NULL ORDER BY id LIMIT 1",
+            params![volume_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(dir.map(|d| std::path::Path::new(&d).join(crate::volume::build::LAYOUT_SIDECAR)))
 }
 
 impl PlannedSession {
@@ -12449,6 +12513,130 @@ mod tests {
             None,
             "a read in the abort's second is not after it"
         );
+    }
+
+    /// RV3-2 (#633): a readback holding a file read before a `cartridge
+    /// erase` that reached the tape is not continued: what it read may be
+    /// gone. An erase that wrote nothing (its contact closed with no chip
+    /// re-read journalled: a dry run, a refusal), one before every read, and
+    /// another volume's hold nothing back.
+    #[test]
+    fn a_readback_with_a_file_read_before_an_erase_began_is_not_continued() {
+        let f = make_fixture();
+        let conn = &f.conn;
+        conn.execute(
+            "INSERT INTO verification_sessions (volume_id, verify_type, outcome)
+             VALUES (?1, 'full', 'aborted')",
+            params![f.volume_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO readback_checkpoints
+                 (session_id, position, sha256, front_index_sha256, checked_at)
+             VALUES (?1, 4, 'aa', 'bb', '2026-01-02 00:00:00')",
+            params![conn.last_insert_rowid()],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO cartridges (id, barcode, media_type, nominal_capacity)
+                 VALUES (90, 'BC-ERASE', 'LTO-6', 2500000000000),
+                        (91, 'BC-OTHER', 'LTO-6', 2500000000000);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cartridge_volumes (cartridge_id, volume_id) VALUES (90, ?1)",
+            params![f.volume_id],
+        )
+        .unwrap();
+        // (cartridge, by volume, opened, closed, reached the erase, continued)
+        type Case<'a> = (Option<i64>, bool, &'a str, Option<&'a str>, bool, bool);
+        let cases: [Case<'_>; 7] = [
+            // Before every read.
+            (
+                Some(90),
+                false,
+                "2026-01-01 00:00:00",
+                Some("2026-01-01 00:01:00"),
+                true,
+                true,
+            ),
+            // Wrote nothing.
+            (
+                Some(90),
+                false,
+                "2026-01-03 00:00:00",
+                Some("2026-01-03 00:01:00"),
+                false,
+                true,
+            ),
+            // Another cartridge.
+            (
+                Some(91),
+                false,
+                "2026-01-03 00:00:00",
+                Some("2026-01-03 00:01:00"),
+                true,
+                true,
+            ),
+            // Reached the tape.
+            (
+                Some(90),
+                false,
+                "2026-01-03 00:00:00",
+                Some("2026-01-03 00:01:00"),
+                true,
+                false,
+            ),
+            // Its process died.
+            (Some(90), false, "2026-01-03 00:00:00", None, false, false),
+            // No serial read: found by its volume.
+            (
+                None,
+                true,
+                "2026-01-03 00:00:00",
+                Some("2026-01-03 00:01:00"),
+                true,
+                false,
+            ),
+            // In the read's own second.
+            (
+                Some(90),
+                false,
+                "2026-01-01 23:59:00",
+                Some("2026-01-02 00:00:00"),
+                true,
+                false,
+            ),
+        ];
+        for (cartridge, by_volume, opened, closed, reached, continued) in cases {
+            conn.execute(
+                "INSERT INTO cartridge_contacts
+                     (cartridge_id, volume_id, operation, device, opened_at, closed_at)
+                 VALUES (?1, ?2, 'cartridge erase', '/dev/nst-test', ?3, ?4)",
+                params![cartridge, by_volume.then_some(f.volume_id), opened, closed],
+            )
+            .unwrap();
+            let contact = conn.last_insert_rowid();
+            if reached {
+                conn.execute(
+                    "INSERT INTO mam_journal
+                         (contact_id, device_sg, trigger, hook, ok, tool_argv, tapectl_version)
+                     VALUES (?1, '/dev/sg-test', 'cartridge erase', 'cartridge_erase_recheck',
+                             1, '[]', 'test')",
+                    params![contact],
+                )
+                .unwrap();
+            }
+            assert_eq!(
+                interrupted_readback(conn, f.volume_id, None)
+                    .unwrap()
+                    .is_some(),
+                continued,
+                "{cartridge:?} {opened} {closed:?} {reached}"
+            );
+            conn.execute("DELETE FROM mam_journal", []).unwrap();
+            conn.execute("DELETE FROM cartridge_contacts", []).unwrap();
+        }
     }
 
     /// ADR-0012 2026-10-07 item 1: a continuation whose oldest checkpoint

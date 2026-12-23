@@ -907,6 +907,27 @@ pub fn overview(startup: &Startup) -> Overview {
     }
 }
 
+/// The human screen's `next:` block with each command spelled for the home
+/// this invocation was given (review 16 CSD-4): under `--home DIR` a printed
+/// `tapectl volume write …` went to another home, so each carries the flag.
+/// The block is the screen's last; what precedes it is left as it is, and so
+/// is the `--json` document, whose `next` a script completes itself.
+fn next_for_this_home(startup: &Startup, screen: &str) -> String {
+    let at = if screen.starts_with("next:") {
+        Some(0)
+    } else {
+        screen.rfind("\nnext:").map(|i| i + 1)
+    };
+    match at {
+        Some(at) => format!(
+            "{}{}",
+            &screen[..at],
+            startup.commands_for_this_home(&screen[at..])
+        ),
+        None => screen.to_string(),
+    }
+}
+
 /// The catalog half of the human screen.
 pub fn render_overview(overview: &Overview) -> String {
     let screen = match overview {
@@ -1120,7 +1141,7 @@ pub fn run(startup: &Startup, last: usize, json_output: bool) -> Result<i32> {
         print!(
             "{}{}",
             render(logs_dir, &sessions),
-            render_overview(&overview)
+            next_for_this_home(startup, &render_overview(&overview))
         );
     }
     // The error line goes to stderr under `--json` too, as every command's

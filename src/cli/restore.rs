@@ -291,11 +291,16 @@ pub enum RestoreCommands {
         key: Vec<std::path::PathBuf>,
     },
 
-    /// Dump every file off a tape verbatim, using only the tape itself (no catalog).
+    /// Dump every file off a tape verbatim, using only what the tape itself says.
     ///
     /// Dump every file off a tape verbatim, using only what is on the tape
-    /// itself (no database needed): the files the heir path reads, without
-    /// RESTORE.sh. --positions and --only narrow it to the files named (a
+    /// itself: the files the heir path reads, without RESTORE.sh. The catalog
+    /// need not know the tape and is not asked about it, but the command
+    /// needs an initialized home, any one, and records the dump there. Where
+    /// there is none it is refused, and the refusal names how to make one;
+    /// the tape's own RESTORE.sh needs neither a home nor tapectl.
+    ///
+    /// --positions and --only narrow it to the files named (a
     /// full cartridge is a terabyte; RESTORE.sh alone is `--only restore_sh`)
     ///
     /// A file that does not read is recorded and the dump goes on to the

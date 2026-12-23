@@ -2311,6 +2311,77 @@ pub(crate) mod tests {
             refused(&conn, "was erased or marked erased since the retirement");
         }
 
+        /// DELTA-4 (#631): `cartridge retire`, then `volume retire` of the
+        /// volume on it. Each way back takes back its own retirement, and
+        /// after both the volume is in service; `volume unretire` used to
+        /// refuse for good, naming the `cartridge unretire` already run. The
+        /// other order, and a volume only its cartridge's retirement took
+        /// out, are as they were: `cartridge unretire` never takes back a
+        /// `volume retire`, nor `volume unretire` a `cartridge retire`.
+        #[test]
+        fn a_volume_retired_after_its_cartridge_comes_back_by_the_two_ways_back() {
+            use crate::cli::cartridge::{cartridge_retire, cartridge_unretire};
+            let retire_cartridge = |conn: &Connection| {
+                cartridge_retire(
+                    conn,
+                    &Config::default(),
+                    BARCODE,
+                    None,
+                    false,
+                    Globals {
+                        yes: true,
+                        ..Globals::default()
+                    },
+                )
+                .expect("the cartridge is retired")
+            };
+            for cartridge_first in [true, false] {
+                let (conn, v, c) = setup("sealed");
+                let before = rows(&conn, v, c);
+                if cartridge_first {
+                    retire_cartridge(&conn);
+                    retire(&conn);
+                } else {
+                    retire(&conn);
+                    retire_cartridge(&conn);
+                }
+                assert_eq!(status_of(&conn, "cartridges", c), "retired_permanent");
+                // The refusal names the way, in order.
+                let err = volume_unretire(&conn, LABEL, Globals::default())
+                    .expect_err("its cartridge is retired_permanent")
+                    .to_string();
+                let first = err
+                    .find(&format!("`tapectl cartridge unretire {BARCODE}`"))
+                    .unwrap_or_else(|| panic!("{err}"));
+                let then = err
+                    .find(&format!("`tapectl volume unretire {LABEL}`"))
+                    .unwrap_or_else(|| panic!("{err}"));
+                assert!(first < then, "{err}");
+
+                cartridge_unretire(&conn, BARCODE, Globals::default()).unwrap();
+                assert_eq!(
+                    status_of(&conn, "volumes", v),
+                    "retired",
+                    "cartridge first {cartridge_first}: the `volume retire` stands"
+                );
+                volume_unretire(&conn, LABEL, Globals::default()).unwrap_or_else(|e| {
+                    panic!("cartridge first {cartridge_first}: {e}");
+                });
+                assert_eq!(rows(&conn, v, c), before, "{cartridge_first}");
+            }
+
+            // Only the cartridge's: its own way back is named, and is enough.
+            let (conn, v, c) = setup("sealed");
+            let before = rows(&conn, v, c);
+            retire_cartridge(&conn);
+            refused(
+                &conn,
+                "`tapectl cartridge unretire <barcode>` is that one's way back",
+            );
+            cartridge_unretire(&conn, BARCODE, Globals::default()).unwrap();
+            assert_eq!(rows(&conn, v, c), before);
+        }
+
         #[test]
         fn an_unknown_label_is_volume_not_found() {
             let conn = crate::db::open_memory().unwrap();

@@ -79,7 +79,7 @@ error: volume not found: NOPE
 
 `status --json` is the one exception: when it cannot read the
 catalog, its own document carries `error` and `exit_code` beside the home and the
-running sessions, and nothing goes to stderr.
+running sessions. The `error:` line still goes to stderr, as for every command.
 
 A mistyped command or flag (clap's usage error) also exits 2, with two
 exceptions: when the parse has already reached `volume verify`, an error in
@@ -134,7 +134,7 @@ are left as, so a script knows what to do next without parsing the message:
 | Exit | Meaning | What to do |
 |---|---|---|
 | 0 | **sealed and confirmed** | nothing (`collection run` exits 1 instead when it also refused a unit, [above](#exit-codes)) |
-| 2 | an error, **the medium untouched**: refused before anything was written, or a usage error. That covers an unknown label or one that is not a write target, the wrong cartridge (the File 0 check), an empty drive, a drive that cannot write the medium, a layout over the fill ceiling, the quiet-host pre-flight, `--dry-run`, a resume whose revalidation failed or whose File 0 would not read, a stage that failed before the write (`collection run`), and a signal before the tape moved (`--prewrite-hash`'s full hash, a stage). A session that existed before the command is left as it was. With `volume write --init`, a refusal only the tape contact can raise (the capacity gate, the quiet-host question) exits 2 although the cartridge was initialised: stderr says the volume stays initialized, and `--json` carries `"initialized": true` and `"volume_status": "initialized"`; run `tapectl volume write L` without `--init` and with the write's other flags (`--full-confirm`, `--move-to X`, …), as stderr names it. A refusal the catalog alone can raise (nothing staged, a staged slice missing, a tenant without a key, no escrow) comes before the cartridge is touched and leaves no volume (#445) | read the `error:` line, fix it, run the command again |
+| 2 | an error, **the medium untouched**: refused before anything was written, or a usage error. That covers an unknown label or one that is not a write target, the wrong cartridge (the File 0 check), an empty drive, a drive that cannot write the medium, a layout over the fill ceiling, the quiet-host pre-flight, `--dry-run`, a resume whose revalidation failed or whose File 0 would not read, a stage that failed before the write (`collection run`), and a signal before the tape moved (`--prewrite-hash`'s full hash, a stage). A session that existed before the command is left as it was. With `volume write --init`, a refusal only the tape contact can raise (the capacity gate, the quiet-host question) exits 2 although the cartridge was initialised: stderr says the volume stays initialized, and `--json` carries `"initialized": true` and `"volume_status": "initialized"`; run `tapectl volume write L` without `--init` and with the write's other flags (`--full-confirm`, `--move-to X`, …), as stderr names it. A refusal the catalog alone can raise (nothing staged, a staged slice missing, a tenant without a key, no escrow) comes before the cartridge is touched and leaves no volume (#445) | read the `error:` line, fix it, run the command again. One case where the same command is not the next one: a `collection run` stages its batch before the tape contact, so when the write then refuses (the wrong cartridge, an empty drive, the quiet-host question) the units are staged and no longer pending. The run again has no batch to stage and says `batch 0 does not exist`; write what is staged instead, `tapectl volume write <label>` with the run's `--full-confirm` and `--move-to` (and `--init` if the volume was not initialized), which that refusal and the run's own "Next:" line name |
 | 3 | **confirm inconclusive**: the seal is on the tape and recorded, and the readback after it reached no verdict (a read or transport failure, as `volume verify`'s 3) | check the drive, reload the same cartridge, `tapectl volume resume <label>` re-enters the confirm. The message names a different next step in three cases (#531, #544): after a write the drive refused under Logical Block Protection, a tape file that could not be read back may be torn, and if it fails again the tape is retired and its units written to another cartridge; a session aborted under the confirm names `volume verify` then `volume resume`; a volume retired under it names no resume |
 | 4 | **interrupted**: a signal, or a drive, staging-disk or catalog error, stopped the session part-way (writing, sealing, or a full confirm stopped by a signal). The tape is left as the session left it | fix the cause, reload the same cartridge, `tapectl volume resume <label>`: from 1.9.0 it keeps what the write asked for (`--full-confirm`, `--move-to`, `--keep-staging`, …) and says so |
 | 5 | **aborted**: the session cannot resume — the medium ran out (end of tape) or a staged slice changed while it was written. The tape is left unsealed | a staged slice that changed: once it is right again, write the label again with the write's own flags (`tapectl volume write <label> --full-confirm --move-to <location>`). The medium's end: that cartridge cannot take this write (written again it plans the same files and meets the same end); the units are still staged, so load another cartridge and write them as a new copy (`tapectl volume write <NEW-LABEL> --init --full-confirm --move-to <location>`) |
@@ -405,9 +405,18 @@ and the rule that chose it: `--home`, `TAPECTL_HOME`, the directory of
 the default `~/.tapectl` ([configuration.md](configuration.md#where-the-configuration-lives)).
 Its last sentence says what to do:
 
+- **`… but the home holds keys (keys/) and a config.toml, so it is an archive's home
+  whose catalog is missing, not a new one`**: the catalog was lost or moved. Put it
+  back: `tapectl db import` of the newest `db backup` copy, then `tapectl status`
+  ([runbook D](keys-and-recovery.md#d-restore-the-catalog-from-a-db-backup-copy)).
+  With no backup it comes back from the Heir Kit and the tapes
+  ([runbook C](keys-and-recovery.md#c-the-catalog-is-gone-and-you-hold-the-operator-or-escrow-key)):
+  move `keys/` out of the home and keep it, make the catalog with
+  `tapectl init --operator NAME --escrow-public-key KEY` (this archive's own escrow
+  public key), and rebuild each tape. Do not answer it with a plain `init` or `setup`.
 - **`To start a new archive there: tapectl setup (…), or tapectl init (…),
   which mints a NEW escrow identity …`** Nothing named a home and the host has
-  no home pointer, so this looks like a new machine: if it is one, run
+  no home pointer, and the home holds neither keys nor a `config.toml`, so this looks like a new machine: if it is one, run
   [`tapectl setup`](cli/setup.md#tapectl-setup), which takes a one-drive install
   on your own account through every step, or
   [`tapectl init`](cli/init.md#tapectl-init) for the catalog and keys alone. If you are reading tapes of an archive that already exists (an heir, or
@@ -1180,6 +1189,32 @@ An edit made within the same second as the snapshot leaves the modified time
 where the snapshot recorded it, and is called possible damage; `unit
 check-integrity` judges it the same way.
 
+A version that has never been staged has no recorded hash yet, so on its first
+stage a moved modified time is all there is to tell an edit at the same size
+by, and it refuses before tar starts (2.5.0; before, such an edit was staged
+under the snapshot's version). A file only touched is refused there too: with a
+recorded hash it would stage, without one tapectl cannot tell.
+
+```text
+error: DIRTY: source file changed since the snapshot: <path> — its mtime moved, and this version has never
+been staged, so no sha256 is recorded to tell an edit at the same size (<n> bytes) from a file only touched.
+Take a new snapshot (`tapectl snapshot create <unit>`) and stage that instead.
+```
+
+`snapshot create` makes the next version from the source as it is, and `stage
+create` then takes that one. When the refused snapshot is not the unit's
+newest version in service (`created`, `staged` or `current`), `snapshot create`
+can answer `unchanged` (that newest version already matches the source) and a
+bare `stage create` would pick the old snapshot again; the refusal then ends by
+naming that newer version and the way out, `tapectl snapshot delete <unit>
+--version <N>` of the older snapshot that can no longer be staged as it was
+recorded. It also says what comes after the delete: `tapectl stage create
+<unit>` takes the newer version when that one is still `created`, and nothing
+more is needed when it is already staged. `source file missing` on such an
+older snapshot ends the same way. A version above it that was released
+(`reclaimable`) does not count: `snapshot create` compares the source with the
+newest version in service, so there it makes a new one, as the refusal says.
+
 A file that changes while staging reads it refuses the stage too. Each file is
 read once from disk, by tar. Before tar starts, tapectl notes each file's device,
 inode, size, modification time and change time; after tar has exited, every file
@@ -1491,7 +1526,8 @@ serial) to a live volume: then the unreadable File 0 is that volume's, and the
 message names it. If those bytes really are gone and the cartridge is to be
 reused, retire its volume first (`tapectl volume retire <label>`, which
 refuses while the volume holds the only copy of a unit), then erase it:
-`tapectl cartridge erase <barcode>`, or in the drive.
+`tapectl cartridge erase` with that cartridge loaded (it takes no barcode: it
+erases the cartridge in the drive), or by hand in the drive.
 
 `volume resume` has no `--force`; it refuses, writes nothing, and leaves the
 session `interrupted`, so the same `volume resume` can run again once the
@@ -2009,7 +2045,8 @@ again.
   `volume write`.
 
 Under `scripts/first-run.sh`, re-run step 13 with the same label
-(`--from 13 --label <label>`): it finds the interrupted session, offers the
+(`--from 13 --label <label>`, and the `--location` it had, as the command the
+stopped step printed carries them): it finds the interrupted session, offers the
 resume, which keeps the write's full readback and move, and then runs the
 audit, shelf and Heir Kit steps the first run never reached (`docs/install.md`,
 §5).
@@ -2471,7 +2508,40 @@ seal marker at position <n> (ADR-0003: sealed volumes are immutable)`.
   and `--force` does not release them.
 - **`--resume` says the staged slices were released**: every unit has a fully read back copy on
   another volume. The record is closed and the source's cartridge is free: `volume init <LABEL>`
-  and a normal write reuse it.
+  and a normal write reuse it. When the rewrite had already initialized NEW on that cartridge,
+  the cartridge still carries NEW and `volume init` refuses it; the reason then names what comes
+  first, `tapectl volume retire NEW` and `tapectl cartridge erase` with the cartridge loaded.
+  Nothing was written to NEW, and the command says so: it prints
+  `closed without writing` with that reason, never "complete", and under `--json` its `status`
+  is `closed_without_writing` with the sentence in `reason` (`completed` only when the new
+  volume was written and read back). It exits 0: the record is closed and nothing is owed.
+- **"cannot take the rewrite's staged slices"** (from `--resume`): the write to NEW sealed and
+  its confirm then failed, so NEW is quarantined, or its seal is recorded with no session left
+  to resume. A sealed tape is never written again, and `--resume` alone will say the same each
+  time. The staged slices stay held. There are two ways on, and the message names the ones
+  that are open.
+  *Re-confirm the tape.* Where the message says the rewrite "can still finish on this
+  cartridge" (NEW's write session was aborted after its seal, and the session's frozen layout
+  is still on disk), nothing more is written: with the cartridge loaded, run `tapectl volume
+  verify NEW` (the message leaves this out when a full verify has passed since the abort),
+  then `tapectl volume resume NEW`, which re-confirms the session against the tape and records
+  NEW as sealed, then `tapectl volume rewrite --resume NEW`, which finishes the rewrite. If the
+  verify or the re-confirm fails, the tape is no copy; take the other way.
+  *Write the slices elsewhere.* Load another blank cartridge and write them with a full
+  readback, `tapectl volume write <LABEL> --init --full-confirm` (it writes everything
+  staged). Once that tape is sealed and
+  read back in full, and not before, release the staging of each set the message names,
+  `tapectl stage clean --unit <UNIT> --version <N> --force` (the message prints one line per
+  set, filled in), then `tapectl volume rewrite --resume NEW` closes the record. A bare
+  `stage clean` keeps those sets and says nothing of them, because NEW still has an unfinished
+  write of them on record, so `--resume` would only repeat itself. `--force` cannot release
+  them early: until another volume holds every slice read back in full, the rewrite's hold
+  keeps them. It does two more things, early or not. It removes the kept session of every
+  volume still waiting to be re-confirmed, NEW's included, whatever `--unit` and `--version`
+  say, and such a volume then counts as no copy for good: a bare `tapectl stage clean` names
+  them, so finish each other one first (`tapectl volume verify`, then `tapectl volume
+  resume`). And it releases a set that is still below its copy floor, so write a copy that is
+  still owed before it.
 - **"sealed but was not fully read back"**: run `tapectl volume verify NEW --full`, then
   `--resume`.
 - **The cartridge is unusable after the erase**: `volume init OTHER` on a blank cartridge, then
@@ -2952,7 +3022,7 @@ command exits 2, as for any unit not restored.
 
 ```text
 error: refusing to restore: the scratch directory <dir>/.tapectl-restore-tmp already exists. A restore that was
-killed (or lost power) leaves it behind, and it may hold DECRYPTED archive slices. Remove it
+killed (or lost power) leaves it behind, and it may hold the restored file. Remove it
 (`rm -rf <dir>/.tapectl-restore-tmp`) and run the restore again. Nothing was read from tape.
 ```
 
@@ -3511,8 +3581,26 @@ envelope or slice, in every mode that runs age; `--info` and `--verify` do not.
 
 When it cannot read the version (`(devel)`, nothing), it warns and goes on. If that
 age is older than 1.3, the run then fails in a way that is not the tape's fault: an
-age older than 1.3 refuses a post-quantum key file as `unknown identity type`, and
-RESTORE.sh may call an envelope `DAMAGED` that is not. By hand, `age -d -i KEY` with
+age older than 1.3 refuses a post-quantum key file as `unknown identity type`. What
+the script then says depends on which release wrote the tape, since each tape
+carries its own RESTORE.sh:
+
+- **A tape written by 2.3.0 or later** stops at once and names the key file:
+
+  ```text
+  FATAL: age cannot read the key file '<file>'. age says: <age's words>
+         This is about the key file, not the tape: nothing on the tape has been called damaged.
+  ```
+
+  followed by the two things to check: `age --version` must say 1.3 or later, and
+  the key line must be typed exactly as the paper shows it. The same stop names a
+  key file that is mistyped or is not a key at all, under any age.
+- **A tape written by 2.2.0** has no such check: its RESTORE.sh calls every envelope
+  `DAMAGED` ("a key matched the envelope at file N, but the envelope is DAMAGED") and
+  ends "no envelope opened with the key given". The tape is not damaged; the age is
+  too old.
+
+By hand, `age -d -i KEY` with
 an old age prints `error at line 3: unknown identity type`. Age 1.3 or later prints the same
 for a key line not typed as the paper shows it (in capitals, starting
 `AGE-SECRET-KEY-PQ-1`): check `age --version` first, then the line.
@@ -3521,9 +3609,11 @@ for a key line not typed as the paper shows it (in capitals, starting
 
 A key matched the envelope (age got past its header) but the payload would
 not decrypt, or the envelope's bytes do not match the front index. That is
-damage, not a wrong key: another key will not help. On a tape of 2.2.0 or later,
+damage, not a wrong key: another key will not help. On a tape written by 2.2.0,
 first rule out an `age` older than 1.3 (`age --version`; the section above):
-it refuses the key file, and RESTORE.sh can take that for damage. (A RESTORE.sh says
+it refuses the key file, and that tape's RESTORE.sh takes that for damage. (The
+script of a tape written by 2.3.0 or later stops with `age cannot read the key
+file` instead and calls nothing damaged.) (A RESTORE.sh says
 "a key matched" only when one did. When the envelopes
 could not be read or failed their hash and no key opened any of them, it says so
 and suggests other keys: it is then damage, a key that is not a recipient, or
@@ -3832,12 +3922,13 @@ on a different home. The first lines of every run print the `home:` and
   operator's key file to adopt; the reason is above it. tapectl 2.2.0 adopts only
   post-quantum keys: an escrow from a kit made before 2.2.0 is X25519 and cannot be
   adopted ([above](#is-an-x25519-recipient)). Nothing was created.
-- **Step 9, `key escrow-kit exited …` after it refused the age.** The kit copies only
+- **Step 9 or 13, `key escrow-kit exited …` after it refused the age.** The kit copies only
   the pinned age v1.3.2, found on the PATH tapectl runs with (as the service user,
   sudo's `secure_path`), where step 2 accepted any age 1.3 or newer on your own
   PATH. Install v1.3.2 where that PATH reaches first (`/usr/local/bin`), from the
-  tarball the refusal names, checked against its sha256, and re-run `--from 9 --to
-  9`; or make the kit by hand with `key escrow-kit KIT --age-dir DIR` (DIR: the unpacked tarball's `age` directory) or
+  tarball the refusal names, checked against its sha256, and re-run the command the
+  step printed (`--from 9 --to 9`; after step 13's write, `--from 13` with that
+  run's label and place, which writes nothing more on the sealed tape); or make the kit by hand with `key escrow-kit KIT --age-dir DIR` (DIR: the unpacked tarball's `age` directory) or
   `--without-age`.
 - **`--upgrade`, `there is no upgrade from 2.0 or 2.1 to 2.2.0 or later`.** The
   installed tapectl is 2.0.x or 2.1.x, whose home holds X25519 keys (item 337).

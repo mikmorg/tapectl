@@ -2853,7 +2853,9 @@ fn a_signal_stops_stage_create_cleanly(signal: &str) {
         "SIG{signal}: {stderr}"
     );
     assert!(
-        stderr.contains("run `tapectl stage create unit1` to stage it again"),
+        // Review 16 WP-10: the version is named, the one spelling that
+        // stages it again whether this was a first stage or a re-stage.
+        stderr.contains("run `tapectl stage create unit1 --version 1` to stage it again"),
         "{stderr}"
     );
     assert!(!process_alive(tar_pid), "tar must not outlive the stop");

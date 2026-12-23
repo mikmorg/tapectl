@@ -2158,8 +2158,32 @@ mod parallel_tests {
     /// Not later than a0.txt either: the tests that hold a slice or the
     /// member hasher need the refusal inside the eight slices in flight.
     fn shrink_late(src: &Path) {
+        thread_local! {
+            /// z-late.bin's mtime as the snapshot recorded it.
+            static RECORDED: std::cell::Cell<Option<std::time::SystemTime>> =
+                const { std::cell::Cell::new(None) };
+        }
         let late = src.join("z-late.bin");
+        // Put the file back as the snapshot has it: its bytes and its mtime.
+        // The rewrite alone would move the mtime, and a moved mtime refuses
+        // a version's first stage before tar starts (review 16 WP-12),
+        // which is not the refusal these tests are about. Still whole, the
+        // file has the snapshot's mtime; shrunk by an earlier run, it has
+        // not, and the one noted then is put back.
+        let meta = fs::metadata(&late).unwrap();
+        if meta.len() == 50_000 {
+            RECORDED.set(Some(meta.modified().unwrap()));
+        }
         fs::write(&late, mixed_bytes(50_000, 11)).unwrap();
+        let recorded = RECORDED
+            .get()
+            .expect("the first arming finds the file whole");
+        fs::File::options()
+            .write(true)
+            .open(&late)
+            .unwrap()
+            .set_modified(recorded)
+            .unwrap();
         row_hook::on("a0.txt", move || {
             fs::write(&late, b"shorter now").unwrap();
         });

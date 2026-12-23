@@ -247,7 +247,14 @@ tapectl setup --yes --staging /srv/staging --collection-root /media/photos --min
 ```
 
 Setup is safe to run again. A step already done is skipped, so a run you stopped is
-finished by the next one, and a run on a finished home changes nothing and says so.
+finished by the next one, and a run on a finished home changes nothing and says so. If
+step 7's timers were written and never turned on, it says that too, with the command.
+
+A home put elsewhere with `tapectl --home DIR setup` is not the one a bare `tapectl`
+finds, so every later command needs it named too. Setup prints step 10's commands with
+`--home DIR` then, and `tapectl --home DIR status` prints its `next:` commands the same
+way. To leave the flag off, `export TAPECTL_HOME=DIR` in your shell's profile. (The
+timers setup installs name the home themselves.)
 
 ## 3. The escrow secret
 
@@ -409,7 +416,11 @@ systemctl --user start tapectl-backup.timer tapectl-audit.timer
 ```
 
 Whatever the catalog recorded after the backup is lost, and the old binary may refuse a
-tape the new one wrote. [Installing tapectl, "Upgrading in place"](install.md#10-upgrading-in-place)
+tape the new one wrote. That loss cuts both ways: a volume retired, erased or quarantined
+after the backup counts as a live copy again, and a tape written after it is unknown, so a
+new snapshot can take a version number that tape already holds. If anything was written or
+given up in between, put it back first
+([Keys and recovery, runbook D](keys-and-recovery.md#d-restore-the-catalog-from-a-db-backup-copy)). [Installing tapectl, "Upgrading in place"](install.md#10-upgrading-in-place)
 says the same for a host run by a service user.
 
 ## Where next

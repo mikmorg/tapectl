@@ -231,7 +231,7 @@ nothing is written under it. Each command accepts `--dry-run`
 ## `config.toml` reference
 
 Every table is optional. A missing table, or a missing key inside one, takes the
-default shown. The one exception is `[defaults] global_excludes`: see its row. "Read
+default shown. "Read
 by" names the commands whose behaviour the key changes.
 
 ### `[tar]`
@@ -303,7 +303,9 @@ multiplier raised names it: `(tape-only 2x)`. A unit that falls short of any of 
 dirty, is a Tier-2 shortfall ([ADR-0008](adr/0008-destructive-consent-tiers.md)): a
 terminal is asked to confirm, `--force` or the global `--yes` confirms in advance, and
 a non-interactive run without either refuses and lists the shortfalls. A unit whose
-policy cannot be resolved is refused.
+policy cannot be resolved is refused, and so is a unit that no tape holds (never
+archived, never written, or every copy on a volume retired, erased or quarantined):
+no flag passes either (Tier 3).
 
 The retire gate uses the same resolved policy. [`volume retire`](cli/volume.md#tapectl-volume-retire),
 [`cartridge retire`](cli/cartridge.md#tapectl-cartridge-retire) and
@@ -699,8 +701,9 @@ cartridge. None of those makes the config invalid.
 
 This home archives a media library as collections and keeps documents under a
 stricter archive set. The host also runs a nightly backup job, which must not
-overlap a tape write. Keys left out of `[defaults]` take their defaults, except
-`global_excludes`, which is why the example spells out the whole list. The
+overlap a tape write. Keys left out of `[defaults]` take their defaults;
+`global_excludes` defaults to no excludes at all, which is why the example spells out
+the whole list. The
 `".cache/"` exclude keeps every `.cache` directory's contents out of every unit.
 
 ```toml
@@ -1117,6 +1120,8 @@ the unit is adopted.
 | `NO_COLOR` | every command | When it is set to a non-empty value, tapectl never colours its log lines on stderr. They are plain anyway whenever stderr is not a terminal. |
 | `PATH` | `stage create`, `init`, `config check`, … | Used to find a bare `[tar] binary` such as `tar`. `init` and `config check` print where it was found. |
 | `TAPECTL_PIPELINE_TRACE` | every command that writes a tape (`volume write`, `volume resume`, `volume rewrite`) | When it is `1`, the write records a trace of its feed beside the session log, `<session>.pipeline.tsv`: one row every 250 ms with the queue, the threads' waits and CPU, the host's load and the staging disks' activity ([operator guide](operator-guide.md)). It changes nothing the write does. |
+| `TAPECTL_PROGRESS_INTERVAL` | every long operation | Whole seconds (at least 1) between the plain `progress:` lines printed when stderr is not a terminal, in place of 30 ([operator guide](operator-guide.md)). Any other value is ignored. |
+| `TAPECTL_SETUP_UNIT_DIR` | `setup` | Where `setup` writes its systemd user units, in place of `${XDG_CONFIG_HOME:-~/.config}/systemd/user`. |
 
 That is the complete list an operator can use. The source also reads test hooks,
 every one named `TAPECTL_TEST_*`: `TAPECTL_TEST_PAUSE_AFTER_PLAN` and

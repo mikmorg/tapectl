@@ -92,6 +92,8 @@ STAGING_DIR=/srv/acache/tapectl-staging
 
 # The daily catalog backup goes to a different array from the home (md3, LUKS).
 # It is the catalog only, never keys (install-systemd.sh), and encrypted at rest.
+# The scheduled jobs' ping URLs are not set here (this file is in git): each is
+# a drop-in for its unit, docs/handoff.md, "The fresh start", item 7.
 BACKUP_DIR=/srv/local_backup/tapectl
 
 # Buster ships GNU tar 1.30, below the writer's floor (1.35 with ACL support;

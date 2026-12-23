@@ -94,6 +94,16 @@ impl World {
         self.tapectl(&args)
     }
 
+    /// What `systemctl --user enable` leaves in the unit directory: a link
+    /// to each timer in `timers.target.wants`.
+    fn turn_timers_on(&self, timers: &[&str]) {
+        let wants = self.units().join("timers.target.wants");
+        std::fs::create_dir_all(&wants).unwrap();
+        for t in timers {
+            std::os::unix::fs::symlink(self.units().join(t), wants.join(t)).unwrap();
+        }
+    }
+
     /// Every path under the world, with its bytes (directories empty).
     fn tree(&self) -> BTreeMap<PathBuf, Vec<u8>> {
         fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
@@ -287,17 +297,58 @@ fn yes_with_the_needed_flags_finishes_a_working_home() {
     }
     assert_eq!(tenant_keys, 2, "the operator's primary and backup keys");
 
-    // The next commands, in this release's spellings.
-    assert!(
-        stdout.contains(
-            "tapectl collection run photos --label L6-0001 --init --full-confirm --move-to home"
-        ),
-        "{stdout}"
-    );
-    assert!(
-        stdout.contains("tapectl volume write L6-0002 --init --full-confirm --move-to offsite"),
-        "{stdout}"
-    );
+    // The next commands, in this release's spellings. The run was given
+    // --home, so each carries it (review 16 CSD-4): as printed before, a
+    // bare `tapectl collection plan` went to ~/.tapectl, found no archive
+    // there and offered to start a second one.
+    let home = w.home().display().to_string();
+    for next in [
+        "collection plan".to_string(),
+        "collection run photos --label L6-0001 --init --full-confirm --move-to home".to_string(),
+        "volume write L6-0002 --init --full-confirm --move-to offsite".to_string(),
+        "status".to_string(),
+    ] {
+        assert!(
+            stdout.contains(&format!("    tapectl --home {home} {next}\n")),
+            "{next:?} with --home:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains(&format!("    tapectl {next}\n")),
+            "{next:?} without --home:\n{stdout}"
+        );
+    }
+
+    // `status` names its next command the same way, and that command is one
+    // the binary takes as printed.
+    let (status, _) = assert_ok(&w.tapectl(&["status"]), "status");
+    let next: Vec<&str> = status
+        .lines()
+        .skip_while(|l| *l != "next:")
+        .skip(1)
+        .collect();
+    assert!(!next.is_empty(), "{status}");
+    for line in &next {
+        assert!(
+            line.starts_with(&format!("  tapectl --home {home} ")),
+            "{line:?} in:\n{status}"
+        );
+    }
+    // The JSON document's commands are unchanged: a script adds its own home.
+    let (json, _) = assert_ok(&w.tapectl(&["--json", "status"]), "status --json");
+    assert!(!json.contains("tapectl --home"), "{json}");
+
+    // Positive control: a home named by TAPECTL_HOME needs no flag on the
+    // next command, and none is printed.
+    let by_env = Command::new(env!("CARGO_BIN_EXE_tapectl"))
+        .arg("status")
+        .env("HOME", w.p("user"))
+        .env("TAPECTL_HOME", w.home())
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn tapectl");
+    let (status, _) = assert_ok(&by_env, "status under TAPECTL_HOME");
+    assert!(status.contains("next:\n  tapectl "), "{status}");
+    assert!(!status.contains("tapectl --home"), "{status}");
 }
 
 /// A second run on a finished home changes nothing and says so, and never
@@ -306,12 +357,14 @@ fn yes_with_the_needed_flags_finishes_a_working_home() {
 fn a_second_run_is_a_no_op_that_says_done() {
     let w = World::new();
     assert_ok(&w.setup(&[]), "the first setup");
+    w.turn_timers_on(&["tapectl-backup.timer", "tapectl-audit.timer"]);
     let before = w.tree();
     let (stdout, stderr) = assert_ok(&w.setup(&[]), "the second setup");
     assert!(
         stdout.contains("every step was already done; nothing changed"),
         "{stdout}"
     );
+    assert!(!stdout.contains("not turned on"), "{stdout}");
     assert!(stdout.contains("already done: the escrow identity is registered"));
     assert!(!stderr.contains("AGE-SECRET-KEY-"), "{stderr}");
     let after = w.tree();
@@ -324,6 +377,33 @@ fn a_second_run_is_a_no_op_that_says_done() {
         .filter(|p| !p.starts_with(w.home().join("logs")))
         .collect();
     assert!(changed.is_empty(), "the second run changed {changed:?}");
+}
+
+/// P-4: setup writes the timers' files and turns nothing on. A later run
+/// that finds the files says which timer was never turned on, with the
+/// command, and does not end "every step was already done".
+#[test]
+fn a_second_run_says_the_timers_were_never_turned_on() {
+    let w = World::new();
+    assert_ok(&w.setup(&[]), "the first setup");
+    for (on, off) in [
+        (None, "tapectl-backup.timer tapectl-audit.timer"),
+        (Some("tapectl-backup.timer"), "tapectl-audit.timer"),
+    ] {
+        if let Some(t) = on {
+            w.turn_timers_on(&[t]);
+        }
+        let (stdout, _) = assert_ok(&w.setup(&[]), "setup again");
+        assert!(
+            stdout.contains(&format!("systemctl --user enable --now {off}\n")),
+            "{off}: {stdout}"
+        );
+        assert!(
+            stdout.contains("not done: timers written and not turned on (step 7)"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("every step was already done"), "{stdout}");
+    }
 }
 
 /// `--dry-run` writes nothing: the whole tree is byte for byte the same.
@@ -715,8 +795,16 @@ fn a_collection_sync_that_fails_fails_setup_and_names_the_fix() {
         "{all}"
     );
     assert!(all.contains(".tapectl-unit.toml"), "{all}");
-    assert!(all.contains("tapectl tenant add"), "{all}");
-    assert!(all.contains("tapectl collection sync"), "{all}");
+    // The home was named by --home, so the commands of the fix carry it
+    // (review 16 CSD-4 nit): bare, they would go to another home.
+    let home = w.home().display().to_string();
+    for fix in ["tenant add NAME", "collection sync", "collection status"] {
+        assert!(
+            stderr.contains(&format!("`tapectl --home {home} {fix}`")),
+            "{fix:?} for this home: {stderr}"
+        );
+    }
+    assert!(!stderr.contains("`tapectl collection sync`"), "{stderr}");
     // Review 15 #22 (G5-1): run again with nothing fixed, setup syncs again
     // and fails the same way, never "already done" with exit 0.
     let again = w.setup(&["--operator", "other"]);
@@ -756,6 +844,7 @@ fn a_rerun_names_the_steps_it_did_not_do() {
     );
     let control = World::new();
     assert_ok(&control.setup(&[]), "setup");
+    control.turn_timers_on(&["tapectl-backup.timer", "tapectl-audit.timer"]);
     let (stdout, _) = assert_ok(&control.setup(&[]), "setup again");
     assert!(
         stdout.contains("setup: every step was already done; nothing changed"),
@@ -783,8 +872,11 @@ fn a_bad_config_on_a_made_home_is_never_to_be_moved_aside() {
         "{stderr}"
     );
     assert!(
-        stderr.contains("`tapectl config check` names each problem"),
-        "{stderr}"
+        stderr.contains(&format!(
+            "`tapectl --home {} config check` names each problem",
+            w.home().display()
+        )),
+        "the check, for the home --home named: {stderr}"
     );
     assert!(!stderr.contains("mv "), "{stderr}");
     assert_eq!(std::fs::read_to_string(&config).unwrap(), text_of);

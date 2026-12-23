@@ -86,7 +86,7 @@ tagged and released; home2 installs none of them.
 | 1 | Tag `v2.5.0`, once the review loop has come back clean and the one release chain has passed (item 346); CI builds the static binary and proves it runs without AVX. The CTO then lifts home2's hold, separately. (`v2.4.0` was tagged on 2026-12-10 and is never installed, items 343 and 346; `v2.3.0` was tagged on 2026-12-09 and is never installed, item 341; `v2.2.0` was tagged on 2026-12-08 and is never installed, item 339; `v2.1.1` was tagged on 2026-12-07 and is never installed, item 336; `v2.1.0` on 2026-12-01, item 328; `v2.0.0` on 2026-11-30, item 322) | the coordinator |
 | 2 | The fresh start on home2: the host's tar, the old state aside, `first-run.sh` | **you** (sudo, the escrow paper, the cartridges) |
 | 3 | Erase L6-0001 and L6-0002 with the typed label, and write both at real scale | **you** |
-| 4 | The drill: a whole-tape restore at real scale with the Heir Kit's keys, and File 1's steps on a real cartridge; record it | **you** |
+| 4 | The drill: a second person restores from the paper alone, copy 1 whole and copy 2 in a second drive, against written pass criteria; record it | **you, and someone who is not you** |
 | 5 | The verdict: a pass makes the cartridges production and ends the on-tape authorization (item 268) | the CTO |
 
 ## Before you start
@@ -175,11 +175,12 @@ escrow identity, its secret prints there once.
 
    - **step 2** checks the tar against the floor and refuses an older one, and requires age
      1.3 (installing the pinned v1.3.2, as above);
-   - **step 3** builds the release binary from the `v2.5.0` checkout and installs it;
+   - **step 3** builds the release binary from the `v2.5.0` checkout with
+     `cargo build --release --locked`, the dependencies CI tested, and installs it;
      `tapectl --version` reads `tapectl 2.5.0 (v2.5.0, <date>)`;
    - **step 5** creates the service user's home, **step 7** mints the new post-quantum escrow
-     (write its secret on the paper now; never run this step under `script` or `tee`) and the
-     new operator key, writes `[tar] binary`, and with `OPS_GROUP` writes `[ops] group` again;
+     (write its secret on the paper now; never run this step under `script` or `tee`; it goes
+     no further until you type `written`) and the new operator key, writes `[tar] binary`, and with `OPS_GROUP` writes `[ops] group` again;
    - **step 8** registers the drive with `post_warning_bytes = 99008M` from the profile;
    - **step 9** generates the Heir Kit in `~/tapectl-heir-kit` (empty, once the 1.9.2 kit is
      moved aside as above), with a copy of the installed tapectl and
@@ -218,6 +219,46 @@ escrow identity, its secret prints there once.
    writes the `[[collections]]` table. Exit 1 of the sync is a warning (a folder refused for
    its name, an entry outside every unit): read it, it stops nothing. Exit 2 is an error: fix
    what it names first.
+7. **Turn on the pings.** A scheduled job that fails tells nobody unless its ping is set: the
+   units carry one, off by default. Make three checks at a healthchecks.io-style service, one
+   for the daily backup, one for the weekly audit and one for the daily drive poll, each with
+   that period and a day of grace, and give each check an alert that reaches you. Then, with
+   the three URLs in place of the examples:
+
+   ```bash
+   command -v curl                        # without it a unit pings nothing, and does not say so
+   ping_dropin() {
+     sudo install -d "/etc/systemd/system/tapectl-$1.service.d"
+     printf '[Service]\nEnvironment=%s=%s\n' "$2" "$3" \
+       | sudo tee "/etc/systemd/system/tapectl-$1.service.d/ping.conf" >/dev/null
+   }
+   ping_dropin backup     TAPECTL_HEALTHCHECK_URL       https://hc-ping.com/BACKUP-UUID
+   ping_dropin audit      TAPECTL_HEALTHCHECK_URL       https://hc-ping.com/AUDIT-UUID
+   ping_dropin drive-poll TAPECTL_DRIVE_HEALTHCHECK_URL https://hc-ping.com/DRIVE-UUID
+   sudo systemctl daemon-reload
+   ```
+
+   They are drop-ins, which a re-run of step 14 leaves alone and
+   `install-systemd.sh --uninstall` removes; the URLs are kept out of `home2.profile`, which is
+   in git. Check that each fired once, with no other tapectl command running. The test
+   cartridge comes out first: a poll records the loaded cartridge in the production catalog,
+   and step 12 then refuses to rehearse on it.
+
+   ```bash
+   tapectl-op drive eject
+   for u in backup audit drive-poll; do sudo systemctl start "tapectl-$u.service"; done
+   systemctl list-timers 'tapectl-*'      # three timers, each with a NEXT
+   ```
+
+   Each check's page must now show a start and an end. A failure ping counts as fired: the
+   audit sends one while a unit is short of its copies, and `systemctl start` then says the job
+   failed. A check that shows only a start is a job that found the catalog or the drive busy;
+   start it again. Then prove that an alert reaches you: `curl -fsS
+   https://hc-ping.com/AUDIT-UUID/fail`, wait for the alert, and start the audit again.
+
+   **A warning is not a failure.** Today an audit that only warns (a verify or the drill
+   overdue, a stale Heir Kit) pings as success, so read `tapectl-op status` and
+   `tapectl-op audit` yourself once a week.
 
 ## The cartridges (step 3 of the plan)
 
@@ -225,7 +266,7 @@ Each cartridge is erased with `cartridge erase` and its typed label, then writte
 written one at a time, with the drive-poll timer stopped, so `keepsake` always has a copy on
 tape as soon as the first one reads back.
 
-1. **Copy 1.** Unload the test cartridge, load L6-0001, and run:
+1. **Copy 1.** With the test cartridge out, load L6-0001 and run:
 
    ```bash
    sudo systemctl stop tapectl-drive-poll.timer
@@ -250,7 +291,8 @@ tape as soon as the first one reads back.
    seal says where the tape ended, and `tapectl-op stage list --owing` shows what is owed.
 2. **Copy 2.** Eject L6-0001 (`tapectl-op drive eject`), load L6-0002, tell the coordinator
    first, and run the same command with `--label L6-0002 --location offsite`. Step 13 notes
-   `1 volume(s) already in the catalog`: answer yes to writing another tape. Its
+   `1 volume(s) already in the catalog`: answer yes to writing another tape. (Without
+   `--label` it offers none, the profile's L6-0001 being sealed, and asks for one.) Its
    `volume init` offers the erase for the old volume as for copy 1. If the refusal instead
    names a sealed volume of THIS catalog, L6-0001 is still in the drive: nothing is erased,
    so eject it, load L6-0002 and run the command again. This write completes the copy policy,
@@ -306,21 +348,69 @@ tape as soon as the first one reads back.
 
 ## The drill (step 4 of the plan; #548)
 
-A whole-tape restore at real scale with the kit's keys, and the steps of File 1 followed on a
-real cartridge: `RESTORE.sh` from the tape, with the stock tools alone (`age` 1.3 or later —
-the kit's, put first on PATH as its cover sheet says —, `tar`, `mt`, `dd`, `sha256sum`). Run
-`age --version` first and keep its line for the record: RESTORE.sh refuses an older age on a
-2.2.0 tape by name. Run `RESTORE.sh --info`, `--verify`, `--find-envelope`, `--list` and a
-`--restore --all` into a scratch destination, and compare. Then record it:
+The tapes are not production until someone other than you has restored them from the paper.
+The drill is that restore, at real scale, and this is what it must show. Agree on a day, have
+an external disk with room for a whole tape, made ext4 or xfs (exFAT and NTFS keep no modes, and
+the comparison would fail), and a second drive that reads LTO-6 (an LTO-6 or
+an LTO-7), borrowed or bought.
+
+**It passes when every one of these is true:**
+
+- **(a) Another person, the paper alone.** Someone who did not write tapectl or this archive
+  does it, with one sealed envelope (the sheet and its medium), the tape, a drive, and a Linux
+  machine that has never held tapectl, its catalog or its keys. You watch and write; you do
+  not help.
+- **(b) The secret is typed from the paper** into `escrow.key`, and its fingerprint is the
+  sheet's (HOW TO CHECK THE PAIR). It is not copied from a file.
+- **(c) Copy 1, L6-0001, is restored whole and equals the originals.** They run RESTORE.sh's
+  `--info`, `--verify`, `--find-envelope` and `--list`, then `--restore --all` onto the external
+  disk, under `time`, and it ends without `RESTORE INCOMPLETE`. The comparison below, on
+  home2, prints no difference. The hours are written down.
+- **(d) Copy 2, L6-0002, is read in the SECOND drive** (#549), not the one that wrote it:
+  `RESTORE.sh --verify` of the whole tape, and one unit restored and compared the same way.
+  Write down the drive's make, model and serial (`sg_inq`).
+- **(e) The kit's own programs run on that machine:** its `age` and `age-keygen`, first on
+  PATH as the sheet says (`age --version` reads `v1.3.2`), and its static
+  `tapectl-2.5.0-x86_64-linux-musl --version`.
+- **(f) It is recorded,** with the commands below.
+- **(g) Every place the person hesitated, guessed or asked is written down,** with the page or
+  the line they were at. Each becomes a finding, whether or not they got past it.
+- **(h) One unit is taken off by hand,** by the steps of the tape's own guide (File 1), with
+  `mt`, `dd`, `age` and `tar`.
+
+The comparison, with the disk attached to home2 (here at `/mnt/drill`, the restore in `out`).
+A restore as an ordinary user makes the files that user's, so owners are not compared:
 
 ```bash
-tapectl-op drill record L6-0001 --note "whole-tape restore at real scale"
+A=/srv/keepsake/original-data B=/mnt/drill/out/keepsake
+sudo diff -r --no-dereference "$A" "$B"; echo "contents: $?"            # 0
+list() { sudo find "$1" -mindepth 2 -printf '%P\t%y\t%m\t%T@\t%l\n' | LC_ALL=C sort; }
+diff <(list "$A") <(list "$B"); echo "types, modes, times, links: $?"   # 0
 ```
+
+A file changed or added on disk since its snapshot differs for that reason: `tapectl-op unit
+check-integrity UNIT` names it as `CHANGED`. Leave the originals alone from the snapshot to the
+drill, and there is none to explain. An `Only in` line for something in the collection's own
+folder that belongs to no unit is not a difference: `tapectl-op collection sync --dry-run` names
+it as outside every unit, and it was never archived. For the one unit of (d), give both paths one folder deeper
+and `-mindepth 1`.
+
+Record both tapes:
+
+```bash
+tapectl-op drill record L6-0001 --note "whole tape, by NAME, escrow secret from envelope A, HOURS h, 0 differences"
+tapectl-op drill record L6-0002 --note "verify and unit UNIT, by NAME, escrow secret from envelope A, second drive MODEL SERIAL"
+```
+
+**It FAILS on any difference, any refusal or damage RESTORE.sh reports, and any step that
+needed you.** Then the tapes stay test articles, and the originals stay where they are. Keep
+the output, and read it before anything writes that cartridge again: it is the evidence. Send
+the coordinator the output and the list of (g), pass or fail. Until it passes, no unit is
+marked tape-only: [the checklist for that](before-tape-only.md) starts with this drill.
 
 The record names the volume and the sha256 of the `RESTORE.sh` it carries, and starts the
 yearly clock: `audit` warns (`drill_age`) when the newest record is older than `[defaults]
-drill_interval_days`. If anything fails, read it before the next step writes the same
-cartridge (a harness FAIL is evidence), and send the coordinator the output.
+drill_interval_days`.
 
 ## The verdict (item 268)
 

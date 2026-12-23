@@ -69,7 +69,8 @@ impl SourcePlan {
 
 /// Check the source against the snapshot's file list by metadata alone
 /// (issue #364). This is what refuses before tar starts: a manifest file
-/// gone from disk (MISSING), at another size (DIRTY), or excluded since the
+/// gone from disk (MISSING), at another size (DIRTY), with a moved mtime on
+/// a version never staged (DIRTY; review 16 WP-12), or excluded since the
 /// snapshot (issue #464). Content (BITROT, and a file changing while
 /// staging reads it) is checked as the stream passes and after tar.
 ///
@@ -181,6 +182,24 @@ pub(crate) fn plan(
         if let Some((size, baseline, mtime)) = regular.remove(entry.path.as_str()) {
             let mtime_moved =
                 check_source_size(&base.join(on_disk(&entry.path)), &entry.path, size, mtime)?;
+            // Review 16 WP-12 (ruled 2026-12-22): on a version's first
+            // stage no sha256 is recorded, so [`judge_against_baselines`]
+            // has nothing to hold the stream against, and an edit at the
+            // same size would be staged under the snapshot's version with
+            // the edited bytes. The moved mtime is the only mark there is:
+            // it refuses here, before tar, as a size change does. (With a
+            // baseline the stream's hash decides, and a file only touched
+            // still stages.)
+            if mtime_moved && baseline.is_none() {
+                return Err(TapectlError::Other(format!(
+                    "DIRTY: source file changed since the snapshot: {} — its mtime moved, \
+                     and this version has never been staged, so no sha256 is recorded to \
+                     tell an edit at the same size ({size} bytes) from a file only touched. \
+                     Take a new snapshot (`tapectl snapshot create <unit>`) and stage that \
+                     instead.",
+                    entry.path
+                )));
+            }
             files.push(PlannedFile {
                 rel_path: entry.path.clone(),
                 expected_size: size,
@@ -244,7 +263,9 @@ fn named_files<S: AsRef<str>>(paths: &[S]) -> String {
 /// here is content drift at a constant size — BITROT suspected, not an
 /// edit — and refuses the stage:
 ///
-///   - no baseline yet                  -> fine: `stage create` establishes
+///   - no baseline yet                  -> fine here ([`plan`] has refused a
+///     file whose mtime moved since the snapshot, review 16 WP-12):
+///     `stage create` establishes
 ///     it from the file table (`staging::backfill_checksums`, whose own
 ///     `sha256 IS NULL` guard is what prevents overwriting a baseline)
 ///   - baseline matches                 -> fine

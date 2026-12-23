@@ -458,7 +458,8 @@ pub(crate) fn failed_stage_rows(conn: &Connection) -> Result<Vec<FailedStage>> {
 /// `report failed-stages`' figures: the rows, and the total of the hours
 /// that are known.
 fn failed_stages_json(rows: &[FailedStage]) -> serde_json::Value {
-    let total: f64 = rows.iter().filter_map(|r| r.hours_lost).sum();
+    // `+ 0.0`: the sum of no rows is IEEE's -0.0, printed as `-0.0`.
+    let total: f64 = rows.iter().filter_map(|r| r.hours_lost).sum::<f64>() + 0.0;
     // Times in RFC 3339 with `Z` (ADR-0012 item 212); the rows keep the
     // stored values, which `hours_lost` was computed from.
     let shown: Vec<serde_json::Value> = rows
@@ -8011,6 +8012,12 @@ Read error counter page  [0x3]
             assert!(rows.is_empty());
             assert_eq!(failed_stages_lines(&rows), ["no failed stages recorded"]);
             assert_eq!(failed_stages_json(&rows)["total_hours_lost"], 0.0);
+            // Review 16 CSD-8 item 10: an empty sum is IEEE's -0.0, which
+            // the document printed as `-0.0`.
+            assert_eq!(
+                failed_stages_json(&rows)["total_hours_lost"].to_string(),
+                "0.0"
+            );
         }
     }
 

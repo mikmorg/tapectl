@@ -74,6 +74,7 @@ TAPECTL_HOME_DIR=""    # the host's own tapectl home when it is not the service 
                        # throwaway home, this is the installed one: every command gets it as --home, step 14
                        # bakes it into the units and tapectl-op, and the pointer names it. --home overrides it.
 TAPECTL=""             # binary; resolved in step 0 unless given
+GIVEN=""; ALL_GIVEN=""; KIT_WORD=0
 DEVICE=""; SG=""; LABEL=""; OPERATOR=""; TENANT=""; UNIT_PATH=""; LOCATION=""; KIT_OUT=""; TEST_BARCODE=""; DGEN=""
 SKIP_BUILD=0; SKIP_TESTS=0
 SVC_USER="tapectl"
@@ -297,6 +298,20 @@ $(printf '%s\n' "${PROFILE_VARS[*]}" | fold -s -w 72 | sed 's/ *$//; s/^/       
 EOF
 }
 while [ $# -gt 0 ]; do
+  # What a re-run of step 13 needs of this run's flags, for the commands that
+  # step prints (again13); the label, the place and the kit are its own.
+  case "$1" in
+    --auto | --no-service-user | --skip-build) GIVEN+=" $1" ;;
+    --home | --tapectl-home | --tapectl | --user | --device | --sg | --backup-dir | --work-dir | --tape-nice | --tape-ionice | --tar | --to)
+      GIVEN+=" $1 $(printf %q "${2:-}")" ;;
+  esac
+  # Every flag given but the step to start at and the profile (FR_CMD has it):
+  # what step 7's printed re-runs carry, the steps after it included.
+  case "$1" in
+    --from | --profile) ;;
+    --auto | --upgrade | --no-service-user | --skip-build | --skip-tests | --mint-escrow) ALL_GIVEN+=" $1" ;;
+    *) ALL_GIVEN+=" $1 $(printf %q "${2:-}")" ;;
+  esac
   case "$1" in
     --home) HOME_DIR="$2"; shift 2 ;;
     --tapectl-home) TAPECTL_HOME_DIR="$2"; shift 2 ;;
@@ -313,7 +328,7 @@ while [ $# -gt 0 ]; do
     --tenant) TENANT="$2"; shift 2 ;;
     --unit-path) UNIT_PATH="$2"; shift 2 ;;
     --location) LOCATION="$2"; shift 2 ;;
-    --kit-out) KIT_OUT="$2"; shift 2 ;;
+    --kit-out) KIT_OUT="$2"; KIT_WORD=1; shift 2 ;;
     --barcode) TEST_BARCODE="$2"; BARCODE_FROM_FLAG=1; shift 2 ;;
     --backup-dir) BACKUP_DIR="$2"; shift 2 ;;
     --skip-build) SKIP_BUILD=1; shift ;;
@@ -778,6 +793,11 @@ kit_prepare() {
   sudo chown -R "$SVC_USER" "$1"
 }
 kit_finish()  { [ "$SVC_MODE" = 1 ] && sudo chown -R "$USER" "$1"; return 0; }
+# kit_failed RC AGAIN: `key escrow-kit` exited RC, so the step stops (steps 9
+# and 13). AGAIN says what to run once the cause is dealt with.
+kit_failed() {
+  die "key escrow-kit exited $1 (above); $2. If it refused the age it found: the kit carries only the pinned age v1.3.2 (ADR-0012 item 336), and looks for it on the PATH tapectl runs with (as the service user, the secure_path sudo gives it), where step 2 accepted any age 1.3 or newer on your own PATH. Install v1.3.2 into a directory that PATH reaches first (/usr/local/bin, say) from the tarball the refusal names, checked against its sha256, then re-run it; or make the kit yourself with \`tapectl key escrow-kit $KIT_OUT --age-dir DIR\` (DIR: the unpacked tarball's age directory) or \`--without-age\`"
+}
 # kit_dir_check DIR (review 15 #35, B9-4): kit_prepare hands DIR's whole tree
 # to the service user and kit_finish hands it back to you, each by a root
 # `chown -R`. Refused, before either: your home or a directory above it; a
@@ -1037,7 +1057,7 @@ toolchain_check() {
 # is the binary it made.
 build_release() {
   toolchain_check
-  ( cd "$REPO" && run flock -w 1200 -E 99 "$BUILD_LOCK" cargo build --release ) || die "release build failed (exit 99 = timed out waiting for $BUILD_LOCK: another build is linking)"
+  ( cd "$REPO" && run flock -w 1200 -E 99 "$BUILD_LOCK" cargo build --release --locked ) || die "release build failed (exit 99 = timed out waiting for $BUILD_LOCK: another build is linking)"
   BUILT="$REPO/target/release/tapectl"
   [ -x "$BUILT" ] || BUILT="${CARGO_TARGET_DIR:-$REPO/target}/release/tapectl"
 }
@@ -1356,7 +1376,7 @@ else
     explain <<'EOF'
 The release binary, built from the checkout under the build lock: a few minutes. It is a new artifact whatever an earlier build proved, which is why step 9 rehearses it on a test cartridge.
 EOF
-    confirm "Build the release binary from $TAG now (cargo build --release)?" || die "stopped before the build; nothing has changed since step 3"
+    confirm "Build the release binary from $TAG now (cargo build --release --locked)?" || die "stopped before the build; nothing has changed since step 3"
     build_release
     NEW_BIN="$BUILT"
   fi
@@ -1742,7 +1762,7 @@ if [ "$SKIP_BUILD" = 1 ]; then note "--skip-build"; else
 explain <<'EOF'
 Production runs the RELEASE binary: the same source with optimisation on, and it matters here — staging hashes and encrypts every byte, and a debug build does that roughly ten times slower than release (a 20 GiB stage took 19 minutes on the release binary on this host, 2026-09-23; the debug attempt was abandoned). Whatever an earlier build proved, the binary you build now is a new artifact, which is why step 12 rehearses it on a test cartridge before step 13 trusts it with data. Install it to /usr/local/bin: the service user cannot execute a binary under your home.
 EOF
-if confirm "Build the release binary now (cargo build --release; a few minutes)?"; then
+if confirm "Build the release binary now (cargo build --release --locked; a few minutes)?"; then
   build_release
   TAPECTL="$BUILT"
   if confirm "Install it to $INSTALL_BIN (sudo)?"; then run sudo install -m 0755 "$TAPECTL" "$INSTALL_BIN"; TAPECTL="$INSTALL_BIN"; fi
@@ -1877,6 +1897,10 @@ install_tape_lock_dir
 }
 
 # ================================================================ step 7
+# The profile as upgrade_child passes it: --profile none stays none, or the
+# printed command is refused by item 187 on a host with a recorded profile.
+FR_CMD="scripts/first-run.sh"
+[ "$PROFILE_GIVEN" = 0 ] || FR_CMD+=" --profile $(printf %q "${PROFILE:-none}")"
 hdr 7 "Initialise the tapectl home"
 skip_if || {
 if svc_test -e "$EFFECTIVE_HOME/tapectl.db"; then
@@ -1983,7 +2007,22 @@ EOF
   note "PAPER READY? The escrow secret appears exactly once, next."
   confirm "Run init now? (type y — Enter means no, nothing has been created)" || die "stopped before init: nothing was minted or written. Re-run with --from $STEP and answer y when the paper is ready"
   run_nolog tc "${INIT_ARGS[@]}"
-  note "Written down? It will not be shown again."
+  # FR-2: a minted secret is shown once, so nothing scrolls it away before it
+  # is on paper. Under --auto, --mint-escrow was the consent (item 188) and
+  # nobody is there to answer.
+  if [ -z "$ADOPT" ]; then
+    note "The escrow secret above is shown this once. It is stored nowhere on this machine, and no command prints it again."
+    if [ "$AUTO" = 1 ]; then note "Write it down now, before anything else (--auto does not wait for it)."
+    else
+      _tries=0
+      until confirm_destructive "Is it on paper, and the paper read back against the screen?" written; do
+        _tries=$((_tries + 1))
+        [ "$_tries" -lt 5 ] || die "stopped: the escrow secret was not confirmed as written down. If it IS on paper, go on with \`$FR_CMD --from 7$ALL_GIVEN\`. If it is not, this home's escrow can never be opened: nothing is written to it yet, so move the home aside and make a new one: \`$([ "$SVC_MODE" = 1 ] && printf 'sudo ')mv $(printf %q "$EFFECTIVE_HOME") $(printf %q "$EFFECTIVE_HOME-unused")\`, then \`$FR_CMD --from $([ "$SVC_MODE" = 1 ] && echo 5 || echo 7)$ALL_GIVEN\`"
+        note "Nothing goes on until you type: written"
+      done
+      note "Now clear it from this terminal's scrollback (in tmux: tmux clear-history)."
+    fi
+  fi
 fi
 explain <<'EOF'
 Two read-only checks close the step. `config check` parses config.toml the way every command will, names any key this version does not know (unknown keys are errors, never ignored), checks the drive's two device nodes exist and belong to one drive, and warns about staging space. `db fsck` runs SQLite's own integrity check (which covers every CHECK and NOT NULL constraint) plus a foreign-key check, and is the same check to run after any restore of the database from backup.
@@ -2225,7 +2264,8 @@ if [ "$_kit_stale" = 0 ] && [ -f "$KIT_OUT/COVER.txt" ] && ! confirm "A kit alre
   # kit_finish runs whatever the kit command did, so a failure never leaves
   # the kit directory owned by the service user (#469).
   kerc=0; run tc key escrow-kit "$KIT_OUT" || kerc=$?; kit_finish "$KIT_OUT"
-  [ "$kerc" = 0 ] || die "key escrow-kit exited $kerc (above); fix that and re-run scripts/first-run.sh --from 9 --to 9. If it refused the age it found: the kit carries only the pinned age v1.3.2 (ADR-0012 item 336), and looks for it on the PATH tapectl runs with (as the service user, the secure_path sudo gives it), where step 2 accepted any age 1.3 or newer on your own PATH. Install v1.3.2 into a directory that PATH reaches first (/usr/local/bin, say) from the tarball the refusal names, checked against its sha256, then re-run step 9; or make the kit yourself with \`tapectl key escrow-kit $KIT_OUT --age-dir DIR\` (DIR: the unpacked tarball's age directory) or \`--without-age\`"
+  [ "$kerc" = 0 ] || KIT_WORD=1
+  [ "$kerc" = 0 ] || kit_failed "$kerc" "fix that and re-run scripts/first-run.sh --from 9 --to 9"
   [ -r "$KIT_OUT/COVER.txt" ] || die "$KIT_OUT/COVER.txt is not readable by $USER"
 fi
 note "Print: $KIT_OUT/COVER.txt   (and/or open $KIT_OUT/escrow-kit.html and print)"
@@ -2392,7 +2432,7 @@ for c in json.load(sys.stdin).get("collections") or []:
   sync_outcome() {
     case "$1" in
       0) ;;
-      1) note "$2 reported warnings (exit 1, above): they stop nothing; read them, and move or exclude what they name when you can" ;;
+      1) note "$2 reported warnings (exit 1, above): they stop nothing; act on what each line names (a refusal says its own way out)" ;;
       *) die "$2 failed (exit $1, above): fix what it names, then re-run with --from 11" ;;
     esac
   }
@@ -2522,6 +2562,19 @@ drive_poll_resume
 }
 
 # ================================================================ step 13
+# again13 [LABEL-WORD]: the command that runs step 13 again as this run was
+# given it, for every "re-run" the step prints. The place is in it: without
+# --location the step takes its default place, and moves a tape this run
+# recorded elsewhere there (review of r31-a, F1). LABEL-WORD, if given, is
+# printed as it is (`<new>`); else the label in play is.
+again13() {
+  local c="$FR_CMD --from 13" l="${1:-}"
+  [ -n "$l" ] || [ -z "$LABEL" ] || l="$(printf %q "$LABEL")"
+  [ -z "$l" ] || c+=" --label $l"
+  [ -z "$LOCATION" ] || c+=" --location $(printf %q "$LOCATION")"
+  [ "$KIT_WORD" = 0 ] || c+=" --kit-out $(printf %q "$KIT_OUT")"
+  printf '%s%s' "$c" "$GIVEN"
+}
 hdr 13 "The first production tape"
 skip_if || {
 NV="$(tc catalog stats --json 2>/dev/null | python3 -c 'import json,sys
@@ -2536,6 +2589,19 @@ The pipeline is three phases: `snapshot create` walks the unit and records what 
 
 Label convention: something you can write on the cartridge, e.g. L6-0001. A new cartridge takes the label as its barcode, so the sticker and the tape say the same.
 EOF
+  # FR-1: the label offered when no --label names one, the profile's or
+  # L6-0001, is no default once that volume is sealed. Taking it would write
+  # nothing and record that tape at this run's place.
+  LABEL_DEF="${LABEL:-L6-0001}"; LABEL_SEALED=""
+  if [ "$LABEL_FROM_FLAG" = 0 ]; then
+    VINFO="$(dirname "$LOG")/volume-info-default.json"
+    if tc volume info "$LABEL_DEF" --json >"$VINFO" 2>"$VINFO.err"; then
+      [ "$(volume_step13_state "$VINFO")" != sealed ] || { LABEL_SEALED="$LABEL_DEF"; LABEL_DEF=""; LABEL=""; }
+    elif ! grep "volume not found" "$VINFO.err" >/dev/null; then
+      cat "$VINFO.err" >&2; LABEL=""
+      die "could not read from the catalog whether $LABEL_DEF, the label this run would offer, is already sealed (above): nothing was written or moved. Fix that, then re-run \`$(again13)\`"
+    fi
+  fi
   derive_nodes
   # B14: the rehearsal on THIS binary is required before the first production
   # write (ADR-0012, 2026-09-23). A marker per binary hash; interactive
@@ -2550,7 +2616,7 @@ EOF
   # an unsealed tape, but the hours are gone.
   if [ -z "${TMUX:-}" ] && [ -z "${STY:-}" ] && [ -n "${SSH_CONNECTION:-}" ]; then
     note "this shell is an SSH session outside tmux/screen — if the connection drops, the write dies with it"
-    [ "$AUTO" = 1 ] || confirm "Continue anyway? (safer: Ctrl-C, start tmux, re-run with --from 13)" || die "stopped: re-run inside tmux with --from 13"
+    [ "$AUTO" = 1 ] || confirm "Continue anyway? (safer: Ctrl-C, start tmux, re-run with --from 13)" || die "stopped: re-run inside tmux: \`$(again13)\`"
   fi
   # The profile's first location is the shelf beside the drive; the catalog's
   # own list is sorted by name, so its first row can be the offsite one.
@@ -2577,7 +2643,15 @@ try: print(json.load(sys.stdin)["tape_node"]["cartridge"] or "")
 except Exception: pass')" || true
   [ "$CART_STATE" = "empty" ] && die "no cartridge loaded in $DEVICE"
   [ "$CART_STATE" = "loaded" ] || note "drive status could not confirm a loaded cartridge (${CART_STATE:-no answer}); volume init refuses an empty drive on its own"
-  ask LABEL "volume label" "${LABEL:-L6-0001}"
+  if [ -n "$LABEL_SEALED" ]; then
+    [ "$AUTO" = 1 ] && die "$LABEL_SEALED, the label this run would take, is already sealed and takes no more data, and --auto picks no other: nothing was written or moved. For the next tape, re-run \`$(again13 '<new>')\` with its label. To finish what $LABEL_SEALED is still owed (its readback, the kit), pass --label $LABEL_SEALED and, as --location, the place it is at"
+    note "volume $LABEL_SEALED is already sealed and takes no more data, so it is not offered here: type the label of the tape you are about to write. (To finish what $LABEL_SEALED is still owed, its readback or the kit, type its label; the step then records it at ${LOCATION:-no place}.)"
+    LABEL=""; _tries=0
+    while [ -z "$LABEL" ]; do
+      _tries=$((_tries + 1)); [ "$_tries" -le 5 ] || die "no volume label was given: nothing was written or moved. Re-run \`$(again13 '<new>')\` with the next tape's label"
+      ask LABEL "volume label (no default)" ""
+    done
+  else ask LABEL "volume label" "$LABEL_DEF"; fi
   # The write moves the tape once it is sealed and confirmed (--move-to).
   if [ -n "$LOCATION" ]; then note "once $LABEL is sealed and confirmed, the write records it at $LOCATION (--location names another place)"
   else note "no location to record $LABEL at once it is sealed: step 10 adds one, and --location names it"; fi
@@ -2595,7 +2669,7 @@ except Exception: pass')" || true
     VSTATE="$(volume_step13_state "$VINFO")"
   elif ! grep "volume not found" "$VINFO_ERR" >/dev/null; then
     cat "$VINFO_ERR" >&2
-    die "could not read volume $LABEL from the catalog (above) — fix that, then re-run scripts/first-run.sh --from 13"
+    die "could not read volume $LABEL from the catalog (above) — fix that, then re-run \`$(again13)\`"
   fi
   log "step 13: volume $LABEL is $VSTATE"
   tape_raise_setup
@@ -2642,16 +2716,16 @@ EOF
     local rc="$1" what="$2"
     case "$rc" in
       0) ok "$LABEL sealed and read back in full: the $what's confirm read every file back, the tape's first full verify (ADR-0012 item 218)" ;;
-      2) die "the $what refused before anything was written (exit 2): its refusal above says why and what to do, and nothing on the tape changed. Once that is dealt with, re-run scripts/first-run.sh --from 13 --label $LABEL" ;;
+      2) die "the $what refused before anything was written (exit 2): its refusal above says why and what to do, and nothing on the tape changed. Once that is dealt with, re-run \`$(again13)\`" ;;
       3)
         note "$LABEL is sealed, but the confirm's readback reached no verdict: it proved NOTHING about the"
         note "medium. This reads as a DRIVE or transport problem, so $LABEL is untouched and still in service."
         explain <<'EOF'
 Do not retire this cartridge, and do not write it again: it is sealed, and re-running this step resumes its session, which reads the tape back again. Clean the drive, check the cable and the SCSI path, keep the SAME cartridge loaded, then re-run this step with the same label.
 EOF
-        die "the $what's confirm did not complete (exit 3: the drive or transport, not the medium) — re-run scripts/first-run.sh --from 13 --label $LABEL; heir kit NOT generated" ;;
-      4) die "write did not seal: interrupted part-way (exit 4). Reload the same cartridge and re-run scripts/first-run.sh --from 13 --label $LABEL: it resumes the session" ;;
-      5) die "write did not seal: the session aborted (exit 5), and an aborted session does not resume; the tape is not sealed and holds no copy. Why is above (the end of the tape: the plan did not fit; a staged slice that changed). Once that is dealt with, the volume is written again from the beginning by hand: $OP_CMD volume write $LABEL --device $DEVICE --full-confirm${LOCATION:+ --move-to $LOCATION}; then re-run scripts/first-run.sh --from 13 --label $LABEL for the steps after the write" ;;
+        die "the $what's confirm did not complete (exit 3: the drive or transport, not the medium) — re-run \`$(again13)\`; heir kit NOT generated" ;;
+      4) die "write did not seal: interrupted part-way (exit 4). Reload the same cartridge and re-run \`$(again13)\`: it resumes the session" ;;
+      5) die "write did not seal: the session aborted (exit 5), and an aborted session does not resume; the tape is not sealed and holds no copy. Why is above (the end of the tape: the plan did not fit; a staged slice that changed). Once that is dealt with, the volume is written again from the beginning by hand: $OP_CMD volume write $LABEL --device $DEVICE --full-confirm${LOCATION:+ --move-to $LOCATION}; then re-run \`$(again13)\` for the steps after the write" ;;
       6)
         note "The catalog has taken $LABEL out of service: the readback proved the MEDIUM bad, so"
         note "it counts as no copy. That is a real finding about this cartridge."
@@ -2659,8 +2733,8 @@ EOF
 Do not trust this tape. The data you staged is still on disk (nothing is released from staging before a copy is sealed and confirmed), so the recovery is a fresh cartridge: load a new tape and re-run this step with a NEW label. Keep this one out of the rotation until you know why it failed; `tapectl volume info` and the drive's own health pages (`tapectl report health`, `sg_logs`) are where to look.
 EOF
         die "the $what proved the medium bad (exit 6) — $LABEL is out of service, heir kit NOT generated" ;;
-      75) die "the catalog was busy (exit 75): another tapectl command held it, and nothing was written. Wait for that command, then re-run scripts/first-run.sh --from 13 --label $LABEL" ;;
-      *) die "write did not seal (exit $rc) — read the output; the catalog knows exactly why. If it was interrupted, reload the same cartridge and re-run scripts/first-run.sh --from 13 --label $LABEL: it resumes the session" ;;
+      75) die "the catalog was busy (exit 75): another tapectl command held it, and nothing was written. Wait for that command, then re-run \`$(again13)\`" ;;
+      *) die "write did not seal (exit $rc) — read the output; the catalog knows exactly why. If it was interrupted, reload the same cartridge and re-run \`$(again13)\`: it resumes the session" ;;
     esac
   }
   case "$VSTATE" in
@@ -2670,7 +2744,7 @@ EOF
 THIS VOLUME HAS AN INTERRUPTED WRITE. A run of this step (or a `volume write` by hand) started writing it and stopped before it was sealed and confirmed — a Ctrl-C, a dropped session, a crash. `volume write` refuses it; `volume resume` continues that same session from its frozen staging files, after checking that the loaded tape is the one it was writing (File 0's identity) and that the tape is not already sealed. A tape whose seal was written but whose confirm did not finish is re-confirmed, never written again. The resume keeps what the write asked for (the full readback, the shelf) and is given them again here. The SAME cartridge must be in the drive. Nothing is staged again: the snapshot and staging phases below are skipped.
 EOF
       quiet_host_check
-      confirm "Resume the interrupted write of $LABEL on the cartridge in $DEVICE?" || die "stopped before resuming — re-run scripts/first-run.sh --from 13 --label $LABEL when ready"
+      confirm "Resume the interrupted write of $LABEL on the cartridge in $DEVICE?" || die "stopped before resuming — re-run \`$(again13)\` when ready"
       # --full-confirm and --move-to as the write gave them (ADR-0012 item 215:
       # the resume keeps the recorded intent; these add to it, never downgrade it).
       # --yes answers the resume's own quiet-host question (ADR-0012 item 346),
@@ -2684,7 +2758,7 @@ EOF
       die "volume $LABEL has a write session in progress RIGHT NOW (another process is writing it — tapectl turns a crashed session into an interrupted one whenever it opens the catalog). Find that process and let it finish; do not start a second writer"
       ;;
     planned)
-      die "volume $LABEL has a write session that was planned and never reached the tape. Clear it with \`$OP_CMD volume abort $LABEL\`, then re-run this step with the SAME label: scripts/first-run.sh --from 13 --label $LABEL (the new write replaces the aborted session, issue #401)"
+      die "volume $LABEL has a write session that was planned and never reached the tape. Clear it with \`$OP_CMD volume abort $LABEL\`, then re-run this step with the SAME label: \`$(again13)\` (the new write replaces the aborted session, issue #401)"
       ;;
     sealed)
       ok "volume $LABEL is already sealed — going on to the steps after the write it is still owed: its full readback, the shelf, the audit and the Heir Kit"
@@ -2701,9 +2775,9 @@ except Exception: print("unknown")' "$VINFO" 2>/dev/null || echo unknown)"
         explain <<'EOF'
 THIS VOLUME'S WRITE SESSION WAS ABORTED AFTER ITS SEAL WAS WRITTEN. The cartridge is sealed, so it is never written again (ADR-0003) — and it does not need to be: `volume resume` re-confirms an aborted session whose seal is recorded, once a clean FULL verify has been recorded after the abort, and the volume then counts as a copy like any other. Keep its staged slices in place: the resume checks the tape against them. Load the SAME cartridge, run the two commands below, then re-run this step with the same label; it finds the volume sealed and carries on with the steps after the write.
 EOF
-        die "volume $LABEL ($VSTAT): run \`$OP_CMD volume verify $LABEL --device $DEVICE --full\`, then \`$OP_CMD volume resume $LABEL --device $DEVICE\`, then scripts/first-run.sh --from 13 --label $LABEL"
+        die "volume $LABEL ($VSTAT): run \`$OP_CMD volume verify $LABEL --device $DEVICE --full\`, then \`$OP_CMD volume resume $LABEL --device $DEVICE\`, then \`$(again13)\`"
       fi
-      die "volume $LABEL already exists ($VSTAT) and is neither unwritten, interrupted nor sealed — \`$OP_CMD volume info $LABEL\` shows its history. Choose a new label: scripts/first-run.sh --from 13 --label <new>"
+      die "volume $LABEL already exists ($VSTAT) and is neither unwritten, interrupted nor sealed — \`$OP_CMD volume info $LABEL\` shows its history. Choose a new label: \`$(again13 '<new>')\`"
       ;;
   esac
 if [ "$VSTATE" = absent ] || [ "$VSTATE" = fresh ]; then
@@ -2717,7 +2791,7 @@ try:
 except Exception: pass' 2>/dev/null || true)"
   if [ -z "$UNITS" ]; then
     run tc collection status || true
-    die "no units registered, so there is nothing to write. Register them first: \`$OP_CMD collection sync\` for a collection in config.toml (\`$OP_CMD collection status\`, above, lists each with its pending folders), \`$OP_CMD unit init DIR --tenant TENANT\` for one folder, or scripts/first-run.sh --from 11 to set tenants and collections up. Then re-run scripts/first-run.sh --from 13 --label $LABEL"
+    die "no units registered, so there is nothing to write. Register them first: \`$OP_CMD collection sync\` for a collection in config.toml (\`$OP_CMD collection status\`, above, lists each with its pending folders), \`$OP_CMD unit init DIR --tenant TENANT\` for one folder, or scripts/first-run.sh --from 11 to set tenants and collections up. Then re-run \`$(again13)\`"
   fi
   explain <<'EOF'
 THE CARTRIDGE. There is nothing to register and nothing to type. A cartridge is known by the serial its chip reports, and a barcode is a sticker (ADR-0012) — so `volume init` reads that serial, registers the cartridge itself, and gives it the volume's label as its barcode (ADR-0012 item 219): write the label on the cartridge's sticker, and the sticker, the tape and the catalog say the same. The chip serial stays its identity. Do not register it by hand first: init matches on the serial, and a row registered without one (a bare `cartridge register --barcode`) is another cartridge to it — two rows for one tape, or a refusal when that row already carries the label. (`cartridge register --serial <medium serial>` is matched.)
@@ -2745,7 +2819,7 @@ EOF
     run tc snapshot create "$u" || die "snapshot failed for $u"
   done <<< "$UNITS"
   explain <<'EOF'
-Those are the sizes `snapshot create` recorded, before compression and encryption. Staging is the expensive phase — it reads and hashes every file, runs tar over every unit, and compresses (if asked) and encrypts each slice once (the recipients only add a few hundred bytes of header each, not another pass), writing the slices to your staging directory. That is several full passes over the data. If that total looks wrong for the cartridge you have loaded, stop here: nothing has been archived yet, and stopping now costs you only the metadata walk. To do a subset instead, answer no and run `tapectl stage create <unit>` for the ones you want, then re-run this step with --from 13. `[staging] jobs` in config.toml (1 unless you set it) is how many units are staged at once; the largest start first.
+Those are the sizes `snapshot create` recorded, before compression and encryption. Staging is the expensive phase — it reads and hashes every file, runs tar over every unit, and compresses (if asked) and encrypts each slice once (the recipients only add a few hundred bytes of header each, not another pass), writing the slices to your staging directory. That is several full passes over the data. If that total looks wrong for the cartridge you have loaded, stop here: nothing has been archived yet, and stopping now costs you only the metadata walk. To do a subset instead, answer no, stage the ones you want and write them yourself, as the service user: `tapectl stage create <unit>` for each, then `tapectl volume write <LABEL> --init --full-confirm --move-to <place>` with this step's label and place; after that, re-run this step with `--from 13 --label <LABEL> --location <place>`, which finds the volume sealed and goes on with the steps after the write. (Re-running this step BEFORE that write does not write the subset alone: answering yes here stages every unit not yet staged, and answering no stops.) `[staging] jobs` in config.toml (1 unless you set it) is how many units are staged at once; the largest start first.
 EOF
   confirm "Stage them now? (runs tar + encryption, writes to staging)" || die "stopped before staging"
   # Issue #283: this loop MUST tolerate a unit that is already staged. The
@@ -2842,7 +2916,7 @@ try:
   print(next((v.get("status","") for v in json.load(sys.stdin) if v.get("label")==sys.argv[1]), ""))
 except Exception: print("")' "$LABEL" 2>/dev/null || true)"
       if [ "$VSTAT" = "initialized" ]; then note "volume $LABEL is already initialised and unwritten — continuing to the write"
-      else die "volume $LABEL already exists (status: ${VSTAT:-unknown}) — choose a new label: scripts/first-run.sh --from 13 --label <new>"; fi
+      else die "volume $LABEL already exists (status: ${VSTAT:-unknown}) — choose a new label: \`$(again13 '<new>')\`"; fi
     elif grep -q "cannot tell which physical cartridge" "$INIT_OUT"; then
       # ADR-0012: with no readable serial the operator must name the cartridge,
       # and that is their word -- there is no default to fall back on and no
@@ -2850,7 +2924,7 @@ except Exception: print("")' "$LABEL" 2>/dev/null || true)"
       explain <<'EOF'
 This drive reports no medium serial, so tapectl cannot tell which physical cartridge is loaded and will not guess (ADR-0012). Name it: the barcode you give becomes the recorded identity, and the tape itself will say so — File 0 records `cartridge_identity_source = "operator"` rather than "mam", so anyone reading this tape later can tell a chip-verified serial from a label somebody typed.
 EOF
-      [ "$AUTO" = 1 ] && die "volume init could read no medium serial; naming a cartridge is your word, re-run scripts/first-run.sh --from 13 interactively"
+      [ "$AUTO" = 1 ] && die "volume init could read no medium serial; naming a cartridge is your word, re-run without --auto: \`$(GIVEN="${GIVEN/ --auto/}"; again13)\`"
       ask CARTRIDGE "no serial readable — name this cartridge (the barcode on its sticker)"
       [ -n "$CARTRIDGE" ] || die "no cartridge named"
       if ! tc cartridge list --json 2>/dev/null | grep "\"$CARTRIDGE\"" >/dev/null; then
@@ -2872,11 +2946,11 @@ EOF
       explain <<'EOF'
 volume init refused before touching the tape: the drive's two device nodes in config.toml no longer name the same drive (/dev/sgN numbering moved, usually after a reboot). The refusal above names the sg node the kernel binds to the tape node. Remove the device_sg line from [[backends.lto]] in config.toml and tapectl derives it from device_tape (issue #431), or set device_sg to that node (`tapectl config show` prints it; `tapectl config check` confirms the fix), then re-run with --from 13.
 EOF
-      die "volume init refused: device_sg does not belong to device_tape — fix the [[backends.lto]] entry, then re-run scripts/first-run.sh --from 13"
+      die "volume init refused: device_sg does not belong to device_tape — fix the [[backends.lto]] entry, then re-run \`$(again13)\`"
     elif grep -q "device_sg is not set" "$INIT_OUT"; then
       # Issue #431: no device_sg line and none derivable from device_tape (the
       # drive is not attached, or device_tape is not a /dev/nstN tape node).
-      die "volume init refused: no sg node can be derived from device_tape $DEVICE — attach the drive (lsscsi -g), or set device_sg in [[backends.lto]], then re-run scripts/first-run.sh --from 13"
+      die "volume init refused: no sg node can be derived from device_tape $DEVICE — attach the drive (lsscsi -g), or set device_sg in [[backends.lto]], then re-run \`$(again13)\`"
     elif grep -E "already carries a SEALED volume|holds a volume of another layout" "$INIT_OUT" >/dev/null; then
       # The SEALED case (issue #223), and a tapectl volume of another layout
       # (Layout 2, as 1.9.2 wrote it, whose seal is never read: volume-format-v3.md
@@ -2902,26 +2976,26 @@ EOF
         explain <<'EOF'
 volume init was refused: the loaded cartridge holds a SEALED volume of THIS catalog, which the catalog still counts (the refusal above names it). It is never erased here. The likeliest case is the previous tape still in the drive — the first copy, when the second should be loaded. Leave it as it is: eject it, load a blank cartridge, and re-run this step.
 EOF
-        die "the cartridge in $DEVICE is this catalog's own volume (above): eject it ($OP_CMD drive eject --device $DEVICE), load a blank cartridge, then re-run scripts/first-run.sh --from 13 --label $LABEL"
+        die "the cartridge in $DEVICE is this catalog's own volume (above): eject it ($OP_CMD drive eject --device $DEVICE), load a blank cartridge, then re-run \`$(again13)\`"
       else
         explain <<'EOF'
-volume init was refused by an ADR-0003 rule — the loaded cartridge already carries a SEALED volume. A sealed volume is immutable, there is no append, and --force does not reach it. This catalog holds no live copy on it (the refusal above says what it knows of it). The likeliest case right after step 12 is that the TEST cartridge is still in the drive: then do NOT erase anything here — unload it, load the production cartridge, and re-run with --from 13. If this IS the cartridge to reuse (a tape from an old catalog, as after a fresh start), `tapectl cartridge erase` erases it: it reads the tape first and shows what it holds (below), refuses a volume this catalog still counts (retire that first), asks for the label it read from File 0, erases (a filemark at the start of the tape, seconds), reads the tape back to prove it, and records the cartridge. Never degauss or bulk-erase an LTO cartridge: that destroys its factory servo tracks.
+volume init was refused by an ADR-0003 rule — the loaded cartridge already carries a SEALED volume. A sealed volume is immutable, there is no append, and --force does not reach it. This catalog holds no live copy on it (the refusal above says what it knows of it). The likeliest case right after step 12 is that the TEST cartridge is still in the drive: then do NOT erase anything here — unload it, load the production cartridge, and re-run step 13 with the same --label and --location. If this IS the cartridge to reuse (a tape from an old catalog, as after a fresh start), `tapectl cartridge erase` erases it: it reads the tape first and shows what it holds (below), refuses a volume this catalog still counts (retire that first), asks for the label it read from File 0, erases (a filemark at the start of the tape, seconds), reads the tape back to prove it, and records the cartridge. Never degauss or bulk-erase an LTO cartridge: that destroys its factory servo tracks.
 EOF
       fi
       EOUT="$(dirname "$LOG")/cartridge-erase-dry-run.out"
       if ! run_capture "$EOUT" tc cartridge erase --device "$DEVICE" --dry-run; then
-        die "cartridge erase refused this tape (above) — act on its remedy, or load a different cartridge, then re-run scripts/first-run.sh --from 13"
+        die "cartridge erase refused this tape (above) — act on its remedy, or load a different cartridge, then re-run \`$(again13)\`"
       fi
       # The consent word from the report's own field (#469), never from the
       # human line: `confirm_label` is null when the chip serial could not be read.
       EJSON="$(dirname "$LOG")/cartridge-erase-dry-run.json"
       run_capture_json "$EJSON" tc cartridge erase --device "$DEVICE" --dry-run --json \
-        || die "cartridge erase --dry-run --json refused this tape (above); re-run scripts/first-run.sh --from 13"
+        || die "cartridge erase --dry-run --json refused this tape (above); re-run \`$(again13)\`"
       ERASE_WORD="$(python3 -c 'import json,sys
 try: print(json.load(open(sys.argv[1])).get("confirm_label") or "")
 except Exception: pass' "$EJSON")"
       if [ -z "$ERASE_WORD" ]; then
-        die "cartridge erase cannot erase this tape: the chip serial could not be read (its note above), and without it nothing proves which cartridge was erased; nothing was erased. Check the drive's device_sg with \`tapectl config check\` and what the chip reports with \`tapectl volume identify --device $DEVICE\`, then re-run scripts/first-run.sh --from 13"
+        die "cartridge erase cannot erase this tape: the chip serial could not be read (its note above), and without it nothing proves which cartridge was erased; nothing was erased. Check the drive's device_sg with \`tapectl config check\` and what the chip reports with \`tapectl volume identify --device $DEVICE\`, then re-run \`$(again13)\`"
       fi
       if [ "$AUTO" = 1 ]; then
         # A default is never consent to erase: under --auto the label must be
@@ -2938,14 +3012,14 @@ except Exception: pass' "$EJSON")"
       fi
       erc=0
       run tc cartridge erase --device "$DEVICE" --confirm-label "$ERASE_WORD" || erc=$?
-      [ "$erc" = 0 ] || die "cartridge erase exited $erc (2 refused, nothing written; 3 unverified; 4 failed part-way; 6 the read-back contradicts the erase): read its message above, then re-run scripts/first-run.sh --from 13"
+      [ "$erc" = 0 ] || die "cartridge erase exited $erc (2 refused, nothing written; 3 unverified; 4 failed part-way; 6 the read-back contradicts the erase): read its message above, then re-run \`$(again13)\`"
       ok "the tape is erased, read back and recorded"
       # Continue: init again. The short erase leaves File 0 EMPTY, and this catalog
       # just recorded the verified erase of this very cartridge with no write since:
       # volume init takes that as proof of blank (ADR-0012 2026-10-15 item 57, #434),
       # so no --force. If it still refuses, the proof did not hold -- say so, don't force.
       run_capture "$INIT_OUT" tc volume init "$LABEL" --device "$DEVICE" \
-        || die "volume init still refused after the erase — read the refusal above, then re-run scripts/first-run.sh --from 13"
+        || die "volume init still refused after the erase — read the refusal above, then re-run \`$(again13)\`"
     elif grep -E "identifies a DIFFERENT volume|File 0 is EMPTY|is not provably blank" "$INIT_OUT" >/dev/null; then
       # The refusals --force can override (write.rs decide_fresh_write_contact_on:
       # IdentityMismatch, EmptyFileZero, and an unreadable File 0 on a tape that is
@@ -2962,7 +3036,7 @@ EOF
       # Everything else (no cartridge loaded, a generation the drive cannot
       # write, a retired or displaced cartridge, a barcode collision, ...) is
       # a fact --force does not change; the refusal names its own remedy.
-      die "volume init refused for a reason no flag overrides — read the refusal above, act on it, then re-run scripts/first-run.sh --from 13"
+      die "volume init refused for a reason no flag overrides — read the refusal above, act on it, then re-run \`$(again13)\`"
     fi
   fi
   # The cartridge this volume is now bound to, from init's own report lines
@@ -3045,7 +3119,7 @@ print(max(done) if done else "")' "$VS_JSON")" || FR_RC=$?
         if grep -E "wrong (tape|cartridge):" "$VERIFY_ERR" >/dev/null 2>&1; then
           note "The cartridge in $DEVICE is not $LABEL's: the verify refused before reading it (above)."
           note "This is a different cartridge loaded, not a drive or a medium problem; nothing was recorded."
-          die "load $LABEL's cartridge (\`$OP_CMD volume info $LABEL\` names it), then re-run scripts/first-run.sh --from 13 --label $LABEL"
+          die "load $LABEL's cartridge (\`$OP_CMD volume info $LABEL\` names it), then re-run \`$(again13)\`"
         fi
         # `quarantined` is the discriminator (src/cli/volume.rs, `volume verify
         # --json`): true = the medium was proved bad and the volume is now out of
@@ -3073,7 +3147,7 @@ EOF
             explain <<'EOF'
 Do not retire this cartridge. Clean the drive, check the cable and the SCSI path, then re-run this step with the same label: it finds no full readback recorded and reads the tape again. The tape has not been altered by a failed read.
 EOF
-            die "verify did not complete (drive/transport, not the medium) — re-run scripts/first-run.sh --from 13 --label $LABEL; heir kit NOT generated"
+            die "verify did not complete (drive/transport, not the medium) — re-run \`$(again13)\`; heir kit NOT generated"
             ;;
           *)
             note "The verify failed and its --json could not be parsed, so this script cannot tell you"
@@ -3097,8 +3171,13 @@ EOF
   ask KIT_OUT "regenerate the heir kit into" "${KIT_OUT:-$HOME/heir-kit}"
   kit_dir_check "$KIT_OUT"
   kit_prepare "$KIT_OUT"
-  run tc key escrow-kit "$KIT_OUT" && note "Reprint $KIT_OUT/COVER.txt — the catalog inside it now knows this tape."
-  kit_finish "$KIT_OUT"
+  # A failure stops the step, as step 9's does (OPS-4): "done" over a kit
+  # that does not know this tape is not done. The same step again reads
+  # nothing: the volume is sealed and its full readback recorded.
+  kerc=0; run tc key escrow-kit "$KIT_OUT" || kerc=$?; kit_finish "$KIT_OUT"
+  [ "$kerc" = 0 ] || KIT_WORD=1
+  [ "$kerc" = 0 ] || kit_failed "$kerc" "$LABEL is sealed and read back in full, and only the kit (and what comes after it) is owed: fix that and re-run \`$(again13)\` with the same tape loaded, which writes nothing on it and does not read it back again"
+  note "Reprint $KIT_OUT/COVER.txt — the catalog inside it now knows this tape."
 fi
 }
 
@@ -3150,10 +3229,6 @@ NV14="$( { tc catalog stats --json 2>/dev/null || true; } | python3 -c 'import j
 try: print(json.load(sys.stdin).get("volumes",0))
 except Exception: print(0)')"
 FIRST_PLACE="${LOCATION:-${LOCATIONS[0]:-}}"; FIRST_PLACE="${FIRST_PLACE%%|*}"; FIRST_PLACE="${FIRST_PLACE:-<the shelf>}"
-# The profile as upgrade_child passes it: --profile none stays none, or the
-# printed command is refused by item 187 on a host with a recorded profile.
-FR_CMD="scripts/first-run.sh"
-[ "$PROFILE_GIVEN" = 0 ] || FR_CMD+=" --profile $(printf %q "${PROFILE:-none}")"
 if [ "$NV14" = 0 ]; then
   NEXT_LABEL="${LABEL:-L6-0001}"
   NEXT_STEP="   • The first tape: load a blank cartridge and run step 13, which stages every unit, writes the tape, reads
@@ -3170,13 +3245,59 @@ else
 try: print(len(json.load(sys.stdin)))
 except Exception: print(-1)')"
   if [ "$OWING14" = 0 ]; then
-    NEXT_STEP="   • Every staged unit has its copies: no tape is owed now. New or changed units (${OP_CMD} status names them)
-     go onto a new tape the same way, with the next label and the place it goes:"
+    # Review 16 CSD-1: step 13 is NOT named here. It snapshots and stages
+    # EVERY unit, and 'stage create' refuses the whole batch for a unit that
+    # has nothing new, which is every unit already copied and released: the
+    # command printed here before could not reach the write.
+    NO_TAPE_OWED=1
+    # Review 16 S6: nothing STAGED is owed a copy, which is not "no tape is
+    # owed": a unit whose staging was released below its copy floor owes one
+    # too, and only `status` counts it (`units.under_copied`). Unreadable
+    # reads as "may be": the claim that nothing is owed is made only on a
+    # count of none.
+    UNDER14="$( { tc status --json 2>/dev/null || true; } | python3 -c 'import json,sys
+try: print(len(json.load(sys.stdin)["units"]["under_copied"]))
+except Exception: print(-1)')"
+    if [ "$UNDER14" = 0 ]; then
+      NEXT_STEP="   • Every unit has its copies: no tape is owed now. New or changed units (${OP_CMD} status names them)
+     go onto a new tape by hand, not through step 13 (it stages every unit, and refuses one with nothing new):"
+    else
+      UNDER_SAID="$UNDER14 unit(s) are"; [ "$UNDER14" != -1 ] || UNDER_SAID="units may be"
+      NEXT_STEP="   • Nothing staged is waiting for a copy, but ${UNDER_SAID} below their copy floor with their staging released:
+     ${OP_CMD} status names them, and ${OP_CMD} audit prints for each the command that puts its slices back in
+     staging. Do that first, then write. New or changed units go onto the same tape, by hand and not through
+     step 13 (it stages every unit, and refuses one with nothing new):"
+    fi
   else
-    NEXT_STEP="   • The next copy: load a blank cartridge and run step 13 again, with the next label and the place the tape goes:"
+    NEXT_STEP="   • The next copy: load a blank cartridge and write it, with the next label and the place the tape goes:"
   fi
 fi
 NEXT_PLACE="${LOCATIONS[1]:-}"; NEXT_PLACE="${NEXT_PLACE%%|*}"; NEXT_PLACE="${NEXT_PLACE:-<another place>}"
+if [ "${NO_TAPE_OWED:-0}" = 1 ]; then
+  NEXT_HOW="       ${OP_CMD} snapshot create <unit> && ${OP_CMD} stage create <unit>      (each new or changed unit)
+       ${OP_CMD} volume read-slices <unit> --from <label>      (each unit below its copy floor whose staging was released: load a tape that holds it)
+       ${OP_CMD} volume write ${NEXT_LABEL} --init --full-confirm --move-to ${NEXT_PLACE}
+     The write goes onto a blank cartridge, takes everything staged, reads every file back and records the
+     tape at that place. For each further copy the units' floor asks for: another blank cartridge and the
+     same write, with the label after that one and the place that copy goes.
+     With a collection configured, one command snapshots, stages and writes its pending units (a new folder
+     is registered first: ${OP_CMD} collection sync):
+       ${OP_CMD} collection run <collection> --label ${NEXT_LABEL} --init --full-confirm --move-to ${NEXT_PLACE}"
+else
+  # Review 16 S7: the write by hand first. It works in every state this branch
+  # is printed in (a staged set owes a copy); step 13 again does not: it
+  # snapshots and stages EVERY unit and dies at one that is neither staged
+  # nor new, which is any unit already copied and released.
+  NEXT_HOW="       ${OP_CMD} volume write ${NEXT_LABEL} --init --full-confirm --move-to ${NEXT_PLACE}
+     The write takes the units still owed a copy from staging, reads every file back, records the tape at that
+     place, and releases each unit's staging once it has its copy floor.
+     Step 13 again runs the same write with its checks around it (the quiet host, the audit, the Heir Kit), but
+     only while every unit is still staged or has something new: it snapshots and stages EVERY unit, and stops
+     at one that is neither (a unit already copied and released):
+       $FR_CMD --from 13 --label ${NEXT_LABEL} --location ${NEXT_PLACE}
+     (Only if a unit's staging was released before its copies were all made: load tape 1 first and
+     \`${OP_CMD} volume read-slices <unit> --from ${LABEL:-<label>}\` per unit.)"
+fi
 cat <<EOF
    • Where things stand, any time: ${OP_CMD} status (what is running, the units by state, what to do next).
    • Every tapectl command from now on: ${OP_CMD} <command>$( [ "$WRAPPER_INSTALLED" = 1 ] || printf '   (alias it)' ). Its home: $EFFECTIVE_HOME
@@ -3185,12 +3306,7 @@ cat <<EOF
      Write the volume's label on the cartridge's sticker: volume init gave the cartridge that label as its
      barcode (ADR-0012 item 219; the chip serial stays its identity).
 ${NEXT_STEP}
-       $FR_CMD --from 13 --label ${NEXT_LABEL} --location ${NEXT_PLACE}
-     It is the same loop: the write takes the units still owed a copy from staging, reads every file back,
-     records the tape at that place, and releases each unit's staging once it has its copy floor.
-     By hand, the same in one command: ${OP_CMD} volume write ${NEXT_LABEL} --init --full-confirm --move-to ${NEXT_PLACE}
-     (Only if a unit's staging was released before its copies were all made: load tape 1 first and
-     \`${OP_CMD} volume read-slices <unit> --from ${LABEL:-<label>}\` per unit.)
+${NEXT_HOW}
    • \`tapectl audit\` runs weekly and the catalog is copied daily to ${BACKUP_DIR:-$BACKUP_DIR_DEFAULT} (systemctl list-timers 'tapectl-*');
      after each session: sudo systemctl start tapectl-backup.service, and regenerate the heir kit (step 9).
    • The private keys: neither the daily copy nor the heir kit holds one. Copy them off this machine now,

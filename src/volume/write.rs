@@ -3810,8 +3810,9 @@ pub fn abort_done_message(label: &str, outcome: &AbortOutcome) -> String {
         ),
         AbortSeal::Unsealed => format!(
             "volume \"{label}\" write session aborted — the session can no longer be \
-             resumed. The cartridge is unsealed and unharmed: `tapectl volume write {label}` \
-             writes this volume again from the beginning, replacing the aborted attempt. The \
+             resumed. As far as the catalog knows the cartridge is unsealed, and it is \
+             unharmed: `tapectl volume write {label}` writes this volume again from the \
+             beginning, replacing the aborted attempt. The \
              staged slices stay pinned until that write or {force}."
         ),
     }
@@ -3867,8 +3868,9 @@ pub(crate) fn abort_consent_facts(
             not_writable_way_on(label, held_as)
         ),
         AbortSeal::Unsealed => format!(
-            "The cartridge is NOT touched: it is left unsealed and physically unharmed. \
-             `tapectl volume write {label}` writes this volume again from the beginning and \
+            "The cartridge is NOT touched: as far as the catalog knows it is left unsealed, \
+             and it is physically unharmed. `tapectl volume write {label}` writes this volume \
+             again from the beginning and \
              replaces the aborted attempt. Erasing it in the drive and `cartridge \
              mark-erased` is the way to give the cartridge up instead. Never degauss an LTO \
              cartridge: that destroys its servo tracks."
@@ -3904,13 +3906,30 @@ pub(crate) fn abort_consent_facts(
         ),
     };
 
-    vec![
-        format!(
-            "volume \"{label}\": {} unfinished write session row(s) ({}), covering {slice_count} \
-             planned slice position(s).",
-            statuses.len(),
-            statuses.join(", ")
-        ),
+    // ATOMIC-4 (#633): a write that died between its seal and the catalog's
+    // record of it left a good sealed tape, which `volume resume` finds and
+    // an aborted session cannot be brought back to. Only an `interrupted`
+    // session is one a resume takes, and only on a write target.
+    let resume_first = (matches!(seal, AbortSeal::Unsealed) && statuses.contains(&"interrupted"))
+        .then(|| {
+            format!(
+                "Try `tapectl volume resume {label}` first, with this volume's cartridge loaded, \
+                 unless a resume has already refused this session for a cause you know to be \
+                 permanent. It continues the write; and since the catalog records no seal, it \
+                 also looks on the tape for one that the write put there just before it stopped, \
+                 and then only reads the tape back. Once this session is given up, a tape sealed \
+                 that way counts as no copy, and only an erase makes the cartridge usable again."
+            )
+        });
+
+    let mut facts = vec![format!(
+        "volume \"{label}\": {} unfinished write session row(s) ({}), covering {slice_count} \
+         planned slice position(s).",
+        statuses.len(),
+        statuses.join(", ")
+    )];
+    facts.extend(resume_first);
+    facts.extend([
         "The session becomes ABORTED. `tapectl volume resume` will not pick it up again unless \
          its seal is recorded AND a clean full verify of this volume is recorded after this \
          abort (ADR-0012, 2026-09-23) — then resume re-enters confirm and never writes. A \
@@ -3918,7 +3937,8 @@ pub(crate) fn abort_consent_facts(
             .to_string(),
         cartridge_fact,
         staging_fact,
-    ]
+    ]);
+    facts
 }
 
 /// An `in_progress` row seen by a command that HOLDS the volume's session
@@ -4000,6 +4020,38 @@ fn aborted_not_adoptable(
     label: &str,
     verdict: &AbortedAdoption,
 ) -> TapectlError {
+    // Review 16 WP-8: the two verdicts a clean full verify resolves name
+    // "verify, then resume". Resume re-confirms against the session's frozen
+    // layout, so when that is gone (a forced `stage clean` reclaimed the
+    // session directory) the verify would cost hours and the resume after it
+    // would refuse: say so at once. A catalog that cannot answer says
+    // nothing, and the verdict's own text stands.
+    if matches!(
+        verdict,
+        AbortedAdoption::ConditionNotOk { .. }
+            | AbortedAdoption::NoCleanFullVerifyAfterAbort { .. }
+    ) && matches!(
+        session::aborted_session_layout_on_disk(conn, volume_id),
+        Ok(false)
+    ) {
+        // The path looked at, not a guess at what removed it (review 16
+        // nit): a forced `stage clean` is one way a session directory goes.
+        let missing = match session::aborted_session_layout_file(conn, volume_id) {
+            Ok(Some(file)) => format!(
+                "{} is missing (a forced `stage clean` removes a session directory)",
+                file.display()
+            ),
+            _ => "no session directory is recorded for it".to_string(),
+        };
+        return TapectlError::Other(format!(
+            "volume \"{label}\": its write session was aborted after its seal was recorded, so \
+             the tape is physically sealed, but the session's frozen layout is not on disk: \
+             {missing}. `volume resume` re-confirms an aborted session only against that \
+             layout, and no verify brings it back: this aborted session cannot be \
+             re-confirmed, and the volume does not count as a copy; copy its data to another \
+             volume if it must count as one. Nothing was written."
+        ));
+    }
     match verdict {
         AbortedAdoption::NotInitialized { status } => TapectlError::VolumeNotWriteTarget {
             label: label.to_string(),
@@ -5486,17 +5538,8 @@ pub fn stopped_write(conn: &Connection, label: &str) -> Result<StoppedWrite> {
 /// directory, and resume cannot re-confirm without it. The retire path is
 /// named always; it is the reuse path for any sealed cartridge.
 fn seal_recorded_refusal(conn: &Connection, label: &str, volume_id: i64) -> Result<String> {
-    let reconfirmable = session::aborted_session_reconfirmable_after_verify(conn, volume_id)? && {
-        let dir: Option<String> = conn
-            .query_row(
-                "SELECT session_dir FROM writes WHERE volume_id = ?1 AND status = 'aborted' \
-                 AND session_dir IS NOT NULL ORDER BY id LIMIT 1",
-                params![volume_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        dir.is_some_and(|d| Path::new(&d).join(build::LAYOUT_SIDECAR).is_file())
-    };
+    let reconfirmable = session::aborted_session_reconfirmable_after_verify(conn, volume_id)?
+        && session::aborted_session_layout_on_disk(conn, volume_id)?;
     let mut msg = format!(
         "refusing to write volume \"{label}\": the catalog RECORDS its seal (a write session \
          sealed this cartridge; `volumes.sealed_at` is set). ADR-0003: sealed volumes are \
@@ -5751,7 +5794,8 @@ fn decide_fresh_write_contact_on(
                      cartridge and run the command again. If those bytes are really gone and \
                      the cartridge is to be reused: retire its volume(s) first (`tapectl volume \
                      retire <label>`, which refuses while one holds the only copy of a unit), \
-                     then `tapectl cartridge erase <barcode>`, or {ERASE_IN_THE_DRIVE}. \
+                     then `tapectl cartridge erase` (it erases the cartridge in the drive), or \
+                     {ERASE_IN_THE_DRIVE}. \
                      {NEVER_DEGAUSS}"
                 )));
             }
@@ -10475,6 +10519,7 @@ mod tests {
     fn volume_resume_of_an_aborted_sealed_quarantined_session_names_volume_verify() {
         let (conn, _tenant_id, stage_set_id) = escrow_check_fixture();
         seed_aborted_session(&conn, stage_set_id, "L6-AQ", true, "quarantined", true);
+        let _frozen = freeze_layout_of_aborted_session(&conn, "L6-AQ", true);
 
         let err = resume_err(&conn, "L6-AQ");
         assert!(
@@ -10503,10 +10548,94 @@ mod tests {
     fn volume_resume_of_an_aborted_sealed_session_without_a_later_verify_names_volume_verify() {
         let (conn, _tenant_id, stage_set_id) = escrow_check_fixture();
         seed_aborted_session(&conn, stage_set_id, "L6-ANV", true, "ok", true);
+        let _frozen = freeze_layout_of_aborted_session(&conn, "L6-ANV", true);
 
         let msg = resume_err(&conn, "L6-ANV").to_string();
         assert!(msg.contains("no passing FULL verify"), "{msg}");
         assert!(msg.contains("tapectl volume verify L6-ANV"), "{msg}");
+    }
+
+    /// Gives `label`'s aborted session a session directory, with its frozen
+    /// layout sidecar in it or (`sidecar` false) reclaimed, as a forced
+    /// `stage clean` leaves it. The directory lives as long as the guard.
+    fn freeze_layout_of_aborted_session(
+        conn: &Connection,
+        label: &str,
+        sidecar: bool,
+    ) -> tempfile::TempDir {
+        let dir = tempfile::TempDir::new().unwrap();
+        if sidecar {
+            std::fs::write(dir.path().join(build::LAYOUT_SIDECAR), b"{}").unwrap();
+        }
+        let changed = conn
+            .execute(
+                "UPDATE writes SET session_dir = ?1
+                  WHERE status = 'aborted'
+                    AND volume_id = (SELECT id FROM volumes WHERE label = ?2)",
+                params![dir.path().to_str().unwrap(), label],
+            )
+            .unwrap();
+        assert!(changed > 0, "{label} has an aborted session");
+        dir
+    }
+
+    /// Review 16 WP-8: an aborted, sealed session whose frozen layout is no
+    /// longer on disk (a forced `stage clean` reclaimed its session
+    /// directory) cannot be re-confirmed, verify or not: `volume resume`
+    /// reads that layout. So the refusal does not send the operator to a
+    /// full verify (hours) and back to a resume that then refuses; it says
+    /// at once that this session cannot be re-confirmed.
+    #[test]
+    fn volume_resume_of_an_aborted_sealed_session_without_its_frozen_layout_names_no_verify() {
+        for (label, condition, session_dir) in [
+            ("L6-GQ", "quarantined", true),
+            ("L6-GOK", "ok", true),
+            ("L6-NOQ", "quarantined", false),
+            ("L6-NOK", "ok", false),
+        ] {
+            let (conn, _tenant_id, stage_set_id) = escrow_check_fixture();
+            seed_aborted_session(&conn, stage_set_id, label, true, condition, true);
+            let dir = session_dir.then(|| freeze_layout_of_aborted_session(&conn, label, false));
+
+            let msg = resume_err(&conn, label).to_string();
+            assert!(
+                msg.contains("cannot be re-confirmed"),
+                "{label}: the verdict is said at once: {msg}"
+            );
+            assert!(msg.contains("frozen layout"), "{label}: and why: {msg}");
+            // The path it looked at, when the session records a directory.
+            match &dir {
+                Some(dir) => {
+                    let file = dir.path().join(crate::volume::build::LAYOUT_SIDECAR);
+                    assert!(
+                        msg.contains(&format!("{} is missing", file.display())),
+                        "{label}: {msg}"
+                    );
+                }
+                None => assert!(
+                    msg.contains("no session directory is recorded"),
+                    "{label}: {msg}"
+                ),
+            }
+            assert!(
+                !msg.contains("tapectl volume verify") && !msg.contains("` again"),
+                "{label}: no verify-then-resume, which would refuse after hours: {msg}"
+            );
+            for named in crate::cli::remedy_commands::named_commands(&msg, &[]) {
+                crate::cli::remedy_commands::assert_parses(&named);
+            }
+            let status: String = conn
+                .query_row(
+                    "SELECT status FROM writes WHERE volume_id = (SELECT id FROM volumes WHERE label = ?1)",
+                    params![label],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                status, "aborted",
+                "{label}: a refused resume touches nothing"
+            );
+        }
     }
 
     /// No recorded abort: refused rather than guessed, and no command is
@@ -11868,6 +11997,16 @@ mod tests {
         let retire = err.find("tapectl volume retire").expect(&err);
         let erase = err.find("mt -f").expect(&err);
         assert!(retire < erase, "{err}");
+        // Review 16 WP-6: `cartridge erase` takes no positional (the
+        // cartridge is the one in the drive), so each command named parses.
+        crate::cli::remedy_commands::assert_names_parsing_commands(
+            &err,
+            &[("<label>", "L6-0001")],
+            &["tapectl volume retire L6-0001", "tapectl cartridge erase"],
+        );
+        for named in crate::cli::remedy_commands::named_commands(&err, &[]) {
+            crate::cli::remedy_commands::assert_parses(&named);
+        }
         assert!(!err.contains("say so first"), "{err}");
     }
 
@@ -21186,6 +21325,48 @@ mod tests {
                 assert!(!text.contains("volume write"), "{seal:?}: {text}");
             }
         }
+    }
+
+    /// ATOMIC-4 (#633): a write that stopped between its seal and the
+    /// catalog's record of it leaves a good sealed tape the catalog holds as
+    /// unsealed. `volume resume` finds that seal and only reads the tape back
+    /// (`session::tests::resume_still_seals_when_the_seal_was_never_recorded`);
+    /// after the abort nothing does. So the question names the resume before
+    /// it is answered, for an `interrupted` session, the only one a resume
+    /// takes, and the text printed after the abort names none.
+    #[test]
+    fn abort_consent_with_no_recorded_seal_names_the_resume_to_try_first() {
+        let facts = |statuses: &[&str], seal: &AbortSeal| {
+            abort_consent_facts("L6-0001", statuses, 3, seal, &pinned()).join("\n")
+        };
+        let said = facts(&["interrupted"], &AbortSeal::Unsealed);
+        crate::cli::remedy_commands::assert_names_parsing_commands(
+            &said,
+            &[],
+            &["tapectl volume resume L6-0001"],
+        );
+        let first = said.find("`tapectl volume resume L6-0001`").unwrap();
+        assert!(first < said.find("ABORTED").unwrap(), "{said}");
+        assert!(first < said.find("tapectl volume write").unwrap(), "{said}");
+        // What the catalog does not know it does not state as a fact.
+        assert!(said.contains("the catalog records no seal"), "{said}");
+
+        // A `planned` session wrote nothing and `volume resume` sends it back
+        // here; a volume that is not a write target is refused by it.
+        let planned = facts(&["planned"], &AbortSeal::Unsealed);
+        assert!(
+            !planned.contains("tapectl volume resume L6-0001"),
+            "{planned}"
+        );
+        for held_as in ["retired", "erased", "quarantined"] {
+            let seal = AbortSeal::UnsealedNotWritable {
+                held_as: held_as.into(),
+            };
+            let said = facts(&["interrupted"], &seal);
+            assert!(!said.contains("tapectl volume resume L6-0001"), "{said}");
+        }
+        let done = abort_done_message("L6-0001", &outcome(&AbortSeal::Unsealed));
+        assert!(!done.contains("tapectl volume resume"), "{done}");
     }
 
     /// Review round 9 W2 (ADR-0012 item 359): an unsealed volume the catalog

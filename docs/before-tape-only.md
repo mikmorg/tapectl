@@ -1,0 +1,45 @@
+# Before a unit is tape-only
+
+Marking a unit tape-only says the tapes are enough and its originals may be deleted. tapectl
+checks the unit's copies and places when you mark it. It cannot check the rest, so tick every
+line here first. One line not ticked: keep the originals.
+
+**The tapes can be read by someone else**
+
+- [ ] The drill passed, on tapes written by the tagged release you run: another person, with one
+      envelope's paper, restored a whole tape and it equalled the originals.
+- [ ] One tape was read in a second drive, not the one that wrote it.
+- [ ] Both copies were written with `--full-confirm`, so every file on each was read back.
+- [ ] The two copies are in two places, and `tapectl report copies` shows them there.
+
+**The keys and the catalog survive this machine**
+
+- [ ] The Heir Kit is made after the last write, printed, sealed and dated, with the escrow
+      secret on its paper, and stands in two places.
+- [ ] A `tapectl db backup --include-keys` copy is off this host, kept as carefully as the keys
+      it holds, and was restored once on another machine
+      ([What your backups contain](keys-and-recovery.md#what-your-backups-contain),
+      [runbook D](keys-and-recovery.md#d-restore-the-catalog-from-a-db-backup-copy)).
+
+**Somebody will be told**
+
+- [ ] The backup and audit timers are enabled: `systemctl list-timers 'tapectl-*'` (with
+      `--user` for a `tapectl setup` install) shows each with a next run.
+- [ ] The ping of each was seen to arrive, and an alert reached you
+      ([install.md](install.md#7-the-timers-and-the-operator-wrapper)).
+- [ ] You read `tapectl status` and `tapectl audit` once a week: a warning pings as success.
+
+**The originals**
+
+- [ ] They are still on disk, and stay there until every line above is ticked.
+
+Then check the files against their checksums once more, and mark the unit:
+
+```bash
+tapectl unit check-integrity UNIT
+tapectl unit mark-tape-only UNIT
+```
+
+The second asks before it goes on only when the unit is short of its copies or places; answer
+no then. By default a tape-only unit needs twice its copies
+([Mark Tape-Only](operator-guide.md#mark-tape-only)).

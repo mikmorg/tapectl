@@ -457,7 +457,7 @@ pub enum VolumeCommands {
     /// files the volume's latest readback (this command's or a write's
     /// `--full-confirm`) already read back clean are not read again, as
     /// long as the front index on the tape is the one they were checked
-    /// against.
+    /// against and no `cartridge erase` has begun on the cartridge since.
     ///
     /// A full verify that passes also records the volume's write figures
     /// (bytes written, data files, write dates) when the write that sealed
@@ -1180,6 +1180,80 @@ pub(crate) fn clean_clear_message(
 /// DB/store round trip.
 fn returned_to_service_json(cleared: bool, counts_as_copy: bool) -> bool {
     cleared && counts_as_copy
+}
+
+/// `volume rewrite`'s `--json` document for a run that returned.
+///
+/// Review 16 WP-1 (ruled 2026-12-22): a `--resume` that found nothing left
+/// to write and closed its record wrote no volume, so its `status` is
+/// `closed_without_writing`, not `completed`, and `reason` (present only
+/// then) is the library's sentence: where the copies are and what is left
+/// to do with the cartridge. The exit code is 0 either way: the record is
+/// closed and nothing is owed.
+fn rewrite_done_json(report: &crate::volume::rewrite::RewriteReport) -> serde_json::Value {
+    let mut base = serde_json::json!({
+        "source": report.source,
+        "destination": report.destination,
+        "status": if report.closed_without_writing.is_some() {
+            "closed_without_writing"
+        } else {
+            "completed"
+        },
+        "consent": report.consent.as_str(),
+        "slices": report.slices,
+        "bytes": report.bytes,
+        "reclaimed_bytes": report.reclaimed_bytes,
+        "resumed": report.resumed,
+    });
+    if let (Some(why), Some(obj)) = (&report.closed_without_writing, base.as_object_mut()) {
+        obj.insert("reason".into(), why.as_str().into());
+    }
+    match &report.release {
+        Some(release) => staging_release_json(base, release),
+        None => base,
+    }
+}
+
+/// What `volume rewrite` prints on stdout for a run that returned, before
+/// the staging release's own lines. A `--resume` that closed its record
+/// without writing (review 16 WP-1) says that and why: no volume was written,
+/// so nothing is "complete", "sealed and fully read back" or "the copy of
+/// record".
+fn rewrite_done_lines(report: &crate::volume::rewrite::RewriteReport) -> Vec<String> {
+    if let Some(why) = &report.closed_without_writing {
+        return vec![
+            format!(
+                "volume rewrite \"{}\" -> \"{}\" closed without writing: nothing was written \
+                 to \"{}\", and the rewrite's record is closed",
+                report.source, report.destination, report.destination
+            ),
+            format!("  {why}"),
+        ];
+    }
+    let mut lines = vec![format!(
+        "volume rewrite \"{}\" -> \"{}\" complete: {}{}, sealed and fully read back{}",
+        report.source,
+        report.destination,
+        crate::render::plural(report.slices as i64, "slice", "slices"),
+        if report.bytes > 0 {
+            format!(" ({})", crate::util::format_bytes_binary(report.bytes))
+        } else {
+            String::new()
+        },
+        if report.resumed { " (resumed)" } else { "" },
+    )];
+    if report.reclaimed_bytes > 0 {
+        lines.push(format!(
+            "  freed on the cartridge: {} (reclaimable and purged versions)",
+            crate::util::format_bytes_binary(report.reclaimed_bytes)
+        ));
+    }
+    lines.push(format!(
+        "  \"{}\" is retired and erased; the window is closed — the new volume is the copy of \
+         record",
+        report.source
+    ));
+    lines
 }
 
 /// `base` with the release's keys added (issue #440), the names
@@ -2290,6 +2364,29 @@ fn write_done_json(label: &str, done: &WriteDone) -> serde_json::Value {
     base
 }
 
+/// The keys that say how a tape ended, as `volume write --json` has them
+/// (#420, #478): `ending`, `ended_after`, `range_units`, `deferred_units`
+/// and `keep_together`. `volume resume --json` and `collection run --json`
+/// carry the same (review 16 WP-9).
+pub(crate) fn insert_ending_json(base: &mut serde_json::Value, ending: &recorded::RecordedEnding) {
+    if let Some(obj) = base.as_object_mut() {
+        obj.insert("ending".into(), ending.kind().into());
+        obj.insert("ended_after".into(), ending.ended_after.into());
+        obj.insert(
+            "range_units".into(),
+            serde_json::to_value(&ending.range_units).unwrap_or_default(),
+        );
+        obj.insert(
+            "deferred_units".into(),
+            serde_json::to_value(&ending.deferred_units).unwrap_or_default(),
+        );
+        obj.insert(
+            "keep_together".into(),
+            serde_json::to_value(&ending.keep_together).unwrap_or_default(),
+        );
+    }
+}
+
 /// The move keys `volume write --json` and `volume resume --json` share:
 /// `moved_to`, `move_warning`, `moved_cartridge` and `volumes_moved`, null
 /// or empty unless a move was asked for.
@@ -2323,8 +2420,15 @@ pub(crate) struct ResumeDone {
     /// What followed the seal: the resume's flags with what the interrupted
     /// write recorded (ADR-0012 item 215).
     pub(crate) post_seal: write::PostSeal,
+    /// How the tape ended, as [`WriteDone`] has it (review 16 WP-9): read
+    /// from the catalog before the release.
+    pub(crate) ending: recorded::RecordedEnding,
     pub(crate) release: StagingRelease,
     pub(crate) moved: MoveAfterWrite,
+    /// What the volume holds, and what its units still need, as
+    /// [`WriteDone`] has them; `None` when the catalog could not say.
+    pub(crate) summary: Option<recorded::CopySummary>,
+    pub(crate) next: Option<crate::policy::coverage::NextCopy>,
 }
 
 /// What follows a resume that returned `Ok` — sealed and confirmed: the
@@ -2338,19 +2442,31 @@ pub(crate) fn follow_resume(
     label: &str,
     post_seal: write::PostSeal,
 ) -> ResumeDone {
+    // As `write_and_follow`: the ending before the release, the summary and
+    // the next copy after the move. A catalog that cannot answer is an empty
+    // answer, never a failed resume: the copy stands.
+    let ending = recorded::recorded_ending(conn, label).unwrap_or_default();
     let post_seal::Followed { moved, release } =
         post_seal::follow(conn, config, label, AfterSeal::from(&post_seal));
+    let summary = recorded::copy_summary(conn, label).ok();
+    let next = next_copy_after(conn, config, label);
     ResumeDone {
         post_seal,
+        ending,
         release,
         moved,
+        summary,
+        next,
     }
 }
 
 /// `volume resume --json`: the keys it always had, plus — additive — the
 /// move keys `volume write --json` has and `kept_from_write`, the flags of
 /// the interrupted write the resume kept (ADR-0012 item 215), as one string,
-/// or null when it kept none.
+/// or null when it kept none. Review 16 WP-9, additive: how the tape ended
+/// ([`insert_ending_json`]), `summary` and `next_command`, each as `volume
+/// write --json` has it, so a script that resumed a write reads a short seal
+/// the way it reads one after a write.
 pub(crate) fn resume_done_json(label: &str, loaded: bool, done: &ResumeDone) -> serde_json::Value {
     let mut base = staging_release_json(
         serde_json::json!({
@@ -2359,9 +2475,12 @@ pub(crate) fn resume_done_json(label: &str, loaded: bool, done: &ResumeDone) -> 
             "resumed": true,
             "loaded": loaded,
             "kept_from_write": done.post_seal.kept_flags(),
+            "summary": done.summary,
+            "next_command": done.next.as_ref().and_then(next_copy_command),
         }),
         &done.release,
     );
+    insert_ending_json(&mut base, &done.ending);
     insert_move_json(&mut base, &done.moved);
     base
 }
@@ -3683,6 +3802,7 @@ pub fn run(
                 allow_missing_escrow: *allow_missing_escrow,
                 prewrite_hash: *prewrite_hash,
                 assume_yes: yes,
+                keep_staging: *keep_staging,
             };
             let report = match (resume.as_deref(), source.as_deref(), label.as_deref()) {
                 (Some(dest), _, _) => rewrite::resume(conn, config, &steps, dest, *keep_staging)?,
@@ -3696,45 +3816,11 @@ pub fn run(
                 }
             };
             if json_output {
-                let mut base = serde_json::json!({
-                    "source": report.source,
-                    "destination": report.destination,
-                    "status": "completed",
-                    "consent": report.consent.as_str(),
-                    "slices": report.slices,
-                    "bytes": report.bytes,
-                    "reclaimed_bytes": report.reclaimed_bytes,
-                    "resumed": report.resumed,
-                });
-                if let Some(release) = &report.release {
-                    base = staging_release_json(base, release);
-                }
-                crate::render::print_json(&base);
+                crate::render::print_json(&rewrite_done_json(&report));
             } else {
-                println!(
-                    "volume rewrite \"{}\" -> \"{}\" complete: {}{}, sealed and fully read \
-                     back{}",
-                    report.source,
-                    report.destination,
-                    crate::render::plural(report.slices as i64, "slice", "slices"),
-                    if report.bytes > 0 {
-                        format!(" ({})", crate::util::format_bytes_binary(report.bytes))
-                    } else {
-                        String::new()
-                    },
-                    if report.resumed { " (resumed)" } else { "" },
-                );
-                if report.reclaimed_bytes > 0 {
-                    println!(
-                        "  freed on the cartridge: {} (reclaimable and purged versions)",
-                        crate::util::format_bytes_binary(report.reclaimed_bytes)
-                    );
+                for line in rewrite_done_lines(&report) {
+                    println!("{line}");
                 }
-                println!(
-                    "  \"{}\" is retired and erased; the window is closed — the new volume is \
-                     the copy of record",
-                    report.source
-                );
                 if let Some(release) = &report.release {
                     print_staging_release(&report.destination, release);
                 }
@@ -5803,6 +5889,67 @@ fn abort_json(label: &str, seal: &write::AbortSeal) -> serde_json::Value {
 mod tests {
     use super::*;
 
+    /// Review 16 WP-1: a `volume rewrite --resume` that found nothing left to
+    /// write and closed its record wrote no volume. It does not print
+    /// "complete", "sealed and fully read back", "erased" or "copy of
+    /// record", and its `--json` status is not `completed`; it says the
+    /// library's reason. A rewrite that did write keeps its words.
+    #[test]
+    fn a_rewrite_resume_that_closed_its_record_does_not_claim_a_written_volume() {
+        use crate::volume::rewrite::{Consent, RewriteReport};
+        let report = |closed: Option<&str>| RewriteReport {
+            source: "L6-0001".into(),
+            destination: "L6-0002".into(),
+            consent: Consent::CopiesElsewhere,
+            slices: 1,
+            bytes: 0,
+            reclaimed_bytes: 0,
+            resumed: true,
+            release: None,
+            closed_without_writing: closed.map(str::to_string),
+        };
+        let why = "the staged slices of the rewrite of \"L6-0001\" were released because every \
+                   one has a fully read back copy on volume(s) L6-0009, so there is nothing to \
+                   write to \"L6-0002\" and the record is closed";
+        let closed = report(Some(why));
+        let text = rewrite_done_lines(&closed).join("\n");
+        for false_claim in [
+            "complete",
+            "sealed and fully read back",
+            "copy of record",
+            "is retired and erased",
+        ] {
+            assert!(!text.contains(false_claim), "{false_claim:?} in: {text}");
+        }
+        assert!(text.contains("closed without writing"), "{text}");
+        assert!(text.contains(why), "{text}");
+        assert!(
+            text.contains("L6-0001") && text.contains("L6-0002"),
+            "{text}"
+        );
+        let json = rewrite_done_json(&closed);
+        assert_eq!(json["status"], "closed_without_writing", "{json}");
+        assert_eq!(json["reason"], why, "{json}");
+        assert_eq!(json["source"], "L6-0001");
+        assert_eq!(json["destination"], "L6-0002");
+        assert_eq!(json["resumed"], true);
+
+        // Positive control: the rewrite that wrote its destination.
+        let done = report(None);
+        let text = rewrite_done_lines(&done).join("\n");
+        assert!(
+            text.contains("complete: 1 slice, sealed and fully read back (resumed)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("the new volume is the copy of record"),
+            "{text}"
+        );
+        let json = rewrite_done_json(&done);
+        assert_eq!(json["status"], "completed", "{json}");
+        assert!(json.get("reason").is_none(), "{json}");
+    }
+
     /// review10 A8 (item 360 Q99): `writable: false` only on the one outcome
     /// whose volume cannot be written again; the others keep their four keys.
     #[test]
@@ -7192,6 +7339,103 @@ mod tests {
             assert_eq!(json["ended_after"], 9);
             assert_eq!(json["deferred_units"], serde_json::json!(["testlib/beta"]));
             assert_eq!(json["label"], NEW);
+
+            // Review 16 WP-9 (ruled 2026-12-22): a `volume resume` that
+            // finishes the same tape says how it ended in the same keys, with
+            // the same values, and `collection run --json` gets them from the
+            // same place.
+            let resumed = follow_resume(&conn, &config, NEW, write::PostSeal::default());
+            let resume_json = resume_done_json(NEW, false, &resumed);
+            for key in ENDING_KEYS {
+                assert!(
+                    resume_json.get(key).is_some(),
+                    "volume resume --json lacks {key:?}: {resume_json}"
+                );
+                assert_eq!(resume_json[key], json[key], "{key}");
+            }
+            assert_eq!(resume_json["ending"], "short");
+            assert_eq!(resume_json["ended_after"], 9);
+            for key in ["summary", "next_command"] {
+                assert!(
+                    resume_json.get(key).is_some(),
+                    "volume resume --json lacks {key:?}: {resume_json}"
+                );
+            }
+            assert_eq!(resume_json["summary"], json["summary"]);
+            // The keys it always had stay.
+            assert_eq!(resume_json["resumed"], true);
+            assert_eq!(resume_json["status"], "completed");
+
+            // `collection run --json`: its destination document takes the
+            // same keys from the same catalog, with the same values, and
+            // `run_batch` is where they are put in.
+            let mut run_doc = serde_json::json!({ "destination": NEW });
+            crate::cli::collection::insert_write_keys(
+                &conn,
+                NEW,
+                &MoveAfterWrite::NotAsked,
+                &mut run_doc,
+            );
+            for key in ENDING_KEYS {
+                assert_eq!(run_doc[key], json[key], "collection run --json, {key}");
+            }
+            assert_eq!(run_doc["moved_to"], serde_json::Value::Null);
+            let collection = include_str!("collection.rs");
+            let collection = crate::source_walk::production_text(collection);
+            let run = &collection[collection.find("fn run_batch(").unwrap()..];
+            assert!(
+                run.contains("insert_write_keys(conn, destination, &report.moved, &mut doc);"),
+                "collection run --json carries the ending keys"
+            );
+        }
+
+        /// The keys `volume write --json` says a tape's ending in (#420,
+        /// #478), which `volume resume --json` and `collection run --json`
+        /// carry too (review 16 WP-9).
+        const ENDING_KEYS: [&str; 5] = [
+            "ending",
+            "ended_after",
+            "range_units",
+            "deferred_units",
+            "keep_together",
+        ];
+
+        /// `insert_ending_json` writes exactly the ending keys, as `volume
+        /// write --json` has them, and leaves the document's own keys.
+        #[test]
+        fn the_ending_keys_are_one_shape_for_every_write_command() {
+            let ending = recorded::RecordedEnding {
+                ended_after: Some(7),
+                range_units: vec![recorded::RecordedRange {
+                    unit: "b".into(),
+                    version: 1,
+                    first_slice: 3,
+                    last_slice: 3,
+                }],
+                deferred_units: vec!["c".into()],
+                keep_together: Vec::new(),
+            };
+            let write = write_done_json(
+                "SP-3",
+                &WriteDone {
+                    loaded: false,
+                    initialized: None,
+                    ending: ending.clone(),
+                    release: StagingRelease::NothingWritten,
+                    moved: MoveAfterWrite::NotAsked,
+                    summary: None,
+                    next: None,
+                },
+            );
+            let mut doc = serde_json::json!({"collection": "keep"});
+            insert_ending_json(&mut doc, &ending);
+            assert_eq!(doc["collection"], "keep");
+            assert_eq!(doc.as_object().unwrap().len(), 1 + ENDING_KEYS.len());
+            for key in ENDING_KEYS {
+                assert_eq!(doc[key], write[key], "{key}");
+            }
+            assert_eq!(doc["ending"], "short");
+            assert_eq!(doc["ended_after"], 7);
         }
 
         /// An init that refuses: the write is never attempted, nothing is

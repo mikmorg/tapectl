@@ -580,3 +580,36 @@ fn volume_resume_help_does_not_promise_to_quarantine_an_already_sealed_tape() {
          not merely omit the wrong claim. Help was:\n{help}"
     );
 }
+
+/// Review 16 CSD-3: `--json` wraps every command's output in one JSON
+/// document except two, which print their payload as it is: `key export`
+/// (the recipient line) and `completions` (the script). The flag's help says
+/// so, and so does each of the two, so a caller that parses every stdout as
+/// JSON learns of the exception where it reads about the flag.
+#[test]
+fn the_json_help_names_the_two_commands_that_print_their_payload_as_it_is() {
+    let texts = all_help_texts();
+    let of = |path: &str| -> String {
+        let found: Vec<&str> = texts
+            .iter()
+            .filter(|(p, _)| p == path)
+            .map(|(_, t)| t.as_str())
+            .collect();
+        assert!(!found.is_empty(), "no help text at {path:?}");
+        found.join("\n")
+    };
+    let json = of("tapectl --json");
+    assert!(
+        json.contains("`key export`") && json.contains("`completions`"),
+        "--json names its two exceptions: {json}"
+    );
+    for path in ["tapectl key export", "tapectl completions"] {
+        let own = of(path);
+        assert!(
+            own.contains("--json"),
+            "{path} says what --json does to it: {own}"
+        );
+    }
+    // Positive control: a command that does print a document says no such thing.
+    assert!(!of("tapectl key list").contains("as it is"));
+}

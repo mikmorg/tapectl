@@ -252,7 +252,7 @@ binary (`TAPECTL_BIN`), so what it proves is what step 13 uses.
 | 4 tests | nothing on the host (`cargo test`, ~2–3 min, needs what step 2 checks for it: the tar at the floor, acl's `setfacl` and `getfacl`, attr's `setfattr` and `getfattr`, `gzip`, `xz` and `zstd`) | — | the script stops if red |
 | 5 service user | system account **`tapectl`**, home `/var/lib/tapectl`, shell `/usr/sbin/nologin`, comment "tapectl archival service"; the profile's `TAPECTL_HOME_DIR`, made with a plain `mkdir` and given to the account. An account that already exists without its home directory is refused ("Is its filesystem mounted?") and nothing is made, and so is a `TAPECTL_HOME_DIR` whose parent does not exist (Q112, the rule step 7 keeps for staging): making the whole path would put a second, empty home on the filesystem below an unmounted one | — | `id tapectl` |
 | 6 the drive | `tapectl` added to the group owning `/dev/nst*` and `/dev/sg*` (usually `tape`) via `usermod -aG` | — | `sudo -u tapectl -H mt -f <by-id> status` |
-| 7 the home | **`/var/lib/tapectl/.tapectl/`** (§4), the escrow identity (secret printed once), the operator tenant and its keys (`init --operator <name>`: run as a system account such as the service user, `init` refuses to guess the operator name from the account); the staging directory (asked; the proposal is `--staging`/`STAGING_DIR` when set, else the directory `config.toml` names if the service user can write it — `<home>/staging` after a fresh `init` — else `/scratch/tapectl-staging` when `/scratch` exists), written into `[staging] directory`. Step 7 then walks that path as the service user (ADR-0012 item 199): a directory above it that the service user cannot traverse is named, with the one line that grants traverse only (`sudo setfacl -m u:tapectl:x <parent>`), and the step stops; a parent that does not exist is refused ("Is its filesystem mounted?"), because making the whole path would put staging on the filesystem below it; a staging directory missing under a parent that exists is created (`sudo mkdir -m 0700`) and given to the service user; one that exists but the service user cannot write is refused with the `setfacl -m u:tapectl:rwx` line. Nothing that exists is chowned. With `OPS_GROUP` in the profile: that group (`groupadd --system`), the service user and you added to it, and `[ops] group` in `config.toml` (issue #393: members run `tapectl status` without sudo; step 7 writes the pointer `/etc/tapectl/home`, root 0644, naming the home, issue #437) | home 0700 `tapectl` (0710, group `OPS_GROUP`, with an ops group; `logs/` 2750); staging `tapectl`, 0700 when step 7 creates it | `sudo -u tapectl -H tapectl config check`, `db fsck` |
+| 7 the home | **`/var/lib/tapectl/.tapectl/`** (§4), the escrow identity (secret printed once; the step then waits until you type `written`, except under `--auto`), the operator tenant and its keys (`init --operator <name>`: run as a system account such as the service user, `init` refuses to guess the operator name from the account); the staging directory (asked; the proposal is `--staging`/`STAGING_DIR` when set, else the directory `config.toml` names if the service user can write it — `<home>/staging` after a fresh `init` — else `/scratch/tapectl-staging` when `/scratch` exists), written into `[staging] directory`. Step 7 then walks that path as the service user (ADR-0012 item 199): a directory above it that the service user cannot traverse is named, with the one line that grants traverse only (`sudo setfacl -m u:tapectl:x <parent>`), and the step stops; a parent that does not exist is refused ("Is its filesystem mounted?"), because making the whole path would put staging on the filesystem below it; a staging directory missing under a parent that exists is created (`sudo mkdir -m 0700`) and given to the service user; one that exists but the service user cannot write is refused with the `setfacl -m u:tapectl:rwx` line. Nothing that exists is chowned. With `OPS_GROUP` in the profile: that group (`groupadd --system`), the service user and you added to it, and `[ops] group` in `config.toml` (issue #393: members run `tapectl status` without sudo; step 7 writes the pointer `/etc/tapectl/home`, root 0644, naming the home, issue #437) | home 0700 `tapectl` (0710, group `OPS_GROUP`, with an ops group; `logs/` 2750); staging `tapectl`, 0700 when step 7 creates it | `sudo -u tapectl -H tapectl config check`, `db fsck` |
 | 8 drive | a `[[backends.lto]]` table appended to `config.toml` by `drive add`: `device_tape` (by-id), `generation` (from the drive's INQUIRY product id, never from the loaded cartridge — ADR-0010); then `post_warning_bytes` from the profile's `POST_WARNING_BYTES` (ADR-0012 item 200) | in `config.toml` | `tapectl config show`, `tapectl config get post_warning_bytes` |
 | 9 heir kit | `~/heir-kit/` (**yours**; `--kit-out` moves it): `COVER.txt`, `escrow-kit.html`, `catalog.db.age`, `RESTORE.sh` (File 2 as this build writes it; its sha256 is on the sheet), `tapectl-<version>` (a copy of the installed binary; its sha256 is on the sheet), and from 2.2.0 `age`, `age-keygen` and `age-LICENSE` (the pinned static age v1.3.2, copied only when the pair found on the service user's PATH, sudo's `secure_path`, is that build; their sha256 are on the sheet) | you, 0700 | print `COVER.txt`, hand-write the secret on it, seal, two failure domains |
 | 10 location | a `locations` row for each place (e.g. `home-rack`); with two or more places added, `[defaults] copies_at` in `config.toml`, one copy at each of the first two (unless it already names one) | in the catalog; `config.toml` | `tapectl location list`, `tapectl config get defaults.copies_at` |
@@ -389,7 +389,12 @@ re-entry, and this list gives it for each:
 Step 13 is re-entrant (issue #414). A unit that was already staged by hand is
 skipped, and re-running `--from 13 --label <label>` with the label of a volume
 an earlier run left behind picks up where that run stopped, by what the
-catalog says the volume is (`tapectl volume info <label>`):
+catalog says the volume is (`tapectl volume info <label>`). Without `--label` the
+step offers the profile's label, or L6-0001, but never one that is already sealed:
+then it asks, with no default (under `--auto` it stops). Give it the
+`--location` the first run had: without one the step takes its default place and
+moves the tape there in the catalog. The re-run commands the step prints carry
+it, with the profile and the other flags that run was given:
 
 - **initialised, nothing written** — straight to the write;
 - **an interrupted write** (a Ctrl-C, a dropped session, a crash) — the
@@ -769,6 +774,19 @@ copy made with `TAPECTL_BACKUP_INCLUDE_KEYS=1` has a `tapectl-<stamp>.keys/`
 directory beside it; copy its files into `keys/` (owner `tapectl`, mode 0600)
 if the home's own `keys/` is what was lost.
 
+**An older backup forgets what happened after it, and the import does not ask.**
+A volume retired, erased or quarantined since the backup counts as a live copy
+again, and a tape written since is unknown to the catalog, so a snapshot made
+before that tape is rebuilt can take a version number the tape already holds for
+other content. Before any `snapshot create`, `stage create`, `collection run`,
+`volume retire` or `cartridge erase` (hold any scheduled `collection run`
+until it is done): rebuild from every tape written
+or changed since the backup (`catalog rebuild --from-volume`), and give up
+again every volume given up since (`volume retire <label>`; a full `volume
+verify <label>` for one that had been quarantined). The steps, and how the
+kept `tapectl-replaced-<UTC stamp>.db` lists those volumes, are in
+[Keys and recovery, runbook D](keys-and-recovery.md#d-restore-the-catalog-from-a-db-backup-copy).
+
 ### 8b. From the heir kit
 
 The home is gone. You hold the printed cover sheet (escrow public key, the
@@ -1032,7 +1050,9 @@ opens the catalog before every command, its `db import` included, and refuses a
 catalog a newer one has migrated, so the old binary's own `db import` would be
 refused. (This one's `db import` runs whatever state the catalog is in, §8a.) Whatever
 the catalog recorded after step 2 is lost, and the old binary may refuse a tape
-the new one wrote in between.
+the new one wrote in between. If a tape was written, or a volume retired, erased or
+quarantined, in between, §8a's "An older backup forgets" applies before anything else
+is run.
 
 The binary alone is not the whole rollback. Step 6 installed `<new>`'s wrappers
 (`/usr/local/lib/tapectl/`, among them the daily backup's), and a wrapper may call
