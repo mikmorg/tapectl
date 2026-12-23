@@ -1946,7 +1946,7 @@ do_info() {
 
 do_verify() {
   establish
-  local pos type size hash fails=0 passed=0 bound="" fi_hash last stop map="the front index"
+  local pos type size hash fails=0 passed=0 bound="" fi_hash last stop map="the front index" rows=0
   # The map the files are judged against, for a mismatch and for the last
   # line: File 3 itself, or the seal marker's copy of it when File 3 did not
   # read (establish).
@@ -1955,8 +1955,11 @@ do_verify() {
   stop=$last
   [ -z "$ENDED_AFTER" ] || stop=$ENDED_AFTER
   while IFS='|' read -r pos type size hash; do
-    [ "$pos" -le "$stop" ] || break
-    if [ "$type" = seal_marker ]; then break; fi
+    rows=$((rows + 1))
+    if ! [ "$pos" -le "$stop" ] || [ "$type" = seal_marker ]; then
+      rows=""
+      break
+    fi
     if [ "$type" = front_index ]; then
       fi_hash=$FRONT_INDEX_HASH
       local want
@@ -2000,10 +2003,12 @@ do_verify() {
       # the front index, after it, was read to get this map.
       if [ -z "$ENDED_AFTER" ] && [ "$pos" -gt "$FRONT_INDEX" ]; then
         printf 'NOTE  the tape has no seal, so its end is not known: nothing after file %d was tried.\n' "$pos"
+        rows=""
         break
       fi
     fi
   done <"$FILES_TXT"
+  [ -z "$rows" ] || rows_read "$rows" "$FILES_TXT" "the list of the files on the map"
   if [ -n "$ENDED_AFTER" ]; then
     if [ "$SEAL_STATE" = short ]; then not_on_tape_line "$last"; fi
     if [ "$SEAL_BINDS" = no ]; then bound=" (but it does not bind File 3)"; fi
@@ -2306,7 +2311,7 @@ do_find_envelope() {
 # units), a named unit that is lost is left to lost_units, which names it;
 # "path" is a restore of named paths.
 choose_units() { # listing|whole|path
-  local u
+  local u n
   : >"$WORK/want.txt"
   for u in ${UNITS[@]+"${UNITS[@]}"}; do printf '%s\n' "$u" >>"$WORK/want.txt"; done
   awk -F'|' -v ver="$VERSION" -v nw="${#UNITS[@]}" '
@@ -2341,7 +2346,8 @@ choose_units() { # listing|whole|path
   fi
   # A copy where a unit is lost is refused as a copy where it opens is: the
   # lost units count (item 363, Q108).
-  if [ "${1:-}" != listing ] && [ "$ALL" = 0 ] && [ ${#UNITS[@]} -eq 0 ] && [ "$(units_listed)" -gt 1 ]; then
+  n=$(units_listed) || die_io "could not count the units the envelopes list" "$WORK/chosen.txt"
+  if [ "${1:-}" != listing ] && [ "$ALL" = 0 ] && [ ${#UNITS[@]} -eq 0 ] && [ "$n" -gt 1 ]; then
     echo "FATAL: multiple units found; specify one with --unit NAME, or --all. Units:" >&2
     awk -F'|' '{ printf "         %s  version %s\n", $3, $4 }' "$WORK/chosen.txt" >&2
     while IFS= read -r u; do
@@ -2357,7 +2363,7 @@ choose_units() { # listing|whole|path
 # envelope, which both list it, and versions repeat a name). A damaged copy
 # counts what a good copy counts (item 363, Q108).
 units_listed() {
-  echo $(($(wc -l <"$WORK/chosen.txt") + $(wc -l <"$WORK/lost.units")))
+  cat "$WORK/chosen.txt" "$WORK/lost.units" | wc -l | tr -d ' '
 }
 
 # ---- --list ----
@@ -2373,8 +2379,9 @@ do_list() {
   collect_units
   collect_ranges
   choose_units listing
-  local pos name ver uuid comp sb ft idm ns table r
+  local pos name ver uuid comp sb ft idm ns table r rows=0
   while IFS='|' read -r pos _ name ver _ uuid comp sb ft idm ns; do
+    rows=$((rows + 1))
     table=$(unit_table_path "$pos" "$ft")
     [ -f "$table" ] || die "the envelope has no file table for unit $(safe_str "$name") at $(safe_str "$ft")"
     say "Unit $(safe_str "$name")  version $ver  ($ns slice(s), $sb bytes of stream${comp:+, compressed with $comp})"
@@ -2389,6 +2396,7 @@ do_list() {
       { printf "  %s  %5s  %s  %s%s\n", $1, $2, $5, vis($7), ($1 == "h" ? "  -> " vis($8) : "") }
     ' "$table"
   done <"$WORK/chosen.txt"
+  rows_read "$rows" "$WORK/chosen.txt" "the list of the units chosen"
 }
 
 # ---- the next cartridge of a unit (R5, R7, R8, R9; volume-format-v3.md 5.3, 7.4) ----
@@ -3409,6 +3417,14 @@ write_held() { # <list> <what the list is> <command...>
   [ "$have" = "$n" ] || die_io "$what was cut short in the work directory" "it holds $have whole line(s) where the count is $n"
 }
 
+# A read error ends a `read` loop as the end of its list does: the lines the
+# loop read are held to the lines the list has.
+rows_read() { # <lines read> <list> <what the list is>
+  local n
+  n=$(wc -l <"$2" | tr -d ' ') || die_io "could not count $3" "$2"
+  [ "$1" = "$n" ] || die_io "could not read $3 to its end" "$1 of its $n line(s) were read"
+}
+
 # The paths a damaged-file list names: its lines after the header, the empty
 # ones left out. grep ends 1 when it names no path, and that alone passes.
 listed_lines() { # <damaged-file list>
@@ -3779,7 +3795,7 @@ scrub_inflight() {
   # heir-sh-5). A partial file that cannot be removed is said.
   unseal "$INFLIGHT_DEST"
   # The slice numbers joined by spaces whatever IFS holds where the run ended.
-  local sz sha esc f IFS=' '
+  local sz sha esc f own IFS=' '
   awk -F'\t' -v at="$FEEDING" -v sent="${!SENT_K[*]}" '
     BEGIN { ns = split(sent, s, " "); for (i = 1; i <= ns; i++) given[s[i] + 0] = 1 }
     FILENAME == ARGV[1] { n++; off[$1 + 0] = $2 + 0; sz[$1 + 0] = $3 + 0; next }
@@ -3798,7 +3814,12 @@ scrub_inflight() {
       f="$INFLIGHT_DEST/$REPLY"
       [ -f "$f" ] || continue
       # This run's list, where tar has not put the unit's own file yet.
-      if [ "$esc" = .tapectl-damaged-files.txt ] && own_list "$INFLIGHT_DEST"; then continue; fi
+      # One that cannot be read may be it.
+      if [ "$esc" = .tapectl-damaged-files.txt ]; then
+        own=0
+        own_list "$INFLIGHT_DEST" || own=$?
+        [ "$own" = 1 ] || continue
+      fi
       if [ "$(wc -c <"$f" | tr -d ' ')" != "$sz" ] || [ "$(sha_of_file "$f" 2>/dev/null || true)" != "$sha" ]; then
         rm -f -- "$f" 2>/dev/null || true
         if [ -e "$f" ] || [ -L "$f" ]; then
@@ -4019,8 +4040,7 @@ write_damaged_list() { # <destination> <file of paths>
   rm -f -- "$list.new" 2>/dev/null || true
   {
     [ ! -d "$list" ] || { echo "Is a directory" >&2; false; } && {
-      printf '%s\n' "$(list_header)"
-      cat "$2" && { [ "$U_LIST_MEMBER" = 0 ] || grep -qxF .tapectl-damaged-files.txt "$2" || echo .tapectl-damaged-files.txt; }
+      list_header && echo && cat "$2" && { [ "$U_LIST_MEMBER" = 0 ] || grep -qxF .tapectl-damaged-files.txt "$2" || echo .tapectl-damaged-files.txt; }
     } >"$list.new" && mv -f -- "$list.new" "$list"
   } 2>"$WORK/list.err" || { rm -f -- "$list.new" 2>/dev/null || true; false; } || die_dest_io "cannot write the damaged-file list $(safe_str "$list")" "$(cat "$WORK/list.err" 2>/dev/null || true)" "$1"
 }
@@ -4071,11 +4091,17 @@ list_header() {
 # Another unit's list there, or another version's, is none: no command that
 # goes on from it, and no repair of it, is this unit's. Nor is a list archived
 # in the unit's own root, once restored there: it says nothing of this restore.
+# 2 is "it could not be told", which no caller that writes or removes a list
+# takes for a no.
 own_list() { # <directory>
-  local list="$1/.tapectl-damaged-files.txt" sha
-  [ -f "$list" ] && [ "$(head -n 1 "$list" 2>/dev/null || true)" = "$(list_header)" ] || return 1
-  sha=$(awk -F'\t' '$7 == ".tapectl-damaged-files.txt" { print $6 }' "$U_TABLE")
-  [ -z "$sha" ] || [ "$(sha_of_file "$list")" != "$sha" ]
+  local list="$1/.tapectl-damaged-files.txt" sha first
+  [ -f "$list" ] || return 1
+  first=$(head -n 1 "$list" 2>/dev/null) || return 2
+  [ "$first" = "$(list_header)" ] || return 1
+  sha=$(awk -F'\t' '$7 == ".tapectl-damaged-files.txt" { print $6 }' "$U_TABLE") || return 2
+  [ -n "$sha" ] || return 0
+  first=$(sha_of_file "$list") || return 2
+  [ "$first" != "$sha" ]
 }
 
 # The same of any unit of this run, by its row of chosen.txt. In a restore of
@@ -4423,7 +4449,7 @@ restore_one() { # <chosen row> <destination>
 # link (a tar that was killed leaves an empty file for some, tar_unset), a FIFO
 # or a device by being one itself, not a link to one.
 others_missing() { # <table> <destination> <out> [named: the rows are the named paths']
-  local esc kind there
+  local esc kind there rows=0
   if [ "${4:-}" = named ]; then
     write_held "$WORK/other.rows" "the list of the folders, links and special files named" \
       awk -F'\t' '$1 !~ /^[fh]$/ { print $1 "\t" $7 }' "$1"
@@ -4434,6 +4460,7 @@ others_missing() { # <table> <destination> <out> [named: the rows are the named 
   fresh_list "$3"
   : >"$3" || die_io "could not write the list of the folders, links and special files not made" "$3"
   while IFS=$'\t' read -r kind esc; do
+    rows=$((rows + 1))
     unesc "$esc"
     there=1
     case $kind in
@@ -4447,6 +4474,7 @@ others_missing() { # <table> <destination> <out> [named: the rows are the named 
       printf '%s\n' "$esc" >>"$3" || die_io "could not write the list of the folders, links and special files not made" "$3"
     fi
   done <"$WORK/other.rows"
+  rows_read "$rows" "$WORK/other.rows" "the list of the folders, links and special files"
 }
 
 # Of the paths in $1 (others_missing's), those not in $2 (the paths of slices
@@ -4590,6 +4618,7 @@ load_members() { # <rows file>
     M_LAST[$NM]=$last
     M_PATH[$NM]=$path
   done <"$1"
+  rows_read "$NM" "$1" "the list of the rows to feed"
 }
 
 # The slice a member's part is cut from, prepared and still in slice.plain.
@@ -4734,7 +4763,10 @@ list_ahead() { # <destination>
   fresh_list "$WORK/list.old"
   : >"$WORK/list.old"
   LIST_EXISTED=0
-  own_list "$1" || return 0
+  own_list "$1" || {
+    [ "$?" -eq 1 ] || die_io "could not read the damaged-file list" "$list"
+    return 0
+  }
   LIST_EXISTED=1
   write_held "$WORK/list.old" "the list of the paths the damaged-file list names" listed_lines "$list"
   write_held "$WORK/ahead.folders" "the list of the folders to give tar" \
@@ -4780,8 +4812,13 @@ merge_damaged_list() { # <destination> <requested and brought paths file>
 # file of that name belongs: that file is given to tar last, when the list
 # names nothing else, so a run killed before that leaves the list whole.
 restore_listed() { # <destination> <how>
-  local own=.tapectl-damaged-files.txt named=0 d0=$DAMAGED_TOTAL
-  if [ "$U_LIST_MEMBER" = 0 ] || ! own_list "$1"; then
+  local own=.tapectl-damaged-files.txt named=0 d0=$DAMAGED_TOTAL ours=1
+  if [ "$U_LIST_MEMBER" = 1 ]; then
+    ours=0
+    own_list "$1" || ours=$?
+    [ "$ours" -le 1 ] || die_io "could not read the damaged-file list" "$1/$own"
+  fi
+  if [ "$ours" = 1 ]; then
     restore_paths "$@"
     return
   fi
@@ -4863,14 +4900,17 @@ restore_paths() { # <destination> <how>
     echo "       Nothing has been read from a slice and nothing was changed.$(maybe_own)" >&2
     exit 1
   fi
+  local seen=0
   if [ "$how" = path ] && [ "$OVERWRITE" = 0 ]; then
     while IFS= read -r p; do
+      seen=$((seen + 1))
       unesc "$p"
       if [ -e "$dest/$REPLY" ] || [ -L "$dest/$REPLY" ]; then
         WANT_PATH="$p" awk -F'\t' '($7 "") == (ENVIRON["WANT_PATH"] "") && $1 == "d" { f = 1 } END { exit f ? 0 : 1 }' "$U_TABLE" ||
           die "$(visible_text "$p") is already in $(safe_str "$dest"). Give --overwrite to replace the named files (nothing has been read from a slice)."
       fi
     done <"$WORK/want.sorted"
+    rows_read "$seen" "$WORK/want.sorted" "the list of the named paths"
   fi
   # A hard-linked name brings the first name of its file, which is restored
   # first and replaces what is there. Without --overwrite a first name that is
@@ -4884,7 +4924,9 @@ restore_paths() { # <destination> <how>
     fresh_list "$WORK/brought.rows"
     write_held "$WORK/brought.rows" "the list of the first names brought" \
       awk -F'\t' 'FILENAME == ARGV[1] { b[$0 ""] = 1; next } (($7 "") in b) { print $1 "\t" $5 "\t" $6 "\t" $7 }' "$WORK/brought.paths" "$WORK/wanted.rows"
+    seen=0
     while IFS=$'\t' read -r bk bsz bsha p; do
+      seen=$((seen + 1))
       unesc "$p"
       [ -e "$dest/$REPLY" ] || [ -L "$dest/$REPLY" ] || continue
       if [ "$bk" != f ] || [ -L "$dest/$REPLY" ] || [ ! -f "$dest/$REPLY" ] ||
@@ -4894,6 +4936,7 @@ restore_paths() { # <destination> <how>
       fi
       printf '%s\n' "$p" >>"$WORK/skip.paths"
     done <"$WORK/brought.rows"
+    rows_read "$seen" "$WORK/brought.rows" "the list of the first names brought"
   fi
   # A folder names its own entry only: its mode, owner and times, nothing under it.
   nm=$(awk -F'\t' 'FILENAME == ARGV[1] { want[$0 ""] = 1; next } /^#/ { next } $1 == "d" && (($7 "") in want) { n++ } END { print n + 0 }' "$WORK/want.sorted" "$U_TABLE")
@@ -5011,12 +5054,14 @@ restore_paths() { # <destination> <how>
     not_set "$WORK/failed.paths" "$dest"
     # A hard-linked name whose first name is not here is neither made nor
     # checked: nothing else would list it.
-    local hk hp
+    local hk hp rows=0
     while IFS=$'\t' read -r hk _ _ _ _ _ hp _; do
+      rows=$((rows + 1))
       [ "$hk" = h ] || continue
       unesc "$hp"
       if [ ! -e "$dest/$REPLY" ] && [ ! -L "$dest/$REPLY" ]; then printf '%s\n' "$hp" >>"$WORK/failed.paths"; fi
     done <"$WORK/wanted.rows"
+    rows_read "$rows" "$WORK/wanted.rows" "the list of the rows fed"
   fi
   INFLIGHT_TABLE=""
   # A name made from its first name is whole if the check passed it (a name it
@@ -5225,7 +5270,7 @@ unit_name_refused() { # <name>
 # Q94; item 360, Q103). The same --unit and --version as choose_units.
 LOST_UNITS=""
 find_lost_units() {
-  local u
+  local u rows=0
   LOST_UNITS=""
   fresh_list "$WORK/lost.units"
   write_held "$WORK/lost.units" "the list of the units no envelope opened gives a file table for" awk -F'|' -v ver="$VERSION" -v nw="${#UNITS[@]}" '
@@ -5237,9 +5282,13 @@ find_lost_units() {
     { listed[name] = 1 }
     END { for (u in listed) if (!(u in has)) print u }
   ' "$WORK/want.txt" "$WORK/units.txt"
+  fresh_list "$WORK/lost.sorted"
+  write_held "$WORK/lost.sorted" "the list of the lost units" sort "$WORK/lost.units"
   while IFS= read -r u; do
+    rows=$((rows + 1))
     LOST_UNITS="${LOST_UNITS:+$LOST_UNITS, }$(safe_str "$u")"
-  done < <(sort "$WORK/lost.units")
+  done <"$WORK/lost.sorted"
+  rows_read "$rows" "$WORK/lost.sorted" "the list of the lost units"
 }
 
 # What is said of the units in LOST_UNITS, by the mode that meets them. A
@@ -5296,14 +5345,14 @@ do_restore() {
   else
     choose_units whole
     lost_units
-    n=$(wc -l <"$WORK/chosen.txt" | tr -d ' ')
-    RUN_UNITS=$n
+    RUN_UNITS=$(wc -l <"$WORK/chosen.txt" | tr -d ' ') || die_io "could not count the units chosen" "$WORK/chosen.txt"
+    n=$(units_listed) || die_io "could not count the units the envelopes list" "$WORK/chosen.txt"
     # Each unit goes to DIR/UNIT when the envelopes list more than one (the
     # units lost on this copy count, item 363, Q108), or more than one was
     # named: a unit that is lost does not move the others into --to itself
     # (item 361), and --all puts a unit where a good copy's --all does.
     EACH_OWN=0
-    if [ "$(units_listed)" -gt 1 ] || [ ${#UNITS[@]} -gt 1 ]; then EACH_OWN=1; fi
+    if [ "$n" -gt 1 ] || [ ${#UNITS[@]} -gt 1 ]; then EACH_OWN=1; fi
     # A unit directory that is not empty and holds no list is refused before
     # any unit is touched, while the lists of its siblings are still there to
     # be named (a unit continued first would have removed its own). It is one
@@ -5312,8 +5361,9 @@ do_restore() {
     # each that is short is named, with the command, and none that is whole is
     # restored again.
     if [ "$EACH_OWN" = 1 ] && [ "$OVERWRITE" = 0 ]; then
-      local short=() held="" pos ft
+      local short=() held="" pos ft rows=0
       while IFS= read -r row; do
+        rows=$((rows + 1))
         IFS='|' read -r pos _ name U_VER _ U_UUID _ _ ft _ <<<"$row"
         dest=$TO/$name U_NAME=$name
         ! unit_name_refused "$name" && [ -n "$(ls -A -- "$dest" 2>/dev/null)" ] || continue
@@ -5336,6 +5386,7 @@ do_restore() {
         held="$held
          $(safe_str "$name"): $REPLY"
       done <"$WORK/chosen.txt"
+      rows_read "$rows" "$WORK/chosen.txt" "the list of the units chosen"
       if [ -n "$held" ]; then
         REPLY=""
         if [ ${#short[@]} -gt 0 ]; then
@@ -5402,6 +5453,9 @@ do_restore() {
         fi
       fi
     done 3<"$WORK/chosen.txt"
+    # Every unit chosen was begun, or the run was stopped.
+    [ "$QUIT" = 1 ] || [ -n "$DEST_FULL" ] || [ "$BEGUN" = "$RUN_UNITS" ] ||
+      die_io "could not read the list of the units chosen to its end" "$BEGUN of its $RUN_UNITS line(s) were read"
   fi
   say "The tar used: ${TAR_NAME:-unknown}. What it does not restore: $TAR_LOSES."
   if [ -n "$TABLE_REFUSED" ]; then
