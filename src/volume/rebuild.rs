@@ -2254,11 +2254,17 @@ pub fn version_conflicts_pending(
     conn: &Connection,
     volume_id: Option<i64>,
 ) -> Result<Vec<VersionConflict>> {
+    // Every volume's marks are found by the action's index, one volume's by
+    // the entity's: never a walk of every volume's events.
+    let (by, scope) = match volume_id {
+        None => ("INDEXED BY idx_events_action_timestamp", "?1 IS NULL"),
+        Some(_) => ("", "e.entity_id = ?1"),
+    };
     let sql = format!(
         "SELECT v.label, e.field, e.old_value, e.new_value, COALESCE(e.details, '')
-           FROM events e JOIN volumes v ON v.id = e.entity_id
+           FROM events e {by} JOIN volumes v ON v.id = e.entity_id
           WHERE e.entity_type = 'volume' AND e.action = ?2
-            AND (?1 IS NULL OR e.entity_id = ?1) AND NOT ({})
+            AND {scope} AND NOT ({})
             AND NOT EXISTS(SELECT 1 FROM events p
                             WHERE p.entity_type = 'volume' AND p.entity_id = e.entity_id
                               AND p.action IN (?2, ?3) AND p.field = e.field
