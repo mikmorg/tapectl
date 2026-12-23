@@ -434,9 +434,13 @@ pub(crate) fn candidate_unit_dirs(
 /// walk's own candidates ([`candidate_unit_dirs`], never a second walk) that
 /// no unit holds. A folder is a unit's when a unit's recorded path is it or
 /// is above it (the folder is inside that unit, and its content is the
-/// unit's: review 16 WP-2), or,
+/// unit's: review 16 WP-2; only a unit whose folder is read, `active` or
+/// `missing`: what stands under a `tape_only` unit's path is in no
+/// snapshot, and is named), or,
 /// for a collection with dotfiles, when its dotfile names a unit the catalog
-/// knows (a moved unit is `sync`'s to resolve, not a new folder). A root that
+/// knows (a moved unit is `sync`'s to resolve, not a new folder). A folder
+/// that HOLDS a unit is not listed either: `sync` refuses it as nested, so
+/// the list's one command would not register it. A root that
 /// cannot be read or a folder the user may not enter is `sync`'s to name;
 /// here they are no folders. One `list_units` statement and the directory
 /// walk, however many folders there are (#534).
@@ -445,13 +449,20 @@ pub fn unregistered_folders(conn: &Connection, lib: &CollectionConfig) -> Result
         return Ok(Vec::new());
     };
     let (dirs, _unreadable) = candidate_unit_dirs(Path::new(&root), lib);
-    let held: std::collections::HashSet<String> = super::units_under_root(conn, &root)?
-        .into_iter()
-        .filter_map(|u| u.current_path)
-        .collect();
+    let units = super::units_under_root(conn, &root)?;
+    let paths = |read: bool| -> std::collections::HashSet<String> {
+        units
+            .iter()
+            .filter(|u| !read || u.status != "tape_only")
+            .filter_map(|u| u.current_path.clone())
+            .collect()
+    };
+    let (held, read) = (paths(false), paths(true));
     let mut out = Vec::new();
     for dir in dirs {
-        if held.contains(dir.to_string_lossy().as_ref()) {
+        if held.contains(dir.to_string_lossy().as_ref())
+            || held.iter().any(|p| Path::new(p).starts_with(&dir))
+        {
             continue;
         }
         // Review 16 WP-2: a folder INSIDE a registered unit is that unit's
@@ -462,7 +473,7 @@ pub fn unregistered_folders(conn: &Connection, lib: &CollectionConfig) -> Result
             .ancestors()
             .skip(1)
             .take_while(|above| above.starts_with(&root))
-            .any(|above| held.contains(above.to_string_lossy().as_ref()))
+            .any(|above| read.contains(above.to_string_lossy().as_ref()))
         {
             continue;
         }
@@ -1663,6 +1674,50 @@ mod tests {
                         .iter()
                         .all(|m| m.contains("nested unit") && !m.contains("config set")),
                     "{said}: {errors:?}"
+                );
+            }
+        }
+    }
+
+    /// Review 16's second delta, items 3 and 4: what `status` and `audit`
+    /// list under "`collection sync` registers them". A folder that HOLDS a
+    /// unit is not listed (`sync` refuses it as nested). A folder inside a
+    /// unit is that unit's content only while the unit's folder is read: one
+    /// under a `tape_only` unit's path is in no snapshot, and is listed.
+    #[test]
+    fn unregistered_folders_lists_no_folder_sync_refuses_and_hides_none_under_a_tape_only_unit() {
+        for dotfiles in [false, true] {
+            let conn = db::open_memory().unwrap();
+            seed_tenant(&conn, "media");
+            let root = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(root.path().join("showA/s01")).unwrap();
+            let mut lib = test_lib(root.path(), "media");
+            lib.dotfiles = dotfiles;
+            lib.unit_depth = 2;
+            let (report, _) = sync_collection(&conn, &lib, false, &[]).unwrap();
+            assert_eq!(report.created, 1, "the control: showA/s01 at depth 2");
+
+            lib.unit_depth = 1;
+            assert_eq!(
+                unregistered_folders(&conn, &lib).unwrap(),
+                Vec::<PathBuf>::new(),
+                "dotfiles={dotfiles}: showA holds a unit, and `sync` refuses it"
+            );
+
+            lib.unit_depth = 3;
+            std::fs::create_dir_all(root.path().join("showA/s01/extras")).unwrap();
+            let inside = vec![root.path().canonicalize().unwrap().join("showA/s01/extras")];
+            for (status, listed) in [
+                ("active", Vec::new()),
+                ("missing", Vec::new()),
+                ("tape_only", inside),
+            ] {
+                conn.execute("UPDATE units SET status = ?1", params![status])
+                    .unwrap();
+                assert_eq!(
+                    unregistered_folders(&conn, &lib).unwrap(),
+                    listed,
+                    "dotfiles={dotfiles}: under a unit that is {status}"
                 );
             }
         }
