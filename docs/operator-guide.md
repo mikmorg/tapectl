@@ -2316,6 +2316,17 @@ A unit with no copy yet whose version is staged gets the one copy loop,
 `tapectl volume write <NEW-LABEL> --init --full-confirm --move-to <location>`;
 a never-archived unit gets its `snapshot create` and `stage create` before it;
 a unit whose staging is gone gets the `volume read-slices` that brings it back.
+A unit with nothing staged that lies under a configured collection gets that
+collection's run instead, the command `status` gives for it, on one line for
+every such unit of the collection (2.5.0):
+`tapectl collection run <name> --label <NEW-LABEL> --init --full-confirm --move-to <LOCATION>`.
+
+One missing copy is one fix (2.5.0). Where a unit is short both by count
+(`copy_count`) and at a named place (`location_presence`), both findings carry
+the same fix, the one that says where the copy goes, and every further copy
+owed is named once after it: `(then the same again, one new copy each, for:
+<places>)`, and `for <n> more copies, kept wherever you choose` for what the
+copy floor asks beyond the named places.
 
 `location_presence` compares a unit's copy targets (its resolved `copies_at`
 map, an archive set's `required_locations` counted as one copy at each name),

@@ -786,15 +786,8 @@ fn pending_collections<'a>(
     config: &Config,
     pending: impl Iterator<Item = &'a String>,
 ) -> Result<Vec<(String, String)>> {
-    let roots: Vec<(String, String)> = config
-        .collections
-        .iter()
-        .filter_map(|c| {
-            crate::collection::canonical_root(c)
-                .ok()
-                .map(|root| (c.name.clone(), root))
-        })
-        .collect();
+    // The one lookup `audit`'s first-copy fix asks too (review 17 U3).
+    let roots = crate::collection::Roots::of(config);
     if roots.is_empty() {
         return Ok(Vec::new());
     }
@@ -803,14 +796,8 @@ fn pending_collections<'a>(
         let Some(unit) = crate::db::queries::get_unit_by_name(conn, name)? else {
             continue;
         };
-        let Some(path) = unit.current_path.as_deref() else {
-            continue;
-        };
-        if let Some((collection, _)) = roots
-            .iter()
-            .find(|(_, root)| crate::collection::is_under_root(path, root))
-        {
-            out.push((name.clone(), collection.clone()));
+        if let Some(collection) = roots.collection_of(unit.current_path.as_deref()) {
+            out.push((name.clone(), collection.to_string()));
         }
     }
     Ok(out)

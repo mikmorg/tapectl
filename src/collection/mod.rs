@@ -53,6 +53,39 @@ pub fn is_under_root(path: &str, root_canonical: &str) -> bool {
     path == root_canonical || path.starts_with(&format!("{root_canonical}/"))
 }
 
+/// Every configured collection's canonical root, read once, for asking
+/// which collection a unit lies under by its path (as `collection status`
+/// finds its units). `status`'s next command and `audit`'s first-copy fix
+/// both ask here, so they name the same collection (review 17 U3). A
+/// collection whose root cannot be read is left out.
+#[derive(Debug, Default)]
+pub struct Roots(Vec<(String, String)>);
+
+impl Roots {
+    pub fn of(config: &Config) -> Self {
+        Roots(
+            config
+                .collections
+                .iter()
+                .filter_map(|c| canonical_root(c).ok().map(|root| (c.name.clone(), root)))
+                .collect(),
+        )
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The first configured collection a unit at `path` lies under.
+    pub fn collection_of(&self, path: Option<&str>) -> Option<&str> {
+        let path = path?;
+        self.0
+            .iter()
+            .find(|(_, root)| is_under_root(path, root))
+            .map(|(name, _)| name.as_str())
+    }
+}
+
 /// Canonicalize a collection's configured root. Returns the plain
 /// `TapectlError::Other` the callers (`sync`/`status`/`plan`) already
 /// surface per-collection rather than aborting a multi-collection run.

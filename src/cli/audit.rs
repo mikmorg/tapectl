@@ -213,6 +213,16 @@ struct Ctx<'a> {
     /// through to `restage_action`'s remedy wording without a second
     /// `policy::resolve` call (issue #96).
     resolved: Option<&'a ResolvedPolicy>,
+    /// The configured collections' roots, read once (review 17 U3): a unit
+    /// no tape holds that lies under one is fixed by that collection's run,
+    /// the command `status` gives for it.
+    collections: &'a crate::collection::Roots,
+    /// How many copies short of its floor `copy_count` found the CURRENT
+    /// unit; 0 when it found none short, and outside the per-unit loop.
+    /// `location_presence` runs after it and reads this, so that the copies
+    /// the count asks beyond the named places are said in the one fix
+    /// (review 17 U3) with no second count.
+    copies_short: &'a std::cell::Cell<i64>,
 }
 
 /// One check's contribution to the audit's finding lists.
@@ -220,6 +230,18 @@ struct Ctx<'a> {
 struct Findings {
     violations: Vec<AuditFinding>,
     warnings: Vec<AuditFinding>,
+}
+
+impl<'a> Ctx<'a> {
+    /// The configured collection `unit` lies under, if any.
+    fn collection_of(&self, unit: &Unit) -> Option<&'a str> {
+        self.collections.collection_of(unit.current_path.as_deref())
+    }
+
+    /// [`Dest::ANYWHERE`] for `unit`: no place named, its collection known.
+    fn anywhere(&self, unit: &Unit) -> Dest<'a> {
+        Dest::ANYWHERE.in_collection(self.collection_of(unit))
+    }
 }
 
 impl Findings {
@@ -552,6 +574,9 @@ fn collect_findings(
     let tenants = crate::policy::tenancy::tenant_directory(conn)?;
     let written_sets = crate::policy::tenancy::written_stage_sets(conn, None)?;
 
+    let collections = crate::collection::Roots::of(config);
+    let copies_short = std::cell::Cell::new(0);
+
     let ctx = Ctx {
         conn,
         config,
@@ -560,6 +585,8 @@ fn collect_findings(
         tenants: &tenants,
         written_sets: &written_sets,
         unit_filter,
+        collections: &collections,
+        copies_short: &copies_short,
         // Set per-unit below, inside the loop -- see `Ctx::resolved`'s doc.
         // The archive-wide checks after the loop read this same base `ctx`
         // unshadowed, so `resolved` stays `None` for them, correctly.
@@ -626,6 +653,8 @@ fn collect_findings(
             ..ctx
         };
 
+        ctx.copies_short.set(0);
+        let first = violations.len();
         for check in CHECKS {
             if let Scope::PerUnit {
                 statuses,
@@ -639,7 +668,9 @@ fn collect_findings(
                 }
             }
         }
+        one_fix_per_missing_copy(&mut violations[first..]);
     }
+    ctx.copies_short.set(0);
 
     // Archive-wide checks (volume-level or archive-level, not per-unit): run
     // once, in table order, and only when auditing the whole archive — an
@@ -654,6 +685,33 @@ fn collect_findings(
     }
 
     Ok((violations, warnings))
+}
+
+/// Review 17 U3: one unit's `copy_count` and `location_presence` findings
+/// are about the same missing copies, counted two ways. Each gave a fix of
+/// its own (`--move-to <location>` and `--move-to offsite`), so the plan
+/// told the operator to write two cartridges where one was missing.
+///
+/// `copy_count` takes the fix of the unit's first `location_presence`
+/// finding, which says where the copy goes and names every further copy
+/// once: the other places short, and the copies the count asks beyond them
+/// ([`Dest::extra`], from [`Ctx::copies_short`]). The findings themselves
+/// are untouched (their checks, messages and number), so `--json` keeps its
+/// shape and the exit code its meaning; the plan, which lists each distinct
+/// fix once, lists one.
+///
+/// `found`: the violations of one unit.
+fn one_fix_per_missing_copy(found: &mut [AuditFinding]) {
+    let Some(fix) = found
+        .iter()
+        .find(|f| f.check == "location_presence")
+        .map(|f| f.action.clone())
+    else {
+        return;
+    };
+    for f in found.iter_mut().filter(|f| f.check == "copy_count") {
+        f.action = fix.clone();
+    }
 }
 
 // ── Action-plan remedies that actually run (issue #209) ──
@@ -719,23 +777,34 @@ fn current_versions_live(conn: &Connection, unit_id: i64) -> Result<Vec<(i64, bo
     Ok(live_by_version.into_iter().collect())
 }
 
-/// Where a copy recipe's new copy goes, its last step, and a note after the
-/// whole recipe.
+/// Where a copy recipe's new copy goes, its last step, and the further
+/// copies its note names after the whole recipe.
 #[derive(Clone, Copy)]
 struct Dest<'a> {
     /// The location the new volume is moved to: a location's name, a
     /// placeholder (`<OTHER-LOCATION>`), or `None` when any place will do.
     location: Option<&'a str>,
-    /// Appended verbatim after the recipe (`location_presence`'s "then the
-    /// same again" for a second missing location).
-    note: &'a str,
+    /// The places of the copies owed after the one the recipe's command
+    /// writes, one new copy each (a place owed two is named twice):
+    /// `location_presence`'s other short places.
+    further: &'a [String],
+    /// Copies owed beyond those, kept anywhere: what the copy floor asks
+    /// that no named place does (review 17 U3).
+    extra: i64,
+    /// The configured collection the unit lies under. A unit no tape holds
+    /// is then fixed by that collection's run, as `status` says (review 17
+    /// U3), not by a `snapshot create && stage create && volume write` of
+    /// its own.
+    collection: Option<&'a str>,
 }
 
 impl Dest<'static> {
     /// No place named: `copy_count`'s remedy.
     const ANYWHERE: Self = Dest {
         location: None,
-        note: "",
+        further: &[],
+        extra: 0,
+        collection: None,
     };
 }
 
@@ -743,8 +812,75 @@ impl<'a> Dest<'a> {
     fn at(location: &'a str) -> Self {
         Dest {
             location: Some(location),
-            note: "",
+            ..Dest::ANYWHERE
         }
+    }
+
+    /// `self`, for a unit under `collection` (if any).
+    fn in_collection(self, collection: Option<&'a str>) -> Self {
+        Dest { collection, ..self }
+    }
+
+    /// The note after a recipe that can be run again as it stands (a write
+    /// of what is staged; a copy pulled back and written): each further copy
+    /// named once.
+    fn again(&self) -> String {
+        let anywhere = match self.extra {
+            0 => String::new(),
+            n => format!(
+                "for {}, kept wherever you choose",
+                crate::render::plural(n, "more copy", "more copies")
+            ),
+        };
+        match (self.further.is_empty(), anywhere.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => format!(
+                " (then the same again, one new copy each, for: {})",
+                self.further.join(", ")
+            ),
+            (true, false) => format!(" (then the same again {anywhere})"),
+            (false, false) => format!(
+                " (then the same again, one new copy each, for: {}; and {anywhere})",
+                self.further.join(", ")
+            ),
+        }
+    }
+
+    /// The note after a FIRST copy's recipe. That recipe cannot be run again
+    /// (the unit is by then snapshotted, staged and on one tape): each
+    /// further copy is a write of the same staged data, which stays staged
+    /// while the unit is short of its copies (`staging::release`).
+    fn then_writes(&self) -> String {
+        let mut owed: Vec<String> = Vec::new();
+        if !self.further.is_empty() {
+            owed.push(format!("one each for: {}", self.further.join(", ")));
+        }
+        if self.extra > 0 {
+            owed.push(format!("{} more, kept wherever you choose", self.extra));
+        }
+        if owed.is_empty() {
+            return String::new();
+        }
+        format!(
+            " (then each further copy is `tapectl volume write <NEW-LABEL> --init \
+             --full-confirm --move-to <ITS-LOCATION>`, from the same staged data: {})",
+            owed.join("; and ")
+        )
+    }
+
+    /// The collection's run, the first copy of every pending unit under it:
+    /// the command `status` gives, word for word when no place is named.
+    fn collection_run(&self, collection: &str) -> String {
+        let place = match self.location {
+            None => "<LOCATION>".to_string(),
+            Some(_) => self.place(),
+        };
+        format!(
+            "tapectl collection run {} --label <NEW-LABEL> --init --full-confirm --move-to \
+             {place}{}",
+            crate::unit::shell_word(collection),
+            self.then_writes()
+        )
     }
 
     /// The destination as one shell word: a real location's name quoted when
@@ -765,7 +901,7 @@ impl<'a> Dest<'a> {
         format!(
             "tapectl volume write <OTHER-LABEL> --init --full-confirm --move-to {}{}",
             self.place(),
-            self.note
+            self.again()
         )
     }
 
@@ -774,10 +910,15 @@ impl<'a> Dest<'a> {
     /// status` and `volume write`'s help give), then the note. It names no
     /// unit, so the same remedy for several units collapses into one line.
     fn write_new(&self) -> String {
+        format!("{}{}", self.write_new_once(), self.again())
+    }
+
+    /// [`Dest::write_new`] with no note: the last step of a chain whose note
+    /// is [`Dest::then_writes`].
+    fn write_new_once(&self) -> String {
         format!(
-            "tapectl volume write <NEW-LABEL> --init --full-confirm --move-to {}{}",
-            self.place(),
-            self.note
+            "tapectl volume write <NEW-LABEL> --init --full-confirm --move-to {}",
+            self.place()
         )
     }
 }
@@ -975,6 +1116,8 @@ fn check_copy_count(
     let needed = policy::coverage::copy_floor(ctx.config, resolved.copy_floor_base(), &unit.status);
 
     if copy_count < needed {
+        // For `location_presence`, which runs next (review 17 U3).
+        ctx.copies_short.set(needed - copy_count);
         // A real plural (ADR-0012 item 212): "has 1 copy", "has 2 copies".
         let mut message = format!(
             "has {}, needs {needed}{}",
@@ -995,7 +1138,7 @@ fn check_copy_count(
             unit: unit.name.clone(),
             check: "copy_count".into(),
             message,
-            action: additional_copy_action(ctx.conn, unit, &Dest::ANYWHERE)?,
+            action: additional_copy_action(ctx.conn, unit, &ctx.anywhere(unit))?,
         });
     }
     Ok(f)
@@ -1066,27 +1209,35 @@ fn check_location_presence(
         None,
     )?;
     let requires = policy::coverage::describe_targets(&resolved.copies_at);
-    let missing: Vec<&str> = short
-        .iter()
-        .filter(|s| s.copies == 0)
-        .map(|s| s.location.as_str())
-        .collect();
+    // Review 17 U3: the copies the count asks beyond what the named places
+    // are short of. They are owed too, and said once: in the note of this
+    // unit's first fix here, which `copy_count`'s finding then shares
+    // (`one_fix_per_missing_copy`).
+    let places_short: i64 = short.iter().map(|s| s.short_by()).sum();
+    let mut extra = (ctx.copies_short.get() - places_short).max(0);
+    // A fix writes one copy to its first place; every other copy a place is
+    // short of is named after it, a place owed two named twice.
+    let owed = |places: &[&policy::coverage::LocationShort]| -> Vec<String> {
+        places
+            .iter()
+            .flat_map(|s| std::iter::repeat_n(s.location.clone(), s.short_by().max(1) as usize))
+            .skip(1)
+            .collect()
+    };
+    let none_there: Vec<&policy::coverage::LocationShort> =
+        short.iter().filter(|s| s.copies == 0).collect();
+    let missing: Vec<&str> = none_there.iter().map(|s| s.location.as_str()).collect();
     if !missing.is_empty() {
         let location_count = location_count_for_unit(ctx.conn, unit.id)?;
         // The remedy's last step says where the new copy goes. One copy can
         // only be shelved at one place, so with several names missing the
         // recipe is repeated per location, which the note says.
-        let note = if missing.len() > 1 {
-            format!(
-                " (then the same again, one new copy each, for: {})",
-                missing[1..].join(", ")
-            )
-        } else {
-            String::new()
-        };
+        let further = owed(&none_there);
         let dest = Dest {
             location: Some(missing[0]),
-            note: &note,
+            further: &further,
+            extra: std::mem::take(&mut extra),
+            collection: ctx.collection_of(unit),
         };
         f.violations.push(AuditFinding {
             unit: unit.name.clone(),
@@ -1110,7 +1261,13 @@ fn check_location_presence(
     let thin: Vec<policy::coverage::LocationShort> =
         short.iter().filter(|s| s.copies > 0).cloned().collect();
     if !thin.is_empty() {
-        let dest = Dest::at(&thin[0].location);
+        let further = owed(&thin.iter().collect::<Vec<_>>());
+        let dest = Dest {
+            location: Some(&thin[0].location),
+            further: &further,
+            extra,
+            collection: ctx.collection_of(unit),
+        };
         f.violations.push(AuditFinding {
             unit: unit.name.clone(),
             check: "location_presence".into(),
@@ -1500,7 +1657,7 @@ fn check_no_archive(
             unit: unit.name.clone(),
             check: "no_archive".into(),
             message: unwritten.describe(),
-            action: first_copy_action(ctx.conn, unit, &Dest::ANYWHERE)?,
+            action: first_copy_action(ctx.conn, unit, &ctx.anywhere(unit))?,
         });
     }
     Ok(f)
@@ -1602,19 +1759,33 @@ impl Unwritten {
 ///     the same reason [`restage_action`] gates on it.
 ///
 /// The write is [`Dest::write_new`]'s one-command copy.
+///
+/// Review 17 U3: a unit under a configured collection that has nothing
+/// staged gets that collection's run ([`Dest::collection_run`]), the one
+/// command `status` gives for it, which snapshots, stages and writes every
+/// pending unit under the collection: three such units are one fix, not
+/// three chains. And a chain is not "the same again" for a second copy (its
+/// `stage create` finds nothing to stage once the first copy is written), so
+/// the further copies a chain or a run owes are said as what they are,
+/// writes of the same staged data ([`Dest::then_writes`]).
 fn first_copy_action(conn: &Connection, unit: &Unit, dest: &Dest<'_>) -> Result<String> {
     let write = dest.write_new();
-    let from_the_start = || {
-        format!(
-            "tapectl snapshot create {0} && tapectl stage create {0} && {write}",
-            unit.name
-        )
+    let from_the_start = || match dest.collection {
+        Some(collection) => dest.collection_run(collection),
+        None => format!(
+            "tapectl snapshot create {0} && tapectl stage create {0} && {1}{2}",
+            unit.name,
+            dest.write_new_once(),
+            dest.then_writes()
+        ),
     };
     Ok(match Unwritten::of(conn, unit)? {
         Some(Unwritten::Staged { .. }) => write,
         Some(Unwritten::StagingReleased { version }) if unit.status == "active" => format!(
-            "tapectl stage create {} --version {version} && {write}",
-            unit.name
+            "tapectl stage create {} --version {version} && {}{}",
+            unit.name,
+            dest.write_new_once(),
+            dest.then_writes()
         ),
         Some(Unwritten::StagingReleased { version }) => format!(
             "unit \"{}\" is not active, so v{version} cannot be re-staged from source — \
@@ -3253,6 +3424,7 @@ mod tests {
         conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE verification_sessions;")
             .unwrap();
         let (tenants, written_sets) = (Default::default(), Default::default());
+        let (collections, copies_short) = (Default::default(), Default::default());
         let ctx = Ctx {
             conn: &conn,
             config: &config,
@@ -3262,6 +3434,8 @@ mod tests {
             written_sets: &written_sets,
             unit_filter: None,
             resolved: Some(&resolved),
+            collections: &collections,
+            copies_short: &copies_short,
         };
         let Err(err) = check_verify_age(&ctx, &unit, Some(&resolved)) else {
             panic!("a catalog error must not read as never verified");
@@ -5100,6 +5274,96 @@ mod tests {
         assert_eq!(v.message, "has 0 copies, needs 2");
     }
 
+    /// Review 17 U3. Three never-archived units of one collection got three
+    /// `snapshot create U && stage create U && volume write ...` fixes,
+    /// where `status`, on the same catalog, gives the one command that does
+    /// all three: the collection's run. The plan now gives that command, and
+    /// in `status`'s own words; a unit under no collection keeps its chain.
+    #[test]
+    fn a_collections_unwritten_units_get_the_run_that_status_gives() {
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let canonical = std::fs::canonicalize(root.path()).unwrap();
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute(
+            "INSERT INTO tenants (name, is_operator, status) VALUES ('t', 0, 'active')",
+            [],
+        )
+        .unwrap();
+        let tid = conn.last_insert_rowid();
+        let add = |name: &str, dir: std::path::PathBuf| {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("a.bin"), b"first").unwrap();
+            conn.execute(
+                "INSERT INTO units (uuid, name, tenant_id, checksum_mode, encrypt, status,
+                                    current_path)
+                 VALUES (?1, ?1, ?2, 'mtime_size', 1, 'active', ?3)",
+                params![name, tid, dir.to_string_lossy()],
+            )
+            .unwrap();
+        };
+        for show in ["showA", "showB", "showC"] {
+            add(&format!("media/{show}"), canonical.join(show));
+        }
+        add(
+            "loose",
+            std::fs::canonicalize(elsewhere.path())
+                .unwrap()
+                .join("loose"),
+        );
+        let mut config = Config::default();
+        config.collections.push(crate::config::CollectionConfig {
+            name: "media".into(),
+            root: root.path().to_string_lossy().to_string(),
+            tenant: "t".into(),
+            unit_depth: 1,
+            exclude: vec![],
+            archive_set: None,
+            dotfiles: false,
+            snapshot_command: None,
+            release_command: None,
+        });
+
+        let (violations, warnings) = collect_findings(&conn, &config, None).unwrap();
+        assert_eq!(
+            violations
+                .iter()
+                .filter(|f| f.check == "copy_count" && f.message.ends_with("never archived"))
+                .count(),
+            4,
+            "positive control: four never-archived units: {violations:?}"
+        );
+        let run = "tapectl collection run media --label <NEW-LABEL> --init --full-confirm \
+                   --move-to <LOCATION>";
+        let out = render(&violations, &warnings, 2, true, false, None);
+        let fixes: Vec<&str> = out
+            .lines()
+            .filter(|l| l.contains("fix: ") && l.contains(" --init "))
+            .collect();
+        assert_eq!(
+            fixes,
+            vec![
+                "  fix: tapectl snapshot create loose && tapectl stage create loose && tapectl \
+                 volume write <NEW-LABEL> --init --full-confirm --move-to <location> — for loose",
+                format!("  fix: {run} — for 3 units: media/showA, media/showB, media/showC")
+                    .as_str(),
+            ],
+            "{out}"
+        );
+
+        // `status`, on the same catalog and config, names the same command.
+        let screen = crate::cli::status::gather(&conn, &config).unwrap();
+        assert!(
+            screen.next_commands().iter().any(|c| c == run),
+            "status gives: {:?}",
+            screen.next_commands()
+        );
+        // And it parses as printed.
+        use clap::Parser;
+        crate::cli::Cli::try_parse_from(run.split(' '))
+            .unwrap_or_else(|e| panic!("{run:?} does not parse: {e}"));
+    }
+
     /// ADR-0012 item 220: identical fixes collapse into one line naming
     /// the units, and plain `audit` ends by pointing at `--action-plan`.
     #[test]
@@ -6143,6 +6407,124 @@ mod tests {
             assert!(location_findings(&conn).is_empty());
         }
 
+        /// The `fix:` lines of the plan that write a copy.
+        fn copy_fixes(violations: &[AuditFinding], warnings: &[AuditFinding]) -> Vec<String> {
+            render(violations, warnings, 2, true, false, Some("named"))
+                .lines()
+                .filter(|l| l.contains("fix: ") && l.contains("volume write"))
+                .map(str::to_string)
+                .collect()
+        }
+
+        fn action_of(violations: &[AuditFinding], check: &str) -> String {
+            violations
+                .iter()
+                .find(|f| f.check == check)
+                .unwrap_or_else(|| panic!("no {check} finding: {violations:?}"))
+                .action
+                .clone()
+        }
+
+        /// Review 17 U3. One copy is missing: the unit has 1 of 2, and the
+        /// place that holds none is `offsite`. `copy_count` and
+        /// `location_presence` both said so, each with a fix of its own (one
+        /// to `<location>`, one to `offsite`), so the plan told the operator
+        /// to write two cartridges for one missing copy. They are one fix:
+        /// the one that says where the copy goes.
+        #[test]
+        fn one_missing_copy_is_one_fix_in_the_plan() {
+            let conn = setup(&["home-rack"]);
+            let (violations, warnings) =
+                collect_findings(&conn, &Config::default(), Some("named")).unwrap();
+            assert!(
+                violations.iter().any(
+                    |f| f.check == "copy_count" && f.message.starts_with("has 1 copy, needs 2")
+                ),
+                "positive control: the count is short by one: {violations:?}"
+            );
+            assert!(
+                violations.iter().any(|f| f.check == "location_presence"),
+                "positive control: and so is a place: {violations:?}"
+            );
+            assert_eq!(
+                action_of(&violations, "copy_count"),
+                action_of(&violations, "location_presence"),
+                "one missing copy, one fix"
+            );
+            assert_eq!(
+                copy_fixes(&violations, &warnings),
+                vec![
+                    "  fix: tapectl volume write <OTHER-LABEL> --init --full-confirm --move-to \
+                     offsite — for named"
+                ]
+            );
+
+            // The JSON document keeps its shape: the same findings, each
+            // with the same five keys.
+            let doc: serde_json::Value =
+                serde_json::from_str(&render(&violations, &warnings, 2, false, true, None))
+                    .unwrap();
+            let findings = doc["findings"].as_array().unwrap();
+            assert_eq!(findings.len(), violations.len() + warnings.len());
+            for f in findings {
+                let mut keys: Vec<&str> =
+                    f.as_object().unwrap().keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                assert_eq!(keys, ["action", "check", "message", "severity", "unit"]);
+            }
+        }
+
+        /// Two copies are missing and each has its place: one fix, which
+        /// writes the first and names the second once.
+        #[test]
+        fn two_missing_copies_at_two_places_are_one_fix_naming_each_once() {
+            let conn = setup(&[]);
+            let (violations, warnings) =
+                collect_findings(&conn, &Config::default(), Some("named")).unwrap();
+            assert!(
+                violations
+                    .iter()
+                    .any(|f| f.check == "copy_count" && f.message.starts_with("has 0 copies")),
+                "{violations:?}"
+            );
+            assert_eq!(
+                action_of(&violations, "copy_count"),
+                action_of(&violations, "location_presence")
+            );
+            assert_eq!(
+                copy_fixes(&violations, &warnings),
+                vec![
+                    "  fix: tapectl volume write <OTHER-LABEL> --init --full-confirm --move-to \
+                     home-rack (then the same again, one new copy each, for: offsite) — for named"
+                ]
+            );
+        }
+
+        /// The count asks more copies than the named places do (3, with one
+        /// held and one place short): the fix names the place, and says once
+        /// that one more copy is owed, wherever it is kept.
+        #[test]
+        fn copies_the_count_asks_beyond_the_named_places_are_in_the_same_fix() {
+            let conn = setup(&["home-rack"]);
+            let mut config = Config::default();
+            config.defaults.min_copies = 3;
+            let (violations, warnings) = collect_findings(&conn, &config, Some("named")).unwrap();
+            assert!(
+                violations.iter().any(
+                    |f| f.check == "copy_count" && f.message.starts_with("has 1 copy, needs 3")
+                ),
+                "{violations:?}"
+            );
+            assert_eq!(
+                copy_fixes(&violations, &warnings),
+                vec![
+                    "  fix: tapectl volume write <OTHER-LABEL> --init --full-confirm --move-to \
+                     offsite (then the same again for 1 more copy, kept wherever you choose) — \
+                     for named"
+                ]
+            );
+        }
+
         /// One more sealed volume holding the unit's one version, shelved at
         /// `loc`.
         fn add_copy_at(conn: &Connection, label: &str, loc: &str) {
@@ -6180,10 +6562,11 @@ mod tests {
                  offsite, needs 2 at each (tape-only 2x) (policy requires home-rack, offsite)"
             );
             assert!(
-                findings[0]
-                    .action
-                    .ends_with("--init --full-confirm --move-to home-rack"),
-                "{}",
+                findings[0].action.ends_with(
+                    "--init --full-confirm --move-to home-rack (then the same again, one new \
+                     copy each, for: offsite)"
+                ),
+                "each missing copy is named once (review 17 U3): {}",
                 findings[0].action
             );
 
