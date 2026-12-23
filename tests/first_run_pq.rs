@@ -288,6 +288,50 @@ fn step_2_takes_an_age_of_1_3_or_newer_and_names_it() {
     }
 }
 
+/// Review 2 of r31-a, S1: the stop is remembered. Ctrl-C at the question (a
+/// dropped terminal is the same to the script), then a plain re-run: the home
+/// is there, so nothing is minted, and the question comes again before
+/// anything goes on. Answered, the next run asks nothing.
+#[test]
+fn step_7_asks_for_written_again_after_an_interrupted_run() {
+    const ASKED: &str = "type written to proceed: ";
+    let rig = Rig::new();
+    let step7 = format!(
+        "scripts/first-run.sh --no-service-user --work-dir {} --from 7 --to 7 --home {} \
+         --tapectl {} --staging {}",
+        rig.p("work").display(),
+        rig.p("home/a").display(),
+        env!("CARGO_BIN_EXE_tapectl"),
+        rig.p("work").display(),
+    );
+    let o = rig.on_a_terminal(&step7, &["\u{3}"]);
+    let out = redacted(&o);
+    assert!(!o.status.success(), "{out}");
+    assert!(out.contains("<SECRET>"), "{out}");
+    assert_eq!(out.matches(ASKED).count(), 1, "{out}");
+    assert!(!out.contains("$ tc config check"), "{out}");
+    assert!(rig.p("home/a/tapectl.db").exists(), "the home was made");
+
+    let o = rig.on_a_terminal(&step7, &["", "written"]);
+    let out = redacted(&o);
+    assert!(o.status.success(), "{out}");
+    assert!(out.contains("already initialised"), "{out}");
+    assert!(!out.contains("<SECRET>"), "a second secret: {out}");
+    let asked: Vec<usize> = out.match_indices(ASKED).map(|(at, _)| at).collect();
+    assert_eq!(
+        asked.len(),
+        2,
+        "asked again, and Enter is not the word: {out}"
+    );
+    let next = out.find("$ tc config check").expect("the step goes on");
+    assert!(asked[1] < next, "{out}");
+
+    let o = rig.on_a_terminal(&step7, &["written"]);
+    let out = redacted(&o);
+    assert!(o.status.success(), "{out}");
+    assert!(!out.contains(ASKED), "asked once it was answered: {out}");
+}
+
 /// Item 337: step 7 refuses an X25519 escrow public key (ESCROW_PUBLIC_KEY,
 /// `--escrow-public-key`) with the binary's own refusal, from init's dry run,
 /// before the paper is asked for and before anything is created. A

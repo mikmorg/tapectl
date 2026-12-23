@@ -1901,10 +1901,30 @@ install_tape_lock_dir
 # printed command is refused by item 187 on a host with a recorded profile.
 FR_CMD="scripts/first-run.sh"
 [ "$PROFILE_GIVEN" = 0 ] || FR_CMD+=" --profile $(printf %q "${PROFILE:-none}")"
+# The home whose minted escrow secret was printed and not yet confirmed as
+# written down: written before a minting init, removed at `written`. A run
+# stopped in between (Ctrl-C, a dropped terminal) leaves it, and the re-run,
+# which finds the home initialised, asks again (review 2 of r31-a, S1).
+ESCROW_MARK="$(dirname "$LOG")/escrow-not-confirmed"
+# escrow_on_paper: nothing goes on until the word is typed; then the mark goes.
+escrow_on_paper() {
+  local _tries=0
+  until confirm_destructive "Is it on paper, and the paper read back against the screen?" written; do
+    _tries=$((_tries + 1))
+    [ "$_tries" -lt 5 ] || die "stopped: the escrow secret was not confirmed as written down. If it IS on paper, go on with \`$FR_CMD --from 7$ALL_GIVEN\`. If it is not, this home's escrow can never be opened: nothing is written to it yet, so move the home aside and make a new one: \`$([ "$SVC_MODE" = 1 ] && printf 'sudo ')mv $(printf %q "$EFFECTIVE_HOME") $(printf %q "$EFFECTIVE_HOME-unused")\`, then \`$FR_CMD --from $([ "$SVC_MODE" = 1 ] && echo 5 || echo 7)$ALL_GIVEN\`"
+    note "Nothing goes on until you type: written"
+  done
+  rm -f "$ESCROW_MARK"
+}
 hdr 7 "Initialise the tapectl home"
 skip_if || {
 if svc_test -e "$EFFECTIVE_HOME/tapectl.db"; then
   ok "$EFFECTIVE_HOME is already initialised — not re-running init"
+  if [ -f "$ESCROW_MARK" ] && [ "$(cat "$ESCROW_MARK" 2>/dev/null)" = "$EFFECTIVE_HOME" ]; then
+    note "An earlier run minted this home's escrow identity, printed its secret once, and stopped before the secret was confirmed as written down. It is stored nowhere on this machine, and no command prints it again."
+    [ "$AUTO" != 1 ] || die "the escrow secret of $EFFECTIVE_HOME was never confirmed as written down (above), and --auto cannot ask: re-run without --auto, \`$FR_CMD --from 7${ALL_GIVEN/ --auto/}\`"
+    escrow_on_paper
+  fi
   [ -n "$ADOPT_KEYS_FROM" ] && note "the operator's keys are left as they are (ADOPT_KEYS_FROM applies to a fresh init only)"
   # An initialised home can still carry a config this version refuses to
   # load: #171 made unknown keys a hard error and #172 deleted four keys
@@ -2006,6 +2026,7 @@ EOF
   if [ -n "$_ptr" ] && [ -f "$_ptr" ] && ! sudo test -d "$(cat "$_ptr")"; then run sudo rm -f "$_ptr"; fi
   note "PAPER READY? The escrow secret appears exactly once, next."
   confirm "Run init now? (type y — Enter means no, nothing has been created)" || die "stopped before init: nothing was minted or written. Re-run with --from $STEP and answer y when the paper is ready"
+  [ -n "$ADOPT" ] || [ "$AUTO" = 1 ] || printf '%s\n' "$EFFECTIVE_HOME" >"$ESCROW_MARK"
   run_nolog tc "${INIT_ARGS[@]}"
   # FR-2: a minted secret is shown once, so nothing scrolls it away before it
   # is on paper. Under --auto, --mint-escrow was the consent (item 188) and
@@ -2014,12 +2035,7 @@ EOF
     note "The escrow secret above is shown this once. It is stored nowhere on this machine, and no command prints it again."
     if [ "$AUTO" = 1 ]; then note "Write it down now, before anything else (--auto does not wait for it)."
     else
-      _tries=0
-      until confirm_destructive "Is it on paper, and the paper read back against the screen?" written; do
-        _tries=$((_tries + 1))
-        [ "$_tries" -lt 5 ] || die "stopped: the escrow secret was not confirmed as written down. If it IS on paper, go on with \`$FR_CMD --from 7$ALL_GIVEN\`. If it is not, this home's escrow can never be opened: nothing is written to it yet, so move the home aside and make a new one: \`$([ "$SVC_MODE" = 1 ] && printf 'sudo ')mv $(printf %q "$EFFECTIVE_HOME") $(printf %q "$EFFECTIVE_HOME-unused")\`, then \`$FR_CMD --from $([ "$SVC_MODE" = 1 ] && echo 5 || echo 7)$ALL_GIVEN\`"
-        note "Nothing goes on until you type: written"
-      done
+      escrow_on_paper
       note "Now clear it from this terminal's scrollback (in tmux: tmux clear-history)."
     fi
   fi
