@@ -262,16 +262,12 @@ fn every_command_says_the_one_line(sg: Option<&str>) {
         // `drive poll` reads through the SCSI generic node alone, so with a
         // `device_sg` configured that is the node it names; the sentence is
         // the same one.
-        let expected = if args[..2] == ["drive", "poll"] && sg.is_some() {
-            format!(
+        let expected = match sg {
+            Some(sg) if args[..2] == ["drive", "poll"] => format!(
                 "error: {}\n",
-                no_drive_answers(
-                    TAPE,
-                    &format!("its SCSI generic node {}: {NOT_THERE}", sg.unwrap())
-                )
-            )
-        } else {
-            said.clone()
+                no_drive_answers(TAPE, &format!("its SCSI generic node {sg}: {NOT_THERE}"))
+            ),
+            _ => said.clone(),
         };
         if stderr != expected || out.status.code() != Some(*code) || !out.stdout.is_empty() {
             wrong.push(format!(
