@@ -556,7 +556,7 @@ heir kit written to ~/heir-kit
   COVER.txt        the printable cover sheet (print this)
   escrow-kit.html  same content with a QR, for a browser's print dialog
   catalog.db.age   encrypted catalog, 776.5 KiB, covering 1 sealed volume
-  RESTORE.sh       this build's restore script, as file 2 of every tape it writes, 287.8 KiB, sha256 eabe1268272238c5038dc7b73ab3553e63bbef04cf10bf6dc3bc891c33206ab5 (named on the sheet)
+  RESTORE.sh       this build's restore script, as file 2 of every tape it writes, 303.1 KiB, sha256 818666999ba22de8d81c3804ea2264fa55b1b130416b5fe1f1e14248a9d9fe1c (named on the sheet)
   tapectl-2.4.0    the program that made this kit, <its size>, sha256 <its sha256> (named on the sheet)
   age              age v1.3.2, static, for the heir, 6.7 MiB, sha256 eb7dd1b518f0a307c99cd97782623c5321da049154b04acd2d98d21aa7bc9b2c (named on the sheet)
   age-keygen       age-keygen v1.3.2, static, 3.9 MiB, sha256 0a0009db842259d6717f7eeb30acb6b90d2a2eb924c6acd0a0db0ca1f1537899 (named on the sheet)
@@ -1726,7 +1726,10 @@ was restored. Without it nothing says what `tar` made, so under `--no-file-check
 RESTORE.sh (a run tapectl itself closed at a damaged slice does not count: its lost
 member stays in the lost list, and the restore stays INCOMPLETE when no copy can fill it). RESTORE.sh, on the heir path, has the same one repair: its
 `--paths-from LIST` takes the list a restore left and restores those paths from
-another tape of the same unit and version. It cannot read around a damaged chunk,
+another tape of the same unit and version. After a run with `--no-file-check` it names no
+repair at first: it says to run the restore again without that flag and with
+`--overwrite`, which checks every file and then names the repair of what is still
+missing. It cannot read around a damaged chunk,
 because it runs the `age` program, so a slice with one is left out whole.
 
 **A unit across cartridges.** A restore may start on any tape that holds part of a
@@ -4399,13 +4402,22 @@ refuses an older age by name, with its version and path. The Heir Kit carries ag
    A restore reads one slice at a time, decrypts it (and decompresses it, for a
    compressed unit) into a work directory inside `--to` and feeds its members to
    `tar`, so `/dest` needs about the unit's size free plus about twice the largest
-   slice, and must be empty (`--overwrite` finishes a restore that stopped part
-   way). `--work DIR` puts the work directory on another disk. `--all` restores every
+   slice, and must be empty or new for a fresh run. To finish a restore that stopped
+   part way, run the command its last lines printed (where it was stopped and printed
+   none, the same command with `--overwrite`). A restore of several units into a
+   directory that already holds some of them can be refused before anything is touched:
+   it then says of each unit whether it is whole, and prints the command for the rest;
+   that check hashes the files that are there, so it can take as long as reading them
+   ([troubleshooting](troubleshooting.md#restoresh--is-not-empty-and-holds-no-damaged-file-list--holds-units-of-this-restore-in-a-directory-that-is-not-empty--the-damaged-file-list-in-it-is-not-this-units-and-versions)).
+   `--work DIR` puts the work directory on another disk. `--all` restores every
    unit; `--list` shows a unit's files from its file table and `--path` restores one,
    reading only the slices that hold it. The script checks space before it reads any
    slice. A slice that is missing or fails a check is left out, never zero filled:
    its files go on `.tapectl-damaged-files.txt`, the run ends `RESTORE INCOMPLETE`, and
-   `--paths-from` that list on another tape of the same unit and version restores them.
+   it prints the command that restores them (`--paths-from` that list, `--to` the
+   directory it lies in) on another tape of the same unit and version. When no envelope
+   on the tape reads, the way by hand is in the tape's recovery guide (File 1), at the
+   end of its section "If All Else Fails".
    A unit that continues on another cartridge asks for the next one at a prompt.
 
    A restore with no `--unit` or `--all` restores a unit only when the envelopes

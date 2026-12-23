@@ -534,7 +534,7 @@ heir kit written to ~/heir-kit
   COVER.txt        the printable cover sheet (print this)
   escrow-kit.html  same content with a QR, for a browser's print dialog
   catalog.db.age   encrypted catalog, 776.5 KiB, covering 1 sealed volume
-  RESTORE.sh       this build's restore script, as file 2 of every tape it writes, 207.8 KiB, sha256 d0d56082ef54… (named on the sheet)
+  RESTORE.sh       this build's restore script, as file 2 of every tape it writes, 303.1 KiB, sha256 818666999ba2… (named on the sheet)
   tapectl-<version>  the program that made this kit (named for the version that ran), <its size>, sha256 <its sha256> (named on the sheet)
   age              age v1.3.2, static, for the heir, 6.7 MiB, sha256 eb7dd1b518f0a307c99cd97782623c5321da049154b04acd2d98d21aa7bc9b2c (named on the sheet)
   age-keygen       age-keygen v1.3.2, static, 3.9 MiB, sha256 0a0009db842259d6717f7eeb30acb6b90d2a2eb924c6acd0a0db0ca1f1537899 (named on the sheet)
@@ -756,11 +756,16 @@ to `tar`. A slice that is not on this tape or fails a check is left out, and **n
 ever filled in with zeros**: its files are listed in `.tapectl-damaged-files.txt` in the
 restored directory, the rest is restored, and the run ends `RESTORE INCOMPLETE`. The one
 repair is `--restore --paths-from THAT_LIST --to THE_SAME_DIR` against another tape that
-holds the same unit and version, which restores only the listed paths. Only the same unit
+holds the same unit and version, which restores only the listed paths; the run prints that
+command (after a run with `--no-file-check` it first says to run the restore again without
+that flag and with `--overwrite`). Only the same unit
 and version is a copy: another version is never used. Every restored file is checked against
 the sha256 recorded for it (`--no-file-check` skips that); that check, never `tar`'s exit
 status, decides what was restored. A unit that continues on another cartridge asks for the
-next one at a prompt (see step 5).
+next one at a prompt (see step 5). When no envelope reads, in any copy you have, the
+slices may still be whole and your key still opens them: the way by hand is "When no
+envelope reads" in the tape's recovery guide (File 1), at the end of its section "If All
+Else Fails".
 
 1. **Read the tape's identity** (File 0) to confirm you have the right cartridge:
    ```bash
@@ -847,13 +852,22 @@ next one at a prompt (see step 5).
 
    **`--to` must be empty or new, for a fresh run.** The script refuses a directory with
    anything in it, except one that holds the damaged-file list an earlier run of the same
-   unit left. To finish a restore that stopped part way (a full destination, for one), free
-   the space and run the same command again, without `--overwrite`: it continues from that
-   list and restores only what it names. If the full destination left no list, the script
-   says so and `--overwrite` restores the unit again over what is there; with several units
-   in one run, `--overwrite` would restore the finished ones again too, so follow the
-   command the script prints: the unit it stopped in and the units after it, quoted for
-   the shell, with `--overwrite` only where that unit left no list.
+   unit and version left. To finish a restore of one unit that stopped part way (a full
+   destination, for one), free the space and run the same command again, without
+   `--overwrite` (and without `--no-file-check`): it continues from that list, checks every
+   file of the unit, on the list or not, and restores each that is missing or differs. If
+   the run left no list (a full destination under `--no-file-check`, a Ctrl-C), the script
+   says so, and `--overwrite` restores the unit again over what is there.
+
+   With several units in one run, `--overwrite` would restore the finished ones again too,
+   so follow the command the script prints: the unit it stopped in and the units after it,
+   quoted for the shell, with `--overwrite` only where that unit left no list. A restore of
+   several units into a directory that already holds one of them without such a list is
+   refused before anything is touched, when an earlier run left a list anywhere in it: the
+   script hashes the files that are there (under `--no-file-check` too, and it can take as
+   long as reading them), says which units are whole, and prints the commands for those that
+   are not. When all are whole, it prints no command: nothing is left to restore. With no
+   list anywhere under `--to` the refusal comes at once and checks nothing.
 
    **Several units, or one file.** `--all` restores every unit of the envelope, and
    `--unit` may repeat; each goes to `--to/UNIT`, in one pass along the tape. `--list --key
