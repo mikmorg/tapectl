@@ -505,6 +505,17 @@ pub fn run(
             // rebuilt machine with keys and no `drive add` can still ask
             // what is in its drive.
             let (device, backend) = crate::config::resolve_device(config, device.as_deref())?;
+            // A drive that is off has no tape node to derive its sg node
+            // from, so the resolver hands back no backend. The drive is
+            // configured at this path all the same, and this is the command
+            // that says so ("no drive answers" sends the operator here).
+            let backend = backend.or_else(|| {
+                config.backends.lto.iter().find(|b| {
+                    b.device_sg.is_empty()
+                        && drive_identity::node_absent(&b.device_tape).is_some()
+                        && crate::config::device_matches(&b.device_tape, &device)
+                })
+            });
             let conn = crate::db::open(&paths.db_file)?;
             let report = status(&conn, paths, &device, backend, StatusProbe::default());
             render_status(&report, json_output);
@@ -936,6 +947,13 @@ pub fn status(
         None => drive_identity::derive_sg_for(device).map(|p| p.display().to_string()),
     };
     report.drive.device_sg = sg.clone();
+    if let (Some(b), None) = (backend, &sg) {
+        report.notes.push(format!(
+            "drive \"{}\" is configured at this path, and its SCSI generic node is derived \
+             from the tape node once the drive is on: nothing needs setting",
+            b.name
+        ));
+    }
     if backend.is_none() {
         report.notes.push(match &sg {
             Some(_) => "no backend is configured for this node; its SCSI generic node was \

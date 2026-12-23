@@ -601,3 +601,42 @@ fn a_run_that_staged_before_it_met_the_drive_is_not_told_nothing_was_recorded() 
     assert_eq!(snapshots(), before + 1, "the run had recorded a snapshot");
     assert!(!stderr.contains("nothing was recorded"), "{stderr}");
 }
+
+/// `drive status` is the command the sentence sends the operator to. With no
+/// `device_sg` line (what `setup` writes) it said "no backend is configured
+/// for this node" of the drive configured at that very path. It names the
+/// drive, and says what the sg node waits for.
+#[test]
+fn drive_status_names_the_configured_drive_that_is_off() {
+    let home = home_with_a_drive_that_is_off(None);
+    let h = home.path();
+    for args in [
+        vec!["drive", "status", "--device", TAPE],
+        vec!["drive", "status"],
+    ] {
+        let out = run(h, &args);
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert_eq!(out.status.code(), Some(2), "{}", cli::shown(&out));
+        assert!(!stdout.contains("no backend is configured"), "{stdout}");
+        assert!(
+            stdout.contains(
+                "drive \"lto6\" is configured at this path, and its SCSI generic node is \
+                 derived from the tape node once the drive is on"
+            ),
+            "{stdout}"
+        );
+    }
+    let out = run(h, &["--json", "drive", "status", "--device", TAPE]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["backend"], "lto6", "{v}");
+    assert_eq!(v["drive"]["declared_generation"], "LTO-6", "{v}");
+
+    // Control: a path no drive is configured at says so, as before.
+    let other = "/nonexistent/tapectl-no-drive-test/nst8";
+    let out = run(h, &["drive", "status", "--device", other]);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        stdout.contains("no backend is configured for this node"),
+        "{stdout}"
+    );
+}
