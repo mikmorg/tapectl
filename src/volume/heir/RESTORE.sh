@@ -3240,13 +3240,25 @@ $(continue_lines "       ")$(also=$(done_damage fatal 2>&1); [ -z "$also" ] || p
   return 0
 }
 
-# Give slice $1's plain cut to tar (our standard output). Returns 1 when tar
-# stopped reading.
+# A tool that gives tar a slice's bytes ended with status $1 and said $2. When
+# its reader stopped, it ends by SIGPIPE, or, where that is ignored (nohup),
+# with an error whose words are "Broken pipe" (GNU, uutils, BusyBox). Any other
+# error is of a part tar did not get, and tar would not know.
+only_unread() { # <status> <words>
+  case "$1:$2" in
+  0:* | 141:* | *": Broken pipe"*) ;;
+  *) die_io "could not read a slice back from the work directory" "${2:-status $1}" ;;
+  esac
+}
+
+# Give slice $1's plain cut to tar (our standard output). Returns non-zero
+# when tar stopped reading.
 send_slice() { # <slice number>
-  local rc=0
+  local rc=0 said
   SENT_K[$1]=1
   TAR_FED=1
-  cat "$WORK/slice.plain" >&4 || rc=$?
+  said=$(cat "$WORK/slice.plain" 2>&1 >&4) || rc=$?
+  only_unread "$rc" "$said"
   [ "$rc" != 0 ] || FED_TO=$((SL_OFF[$1] + SL_SIZE[$1]))
   rm -f "$WORK/slice.plain"
   return "$rc"
@@ -4657,10 +4669,7 @@ next_wanted() { # <slice> <member>
 
 # Give tar the part of member $1 that lies in slice $2: bytes [from, to) of
 # the stream, cut from the slice's plain file by offset, as a pipeline of its
-# own. Returns non-zero when tar stopped reading. tail is stopped by head, so
-# it ends by SIGPIPE, or, where that is ignored (nohup), with an error whose
-# words are "Broken pipe" (GNU, uutils, BusyBox): any other error of it is a
-# part that tar did not get, and tar would not know.
+# own (head stops tail: only_unread). Returns non-zero when tar stopped reading.
 emit_part() { # <member> <slice>
   local j=$1 k=$2 off from to rc=0 said st
   off=${SL_OFF[$k]}
@@ -4677,10 +4686,8 @@ emit_part() { # <member> <slice>
   st=${said##*@}
   rc=${st#* }
   if [ "$rc" = 0 ]; then
-    case "${st% *}:$said" in
-    0:* | 141:* | *": Broken pipe"*) FED_TO=$to ;;
-    *) die_io "could not read a slice back from the work directory" "${said%@*}" ;;
-    esac
+    only_unread "${st% *}" "${said%@*}"
+    FED_TO=$to
   fi
   return "${rc:-1}"
 }

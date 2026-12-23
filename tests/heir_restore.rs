@@ -13501,6 +13501,7 @@ fn others_missing_over_named_rows_lists_fifos_and_devices_too() {
         "unesc",
         "fresh_list",
         "write_held",
+        "rows_read",
         "others_missing",
     ]);
     let dir = tempfile::tempdir().unwrap();
@@ -16298,6 +16299,7 @@ fn others_missing_run(dir: &Path, dest: &Path, rows: &[(&str, String)]) -> (Vec<
             "unesc",
             "fresh_list",
             "write_held",
+            "rows_read",
             "others_missing",
         ],
         &format!(
@@ -16858,6 +16860,60 @@ fn a_part_that_could_not_be_read_back_ends_the_run() {
             "{said}: {}",
             o.all()
         );
+    }
+}
+
+/// The same of a whole slice. At the last one tar may have stopped reading
+/// before the end of it, and that is no failure; a `cat` that could not read
+/// the slice looked the same, and the run said COMPLETE without its files.
+#[test]
+fn a_slice_that_could_not_be_read_back_ends_the_run() {
+    let t = two();
+    let mut n = 1;
+    loop {
+        let h = walker(t);
+        let kb = key(&h, Who::TenantB);
+        let to = h.dest("out");
+        let cat = faults::Nth {
+            site: faults::Site {
+                tool: "cat",
+                args: "*/slice.plain",
+            },
+            n,
+        };
+        h.inject(&faults::nth_call(
+            cat,
+            "    echo 'cat: read error: Input/output error' >&2\n    exit 1",
+        ));
+        let o = walk(
+            &h,
+            &[
+                "--restore",
+                "--key",
+                &kb,
+                "--to",
+                dest_str(&to),
+                "--no-file-check",
+            ],
+        );
+        if state_mark(&h, "acted").is_empty() {
+            assert!(n > 2, "a unit of several slices");
+            assert_eq!(o.code, 0, "control: {}", o.all());
+            return;
+        }
+        assert_eq!(o.code, 1, "slice {n}: {}", o.all());
+        assert!(
+            o.stderr
+                .contains("FATAL: could not read a slice back from the work directory"),
+            "slice {n}: {}",
+            o.all()
+        );
+        assert!(
+            !o.stdout.contains("RESTORE COMPLETE"),
+            "slice {n}: {}",
+            o.all()
+        );
+        n += 1;
     }
 }
 
