@@ -405,6 +405,12 @@ fn step_7_stops_after_the_escrow_secret_until_it_is_on_paper() {
     let escrow = |home: &str| {
         std::fs::read_to_string(rig.p(home).join("keys/fr-tester-escrow.age.pub")).unwrap()
     };
+    for rerun in [named[0], named[2]] {
+        assert!(
+            rerun.contains(&format!("--staging {}", rig.p("work").display())),
+            "a flag of the run is dropped: {rerun}"
+        );
+    }
     let first = escrow("home/b");
     let o = rig.on_a_terminal(named[0], &["written"]);
     let out = redacted(&o);

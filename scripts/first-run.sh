@@ -74,7 +74,7 @@ TAPECTL_HOME_DIR=""    # the host's own tapectl home when it is not the service 
                        # throwaway home, this is the installed one: every command gets it as --home, step 14
                        # bakes it into the units and tapectl-op, and the pointer names it. --home overrides it.
 TAPECTL=""             # binary; resolved in step 0 unless given
-GIVEN=""; KIT_WORD=0
+GIVEN=""; ALL_GIVEN=""; KIT_WORD=0
 DEVICE=""; SG=""; LABEL=""; OPERATOR=""; TENANT=""; UNIT_PATH=""; LOCATION=""; KIT_OUT=""; TEST_BARCODE=""; DGEN=""
 SKIP_BUILD=0; SKIP_TESTS=0
 SVC_USER="tapectl"
@@ -304,6 +304,13 @@ while [ $# -gt 0 ]; do
     --auto | --no-service-user | --skip-build) GIVEN+=" $1" ;;
     --home | --tapectl-home | --tapectl | --user | --device | --sg | --backup-dir | --work-dir | --tape-nice | --tape-ionice | --tar | --to)
       GIVEN+=" $1 $(printf %q "${2:-}")" ;;
+  esac
+  # Every flag given but the step to start at and the profile (FR_CMD has it):
+  # what step 7's printed re-runs carry, the steps after it included.
+  case "$1" in
+    --from | --profile) ;;
+    --auto | --upgrade | --no-service-user | --skip-build | --skip-tests | --mint-escrow) ALL_GIVEN+=" $1" ;;
+    *) ALL_GIVEN+=" $1 $(printf %q "${2:-}")" ;;
   esac
   case "$1" in
     --home) HOME_DIR="$2"; shift 2 ;;
@@ -2010,7 +2017,7 @@ EOF
       _tries=0
       until confirm_destructive "Is it on paper, and the paper read back against the screen?" written; do
         _tries=$((_tries + 1))
-        [ "$_tries" -lt 5 ] || die "stopped: the escrow secret was not confirmed as written down. If it IS on paper, go on with \`$FR_CMD --from 7$GIVEN\`. If it is not, this home's escrow can never be opened: nothing is written to it yet, so move the home aside and make a new one: \`$([ "$SVC_MODE" = 1 ] && printf 'sudo ')mv $(printf %q "$EFFECTIVE_HOME") $(printf %q "$EFFECTIVE_HOME-unused")\`, then \`$FR_CMD --from $([ "$SVC_MODE" = 1 ] && echo 5 || echo 7)$GIVEN\`"
+        [ "$_tries" -lt 5 ] || die "stopped: the escrow secret was not confirmed as written down. If it IS on paper, go on with \`$FR_CMD --from 7$ALL_GIVEN\`. If it is not, this home's escrow can never be opened: nothing is written to it yet, so move the home aside and make a new one: \`$([ "$SVC_MODE" = 1 ] && printf 'sudo ')mv $(printf %q "$EFFECTIVE_HOME") $(printf %q "$EFFECTIVE_HOME-unused")\`, then \`$FR_CMD --from $([ "$SVC_MODE" = 1 ] && echo 5 || echo 7)$ALL_GIVEN\`"
         note "Nothing goes on until you type: written"
       done
       note "Now clear it from this terminal's scrollback (in tmux: tmux clear-history)."
