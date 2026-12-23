@@ -2065,7 +2065,8 @@ tapectl volume write L6-0008 --for-location home-rack --keep-staging-for-locatio
 
 ### Mark Tape-Only
 
-When local disk copies are no longer needed:
+When local disk copies are no longer needed, and every line of
+[Before a unit is tape-only](before-tape-only.md) is ticked:
 
 ```bash
 # Check the local files still match what was staged
