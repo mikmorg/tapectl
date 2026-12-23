@@ -16182,17 +16182,21 @@ fn with_an_archived_list(own: bool) -> &'static Tape {
 
 /// Ctrl-C while the script reads tape file `pos`.
 fn stopped_at(h: &Heir, args: &[&str], pos: usize) -> heir::Out {
+    let o = signalled_at(h, args, pos, "INT");
+    assert_eq!(o.code, 130, "{}", o.all());
+    o
+}
+
+fn signalled_at(h: &Heir, args: &[&str], pos: usize, sig: &str) -> heir::Out {
     let held = faults::held_read(pos);
     // What an earlier held read of this drive left.
     let _ = std::fs::remove_file(h.root.path().join("state/dd.slow"));
     let env = [&held.env()[..], &[NO_DEVICE]].concat();
     let mut r = h.spawn(args, &env);
     held.wait(h, &mut r);
-    r.send("INT", false);
+    r.send(sig, false);
     held.release(h);
-    let o = r.finish();
-    assert_eq!(o.code, 130, "{}", o.all());
-    o
+    r.finish()
 }
 
 /// H6: a folder an incomplete restore left, archived as it stood, holds that
@@ -16261,8 +16265,11 @@ fn a_units_own_damaged_file_list_is_restored_by_the_run_that_finishes_this_ones(
 /// H6 and a Ctrl-C. In a first run it leaves the archived list where it was
 /// restored, which is no list of this restore, whatever its header says: the
 /// same command is refused and `--overwrite` restores the unit whole. In a run
-/// that goes on from this script's list, and in a repair, tar may have put the
-/// archived file over it: the list is put back, and the same command goes on.
+/// that goes on from this script's list, and in a repair, tar is given the
+/// archived file last, when the list names nothing else: stopped before that,
+/// by Ctrl-C or a kill, the list is as it was, and the printed repair ends
+/// complete. Killed after that nothing is missing, and the repair given again,
+/// which cannot know it, names the run that makes sure.
 #[test]
 fn a_stopped_run_over_a_units_own_damaged_file_list_is_gone_on_with() {
     let name = heir::LIST_MEMBER.0;
@@ -16302,15 +16309,29 @@ fn a_stopped_run_over_a_units_own_damaged_file_list_is_gone_on_with() {
         let before = std::fs::read(&list).unwrap();
         mend(t, &h);
         let repair = [&args[..], &["--paths-from", dest_str(&list)]].concat();
-        for args in [&args[..], &repair] {
-            stopped_at(&h, args, last);
-            assert_eq!(
-                String::from_utf8_lossy(&std::fs::read(&list).unwrap()),
-                String::from_utf8_lossy(&before),
-                "{own}: the list is back"
-            );
+        for sig in ["INT", "KILL"] {
+            for args in [&args[..], &repair] {
+                signalled_at(&h, args, last, sig);
+                assert_eq!(
+                    String::from_utf8_lossy(&std::fs::read(&list).unwrap()),
+                    String::from_utf8_lossy(&before),
+                    "{own}, {sig}: the list is whole"
+                );
+            }
         }
-        let o = walk(&h, &args);
+        let printed = printed_command(&o.stdout);
+        let o = run_printed(&h, &printed, &kb);
+        assert_eq!(o.code, 0, "{own}: {}", o.all());
+        assert_restored(t, UNIT_B, &to);
+
+        let o = run_printed(&h, &printed, &kb);
+        assert_eq!(o.code, 1, "{own}: {}", o.all());
+        let way = format!("--unit NAME --to {} --overwrite", to.display());
+        assert!(o.stderr.contains(&way), "{own}: {}", o.all());
+        let o = walk(
+            &h,
+            &[&args[..], &["--unit", UNIT_B, "--overwrite"]].concat(),
+        );
         assert_eq!(o.code, 0, "{own}: {}", o.all());
         assert_restored(t, UNIT_B, &to);
     }

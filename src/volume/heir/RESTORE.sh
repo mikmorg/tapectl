@@ -419,12 +419,6 @@ cleanup() {
   [ -z "$AHEAD_PID" ] || ahead_kill || true
   tar_close 300 || true
   scrub_inflight || true
-  if [ -n "$LIST_BACK" ]; then
-    unseal "$LIST_BACK"
-    { cp -- "$WORK/list.back" "$LIST_BACK/.tapectl-damaged-files.txt.new" &&
-      mv -f -- "$LIST_BACK/.tapectl-damaged-files.txt.new" "$LIST_BACK/.tapectl-damaged-files.txt"; } 2>/dev/null ||
-      warn "the damaged-file list in $(safe_str "$LIST_BACK") could not be put back: restore the unit again with --overwrite."
-  fi
   if [ -n "$WORK" ] && [ -d "$WORK" ]; then
     # The work directory is made in --to by default, and taking it out moves
     # that directory's modification time: tar has just given the unit's root
@@ -4538,7 +4532,7 @@ continue_unit() { # <destination>
   # checked before a slice is read (item 359, Q96).
   command -v tail >/dev/null 2>&1 || die "missing required tool(s): tail"
   say_run_limits
-  restore_paths "$dest" continue
+  restore_listed "$dest" continue
 }
 
 # ---- named paths and the one repair (volume-format-v3.md 7.2 "One file", 1.7) ----
@@ -4705,16 +4699,12 @@ keep_paths() { # <requested and brought paths file>
     awk 'FILENAME == ARGV[1] { drop[$0 ""] = 1; next } !(($0 "") in drop)' "$1" "$WORK/list.old"
   fi
 }
-# The paths on the destination's list $1, when it is this unit's, but for the
-# folders this run put there itself (list_ahead).
 # What the damaged-file list of this unit names is read before tar runs
 # (list.old): tar may write the unit's own file of that name over the list. The
 # folders this run is about to give tar go on the list first: tar makes each at
 # 0700 and sets it only as it ends, and a run that goes on from the list must
 # find them there though this one is killed whole, or the power fails. The merge
-# at its end takes them off. A run that ends between the two puts the list back
-# (cleanup).
-LIST_BACK="" # where the list copied to list.back belongs, until the merge
+# at its end takes them off.
 list_ahead() { # <destination>
   local list="$1/.tapectl-damaged-files.txt"
   fresh_list "$WORK/ahead.folders"
@@ -4731,10 +4721,6 @@ list_ahead() { # <destination>
     sort -u "$WORK/list.old" "$WORK/ahead.folders" >"$WORK/list.new" || die_io "could not write the damaged-file list with the folders to give tar" "$WORK/list.new"
     unseal "$1"
     write_damaged_list "$1" "$WORK/list.new"
-  fi
-  if [ "$U_LIST_MEMBER" = 1 ]; then
-    cp -- "$list" "$WORK/list.back" || die_io "could not copy the damaged-file list" "$WORK/list.back"
-    LIST_BACK=$1
   fi
 }
 # Merge this run into the destination's damaged-file list. The list keeps what
@@ -4766,7 +4752,32 @@ merge_damaged_list() { # <destination> <requested and brought paths file>
     drop_list "$1"
     LIST_LEFT=0
   fi
-  LIST_BACK=""
+}
+
+# restore_paths into $1, which may hold this unit's list where the unit's own
+# file of that name belongs: that file is given to tar last, when the list
+# names nothing else, so a run killed before that leaves the list whole.
+restore_listed() { # <destination> <how>
+  local own=.tapectl-damaged-files.txt named=0 d0=$DAMAGED_TOTAL
+  if [ "$U_LIST_MEMBER" = 0 ] || ! own_list "$1"; then
+    restore_paths "$@"
+    return
+  fi
+  if grep -xF "$own" "$WORK/want.paths" >/dev/null; then named=1; fi
+  LIST_LEFT=$(listed_lines "$1/$own" | wc -l | tr -d ' ')
+  if grep -vxF "$own" "$WORK/want.paths" >"$WORK/want.rest"; then
+    mv -f -- "$WORK/want.rest" "$WORK/want.paths"
+    restore_paths "$@"
+    UNITS_DONE=$((UNITS_DONE - 1))
+    U_IDM="" # shown once
+  fi
+  if [ "$LIST_LEFT" -le 1 ]; then
+    printf '%s\n' "$own" >"$WORK/want.paths"
+    restore_paths "$@"
+    return
+  fi
+  UNITS_DONE=$((UNITS_DONE + 1))
+  if [ "$named" = 1 ] && [ "$DAMAGED_TOTAL" = "$d0" ]; then DAMAGED_TOTAL=$((d0 + 1)); fi
 }
 
 # A hard-linked name whose member was not read (its slices are on a cartridge
@@ -4822,7 +4833,7 @@ restore_paths() { # <destination> <how>
   if [ -s "$WORK/missing.paths" ]; then
     echo "FATAL: $(wc -l <"$WORK/missing.paths" | tr -d ' ') path(s) are not in the file table of unit $(safe_str "$U_NAME") version $U_VER on this tape (a path is written as '$0 --list' shows it, relative to the unit's root):" >&2
     sort "$WORK/missing.paths" | awk 'NR <= 10' | while IFS= read -r p; do printf '         %s\n' "$(safe_str "$p")" >&2; done
-    echo "       Nothing has been read from a slice and nothing was changed." >&2
+    echo "       Nothing has been read from a slice and nothing was changed.$(maybe_own)" >&2
     exit 1
   fi
   if [ "$how" = path ] && [ "$OVERWRITE" = 0 ]; then
@@ -5024,7 +5035,7 @@ restore_paths() { # <destination> <how>
     if [ "$LIST_LEFT" -eq 0 ]; then
       if [ "$LIST_EXISTED" = 1 ]; then say "The damaged-file list in $dest $LIST_GONE: nothing is left to repair."; fi
     else
-      say "The damaged-file list in $dest is kept with the $LIST_LEFT path(s) this run did not name."
+      say "The damaged-file list in $dest is kept with the $LIST_LEFT path(s) this run did not restore."
     fi
   fi
   reseal
@@ -5097,7 +5108,13 @@ choose_repair_unit() {
   elif [ "$same" -gt 0 ]; then
     die "this tape holds a unit named $(safe_str "$LIST_UNIT"), but it is another unit than the list's (its uuid is not $(safe_str "$LIST_UUID")): the list is left as it is. Load a tape that holds the same unit."
   fi
-  die "unit $(safe_str "$LIST_UNIT") (uuid $(safe_str "$LIST_UUID")) is not in the envelope(s) your key opened on this tape: the list is left as it is. Is it the right key, and the right tape?"
+  die "unit $(safe_str "$LIST_UNIT") (uuid $(safe_str "$LIST_UUID")) is not in the envelope(s) your key opened on this tape: the list is left as it is. Is it the right key, and the right tape?$(maybe_own)"
+}
+
+# A repair killed at its very end leaves the unit's own file where the list was.
+maybe_own() {
+  [ ! "$PATHS_FROM" -ef "$TO/.tapectl-damaged-files.txt" ] ||
+    printf '\n       If a repair of this folder was killed at its end, that file may be one the unit itself holds, and the list is finished with. To make sure, restore the unit into the folder once more: --restore --key KEY --unit NAME --to %s --overwrite' "$(safe_str "$TO")"
 }
 
 # After a restore of several units each unit's list lies in its own folder,
@@ -5141,7 +5158,7 @@ do_repair() {
     say "The damaged-file list names no path: nothing to restore."
     return 0
   fi
-  restore_paths "$TO" repair
+  restore_listed "$TO" repair
 }
 
 # A restore of several units makes each unit's directory under --to of its
