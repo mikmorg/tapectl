@@ -435,9 +435,10 @@ fn with_no_device_sg_every_command_says_no_drive_answers_and_nothing_else() {
     every_command_says_the_one_line(None);
 }
 
-/// A config that names its sg node.
+/// A config that names its sg node: the line comes at the command's first
+/// touch of the drive, so a command with a refusal of its own says that.
 #[test]
-fn with_a_device_sg_every_command_says_no_drive_answers_and_nothing_else() {
+fn with_a_device_sg_every_command_that_reaches_the_drive_says_no_drive_answers() {
     every_command_says_the_one_line(Some(SG));
 }
 
