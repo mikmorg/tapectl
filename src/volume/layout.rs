@@ -2519,12 +2519,14 @@ each file, and your key still opens the slices:
 
    Where a slice is missing (it failed step 1), another unit may have begun
    in it: run this once for the slices before the gap and once, into another
-   directory, for those after it. tar may then say `Unexpected EOF` or
-   `Skipping to next header`: a file that crosses the gap is cut short or
-   absent. After `NAME: Cannot hard link to 'OTHER'`, NAME is the same file
-   as OTHER, restored from before the gap: copy it. The others are whole.
-   Nothing checks the files after this: the sha256 of step 1 is the only
-   check left.
+   directory and with the UNPACK those slices show, for those after it. tar
+   may then say `Unexpected EOF`: the last file of the run before the gap is
+   cut short (`tar -tf - | tail -n 1` in place of the last tar names it).
+   `Skipping to next header` is the rest of a file that began before: it is
+   left out. `NAME: Cannot hard link to 'OTHER'`: NAME is another name of
+   OTHER. If OTHER came out whole before the gap, copy it; if not, NAME is
+   lost too. The others are whole. Nothing checks the files after this: the
+   sha256 of step 1 is the only check left.
 
 
 ## Total files on this tape: {total_files}

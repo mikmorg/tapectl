@@ -1328,6 +1328,23 @@ fn no_envelope_steps_restore_every_unit_as_written() {
             why.contains(["Unexpected EOF", "Skipping to next header"][n]),
             "{why}"
         );
+        if n == 0 {
+            // The join, with the listing in place of the last tar.
+            let run = join.iter().find(|l| l.contains("for p in")).unwrap();
+            let (feed, _) = run.split_once(" | ").unwrap();
+            let feed = feed
+                .replace("UNPACK", "cat")
+                .replace("POSITIONS", &side.join(" "));
+            let o = sh
+                .command(&format!("{feed} | tar -tf - | tail -n 1"))
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&o.stdout).trim_end(),
+                "./bravo-unit-large.bin",
+                "the file cut short"
+            );
+        }
         // The second name's first name is before the gap.
         let link = "bravo-unit-small.txt: Cannot hard link to './bravo-unit-hardlink.txt'";
         assert_eq!(why.contains(link), n == 1, "{why}");
