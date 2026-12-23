@@ -184,8 +184,13 @@ pub struct VolumeLock(Option<Flock<File>>);
 /// `stage-*` files), and that is deliberate: every session on a volume
 /// reuses its id, so unlinking the file while a holder has it open would let
 /// the next session lock a fresh inode at the same path while the old holder
-/// still believes it holds the lock — two "exclusive" holders. Stage-set ids
-/// are never reused, which is why only their files may go.
+/// still believes it holds the lock — two "exclusive" holders. A stage-set id
+/// is never handed out twice by one catalog, and a stage set's lockfile goes
+/// only once the set is terminal (no stage holds it then), which is why only
+/// their files may go. (A catalog put back by `db import` can hand out an id
+/// the catalog it replaced had used, when no file in staging is named for
+/// it; `db import` runs with no stage alive, so a lockfile left under that
+/// id is held by no one.)
 pub fn volume_lock_path(db_file: &Path, volume_id: i64) -> PathBuf {
     let dir = db_file.parent().unwrap_or_else(|| Path::new("."));
     dir.join("locks").join(format!("volume-{volume_id}.lock"))

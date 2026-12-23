@@ -7908,20 +7908,36 @@ mod tests {
             let tmp = tempfile::TempDir::new().unwrap();
             let paths = TapectlPaths::new(tmp.path().join("home"));
             add_shelf(&conn, "offsite");
+            let attempt = || {
+                run(
+                    &conn,
+                    &paths,
+                    &config,
+                    &write_cmd(NEW, true, Some("offsite")),
+                    Globals {
+                        yes: true,
+                        ..Globals::default()
+                    },
+                )
+            };
 
-            let err = run(
-                &conn,
-                &paths,
-                &config,
-                &write_cmd(NEW, true, Some("offsite")),
-                Globals {
-                    yes: true,
-                    ..Globals::default()
-                },
-            )
-            .expect_err("no cartridge: the init is refused");
+            // Review 16 WP-14: with nothing staged the pre-flight refuses
+            // first and `volume init` is never called, so every assertion
+            // below held of that refusal alone. Named here as the control,
+            // then something is staged so the init is what refuses.
+            const NOTHING_STAGED: &str = "no staged data to write";
+            let err = attempt().expect_err("nothing staged: the pre-flight refuses");
+            assert!(err.to_string().contains(NOTHING_STAGED), "{err}");
+            let alpha = unit(&conn, tenant(&conn), "testlib/alpha");
+            staged_version(&conn, alpha, 1, "current", dir.path(), 0);
+
+            let err = attempt().expect_err("no cartridge: the init is refused");
 
             let text = err.to_string();
+            assert!(
+                !text.contains(NOTHING_STAGED),
+                "the pre-flight passed, the init refused: {text}"
+            );
             assert!(
                 !text.contains("volume not found"),
                 "the init failed, not the write: {text}"

@@ -627,6 +627,16 @@ Examples:
     /// goes on recording into the catalog it replaces. A tape written after
     /// the backup was made is not in it: `catalog rebuild --from-volume`
     /// puts each back from the tape.
+    ///
+    /// An older backup undoes what the catalog has learned since. A volume
+    /// retired, erased or quarantined after the backup was made is sealed in
+    /// it, and counts as a copy again: before it asks, the import lists each
+    /// volume it would return to service, and lists them again when it is
+    /// done (`returned_to_service` under `--json`). And a version made
+    /// before the newer tapes are rebuilt can take a number a tape already
+    /// holds. So rebuild from every tape written or changed since the backup
+    /// BEFORE any `snapshot create`, `stage create`, `volume retire` or
+    /// `cartridge erase`.
     Import {
         /// The backup file to put in the catalog's place
         path: String,

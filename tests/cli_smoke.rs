@@ -4314,3 +4314,67 @@ fn db_backup_keep_reports_the_backup_before_a_prune_that_fails() {
         }
     }
 }
+
+/// Review 16 TC-3: `volume import` holds a label to the rule every other
+/// label passes (`volume init`, `collection`): an empty label, a path, a
+/// padded one are refused with exit 2 and no row. And the capacity it prints
+/// is the one it parsed, in bytes, as `cartridge register` prints it (item
+/// 365 Q8), so `--capacity 2500` reads as 2.5 kB and not as the text typed.
+#[test]
+fn volume_import_refuses_a_bad_label_and_echoes_the_parsed_capacity() {
+    let home = TempDir::new().unwrap();
+    let out = run_tapectl(home.path(), &["init", "--no-escrow"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for bad in ["", "../evil", "a/b", " pad "] {
+        for dry in [false, true] {
+            let mut args = vec!["volume", "import", bad, "--generation", "LTO-6"];
+            if dry {
+                args.push("--dry-run");
+            }
+            let out = run_tapectl(home.path(), &args);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(2), "{bad:?} dry={dry}: {err}");
+            assert!(err.contains("invalid volume label"), "{bad:?}: {err}");
+        }
+    }
+    let conn = tapectl::db::open(&home.path().join(".tapectl").join("tapectl.db")).unwrap();
+    let n: i64 = conn
+        .query_row("SELECT COUNT(*) FROM volumes", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0, "a refused label writes no row");
+    drop(conn);
+
+    // The control, and the echo.
+    let out = run_tapectl(
+        home.path(),
+        &[
+            "volume",
+            "import",
+            "OLD9",
+            "--generation",
+            "LTO-6",
+            "--capacity",
+            "2500",
+        ],
+    );
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(said.contains("(2500 bytes)"), "{said}");
+    let out = run_tapectl(
+        home.path(),
+        &["volume", "import", "OLD10", "--generation", "LTO-6"],
+    );
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        said.contains("(2500000000000 bytes), the LTO-6 default"),
+        "{said}"
+    );
+}

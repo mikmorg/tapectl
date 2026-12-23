@@ -38,7 +38,7 @@ Defaults to the newest version of the unit on this volume (the same rule RESTORE
 \fB\-\-scratch\fR \fI<DIR>\fR
 Where the file is extracted before it is placed (default: inside \-\-to).
 
-Where the file is extracted before it is placed: a scratch directory is made inside DIR and removed when the restore ends. Defaults to inside \-\-to, never the system temp directory. Only the slices that hold the file (and a hard link\*(Aqs target) are read
+Where the file is extracted before it is placed: a scratch directory is made inside DIR and removed when the restore ends. Defaults to inside \-\-to, never the system temp directory. Only the slices that hold the file (and a hard link\*(Aqs target) are read. From a DIR on another filesystem than \-\-to the file is copied into place: its extended attributes and its ACL are not carried across (a warning says so)
 .TP
 \fB\-\-overwrite\fR
 Replace a file of the same name already in \-\-to.

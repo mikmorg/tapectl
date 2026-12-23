@@ -3040,7 +3040,11 @@ filesystem, or without --scratch.
 ```
 
 A file restored into a scratch directory on another filesystem cannot be
-renamed into `--to`; it is copied. A FIFO, a device or a socket cannot be
+renamed into `--to`; it is copied. The copy keeps the content, the mode, the
+modification time and (where the user may set one) the owner; extended
+attributes and an ACL are not carried across filesystems, a file that had an
+ACL keeps the ACL's mask as its group permission, and `restore file` prints a
+warning that says so. A FIFO, a device or a socket cannot be
 copied (opening a FIFO would wait for ever), so it is refused before it is
 opened. Give `--scratch` a directory on the destination's filesystem, or leave
 `--scratch` out (the scratch directory is then made inside `--to`).
@@ -3665,6 +3669,59 @@ serial the drive reported, learnt onto that cartridge (the `note: cartridge
 checks the tape against its own front index; if it passes, the catalog's rows
 are the ones in doubt.
 
+### `catalog rebuild`: `conflict:` a version on this tape is not the catalog's
+
+```text
+  conflict: volume "<label>" holds unit "<unit>" v<N> with other content than the catalog's v<N>: it is not counted as a copy, and no other copy of that content is known
+    <what differed>; the catalog's v<N> is recorded on <volumes>
+warning: 1 version on this tape is not the catalog's version of that number: <unit> v<N> (differ); each is marked, and `tapectl audit` names it until it is settled
+```
+
+From 2.5.0. The catalog already holds `<unit>` v`<N>`, and this tape's v`<N>`
+is other content: two catalogs gave one number to two versions. Nothing of it
+was recorded from this tape (no stage set, write or file row), so it is no
+copy; the rest of the tape was rebuilt, and the run exits 1. The verdict is
+one of four words:
+
+- `differ`: the lists disagree (a path, kind, size, link target or sha256; a
+  file count or total size both state).
+- `unknown` ("cannot be told"): a file has no sha256 on one side and an mtime
+  moved, or one side has no file list. Handled as `differ`, and judged again
+  each time the tape is rebuilt: once the catalog's version has been staged
+  (its hashes recorded), the same rebuild may find it the same and record it.
+- `refused`: the whole unit was refused as another unit of a name the catalog
+  gives (exit 2, the `refused:` lines; rename the catalog's unit and rebuild
+  again to record it).
+- `merged`: a build before 2.5.0 already attached this tape under that
+  version. It is reported and marked, nothing is changed, and **the count
+  stands**: `catalog locate` still shows this tape as a copy of v`<N>`, though
+  its content is not what the catalog lists.
+
+The mark stays open until a later rebuild of the tape finds the version the
+same (it prints `settled:`), or the volume is given up (`volume retire`,
+`cartridge retire`, `cartridge mark-erased`); `volume unretire` opens it
+again. While it is open, `audit` warns (`version_conflict`), and every command
+that gives the volume up says so and asks first (`--yes` answers), because the
+catalog knows no other copy of that content. A `volume rewrite` or `volume
+compact-finish` of that volume does **not** carry it: both copy what the
+catalog's rows name.
+
+To read what the tape holds:
+
+- with the tenant's key and no catalog, the tape's own `RESTORE.sh`
+  ([keys-and-recovery.md, runbook B](keys-and-recovery.md#b-a-tenant-holding-only-their-key-files-and-a-tape));
+- or a second home that holds only this tape, where its number is free:
+
+  ```bash
+  export TAPECTL_HOME=/scratch/second-home
+  tapectl init --operator alice --no-escrow
+  tapectl catalog rebuild --from-volume --device "$TAPE" --key operator.key
+  tapectl restore unit photos/2019 --to /srv/restore --device "$TAPE" --key operator.key
+  ```
+
+  Unset `TAPECTL_HOME` afterwards. Nothing in that home is the archive's:
+  remove it when the files are out.
+
 ### `catalog rebuild`: `THE SEAL MARKER COULD NOT BE READ`
 
 ```text
@@ -3827,6 +3884,7 @@ below) run only for a whole-archive audit, not with `--unit`. The `short_seal` f
 | `no_full_verify` | warning | `volume "<label>" is sealed with no full readback recorded — its write confirmed the front index and seal only` | A write's confirm reads back only the front index and the seal marker unless `--full-confirm` was given (ADR-0012, 2026-10-06), so this volume counts as a copy with none of its data read back yet. Fix: `tapectl volume verify <label>` (full, the default); a passing one clears it, a `--quick` one does not. |
 | `volume_verify_age` | warning | `volume "<label>" (cartridge <barcode>, at <place>) was last read back in full on <date>, <n> days ago: past the <d>-day verify interval of the unit on it with the shortest one, whatever the unit's other copies show` | The per-volume clock (#454): `verify_age` is satisfied by the newest readback of any copy, so a fresh home copy would hide a stale offsite one. The interval is the shortest resolved `verify_interval_days` among the units on the volume (an archive set's, else `[defaults]`, 365 days when that is absent). A volume never read back in full is `no_full_verify`'s alone. Fix: fetch the cartridge from the place named and run `tapectl volume verify <label>`. |
 | `last_verify_failed` | warning | `` volume "<label>"'s newest full readback, started <date>, failed (<f> of <c> slices failed): an older pass no longer vouches for it. The copy still counts `` | From 2.5.0 (review 15 Q5). A failed full verify that did not prove the medium bad leaves the volume a copy (no quarantine), and an older passing readback would keep `no_full_verify`, `volume_verify_age` and `verify_age` quiet. The newest full readback that passed or failed, by start time, is the one judged. Fix: clean the drive, then `tapectl volume verify <label>`; a pass clears it. |
+| `version_conflict` | warning | `volume "<label>" holds unit "<unit>" v<N> with other content than the catalog's v<N>: it is not counted as a copy, and no other copy of that content is known (<what differed>)`, or `…which cannot be told from the catalog's v<N>…`, `…that the catalog refused as another unit of that name…`, `…is counted as a copy of unit "<unit>" v<N>, but its content differs…` | From 2.5.0. One per version a `catalog rebuild` did not record as the catalog's, on every run, until a later rebuild of that tape finds it the same or the volume is given up. The action says how to read the tape. See [`catalog rebuild`: `conflict:`](#catalog-rebuild-conflict-a-version-on-this-tape-is-not-the-catalogs). |
 | `tape_alert` | warning | `volume "<label>": the drive raised a TapeAlert — <n> <flag>; … — at <time> during "<command>" with cartridge <barcode> loaded on drive <serial>`, or, for a cleaning or drive flag, `drive "<serial>": the drive raised a TapeAlert about itself — <n> <flag>; … — at <time> during "<command>" with cartridge <barcode> loaded` | A contact with this volume, or with the cartridge it is on (a [`drive poll`](operator-guide.md#the-daily-drive-poll) included), read page 0x2E with a flag raised, not before the volume's last passed full verify started (an alert raised during a readback, its own included, is not answered by it). Retired, erased and quarantined volumes are not named; an `initialized` one an interrupted write left is. A warning, never a violation: the volume still counts as a copy. Each flag goes where `report health` puts it: a medium flag ("Media") or one that does not say ("Read failure") is about each live volume on the cartridge, and its fix is `tapectl volume verify <label>` — a pass clears it; a failure quarantines the volume and the copy checks take over. A cleaning flag (TapeAlert 20-23) or a drive flag ("Drive temperature", "Hardware A") is about the drive: one finding, `drive:<serial>` (`drive:unknown` when no contact named it), whose fix is what the flag asks — `clean the drive: nothing is wrong with the data` for 20 and 21, the cleaning cartridge for 22 and 23, `THE DRIVE is failing: …` for a drive flag. The action then says what clears it: for 20 and 21, insert a cleaning cartridge, then record it with `tapectl drive cleaned`; for the other flags, a passed full `tapectl volume verify <label>` of each volume they were raised with (on `drive:unknown` every flag, since no recorded cleaning answers a drive no contact named). Flags 20 and 21 clear when `tapectl drive cleaned` records a cleaning of that drive at or after the sighting (ADR-0012 items 349 and 350); a cleaning before it, or of another drive, does not answer them. Flags 22 and 23 are raised when a cleaning did not happen, so a recorded cleaning does not answer them. They and a drive flag stay until the volumes' passed full verifies answer them, as a volume's flag does; a cleaning never answers them. `report health` lists every sighting. |
 | `completed_past_ending` | warning | `` volume "<label>" ended after tape file <k>, but <n> writes on it recorded `completed` have a slice past that (up to file <m>): those units are not on this tape whole, yet they count as copies `` | A `short_seal` invariant (1.6.0). A unit with a slice past where the tape ended is not on it whole, but the catalog counts it as a copy, so its copy count is too high. Confirm, `catalog rebuild` and the adoption of a lost write never leave this, nor any of the rows below: each means the catalog was edited around tapectl, or a bug. Fix: `tapectl volume verify <label>` (the `fix:` line): a full verify reads the tape's seal and names any disagreement with the catalog (`ended_after_disagrees`); report the finding. |
 | `completed_without_every_slice` | warning | `` volume "<label>" has <n> writes recorded `completed` that lack a `written` position of some slice of their set: a `completed` write is a copy of every slice, 1 to N, so those units count copies that do not exist `` | A `short_seal` invariant (ADR-0012 item 288: a set is `completed` only when every slice of it is on the tape). Fix: as for `completed_past_ending`. |

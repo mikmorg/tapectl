@@ -116,7 +116,10 @@ impl CompactFinish {
     /// asked when a unit is read as left with no copy, or a live version is
     /// left below its resolved policy ([`below_policy_facts`]).
     pub(crate) fn tier(&self, conn: &Connection, config: &Config) -> Result<Tier> {
-        let below_policy = below_policy_facts(conn, config, &self.impacts)?;
+        // r33: what the source holds that no row counts is not what the
+        // compaction copied, and goes with the source.
+        let mut below_policy = below_policy_facts(conn, config, &self.impacts)?;
+        below_policy.extend(super::conflicts_given_up(conn, [self.vol_id])?.0);
         let at_risk = self.impacts.iter().any(|impact| impact.other_copies == 0);
         Ok(if at_risk || !below_policy.is_empty() {
             Tier::Two { below_policy }

@@ -117,6 +117,27 @@ pub(crate) fn retire_impacts(conn: &Connection, vol_id: i64) -> Result<Vec<Retir
     Ok(impacts)
 }
 
+/// The open marks of the volumes about to be given up (r33 ruling 4,
+/// [`crate::volume::rebuild::version_conflicts_pending`]): content a tape
+/// holds that no `writes` row counts, so [`retire_impacts`] cannot see it.
+/// Each is said here, once, on stderr (the impact line, which `--yes` and
+/// `--json` do not silence), and returned as its Tier 2 fact and its `--json`
+/// object (`version_conflicts`).
+pub(crate) fn conflicts_given_up(
+    conn: &Connection,
+    vol_ids: impl IntoIterator<Item = i64>,
+) -> Result<(Vec<String>, Vec<serde_json::Value>)> {
+    let mut found = (Vec::new(), Vec::new());
+    for id in vol_ids {
+        for c in crate::volume::rebuild::version_conflicts_pending(conn, Some(id))? {
+            crate::progress::say(&format!("warning: {}", c.fact()));
+            found.0.push(c.fact());
+            found.1.push(c.json());
+        }
+    }
+    Ok(found)
+}
+
 /// Whether `unit`'s version `version` still has a stage set with live
 /// slices — i.e. its ciphertext is still sitting in staging.
 ///

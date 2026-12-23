@@ -10,7 +10,9 @@ use super::commit::{
     before_the_commit, refuse_if_the_floor_moved, restate_status, Commit, IfTheRowChanged,
     StatusTable, Tier,
 };
-use super::impacts::{below_policy_facts, refuse_last_eligible_copy, retire_impacts, RetireImpact};
+use super::impacts::{
+    below_policy_facts, conflicts_given_up, refuse_last_eligible_copy, retire_impacts, RetireImpact,
+};
 use crate::config::Config;
 use crate::db::events;
 use crate::error::{Result, TapectlError};
@@ -29,6 +31,9 @@ pub(crate) struct Retire {
     pub(crate) impacts: Vec<RetireImpact>,
     /// The units the impact analysis reads as left with no copy.
     pub(crate) at_risk: Vec<String>,
+    /// The volume's open marks ([`conflicts_given_up`]): each one's Tier 2
+    /// fact, and its `--json` object.
+    pub(crate) conflicts: (Vec<String>, Vec<serde_json::Value>),
     /// What the floor and the prompt call the act.
     pub(crate) action: String,
     /// Held to the end of the command, through its prints.
@@ -80,6 +85,7 @@ pub(crate) fn plan_retire(conn: &Connection, label: &str, dry_run: bool) -> Resu
         condition,
         impacts,
         at_risk,
+        conflicts: conflicts_given_up(conn, [vol_id])?,
         action: format!("retire volume \"{label}\""),
         _volume_lock,
     })
@@ -96,7 +102,8 @@ impl Retire {
     /// asked when a unit is read as left with no copy, or a live version is
     /// left below its resolved policy ([`below_policy_facts`]).
     pub(crate) fn tier(&self, conn: &Connection, config: &Config) -> Result<Tier> {
-        let below_policy = below_policy_facts(conn, config, &self.impacts)?;
+        let mut below_policy = below_policy_facts(conn, config, &self.impacts)?;
+        below_policy.extend(self.conflicts.0.iter().cloned());
         Ok(if !self.at_risk.is_empty() || !below_policy.is_empty() {
             Tier::Two { below_policy }
         } else {

@@ -253,7 +253,10 @@ pub enum RestoreCommands {
         /// Where the file is extracted before it is placed: a scratch
         /// directory is made inside DIR and removed when the restore ends.
         /// Defaults to inside --to, never the system temp directory. Only the
-        /// slices that hold the file (and a hard link's target) are read
+        /// slices that hold the file (and a hard link's target) are read.
+        /// From a DIR on another filesystem than --to the file is copied
+        /// into place: its extended attributes and its ACL are not carried
+        /// across (a warning says so)
         #[arg(long, value_name = "DIR")]
         scratch: Option<String>,
         /// Replace a file of the same name already in --to.

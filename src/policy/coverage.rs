@@ -547,6 +547,109 @@ pub fn is_given_up(conn: &Connection, volume_id: i64) -> crate::error::Result<bo
     )?)
 }
 
+/// A volume an older catalog would put back in service (review 16 CP-2,
+/// the CTO's ruling of 2026-12-22): what the live catalog says of it now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReturnedToService {
+    pub label: String,
+    /// The live catalog's `status` (`retired`, `erased`, or the status of a
+    /// quarantined volume).
+    pub status: String,
+    /// The live catalog's `observed_condition`.
+    pub condition: String,
+    /// What the live catalog says in one word: the status of a volume given
+    /// up (`retired`, `erased`), else `quarantined`.
+    pub now: String,
+    /// The barcode of the cartridge the OLDER catalog has the volume's mount
+    /// on (open or closed), when it has one: the commands that say it again
+    /// run on that catalog once it is imported, and a cartridge relabelled
+    /// since the backup is known there by its older barcode.
+    pub cartridge: Option<String>,
+    /// The cartridge the live catalog has the volume on is
+    /// `retired_permanent` there, and the one the older catalog has it on is
+    /// anything else: the import puts a medium declared unfit back among the
+    /// usable ones.
+    pub cartridge_unretired: bool,
+}
+
+/// The volumes `older` (a backup about to replace `live`) holds as a copy
+/// ([`eligible`]: sealed and ok) that `live` has since given up
+/// ([`given_up`]) or quarantined ([`quarantined`]): `db import` would make
+/// each count as a copy again, of a tape that was retired, erased or proven
+/// bad. In label order.
+///
+/// A volume is matched by its uuid when both catalogs record one, else by
+/// its label. A volume the two agree on, one only `live` holds and one
+/// `older` does not count as a copy are not listed.
+pub fn returned_to_service_by(
+    live: &Connection,
+    older: &Connection,
+) -> crate::error::Result<Vec<ReturnedToService>> {
+    // A volume has one mount row in its life (`UNIQUE(volume_id)`), so the
+    // cartridge it is, or was, on is one row, in either catalog.
+    type Counted = (String, Option<String>, Option<String>, Option<String>);
+    let mut stmt = older.prepare(&format!(
+        "SELECT label, uuid,
+                (SELECT c.barcode FROM cartridge_volumes cv
+                   JOIN cartridges c ON c.id = cv.cartridge_id
+                  WHERE cv.volume_id = volumes.id),
+                (SELECT c.status FROM cartridge_volumes cv
+                   JOIN cartridges c ON c.id = cv.cartridge_id
+                  WHERE cv.volume_id = volumes.id)
+         FROM volumes WHERE {}",
+        eligible("volumes")
+    ))?;
+    let counted: Vec<Counted> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    let mut stmt = live.prepare(&format!(
+        "SELECT label, uuid, status, observed_condition,
+                CASE WHEN {given_up} THEN status ELSE 'quarantined' END,
+                (SELECT c.status FROM cartridge_volumes cv
+                   JOIN cartridges c ON c.id = cv.cartridge_id
+                  WHERE cv.volume_id = volumes.id)
+         FROM volumes WHERE {given_up} OR {quarantined} ORDER BY label",
+        given_up = given_up("volumes"),
+        quarantined = quarantined("volumes"),
+    ))?;
+    let gone: Vec<(Option<String>, Option<String>, ReturnedToService)> = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get(1)?,
+                r.get(5)?,
+                ReturnedToService {
+                    label: r.get(0)?,
+                    status: r.get(2)?,
+                    condition: r.get(3)?,
+                    now: r.get(4)?,
+                    cartridge: None,
+                    cartridge_unretired: false,
+                },
+            ))
+        })?
+        .collect::<std::result::Result<_, _>>()?;
+    let mut returned = Vec::new();
+    for (uuid, retired_here, mut v) in gone {
+        let Some((_, _, barcode, status)) =
+            counted
+                .iter()
+                .find(|(label, theirs, _, _)| match (&uuid, theirs) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => *label == v.label,
+                })
+        else {
+            continue;
+        };
+        v.cartridge = barcode.clone();
+        v.cartridge_unretired = retired_here.as_deref() == Some("retired_permanent")
+            && status
+                .as_deref()
+                .is_some_and(|there| there != "retired_permanent");
+        returned.push(v);
+    }
+    Ok(returned)
+}
+
 /// True when `volume_label` counts as a Copy RIGHT NOW (issue #280) —
 /// exactly [`eligible`], evaluated for one volume by label rather than
 /// embedded in a larger `JOIN`/aggregate. Built directly from `eligible`'s

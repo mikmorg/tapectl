@@ -500,6 +500,97 @@ pub struct RebuildReport {
     /// has no row for, after this rebuild: each is a tape to bring in and
     /// rebuild from. Sorted by label.
     pub index_volumes_missing: Vec<IndexedVolume>,
+    /// The versions on this tape this run did not record as the catalog's
+    /// (r33): each is marked ([`VERSION_CONFLICT_EVENT`]) and said on every
+    /// run. A refused unit is in `refused_units` and marked too.
+    pub version_conflicts: Vec<VersionConflict>,
+    /// The marks this run answered: the tape's version is the catalog's now.
+    pub version_conflicts_settled: Vec<String>,
+}
+
+/// A version a tape holds that the catalog does not hold as that tape's (r33,
+/// the CTO's ruling of 2026-12-22): the catalog holds the unit's version of
+/// that number with other content, or cannot tell, or refused the unit. One
+/// per [`VERSION_CONFLICT_EVENT`] row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionConflict {
+    /// The volume's label.
+    pub volume: String,
+    /// The unit as the tape names it, and the uuid the tape gives it.
+    pub unit: String,
+    pub unit_uuid: String,
+    pub version: i64,
+    /// `differ`, `unknown` (cannot be told), `refused` (a refused unit), or
+    /// `merged` (an earlier build attached it: the count stands).
+    pub verdict: String,
+    /// What was found, in words.
+    pub details: String,
+}
+
+impl VersionConflict {
+    /// What giving the volume up would lose, in one line: the retire family's
+    /// impact line and consent fact, and `audit`'s finding.
+    pub fn fact(&self) -> String {
+        let (volume, unit, v) = (&self.volume, &self.unit, self.version);
+        match self.verdict.as_str() {
+            "merged" => format!(
+                "volume \"{volume}\" is counted as a copy of unit \"{unit}\" v{v}, but its \
+                 content differs from the catalog's v{v}: the other copies counted for v{v} \
+                 may not hold it"
+            ),
+            "refused" => format!(
+                "volume \"{volume}\" holds a unit \"{unit}\" v{v} (uuid {}) that the catalog \
+                 refused as another unit of that name: nothing of it is recorded, and no other \
+                 copy of that content is known",
+                self.unit_uuid
+            ),
+            "unknown" => format!(
+                "volume \"{volume}\" holds unit \"{unit}\" v{v}, which cannot be told from the \
+                 catalog's v{v}: it is not counted as a copy, and no other copy of its content \
+                 is known"
+            ),
+            _ => format!(
+                "volume \"{volume}\" holds unit \"{unit}\" v{v} with other content than the \
+                 catalog's v{v}: it is not counted as a copy, and no other copy of that content \
+                 is known"
+            ),
+        }
+    }
+
+    /// The `--json` object of a conflict, the same in `catalog rebuild` and
+    /// the commands that give the volume up.
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "volume": self.volume,
+            "unit": self.unit,
+            "unit_uuid": self.unit_uuid,
+            "version": self.version,
+            "verdict": self.verdict,
+            "reason": self.fact(),
+            "details": self.details,
+        })
+    }
+
+    /// How to read what the tape holds, and how the mark ends.
+    pub fn way_on(&self) -> String {
+        let volume = &self.volume;
+        let read = format!(
+            "to read it, run the tape's own RESTORE.sh with the tenant's key, or rebuild a \
+             second home that holds only this tape (with TAPECTL_HOME set to a new directory: \
+             `tapectl init --operator <name> --no-escrow`, `tapectl catalog rebuild \
+             --from-volume --device <device> --key <key file>`, then `tapectl restore unit {} \
+             --to <dir> --device <device> --key <key file>`)",
+            self.unit
+        );
+        match self.verdict.as_str() {
+            "merged" => format!("{read}; nothing was changed, and the count stands"),
+            "refused" => read,
+            _ => format!(
+                "{read}; a later `tapectl catalog rebuild` of this tape that finds the same \
+                 content records it, and `tapectl volume retire {volume}` gives it up"
+            ),
+        }
+    }
 }
 
 /// A unit of the tape that `catalog rebuild` refused (ADR-0012 item 249,
@@ -2140,6 +2231,231 @@ pub fn seal_unreadable_recorded(conn: &Connection, volume_id: i64) -> Result<boo
     )?)
 }
 
+/// The `events.action` a rebuild records on a volume for a version of the
+/// tape it did not record as the catalog's (r33, the CTO's ruling of
+/// 2026-12-22). `field` is the tape's unit uuid, a space and the tape's name
+/// for the unit; `old_value` the version; `new_value` the verdict
+/// ([`VersionConflict::verdict`]); `details` what was found.
+pub const VERSION_CONFLICT_EVENT: &str = "version_conflict";
+
+/// The `events.action` of the rebuild that answers a [`VERSION_CONFLICT_EVENT`]
+/// of the same `field` and `old_value`: it found the tape's version the same
+/// as the catalog's, and recorded it.
+pub const VERSION_CONFLICT_SETTLED_EVENT: &str = "version_conflict_settled";
+
+/// The marks still open: every volume's when `volume_id` is `None`. A mark is
+/// open while it is the newest row of its volume, unit and version among the
+/// two actions, and the volume is not given up
+/// ([`crate::policy::coverage::given_up`]). Giving the volume up writes
+/// nothing here, so a volume `volume unretire` returns to service has its
+/// marks open again. The one reader of these rows: no command reads `events`
+/// for them itself.
+pub fn version_conflicts_pending(
+    conn: &Connection,
+    volume_id: Option<i64>,
+) -> Result<Vec<VersionConflict>> {
+    // Every volume's marks are found by the action's index, one volume's by
+    // the entity's: never a walk of every volume's events.
+    let (by, scope) = match volume_id {
+        None => ("INDEXED BY idx_events_action_timestamp", "?1 IS NULL"),
+        Some(_) => ("", "e.entity_id = ?1"),
+    };
+    let sql = format!(
+        "SELECT v.label, e.field, e.old_value, e.new_value, COALESCE(e.details, '')
+           FROM events e {by} JOIN volumes v ON v.id = e.entity_id
+          WHERE e.entity_type = 'volume' AND e.action = ?2
+            AND {scope} AND NOT ({})
+            AND NOT EXISTS(SELECT 1 FROM events p
+                            WHERE p.entity_type = 'volume' AND p.entity_id = e.entity_id
+                              AND p.action IN (?2, ?3) AND p.field = e.field
+                              AND p.old_value = e.old_value AND p.id > e.id)
+          ORDER BY v.label, e.id",
+        crate::policy::coverage::given_up("v")
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(
+        params![
+            volume_id,
+            VERSION_CONFLICT_EVENT,
+            VERSION_CONFLICT_SETTLED_EVENT
+        ],
+        |r| {
+            let (field, version): (String, String) = (r.get(1)?, r.get(2)?);
+            let (uuid, unit) = field.split_once(' ').unwrap_or((field.as_str(), ""));
+            Ok(VersionConflict {
+                volume: r.get(0)?,
+                unit: unit.to_string(),
+                unit_uuid: uuid.to_string(),
+                version: version.parse().unwrap_or(0),
+                verdict: r.get(3)?,
+                details: r.get(4)?,
+            })
+        },
+    )?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// A mark as a rebuild leaves it, on the volume `label`, for the tests of
+/// the commands that read it: unit `photos` (uuid `uuid-other`) v3.
+#[cfg(test)]
+pub(crate) fn mark_for_test(conn: &Connection, label: &str, verdict: &str) {
+    let id: i64 = conn
+        .query_row("SELECT id FROM volumes WHERE label = ?1", [label], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    crate::db::events::log_event(
+        conn,
+        "volume",
+        id,
+        Some(label),
+        VERSION_CONFLICT_EVENT,
+        Some("uuid-other photos"),
+        Some("3"),
+        Some(verdict),
+        Some("1 path differs in size"),
+        None,
+    )
+    .unwrap();
+}
+
+/// Record `found` on its volume, or, with `None`, answer the open mark of
+/// that unit and version. Nothing is written when the newest row already
+/// says the same: a second rebuild of the tape does not double its mark.
+/// Returns whether a row was written.
+fn mark_version(
+    tx: &Connection,
+    volume_id: i64,
+    label: &str,
+    unit: &envelope::ManifestUnit,
+    found: Option<(&str, &str)>,
+) -> Result<bool> {
+    let field = format!("{} {}", unit.uuid, unit.name);
+    let version = unit.snapshot_version.to_string();
+    let newest: Option<(String, String)> = tx
+        .query_row(
+            "SELECT action, COALESCE(new_value, '') FROM events
+              WHERE entity_type = 'volume' AND entity_id = ?1 AND action IN (?2, ?3)
+                AND field = ?4 AND old_value = ?5
+              ORDER BY id DESC LIMIT 1",
+            params![
+                volume_id,
+                VERSION_CONFLICT_EVENT,
+                VERSION_CONFLICT_SETTLED_EVENT,
+                field,
+                version
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let open = newest
+        .as_ref()
+        .filter(|(action, _)| action == VERSION_CONFLICT_EVENT);
+    let (action, verdict, details) = match (found, open) {
+        (Some((verdict, _)), Some((_, marked))) if marked == verdict => return Ok(false),
+        (Some((verdict, details)), _) => (VERSION_CONFLICT_EVENT, verdict, details),
+        (None, None) => return Ok(false),
+        (None, Some(_)) => (
+            VERSION_CONFLICT_SETTLED_EVENT,
+            "same",
+            "a rebuild of this tape found the version the same as the catalog's and recorded it",
+        ),
+    };
+    crate::db::events::log_event(
+        tx,
+        "volume",
+        volume_id,
+        Some(label),
+        action,
+        Some(&field),
+        Some(&version),
+        Some(verdict),
+        Some(details),
+        None,
+    )?;
+    Ok(true)
+}
+
+/// What comparing a tape's version with the catalog's version of that number
+/// found (r33).
+enum Verdict {
+    Same,
+    /// Evidence of other content, in words.
+    Differ(String),
+    /// No such evidence, and no way to confirm: why.
+    Unknown(String),
+}
+
+/// Compare the tape's `unit` version with the catalog's `snapshot_id`, by
+/// the two snapshot rows' `file_count` and `total_size` and by the tape's
+/// list of the version ([`files_db::compare_version`]).
+///
+/// DIFFER: a count or a size both state and disagree on (a size apart by the
+/// unit's dotfile alone agrees: tapectl rewrites it), a path of the tape the
+/// catalog's version lacks, or a path of another kind, size, link target or
+/// sha256. An mtime alone is never evidence, and a path only the catalog
+/// lists is not compared. UNKNOWN: either side has no list, or a regular file
+/// has no sha256 on a side and some path's mtime moved (with every mtime
+/// agreeing, the rule `stage create` trusts, #364, it is the same).
+fn judge_version(
+    tx: &Connection,
+    unit: &envelope::ManifestUnit,
+    snapshot_id: i64,
+    supplement: &Supplement,
+) -> Result<Verdict> {
+    let key = (unit.uuid.clone(), unit.snapshot_version);
+    let (count, size): (Option<i64>, Option<i64>) = tx.query_row(
+        "SELECT file_count, total_size FROM snapshots WHERE id = ?1",
+        params![snapshot_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let tape = supplement.snapshots.get(&key);
+    let list = match (supplement.db.as_ref(), supplement.file_snapshot.get(&key)) {
+        (Some((db, spans)), Some(&ontape)) => Some(spans.stream(db, ontape, |entries| {
+            files_db::compare_version(tx, snapshot_id, entries)
+        })?),
+        _ => None,
+    };
+    let mut differs = Vec::new();
+    if let (Some(c), Some(t)) = (count, tape.and_then(|f| f.file_count)) {
+        if c != t {
+            differs.push(format!(
+                "the catalog's version has {c} entries, this tape's {t}"
+            ));
+        }
+    }
+    if let (Some(c), Some(t)) = (size, tape.and_then(|f| f.total_size)) {
+        if c != t && Some(c - t) != list.as_ref().map(|l| l.dotfile_delta) {
+            differs.push(format!(
+                "the catalog's version is {c} bytes, this tape's {t}"
+            ));
+        }
+    }
+    if let Some(l) = list.as_ref().filter(|l| l.only_on_tape + l.changed > 0) {
+        differs.push(format!(
+            "{} of this tape's paths are not in the catalog's version and {} differ in kind, \
+             size, link target or sha256 (the first: {})",
+            l.only_on_tape,
+            l.changed,
+            l.examples.join(", ")
+        ));
+    }
+    if !differs.is_empty() {
+        return Ok(Verdict::Differ(differs.join("; ")));
+    }
+    Ok(match list {
+        None => Verdict::Unknown("this tape's catalog.db lists no files for it".to_string()),
+        Some(l) if l.tape_rows == 0 || l.catalog_rows == 0 => {
+            Verdict::Unknown("one side lists no files for the version".to_string())
+        }
+        Some(l) if l.unhashed > 0 && l.mtime_moved > 0 => Verdict::Unknown(format!(
+            "{} files have no sha256 on one side, and {} paths have another mtime",
+            l.unhashed, l.mtime_moved
+        )),
+        Some(_) => Verdict::Same,
+    })
+}
+
 /// ADR-0012 item 302 (#582): whether a found volume row is still exactly what
 /// a rebuild that could not read the tape's seal recorded, so that a rebuild
 /// that reads the seal cleanly may finish it. It is, only when ALL hold:
@@ -2150,7 +2466,8 @@ pub fn seal_unreadable_recorded(conn: &Connection, volume_id: i64) -> Result<boo
 /// 2. it carries a [`SEAL_UNREADABLE_EVENT`], the rebuild's own mark that it
 ///    wrote the row (an operator's or a write's `initialized` row has none);
 /// 3. no event on the volume came after the last such event except a
-///    `catalog_rebuild`'s or a failed verify's `verify_quarantined` (a write,
+///    `catalog_rebuild`'s, a rebuild's own version mark
+///    ([`VERSION_CONFLICT_EVENT`]) or a failed verify's `verify_quarantined` (a write,
 ///    resume, retire, edit or adoption each log one; a verify changes nothing
 ///    on such a row, since it never clears this quarantine), so nothing has
 ///    acted on the row since;
@@ -2181,7 +2498,8 @@ fn unreadable_seal_row_unchanged(
         "SELECT NOT EXISTS(SELECT 1 FROM events
                            WHERE entity_type = 'volume' AND entity_id = ?1 AND id > ?2
                              AND action NOT IN ('catalog_rebuild', 'catalog_rebuild_unchanged',
-                                                'verify_quarantined'))
+                                                'verify_quarantined', 'version_conflict',
+                                                'version_conflict_settled'))
             AND NOT EXISTS(SELECT 1 FROM writes WHERE volume_id = ?1 AND status <> 'aborted')
             AND NOT EXISTS(SELECT 1 FROM write_positions wp
                            JOIN writes w ON w.id = wp.write_id
@@ -2504,12 +2822,16 @@ fn insert_all(
                 id
             }
             UnitMatch::NameOfAnother { catalog_uuid } => {
-                report.refused_units.push(RefusedUnit {
+                let refused = RefusedUnit {
                     unit: unit.name.clone(),
                     version: unit.snapshot_version,
                     tape_uuid: unit.uuid.clone(),
                     catalog_uuid,
-                });
+                };
+                // r33 ruling 5: under the same mark, with its own reason.
+                let why = refused.describe();
+                mark_version(tx, volume_id, label, unit, Some(("refused", &why)))?;
+                report.refused_units.push(refused);
                 continue;
             }
             UnitMatch::None => {
@@ -2524,6 +2846,12 @@ fn insert_all(
                 insert_unit(tx, unit, tenant_id, report)?
             }
         };
+        // r33: a version the catalog already holds is this tape's only when
+        // its content is. Otherwise nothing of it is recorded, as for a
+        // refused unit, and the rest of the tape rebuilds.
+        if !version_is_the_catalogs(tx, unit, unit_id, volume_id, label, supplement, report)? {
+            continue;
+        }
         // Every block splits three ways, by its positions and the seal
         // (`volume-format-v3.md` §5.3, ADR-0012 items 130 and 288): `completed`
         // when the tape holds every slice of the staging, `range` when it
@@ -2619,6 +2947,78 @@ fn insert_all(
         sets,
         promoted,
     })
+}
+
+/// Whether the tape's `unit` version is to be recorded under the catalog's
+/// version of that number (r33, the CTO's ruling of 2026-12-22). A version
+/// new to the catalog is; one the catalog holds is when [`judge_version`]
+/// finds it the same, or cannot tell and the catalog already holds this
+/// tape's staging of it ([`matching_stage_set`]). Otherwise it is marked
+/// ([`mark_version`]) and reported, and `false` says to record nothing of
+/// it. A staging an earlier build already attached whose content differs is
+/// marked and reported `merged`, and stays as it is: `true`, no repair.
+fn version_is_the_catalogs(
+    tx: &Connection,
+    unit: &envelope::ManifestUnit,
+    unit_id: i64,
+    volume_id: i64,
+    label: &str,
+    supplement: &Supplement,
+    report: &mut RebuildReport,
+) -> Result<bool> {
+    let found = existing_id(
+        tx,
+        "SELECT id FROM snapshots WHERE unit_id = ?1 AND version = ?2",
+        params![unit_id, unit.snapshot_version],
+    )?;
+    let verdict = match found {
+        None => Verdict::Same,
+        Some(snapshot_id) => judge_version(tx, unit, snapshot_id, supplement)?,
+    };
+    let attached = match found {
+        Some(snapshot_id) => matching_stage_set(tx, unit, snapshot_id, volume_id)?.is_some(),
+        None => false,
+    };
+    let (word, what) = match (verdict, attached) {
+        (Verdict::Same, _) => {
+            if mark_version(tx, volume_id, label, unit, None)? {
+                report
+                    .version_conflicts_settled
+                    .push(format!("{} v{}", unit.name, unit.snapshot_version));
+            }
+            return Ok(true);
+        }
+        (Verdict::Unknown(_), true) => return Ok(true),
+        (Verdict::Differ(what), true) => ("merged", what),
+        (Verdict::Differ(what), false) => ("differ", what),
+        (Verdict::Unknown(why), false) => ("unknown", why),
+    };
+    let holders: String = tx.query_row(
+        "SELECT COALESCE(group_concat(DISTINCT v.label), '') FROM writes w
+           JOIN volumes v ON v.id = w.volume_id
+          WHERE w.snapshot_id = ?1 AND w.volume_id <> ?2",
+        params![found, volume_id],
+        |r| r.get(0),
+    )?;
+    let details = format!(
+        "{what}; the catalog's v{} is recorded on {}",
+        unit.snapshot_version,
+        if holders.is_empty() {
+            "no other volume"
+        } else {
+            holders.as_str()
+        }
+    );
+    mark_version(tx, volume_id, label, unit, Some((word, &details)))?;
+    report.version_conflicts.push(VersionConflict {
+        volume: label.to_string(),
+        unit: unit.name.clone(),
+        unit_uuid: unit.uuid.clone(),
+        version: unit.snapshot_version,
+        verdict: word.to_string(),
+        details,
+    });
+    Ok(word == "merged")
 }
 
 /// What [`insert_all`] settled: the volume's row and, for each manifest unit,
@@ -2886,14 +3286,14 @@ struct Promotion {
     tenant_id: i64,
 }
 
-fn ensure_stage_set(
+/// The stage set of `snapshot_id` the catalog already holds that is this
+/// tape's staging of it, if any.
+fn matching_stage_set(
     tx: &Connection,
     unit: &envelope::ManifestUnit,
     snapshot_id: i64,
     volume_id: i64,
-    supplement: &Supplement,
-    report: &mut RebuildReport,
-) -> Result<i64> {
+) -> Result<Option<i64>> {
     // The manifest's `stage_set_id` is an id in the DB that WROTE the tape
     // and means nothing here; reusing it would collide with live rows. The
     // snapshot (unit uuid + version) narrows it to one Version, but a
@@ -2929,7 +3329,7 @@ fn ensure_stage_set(
         params![snapshot_id, volume_id],
     )?;
     if let Some(id) = on_this_volume {
-        return Ok(id);
+        return Ok(Some(id));
     }
     let mut slices: Vec<_> = unit.slices.iter().collect();
     slices.sort_by_key(|s| s.number);
@@ -2942,7 +3342,7 @@ fn ensure_stage_set(
              ORDER BY ss.id LIMIT 1",
             params![snapshot_id, slice.number, slice.sha256_encrypted],
         )? {
-            return Ok(id);
+            return Ok(Some(id));
         }
     }
     // A unit with no slices carries no ciphertext to tell its stage sets
@@ -2953,8 +3353,22 @@ fn ensure_stage_set(
             "SELECT id FROM stage_sets WHERE snapshot_id = ?1 ORDER BY id LIMIT 1",
             params![snapshot_id],
         )? {
-            return Ok(id);
+            return Ok(Some(id));
         }
+    }
+    Ok(None)
+}
+
+fn ensure_stage_set(
+    tx: &Connection,
+    unit: &envelope::ManifestUnit,
+    snapshot_id: i64,
+    volume_id: i64,
+    supplement: &Supplement,
+    report: &mut RebuildReport,
+) -> Result<i64> {
+    if let Some(id) = matching_stage_set(tx, unit, snapshot_id, volume_id)? {
+        return Ok(id);
     }
     // The block's own staging (#527, B14): its unit's uuid and the
     // `stage_set_id` it states, never the unit's name.

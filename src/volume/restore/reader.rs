@@ -121,11 +121,12 @@ pub(super) struct Outcome {
     /// said nothing but the cut's own lines ([`cut_says_only_the_cut`]): its
     /// lost member stays in `lost`, and the restore stays INCOMPLETE when no
     /// copy can fill it (ADR-0012 item 352, Q55). Only this flag gates the
-    /// `--no-file-check` verdict; the local `tar_failed` (any run non-zero)
-    /// still gates the root member (item 303).
+    /// `--no-file-check` verdict, and the root member too (item 303 as the
+    /// CTO read it on 2026-12-22, review 16 RR-3).
     pub tar_failed_uncut: bool,
     /// The root member's bytes as they were fed to tar, when the job asked
-    /// for them (`root_metadata`), the root stands and tar ended clean:
+    /// for them (`root_metadata`), the root stands and no tar run failed
+    /// for a reason of its own:
     /// [`apply_root`] gives them to the destination once everything else,
     /// a repair included, is in (ADR-0012 item 303).
     pub root: Option<Vec<u8>>,
@@ -169,6 +170,10 @@ struct Reading<'j, 'a> {
     /// opened for the next run and a cut member's removal, given their mode
     /// back when the read ends (review 15 B4a-2).
     opened: super::opened::Opened,
+    /// The folders the runs that ended gave their recorded time, with that
+    /// time as it was when the run in progress began: put back when it ends
+    /// (review 16 RR-2, [`Self::keep_set_folder_times`]).
+    set_folder_times: Vec<(PathBuf, std::time::SystemTime)>,
 }
 
 /// A long member's run, in progress.
@@ -349,6 +354,7 @@ impl<'j, 'a> Reading<'j, 'a> {
             // make the members after it (review 15 B4a-2).
             if !self.runs.is_empty() {
                 self.opened.open_tree(self.job.dest);
+                self.keep_set_folder_times();
             }
             self.tar = Some(TarRun::spawn(self.job)?);
             self.run_from = self.fed.len();
@@ -393,6 +399,37 @@ impl<'j, 'a> Reading<'j, 'a> {
             }
         }
         self.runs.push(report);
+        for (folder, time) in self.set_folder_times.drain(..) {
+            super::opened::put_folder_time_back(&folder, time);
+        }
+    }
+
+    /// Before a run that is not the first: the time of every folder an
+    /// earlier run was given and that stands, as it is now (review 16 RR-2).
+    /// tar gave each its recorded time as that run ended, a run tapectl cut
+    /// included; the run about to begin makes the members after it in those
+    /// folders, which moves the time, and does not hold their members, so
+    /// sets none again. [`Self::ended`] puts each back.
+    ///
+    /// Only folders an ended run was GIVEN: a folder whose member the next
+    /// run holds gets its time from that run, and one a killed run was given
+    /// is lost. Not the root while its member is applied last of all
+    /// (`root_metadata`); under `--overwrite` it is not, and the root's time
+    /// is kept as any folder's.
+    fn keep_set_folder_times(&mut self) {
+        self.set_folder_times = self
+            .fed
+            .iter()
+            .map(|k| self.members()[*k])
+            .filter(|m| m.kind == Kind::Folder && !self.lost.contains_key(&m.path))
+            .filter(|m| m.path != "." || !self.job.root_metadata)
+            .filter(|m| crate::volume::filetable::check_member_path(&m.path).is_ok())
+            .map(|m| self.job.dest.join(crate::volume::index::on_disk(&m.path)))
+            // The root is under no folder of the destination: its parent is
+            // outside, which `under_a_link` takes for a link.
+            .filter(|at| at.as_path() == self.job.dest || !under_a_link(self.job.dest, at))
+            .filter_map(|at| super::opened::folder_time(&at).map(|time| (at, time)))
+            .collect();
     }
 
     /// End the tar run in progress with its two end-of-archive blocks.
@@ -432,8 +469,15 @@ impl<'j, 'a> Reading<'j, 'a> {
             if meta.is_file() {
                 // tar sealed its folder as the run ended (review 15 B4a-2).
                 self.opened.open_parents(self.job.dest, &at);
+                // The removal moves the folder's time, which the run that
+                // just ended set: kept, and put back (review 16 RR-2).
+                let folder = at.parent().map(Path::to_path_buf);
+                let time = folder.as_deref().and_then(super::opened::folder_time);
                 if let Err(e) = std::fs::remove_file(&at) {
                     warn!(path = %at.display(), error = %e, "could not remove a partial file");
+                }
+                if let (Some(folder), Some(time)) = (folder, time) {
+                    super::opened::put_folder_time_back(&folder, time);
                 }
             }
         }
@@ -698,6 +742,7 @@ pub(super) fn run(
         cut_runs: Vec::new(),
         root: None,
         opened: super::opened::Opened::default(),
+        set_folder_times: Vec::new(),
     };
     supply.set_route(job.positions);
     let total: u64 = job
@@ -832,17 +877,46 @@ pub(super) fn run(
     }
     let restored = fed.iter().filter(|m| !lost.contains_key(&m.path)).count();
     // The root member's bytes go back to the caller, which applies them last
-    // (after any repair, whose own writes move the root's times): only when
-    // tar ended clean (ADR-0012 item 303).
-    let tar_failed = reading.runs.iter().any(|r| r.exit_code != Some(0));
-    let tar_failed_uncut = reading.runs.iter().enumerate().any(|(i, r)| {
+    // (after any repair, whose own writes move the root's times) and only
+    // when the restore ends whole: unless tar failed for a reason of its
+    // own (ADR-0012 item 303). A run tapectl cut itself at a damaged slice
+    // is not tar failing (item 352 Q55's reading, review 16 RR-3, the CTO's
+    // ruling of 2026-12-22): its lost member is in `lost`, and the caller
+    // reaches the root step only once the repair has filled it.
+    let failed_uncut = |(i, r): (usize, &TarReport)| {
         r.exit_code != Some(0) && !(reading.cut_runs.contains(&i) && cut_says_only_the_cut(r))
-    });
-    let root = if !tar_failed && !lost.contains_key(".") {
+    };
+    let failed_run = reading
+        .runs
+        .iter()
+        .enumerate()
+        .find(|(i, r)| failed_uncut((*i, r)))
+        .map(|(_, r)| r.exit_code);
+    let tar_failed_uncut = failed_run.is_some();
+    let root = if !tar_failed_uncut && !lost.contains_key(".") {
         reading.root.take()
     } else {
         None
     };
+    // Review 16 RR-3: a root withheld while it stands is said, never
+    // silent. tar skipped `./` under --keep-old-files without a word, so
+    // "what tar could not set it says" does not cover it, and the restore
+    // can still end whole (every file passing its check).
+    if job.repair_of.is_none() && reading.root.is_some() && !lost.contains_key(".") {
+        let status = failed_run
+            .map(|code| match code {
+                Some(c) => format!("status {c}"),
+                None => "a signal".to_string(),
+            })
+            .unwrap_or_else(|| "a status other than 0".to_string());
+        // tapectl's own sentence, so said as one (stderr and the session
+        // log, once each) and never among tar's lines, which are repeated
+        // under `tar:`.
+        progress::say(&format!(
+            "warning: the destination's own mode, owner and times were not set: tar ended \
+             with {status}"
+        ));
+    }
     Ok(Outcome {
         lost,
         restored,

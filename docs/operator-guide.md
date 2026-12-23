@@ -4571,6 +4571,26 @@ it finds:
   an `observed_condition` other than `ok` (a quarantine a failed verify left),
   the report prints a `warning:` naming it. The tape's units are attached to
   that row, and its status and condition stay as they were.
+- **It does not record a version whose content is not the catalog's.** A
+  unit's version is a number, and two catalogs can give the same number to
+  different content (a home started afresh beside older tapes is the usual
+  way). When the catalog already holds the unit's version of that number and
+  the tape's list of it differs (a path the catalog's version lacks, or
+  another kind, size, link target or sha256; a file count or total size both
+  state; an mtime alone is never evidence, and the unit's own dotfile is not
+  compared), nothing of that version is recorded from the tape: no stage set,
+  no write, no file row. It counts as no copy, the rest of the tape is rebuilt,
+  and the run exits 1. A version that cannot be told (a file with no sha256 on
+  one side whose mtime also moved, or a side with no file list) is handled the
+  same way and judged again at every later rebuild of that tape. Each is
+  printed as `conflict:` (`--json` `version_conflicts`) with what differed
+  and where the catalog's version is, and marked on the volume: `audit`
+  names it (`version_conflict`) on every run, and `volume retire`, `cartridge
+  retire`, `cartridge mark-erased`, `volume rewrite` and `volume
+  compact-finish` warn and ask before that volume is given up, since no other
+  copy of that content is known. `status` and `report copies` do not show it.
+  The tape rebuilt first owns the number. To read the other tape, see
+  [troubleshooting](troubleshooting.md#catalog-rebuild-conflict-a-version-on-this-tape-is-not-the-catalogs).
 - **It displaces the old volume on a reused cartridge.** When the chip serial
   proves this tape is a cartridge the catalog binds to a *different* volume,
   that volume's bytes are gone from the medium. The rebuild marks it `erased`,

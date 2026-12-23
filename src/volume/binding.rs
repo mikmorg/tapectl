@@ -1161,7 +1161,7 @@ pub(crate) fn give_first_barcode_because(
 }
 
 /// The `cartridges` row with id `id`, as [`select_cartridge`] reads one.
-fn cartridge_row_by_id(conn: &Connection, id: i64) -> Result<Option<CartridgeRow>> {
+pub(crate) fn cartridge_row_by_id(conn: &Connection, id: i64) -> Result<Option<CartridgeRow>> {
     Ok(conn
         .query_row(
             "SELECT id, barcode, media_type, nominal_capacity, status, serial_number, operator_serial

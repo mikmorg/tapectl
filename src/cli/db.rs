@@ -428,12 +428,19 @@ pub fn import(paths: &TapectlPaths, import_path: &str, globals: Globals) -> Resu
             version_fact,
             kept_fact,
             kept,
+            returned_to_service,
+            later_changes_unread,
         } => {
             if json_output {
+                // No key says it: said beside the document, on stderr.
+                if let Some(unread) = &later_changes_unread {
+                    crate::progress::say(&format!("warning: {unread}"));
+                }
                 crate::render::print_json(&serde_json::json!({
                     "source": import_path, "destination": destination, "dry_run": true,
                     "source_schema_version": source_schema_version,
                     "kept": kept,
+                    "returned_to_service": returned_json(returned_to_service.as_deref()),
                 }));
             } else {
                 println!(
@@ -442,28 +449,58 @@ pub fn import(paths: &TapectlPaths, import_path: &str, globals: Globals) -> Resu
                 );
                 println!("  {version_fact}");
                 println!("  {}", kept_fact.replacen("is kept", "would be kept", 1));
+                for fact in crate::db::maintenance::db_import_returned_facts(
+                    import_path,
+                    returned_to_service.as_deref(),
+                ) {
+                    println!("  {}", fact.replacen("returns it", "would return it", 1));
+                }
+                if let Some(unread) = &later_changes_unread {
+                    println!("  {unread}");
+                }
             }
         }
         Import::Imported {
             source_schema_version,
             kept,
+            returned_to_service,
         } => {
             if json_output {
                 crate::render::print_json(&serde_json::json!({
                     "source": import_path, "status": "imported",
                     "source_schema_version": source_schema_version,
                     "kept": kept,
+                    "returned_to_service": returned_json(returned_to_service.as_deref()),
                 }));
             } else {
-                for line in
-                    crate::db::maintenance::db_import_closing_lines(import_path, kept.as_deref())
-                {
+                for line in crate::db::maintenance::db_import_closing_lines(
+                    import_path,
+                    kept.as_deref(),
+                    returned_to_service.as_deref(),
+                ) {
                     println!("{line}");
                 }
             }
         }
     }
     Ok(())
+}
+
+/// `db import --json`'s `returned_to_service` (review 16 CP-2): the volumes
+/// the backup holds sealed that the replaced catalog had retired, erased or
+/// quarantined, each with what that catalog said of it; `null` when nothing
+/// was compared (no catalog was here, or the one here did not read), which
+/// is not an empty list: that is a comparison that found none.
+fn returned_json(
+    returned: Option<&[crate::db::maintenance::ReturnedToService]>,
+) -> serde_json::Value {
+    match returned {
+        None => serde_json::Value::Null,
+        Some(list) => list
+            .iter()
+            .map(|v| serde_json::json!({"label": v.label, "status": v.status, "condition": v.condition}))
+            .collect(),
+    }
 }
 
 /// Decide the process exit code for `db fsck` from its report (issue

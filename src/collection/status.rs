@@ -74,8 +74,8 @@ pub fn status_for_collection(
     let root = super::canonical_root(lib)?;
     // Issue #382: content under the root that no unit holds, so "nothing
     // pending" cannot be read as "everything archived" while it exists.
-    status.outside = super::outside::entries_outside_units(std::path::Path::new(&root), lib);
     let tracked = super::units_under_root(conn, &root)?;
+    status.outside = super::outside::entries_in_no_unit(std::path::Path::new(&root), lib, &tracked);
     status.missing = tracked.iter().filter(|u| u.status == "missing").count();
 
     // Under-copied: the same copy-count derivation `cli::audit` uses for

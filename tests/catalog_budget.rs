@@ -401,8 +401,13 @@ fn budget(command: Command) -> (usize, usize, &'static [&'static str]) {
         // whose newest full readback failed (`last_verify_failed`), each
         // volume's newest session reached by the session index: 17 + 8 a
         // unit, no new full scan (measured 260 -> 261 statements at 40
-        // units, 1220 -> 1221 at 200).
-        Command::Audit => (17 + 8 * LARGE, 8, &["encryption_keys", "h", "v", "w"]),
+        // units, 1220 -> 1221 at 200). Then r33 (the CTO's ruling of
+        // 2026-12-22, ruling 9): ONE more statement over the whole catalog,
+        // the open version marks (`version_conflict`), read from `events`
+        // through an index and each one's volume by key: 18 + 8 a unit, no
+        // new full scan (measured 261 -> 262 statements at 40 units, 1221 ->
+        // 1222 at 200).
+        Command::Audit => (18 + 8 * LARGE, 8, &["encryption_keys", "h", "v", "w"]),
         // Per unit by design today: the unit list, then for each unit
         // under the root its policy (`policy::resolve`) and its copy count
         // — three statements a unit.

@@ -55,6 +55,11 @@ pub fn volume_retire(
     let (impacts, at_risk) = (&retire.impacts, &retire.at_risk);
 
     let action = &retire.action;
+    // r33: the volume's open marks, in every `--json` object below.
+    let with_conflicts = |mut json: serde_json::Value| {
+        json["version_conflicts"] = serde_json::json!(retire.conflicts.1);
+        json
+    };
 
     // ADR-0008 TIER 3, the absolute floor (ADR-0012, issue #147). First,
     // and structurally undefeatable -- `refuse_last_eligible_copy` takes no
@@ -62,7 +67,7 @@ pub fn volume_retire(
     if let Err(e) = retire.refuse_tier_three(conn) {
         if json_output {
             return Err(TapectlError::with_json(
-                retire_refusal_json(label, impacts, at_risk, &e.to_string()),
+                with_conflicts(retire_refusal_json(label, impacts, at_risk, &e.to_string())),
                 e,
             ));
         } else {
@@ -86,7 +91,9 @@ pub fn volume_retire(
         let tier = retire.tier(conn, config)?;
         let would_ask = matches!(tier, Tier::Two { .. }) && !assume_yes;
         if json_output {
-            crate::render::print_json(&dry_run_json(label, impacts, at_risk, would_ask));
+            crate::render::print_json(&with_conflicts(dry_run_json(
+                label, impacts, at_risk, would_ask,
+            )));
         } else {
             print_retire_impact(label, status, condition, impacts, at_risk);
             if let Tier::Two { below_policy } = &tier {
@@ -137,7 +144,7 @@ pub fn volume_retire(
             let reason = e.to_string();
             if json_output {
                 return Err(TapectlError::with_json(
-                    retire_refusal_json(label, impacts, at_risk, &reason),
+                    with_conflicts(retire_refusal_json(label, impacts, at_risk, &reason)),
                     e,
                 ));
             } else {
@@ -178,7 +185,11 @@ pub fn volume_retire(
     // `--json` speaks once the change is written: a refusal above is its
     // own JSON object, never a second one after this.
     if json_output {
-        crate::render::print_json(&retired_json(label, impacts, freed.as_deref()));
+        crate::render::print_json(&with_conflicts(retired_json(
+            label,
+            impacts,
+            freed.as_deref(),
+        )));
     } else {
         println!("  Volume \"{label}\" retired.");
         if let Some(barcode) = &freed {
@@ -2516,6 +2527,139 @@ pub(crate) mod tests {
             .unwrap();
             volume_unretire(&conn, LABEL, Globals::default()).expect("proved whole");
             assert_eq!(status_of(&conn, "volumes", v), "sealed");
+        }
+    }
+
+    /// r33 ruling 4 (the CTO's ruling of 2026-12-22): a version the tape
+    /// holds that a rebuild did not record as the catalog's is counted by no
+    /// `writes` row, so the impact analysis cannot see it. Its open mark is
+    /// an impact line and a Tier 2 fact wherever the volume is given up.
+    mod version_conflicts_given_up {
+        use super::floor_read_again::status_of;
+        use super::volume_unretire_inverse::{setup, BARCODE, LABEL};
+        use super::*;
+        use crate::volume::rebuild::{mark_for_test, version_conflicts_pending};
+
+        const FACT: &str = "volume \"L6-BACK\" holds unit \"photos\" v3 with other content than \
+                            the catalog's v3: it is not counted as a copy, and no other copy of \
+                            that content is known";
+
+        fn tier_two(tier: Tier) -> Vec<String> {
+            match tier {
+                Tier::Two { below_policy } => below_policy,
+                Tier::One => panic!("Tier 2 expected"),
+            }
+        }
+
+        /// `volume retire`: the dry run shows it, a run with no terminal and
+        /// no `--yes` is refused with it (the key in its `--json`), `--yes`
+        /// passes it. Given up, the mark is answered; returned to service by
+        /// `volume unretire`, it is open again, with nothing written for
+        /// either: the reader asks the volume's status.
+        #[test]
+        fn volume_retire_carries_the_fact_and_unretire_reopens_the_mark() {
+            let (conn, v, _) = setup("sealed");
+            let config = Config::default();
+            // Control: no mark, no gate.
+            let plan = crate::destructive::volume::plan_retire(&conn, LABEL, true).unwrap();
+            assert!(matches!(plan.tier(&conn, &config).unwrap(), Tier::One));
+            mark_for_test(&conn, LABEL, "differ");
+
+            let (plan, heard) = crate::progress::heard::during(|| {
+                crate::destructive::volume::plan_retire(&conn, LABEL, true).unwrap()
+            });
+            assert_eq!(
+                heard.stderr,
+                vec![format!("warning: {FACT}")],
+                "the impact line"
+            );
+            assert_eq!(tier_two(plan.tier(&conn, &config).unwrap()), vec![FACT]);
+            let dry = Globals {
+                dry_run: true,
+                ..Globals::default()
+            };
+            volume_retire(&conn, &config, LABEL, dry).expect("a dry run");
+            assert_eq!(status_of(&conn, "volumes", v), "sealed");
+
+            let json = Globals {
+                json: true,
+                ..Globals::default()
+            };
+            let err = volume_retire(&conn, &config, LABEL, json).expect_err("no consent");
+            assert!(err.to_string().contains(FACT), "{err}");
+            let (code, payload, _) =
+                as_main_reports_it(&["tapectl", "--json", "volume", "retire", LABEL], err);
+            let payload = payload.expect("the refusal's object");
+            assert_eq!(code, 2);
+            assert_eq!(
+                payload["version_conflicts"][0]["unit"], "photos",
+                "{payload}"
+            );
+            assert_eq!(payload["version_conflicts"][0]["verdict"], "differ");
+            assert_eq!(payload["version_conflicts"][0]["reason"], FACT);
+            assert_eq!(status_of(&conn, "volumes", v), "sealed");
+
+            super::volume_unretire_inverse::retire(&conn);
+            assert_eq!(status_of(&conn, "volumes", v), "retired");
+            assert!(version_conflicts_pending(&conn, None).unwrap().is_empty());
+            volume_unretire(&conn, LABEL, Globals::default()).expect("returned to service");
+            let open = version_conflicts_pending(&conn, Some(v)).unwrap();
+            assert_eq!(open.len(), 1, "open again: {open:?}");
+            assert_eq!(open[0].fact(), FACT);
+        }
+
+        /// `cartridge retire` and `cartridge mark-erased` of the cartridge
+        /// that volume is on: the same fact, and the same refusal without
+        /// consent. A refused unit's mark is said in its own words.
+        #[test]
+        fn cartridge_retire_and_mark_erased_carry_the_fact() {
+            let (conn, v, _) = setup("sealed");
+            let config = Config::default();
+            mark_for_test(&conn, LABEL, "refused");
+            let refused = version_conflicts_pending(&conn, Some(v)).unwrap()[0].fact();
+            assert!(
+                refused.contains("refused as another unit of that name")
+                    && refused.contains("no other copy of that content is known"),
+                "{refused}"
+            );
+            let crate::destructive::cartridge::CartridgeRetirePlan::Retire(retire) =
+                crate::destructive::cartridge::plan_retire(&conn, BARCODE, true).unwrap()
+            else {
+                panic!("a plan to retire");
+            };
+            assert!(tier_two(retire.tier(&conn, &config).unwrap()).contains(&refused));
+            let erase =
+                crate::destructive::cartridge::plan_mark_erased(&conn, BARCODE, true).unwrap();
+            assert!(tier_two(erase.tier(&conn, &config).unwrap()).contains(&refused));
+
+            let asked = Globals {
+                json: true,
+                ..Globals::default()
+            };
+            for err in [
+                crate::cli::cartridge::cartridge_retire(
+                    &conn, &config, BARCODE, None, false, asked,
+                )
+                .expect_err("no consent"),
+                crate::cli::cartridge::cartridge_mark_erased(&conn, &config, BARCODE, false, asked)
+                    .expect_err("no consent"),
+            ] {
+                assert!(err.to_string().contains(&refused), "{err}");
+                let payload = crate::error::json_payload(&anyhow::Error::from(err))
+                    .cloned()
+                    .expect("the refusal's object");
+                assert_eq!(payload["version_conflicts"][0]["verdict"], "refused");
+            }
+            assert_eq!(status_of(&conn, "volumes", v), "sealed");
+            // `--yes` passes both; marked erased, the volume is given up.
+            let yes = Globals {
+                yes: true,
+                ..Globals::default()
+            };
+            crate::cli::cartridge::cartridge_mark_erased(&conn, &config, BARCODE, false, yes)
+                .expect("--yes passes it");
+            assert_eq!(status_of(&conn, "volumes", v), "erased");
+            assert!(version_conflicts_pending(&conn, None).unwrap().is_empty());
         }
     }
 }

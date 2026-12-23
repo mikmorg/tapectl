@@ -35,7 +35,7 @@ pub(crate) use commit::{
 };
 #[cfg(test)]
 pub(crate) use impacts::refuse_last_eligible_copy;
-pub(crate) use impacts::{below_policy_facts, retire_impacts, RetireImpact};
+pub(crate) use impacts::{below_policy_facts, conflicts_given_up, retire_impacts, RetireImpact};
 pub(crate) use json::{evidence_json, retire_impacts_json, retire_refusal_json};
 
 /// ADR-0012 item 356 (Q76), finding U3: the destructive commands' lookups

@@ -626,8 +626,12 @@ pub fn clean_staging(
                 // (the crash came before its row); and, for either
                 // status, a `.age` whose path an older, interrupted clean
                 // nulled without unlinking it. The prefix carries the stage
-                // set id, so nothing live can match it, and the set is
-                // released below either way.
+                // set id, which `stage create` takes above every id a file
+                // in staging is already named for (review 16 CP-1), so
+                // nothing live and nothing of another catalog's making can
+                // match it, and the set is released below either way. A set
+                // a rebuild made took its id with no such look and never
+                // wrote under its name: nothing is matched by its prefix.
                 let plaintext_orphans: Vec<PathBuf> =
                     find_prefix_orphans(&tx, staging_dir, *stage_set_id)?
                         .into_iter()
@@ -1118,6 +1122,11 @@ fn remove_and_account(path: &Path, report: &mut CleanReport) {
 /// recorded at the second read's path, and the first read's file (the path
 /// a write session froze, perhaps rotted and marked) is left behind; the
 /// slice id is the set's own, so nothing live of another set can match.
+///
+/// Never by the name prefix for a set a rebuild made (`origin = 'rebuilt'`):
+/// the catalog that staged under that name is another one, its id is
+/// SQLite's own and not `stage create`'s, and no file was ever written under
+/// it here. What a recovery read brought back for it is named by slice id.
 fn find_prefix_orphans(
     conn: &Connection,
     staging_dir: &Path,
@@ -1127,7 +1136,8 @@ fn find_prefix_orphans(
         .query_row(
             "SELECT u.uuid, sn.version,
                     (SELECT group_concat(sl.id) FROM stage_slices sl
-                      WHERE sl.stage_set_id = ss.id)
+                      WHERE sl.stage_set_id = ss.id),
+                    ss.origin = 'staged'
              FROM stage_sets ss
              JOIN snapshots sn ON sn.id = ss.snapshot_id
              JOIN units u ON u.id = sn.unit_id
@@ -1138,12 +1148,13 @@ fn find_prefix_orphans(
                     row.get::<_, String>(0)?,
                     row.get::<_, i64>(1)?,
                     row.get::<_, Option<String>>(2)?,
+                    row.get::<_, bool>(3)?,
                 ))
             },
         )
         .ok();
 
-    let Some((uuid, version, slice_ids)) = resolved else {
+    let Some((uuid, version, slice_ids, staged_here)) = resolved else {
         return Ok(Vec::new());
     };
     // `slice_<id>.dat`, the name a recovery read gives each slice it stages.
@@ -1160,7 +1171,10 @@ fn find_prefix_orphans(
     if let Ok(entries) = fs::read_dir(staging_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with(&prefix) && name.ends_with(crate::staging::SLICE_SUFFIX) {
+            if staged_here
+                && name.starts_with(&prefix)
+                && name.ends_with(crate::staging::SLICE_SUFFIX)
+            {
                 found.push(entry.path());
             } else if name.starts_with("clone-") && entry.file_type().is_ok_and(|t| t.is_dir()) {
                 for slice in &read_back_names {
@@ -1568,9 +1582,16 @@ pub fn reclaim_session_dirs_and_lockfiles(
 /// prefix that no `stage_slices.staging_path` names (review 15 Q3, X2-2,
 /// ADR-0012 item 365): what a process killed between [`clean_staging`]'s
 /// commit and its unlinks (a second Ctrl-C, SIGKILL, a power loss) left
-/// behind, named by nothing. A cleaned set never gets new files under its
-/// own prefix (the prefix carries its id, and ids are never reused), so
+/// behind, named by nothing. A cleaned set `stage create` made never gets
+/// new files under its own prefix: the prefix carries its id, and `stage
+/// create` never hands out an id the catalog has used
+/// (`stage_set_id_high_water`) NOR one a file in staging is named for
+/// (`staging::highest_stage_set_id_named_in`; a catalog put back by `db
+/// import` has forgotten ids that files still carry, review 16 CP-1). So
 /// nothing live can match; a path a row names again (a read-back) is kept.
+/// Only such sets (`origin = 'staged'`): a set a rebuild made is `cleaned`
+/// from the start, under an id taken with no look at staging, and a file
+/// under its name is another catalog's staging.
 /// Clone directories keep their own age rule ([`reclaim_recovery_read_dirs`]).
 /// One read of the staging directory and one statement, then one lookup per
 /// file found.
@@ -1603,7 +1624,7 @@ fn reclaim_cleaned_sets_ciphertext(
             "SELECT u.uuid, sn.version, ss.id FROM stage_sets ss
                JOIN snapshots sn ON sn.id = ss.snapshot_id
                JOIN units u ON u.id = sn.unit_id
-              WHERE ss.status = 'cleaned'",
+              WHERE ss.status = 'cleaned' AND ss.origin = 'staged'",
         )?
         .query_map([], |r| {
             Ok(crate::staging::archive_base_prefix(
@@ -4065,6 +4086,51 @@ mod tests {
         assert!(named.exists(), "a row still names it");
         assert!(other_set.exists(), "no cleaned set has that prefix");
         assert!(in_clone.exists(), "clone directories keep their age rule");
+    }
+
+    /// The second delta review's item 1: a set a rebuild made has SQLite's
+    /// own id, so its name prefix can be the one another catalog staged
+    /// under in this directory. Neither pass deletes by it: not the release
+    /// of the set once a recovery read staged it again, not the sweep of
+    /// `cleaned` sets. Its own read-back copy still goes with it.
+    #[test]
+    fn a_rebuilt_sets_name_prefix_deletes_nothing() {
+        for status in ["staged", "cleaned"] {
+            let (conn, set, path, dir) = seed_stage_set_with_status(status);
+            conn.execute("UPDATE stage_sets SET origin = 'rebuilt'", [])
+                .unwrap();
+            let prefix = crate::staging::archive_base_prefix("u-uuid", 1, set);
+            let others: Vec<PathBuf> = (1..=2)
+                .map(|n| dir.path().join(format!("{prefix}{n}.tar.age")))
+                .collect();
+            for f in &others {
+                std::fs::write(f, b"another catalog staged this").unwrap();
+            }
+            let slice: i64 = conn
+                .query_row("SELECT id FROM stage_slices", [], |r| r.get(0))
+                .unwrap();
+            let clone = dir.path().join("clone-L1-uuid");
+            std::fs::create_dir(&clone).unwrap();
+            let read_back = clone.join(format!("slice_{slice}.dat"));
+            std::fs::write(&read_back, b"an earlier read-back").unwrap();
+
+            let config = config_for(dir.path());
+            let mut report = clean_staging(&conn, &config, true, CleanScope::Whole).unwrap();
+            let db_file = dir.path().join("tapectl.db");
+            reclaim_session_dirs_and_lockfiles(&conn, &config, &db_file, false, &mut report)
+                .unwrap();
+
+            for f in &others {
+                assert!(f.exists(), "{status}: {} was removed", f.display());
+            }
+            if status == "staged" {
+                assert!(!path.exists(), "the set's recorded slice is released");
+                assert!(!read_back.exists(), "and its own earlier read-back");
+                assert_eq!(report.files_removed, 2, "{report:?}");
+            } else {
+                assert_eq!(report.files_removed, 0, "{report:?}");
+            }
+        }
     }
 
     /// A `completed` write of the whole set on a new sealed volume `label`.

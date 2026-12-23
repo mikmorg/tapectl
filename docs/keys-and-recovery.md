@@ -1014,6 +1014,11 @@ is the same procedure for a service-user host.
    (done, with warnings: under `--json` it prints its report, with no `error`
    key, as every exit-1 command does; a refused unit's exit 2 is the error
    document).
+   A version the catalog already holds under that number with other content
+   is not recorded from the later tape either (`conflict:`, `--json`
+   `version_conflicts`, exit 1): the tape rebuilt first owns the number, and
+   [troubleshooting](troubleshooting.md#catalog-rebuild-conflict-a-version-on-this-tape-is-not-the-catalogs)
+   says how to read the other.
    Settle each by hand, by the newer tape. `--label` is a wrong-tape guard:
    ```bash
    tapectl catalog rebuild --from-volume --key escrow.key --device "$TAPE" --label L8-0002
@@ -1304,7 +1309,11 @@ tapectl audit
   step 6) is as old as the last `key escrow-kit`, so both lists can be long.
 - **A backup is only as new as the last copy taken.** For each volume sealed
   after the backup was taken, run `catalog rebuild --from-volume` as in runbook C,
-  step 7. When the backup still holds that write's staging (the version reads
+  step 7. A tape whose version of a unit is other content than the version of
+  that number the backup holds (a snapshot taken again after the import, then
+  an older tape rebuilt) is not recorded under it: the rebuild prints
+  `conflict:`, exits 1 and marks the volume
+  ([troubleshooting](troubleshooting.md#catalog-rebuild-conflict-a-version-on-this-tape-is-not-the-catalogs)). When the backup still holds that write's staging (the version reads
   `staged` and `stage list` shows its set), run a full `tapectl volume verify
   <label>` on the rebuilt volume before `stage clean` or the next write's
   release frees that staging: the rebuild records the volume as sealed from its

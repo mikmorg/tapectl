@@ -1326,10 +1326,21 @@ fn stage_create_inner(
     // Issue #368: other stages may hold the catalog meanwhile, so the whole
     // sequence is retried under the busy policy (#377); an attempt that
     // fails rolls back and drops its lock.
+    //
+    // Review 16 CP-1: the staging directory is read first, under the
+    // admission lock and outside the transaction, for the highest stage set
+    // id any name in it carries. The new id is above that too
+    // ([`highest_stage_set_id_named_in`]).
+    let named_on_disk = highest_stage_set_id_named_in(staging_dir)?;
     let (stage_set_id, stage_lock) = busy::retry(BusyPolicy::DEFAULT, "the new stage set", || {
         let insert_tx = busy::immediate_tx(conn)?;
-        let stage_set_id =
-            insert_stage_set(&insert_tx, snapshot_id, resolved.slice_size, &compression)?;
+        let stage_set_id = insert_stage_set(
+            &insert_tx,
+            snapshot_id,
+            resolved.slice_size,
+            &compression,
+            named_on_disk,
+        )?;
         let stage_lock = lock::acquire(&paths.db_file, stage_set_id)?;
         insert_tx.commit()?;
         Ok((stage_set_id, stage_lock))
@@ -1748,6 +1759,12 @@ const STAGE_SET_HIGH_WATER: &str = "stage_set_id_high_water";
 /// (a migration), so the highest id ever issued is kept in `meta` instead
 /// and the new id is one above both it and the table's own maximum.
 ///
+/// Nor is it one a file in the staging directory is named for
+/// (`named_on_disk`, [`highest_stage_set_id_named_in`]; review 16 CP-1): the
+/// mark and the table are the CATALOG's memory, and `db import` puts an
+/// older catalog in its place, whose mark is lower than ids the replaced
+/// catalog handed out and whose files are still in staging.
+///
 /// Call it inside the transaction that inserts the row: that transaction is
 /// IMMEDIATE, so the write lock serialises two stages reading the mark.
 fn insert_stage_set(
@@ -1755,6 +1772,7 @@ fn insert_stage_set(
     snapshot_id: i64,
     slice_size: i64,
     compression: &str,
+    named_on_disk: i64,
 ) -> Result<i64> {
     use rusqlite::OptionalExtension;
     let marked: i64 = tx
@@ -1769,7 +1787,19 @@ fn insert_stage_set(
     let held: i64 = tx.query_row("SELECT COALESCE(MAX(id), 0) FROM stage_sets", [], |row| {
         row.get(0)
     })?;
-    let id = marked.max(held) + 1;
+    // Checked: the mark is stored, so an id with nothing above it would stop
+    // every later stage, and an unchecked sum would do it by a panic.
+    let id = marked
+        .max(held)
+        .max(named_on_disk)
+        .checked_add(1)
+        .ok_or_else(|| {
+            TapectlError::Other(format!(
+                "stage create refused: this catalog has handed out stage set id {}, the last \
+                 there is, so no id is left for a new stage set. Nothing was staged.",
+                i64::MAX
+            ))
+        })?;
     tx.execute(
         "INSERT INTO stage_sets (id, snapshot_id, slice_size, compression, encrypted)
          VALUES (?1, ?2, ?3, ?4, 1)",
@@ -1781,6 +1811,79 @@ fn insert_stage_set(
         params![STAGE_SET_HIGH_WATER, id.to_string()],
     )?;
     Ok(id)
+}
+
+/// The highest stage set id that any slice's name in `staging_dir` carries, 0
+/// when none does (review 16 CP-1, the CTO's ruling of 2026-12-22).
+///
+/// A staged slice is `{unit}_v{version}_s{id}.{n}.tar.age`
+/// ([`archive_base_name`], [`files::slice_file_name`]), and everything that
+/// removes a set's files finds them by the set's name up to its first dot:
+/// a failed stage's cleanup ([`cleanup_failed_stage_set`]) and `stage
+/// clean`'s three passes (a failed set, a released set, a cleaned set's
+/// leftover ciphertext). Each is right only while no file of another set
+/// wears that name, which the catalog alone cannot promise: a catalog put
+/// back from an older backup (`db import`) has forgotten the ids handed out
+/// since, and the slices staged under them are still here, some of them the
+/// only staged copy of their content. So the name every one of those passes
+/// matches is read here, for every unit, and a new stage set's id is above
+/// all of them: it then shares its name with no file already in staging,
+/// and none of those passes can reach a file of another catalog's making.
+///
+/// Read before the IMMEDIATE transaction that inserts the row, under the
+/// admission lock, which every `stage create` takes once its staging
+/// directory is there and holds until its stage set is committed. A stage
+/// writes its first slice after that commit, so a name another stage puts
+/// here in between carries an id its committed set already holds, and the
+/// table's own highest id covers it.
+///
+/// The directory exists ([`files::StagingDir::prepare`] made it), so a
+/// directory that cannot be read is an error: an id chosen without it could
+/// be one a file is named for. An id that is not a number, or above
+/// [`HIGHEST_NAMED_STAGE_SET_ID`], is another program's name and is passed
+/// over.
+fn highest_stage_set_id_named_in(staging_dir: &Path) -> Result<i64> {
+    let unread = |e| staging_io_error("cannot read staging directory", staging_dir, e);
+    let mut highest = 0;
+    for entry in fs::read_dir(staging_dir).map_err(unread)? {
+        let name = entry.map_err(unread)?.file_name();
+        if let Some(id) = stage_set_id_in_name(&name.to_string_lossy()) {
+            highest = highest.max(id);
+        }
+    }
+    Ok(highest)
+}
+
+/// The highest id read from a file's name. The id a name carries becomes
+/// the catalog's stored mark, and ids only grow from it by one a stage: a
+/// name near the end of the range would leave no id for the stages after it,
+/// for good. No catalog reaches half the range, so a name above it is not a
+/// set's, and no set will ever be given its id and find the file by it.
+const HIGHEST_NAMED_STAGE_SET_ID: i64 = i64::MAX / 2;
+
+/// The stage set id in a staged slice's file name,
+/// `{unit}_v{version}_s{id}.….tar.age`: the name's part before its first dot
+/// is the set's ([`archive_base_name`]), and ends in `_v`, a number, `_s` and
+/// the id.
+///
+/// Not narrower than that (twelve hex digits for the unit, say): a unit's
+/// uuid is whatever its dotfile or its tape gave, [`archive_base_name`]
+/// takes it as it is, and a name the passes that remove a set's files would
+/// match must be read here.
+fn stage_set_id_in_name(name: &str) -> Option<i64> {
+    let (base, rest) = name.split_once('.')?;
+    if !format!(".{rest}").ends_with(files::SLICE_SUFFIX) {
+        return None;
+    }
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (unit_and_version, id) = base.rsplit_once("_s")?;
+    let (_, version) = unit_and_version.rsplit_once("_v")?;
+    if !number(version) || !number(id) {
+        return None;
+    }
+    id.parse::<i64>()
+        .ok()
+        .filter(|id| *id <= HIGHEST_NAMED_STAGE_SET_ID)
 }
 
 /// Record one encrypted slice: its `stage_slices` row (issue #377). The
@@ -5978,7 +6081,7 @@ mod tests {
     fn a_stage_set_id_is_never_reused_after_the_highest_is_deleted() {
         let conn = crate::db::open_memory().unwrap();
         let snapshot_id = bare_snapshot(&conn);
-        let insert = || insert_stage_set(&conn, snapshot_id, 1 << 20, "none").unwrap();
+        let insert = || insert_stage_set(&conn, snapshot_id, 1 << 20, "none", 0).unwrap();
 
         assert_eq!((insert(), insert(), insert()), (1, 2, 3));
         // The highest goes, then the next two: the old behaviour gave 3 back.
@@ -6003,7 +6106,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            insert_stage_set(&conn, snapshot_id, 1 << 20, "none").unwrap(),
+            insert_stage_set(&conn, snapshot_id, 1 << 20, "none", 0).unwrap(),
             42,
             "no mark yet: one above the table's highest"
         );
@@ -6013,10 +6116,234 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            insert_stage_set(&conn, snapshot_id, 1 << 20, "none").unwrap(),
+            insert_stage_set(&conn, snapshot_id, 1 << 20, "none", 0).unwrap(),
             43,
             "a stale mark below the table's highest changes nothing"
         );
+    }
+
+    /// The second delta's item 6: a catalog whose ids are used up refuses a
+    /// new stage set in words, and stores nothing; it never panics on the
+    /// sum. Reached by the stored mark, the table's own highest id, or a
+    /// name's id handed in.
+    #[test]
+    fn a_catalog_with_no_stage_set_id_left_refuses_in_words() {
+        for from in ["mark", "table", "name"] {
+            let conn = crate::db::open_memory().unwrap();
+            let snapshot_id = bare_snapshot(&conn);
+            let named = match from {
+                "mark" => {
+                    conn.execute(
+                        "INSERT INTO meta (key, value) VALUES ('stage_set_id_high_water', ?1)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        params![i64::MAX.to_string()],
+                    )
+                    .unwrap();
+                    0
+                }
+                "table" => {
+                    conn.execute(
+                        "INSERT INTO stage_sets (id, snapshot_id, status, slice_size)
+                         VALUES (?1, ?2, 'cleaned', 524288)",
+                        params![i64::MAX, snapshot_id],
+                    )
+                    .unwrap();
+                    0
+                }
+                _ => i64::MAX,
+            };
+            let sets = |conn: &Connection| -> i64 {
+                conn.query_row("SELECT COUNT(*) FROM stage_sets", [], |r| r.get(0))
+                    .unwrap()
+            };
+            let before = sets(&conn);
+            let err = insert_stage_set(&conn, snapshot_id, 1 << 20, "none", named).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("no id is left for a new stage set"),
+                "{from}: {err}"
+            );
+            assert_eq!(sets(&conn), before, "{from}: nothing is inserted");
+        }
+    }
+
+    /// Review 16 CP-1: the id is also above every id a slice's name in the
+    /// staging directory carries, whatever the catalog remembers.
+    #[test]
+    fn a_stage_set_id_is_above_every_id_a_staged_file_is_named_for() {
+        let conn = crate::db::open_memory().unwrap();
+        let snapshot_id = bare_snapshot(&conn);
+        assert_eq!(
+            insert_stage_set(&conn, snapshot_id, 1 << 20, "none", 17).unwrap(),
+            18
+        );
+        assert_eq!(
+            insert_stage_set(&conn, snapshot_id, 1 << 20, "none", 3).unwrap(),
+            19,
+            "a lower name on disk lowers nothing"
+        );
+    }
+
+    /// The names the scan reads an id from are the ones a set's files are
+    /// found by: everything before the first dot, ending `_s<id>`, of a name
+    /// that ends `.tar.age`. Any unit's; nothing else's.
+    #[test]
+    fn the_highest_id_named_in_staging_is_read_from_slice_names_of_any_unit() {
+        let dir = TempDir::new().unwrap();
+        assert_eq!(highest_stage_set_id_named_in(dir.path()).unwrap(), 0);
+        for name in [
+            "aaaaaaaabbbb_v1_s4.1.tar.age",
+            "ccccccccdddd_v12_s31.7.tar.age",
+            // Found by the same prefix as a slice, so it counts.
+            "ccccccccdddd_v12_s40.partial.tar.age",
+            // Not a staged slice's name: none of these is read.
+            "ccccccccdddd_v12_s900.1.tar",
+            "ccccccccdddd_v12_s901",
+            "ccccccccdddd_v12_sx.1.tar.age",
+            "ccccccccdddd_v12_s-5.1.tar.age",
+            "ccccccccdddd_v12_s+77.1.tar.age",
+            "ccccccccdddd_v12_s.1.tar.age",
+            "notes.tar.age",
+            // No version before the id, or none that is a number.
+            "ccccccccdddd_s950.1.tar.age",
+            "ccccccccdddd_vx_s951.1.tar.age",
+            // No room left above it for the stages to come (the second
+            // delta's item 6), and one that is no i64 at all.
+            "ccccccccdddd_v12_s9223372036854775807.1.tar.age",
+            "ccccccccdddd_v12_s9223372036854775806.1.tar.age",
+            "ccccccccdddd_v12_s4611686018427387904.1.tar.age",
+            "ccccccccdddd_v12_s99999999999999999999999.1.tar.age",
+        ] {
+            fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        fs::create_dir(dir.path().join("clone-L6-0001-uuid")).unwrap();
+        assert_eq!(highest_stage_set_id_named_in(dir.path()).unwrap(), 40);
+
+        let gone = dir.path().join("not-there");
+        let err = highest_stage_set_id_named_in(&gone).unwrap_err();
+        assert!(
+            err.to_string().contains("cannot read staging directory"),
+            "a directory that cannot be read is an error, never id 0: {err}"
+        );
+    }
+
+    /// Review 16 CP-1 (the CTO's ruling of 2026-12-22): a catalog put back
+    /// from an older backup has forgotten the stage sets made since, and
+    /// their slices are still in staging, under the very names its next
+    /// stage sets would take. `stage create` used to take such an id, fail
+    /// with `File exists`, and its cleanup (and any later `stage clean`)
+    /// removed the other timeline's file by the name they shared. The new
+    /// id is above every id a file in staging is named for, so the stage
+    /// succeeds at the first try, and the files that were there outlive it,
+    /// a failed stage, and `stage clean` of the new sets, forced too.
+    #[test]
+    fn a_stage_beside_another_timelines_slices_takes_a_new_id_and_leaves_them() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, mut config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        config.defaults.slice_size = "64K".to_string();
+        fs::write(src.join("noise.bin"), noise(200 * 1024)).unwrap();
+        let snap_id = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        let (uuid, version): (String, i64) = conn
+            .query_row(
+                "SELECT u.uuid, s.version FROM snapshots s JOIN units u ON u.id = s.unit_id
+                 WHERE s.id = ?1",
+                params![snap_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        // What the replaced catalog staged after the backup was made: this
+        // unit's same version under ids 1 to 4 (the ids this catalog would
+        // hand out next), and another unit's under 9.
+        let staging = Path::new(&config.staging.directory).to_path_buf();
+        let mut theirs: Vec<PathBuf> = Vec::new();
+        for id in 1..=4 {
+            for n in 1..=2 {
+                theirs.push(staging.join(files::slice_file_name(
+                    &archive_base_name(&uuid, version, id),
+                    n,
+                )));
+            }
+        }
+        theirs.push(staging.join("ffffffffffff_v7_s9.1.tar.age"));
+        for f in &theirs {
+            fs::write(f, b"another timeline's staged slice").unwrap();
+        }
+        let untouched = |when: &str| {
+            for f in &theirs {
+                assert_eq!(
+                    fs::read(f).ok().as_deref(),
+                    Some(&b"another timeline's staged slice"[..]),
+                    "{when}: {} is not this catalog's to remove",
+                    f.display()
+                );
+            }
+        };
+        let ours = |id: i64| -> Vec<String> {
+            let prefix = archive_base_prefix(&uuid, version, id);
+            let mut names: Vec<String> = fs::read_dir(&staging)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with(&prefix))
+                .collect();
+            names.sort();
+            names
+        };
+
+        // A stage that fails after tar: its cleanup removes its own slices.
+        failpoint::arm(failpoint::AFTER_TAR);
+        let err = stage_create(&conn, &paths, &config, snap_id, false).unwrap_err();
+        assert!(
+            !err.to_string().contains("File exists"),
+            "the failure is the one this test arms: {err}"
+        );
+        let failed: i64 = conn
+            .query_row("SELECT MAX(id) FROM stage_sets", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(failed, 10, "one above the highest id named in staging");
+        assert!(
+            ours(failed).is_empty(),
+            "the failed set's own slices are gone"
+        );
+        untouched("after a failed stage");
+
+        // The stage itself, at the first try.
+        let staged = stage_create(&conn, &paths, &config, snap_id, false)
+            .expect("the stage succeeds beside the other timeline's files");
+        assert_eq!(staged, 11);
+        assert!(
+            ours(staged).len() >= 2,
+            "positive control: the new set has its slices in staging"
+        );
+        untouched("after a stage");
+
+        // The next command's open marks the failed set, and `stage clean`
+        // releases it; forced, it releases the staged one too.
+        drop(conn);
+        let conn = crate::db::open(&paths.db_file).unwrap();
+        let status = |id: i64| -> String {
+            conn.query_row(
+                "SELECT status FROM stage_sets WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(status(failed), "failed", "positive control");
+        for force in [false, true] {
+            clean::clean_staging(&conn, &config, force, clean::CleanScope::Whole).unwrap();
+            untouched(if force {
+                "after stage clean --force"
+            } else {
+                "after stage clean"
+            });
+        }
+        assert_eq!(status(failed), "cleaned");
+        assert_eq!(
+            status(staged),
+            "cleaned",
+            "positive control: forced, it went"
+        );
+        assert!(ours(staged).is_empty(), "and its slices with it");
     }
 
     /// Rewrite the unit dotfile's `[excludes]` after the snapshot was taken:
