@@ -209,6 +209,9 @@ pub fn sync_collection_with_config(
         Default::default()
     };
     let mut overlay = PathOverlay::default();
+    // The problems below that are nested refusals, by their place in
+    // `report.problems`: each one's way out is judged after the walk.
+    let mut nested_refusals = Vec::new();
     for dir in dirs {
         if let Some((uuid, group)) = duplicated.iter().find(|(_, g)| g.contains(&dir)) {
             report.problems.push(folder_problem(
@@ -226,9 +229,27 @@ pub fn sync_collection_with_config(
             dry_run,
             report: &mut report,
             overlay: &mut overlay,
+            nested: false,
         };
-        if let Err(problem) = sync.one_directory(&dir) {
+        let outcome = sync.one_directory(&dir);
+        let nested = sync.nested;
+        if let Err(problem) = outcome {
+            if nested {
+                nested_refusals.push(report.problems.len());
+            }
             report.problems.push(problem);
+        }
+    }
+    // Review 16 WP-2: the way out of a nested refusal, judged once the walk
+    // has registered what it registers. A folder refused early in the walk
+    // would else be offered a depth that a unit registered later in the same
+    // walk contradicts, and the two offers would send the operator back and
+    // forth.
+    if !nested_refusals.is_empty() {
+        if let Some(way_out) = depth_way_out(conn, lib, &root, &overlay) {
+            for k in nested_refusals {
+                report.problems[k].message.push_str(&format!(". {way_out}"));
+            }
         }
     }
 
@@ -476,6 +497,8 @@ struct DirSync<'a> {
     dry_run: bool,
     report: &'a mut SyncReport,
     overlay: &'a mut PathOverlay,
+    /// The folder was refused as nested in a unit, or as holding one.
+    nested: bool,
 }
 
 impl DirSync<'_> {
@@ -501,7 +524,10 @@ impl DirSync<'_> {
                     let name = self.checked_name(dir, &abs_str)?;
                     let new =
                         plan_path_keyed_unit(self.conn, self.config, self.lib, &name, &abs_str)
-                            .map_err(fail)?;
+                            .map_err(|e| {
+                                self.nested = matches!(e, TapectlError::NestedUnit(_));
+                                fail(e)
+                            })?;
                     if self.dry_run {
                         self.overlay.created.push((name.clone(), abs_str.clone()));
                     } else {
@@ -570,7 +596,10 @@ impl DirSync<'_> {
             &[],
             self.lib.archive_set.as_deref(),
         )
-        .map_err(|e| fail(nested_with_its_way_out(self.conn, self.lib, &abs_str, e)))?;
+        .map_err(|e| {
+            self.nested = matches!(e, TapectlError::NestedUnit(_));
+            fail(e)
+        })?;
         if self.dry_run {
             self.writable(dir, &abs_str)?;
             self.overlay.created.push((name.clone(), abs_str.clone()));
@@ -853,27 +882,32 @@ struct PathKeyedUnit {
     checksum_mode: String,
 }
 
-/// The way out of a nested path-keyed folder that a changed `unit_depth`
-/// made (review 16 WP-2): the collection's registered units that hold
-/// `abs_str`, or that it holds, sit at another depth below the root than the
-/// one the collection now walks, so the depth goes back to theirs. `None`
-/// when that is not what happened (the unit in the way is not this
-/// collection's, or its units are at more depths than one): the refusal then
-/// says what it found and offers nothing.
+/// The way out of a nested folder that a changed `unit_depth` made (review
+/// 16 WP-2): EVERY unit under the collection's root, with the folders this
+/// walk registered (in a dry run: would register, `overlay`), sits at one
+/// depth below the root, and it is not the depth the collection now walks,
+/// so the depth goes back to theirs. `None` when the units stand at more
+/// depths than one: no single depth takes every one of them, a depth offered
+/// for one refusal would make the next, and the refusal then says what it
+/// found and offers nothing.
 ///
-/// Never "exclude the folder": a folder inside a unit is that unit's
-/// content, and an exclusion would take it out of the archive.
-fn depth_way_out(conn: &Connection, lib: &CollectionConfig, abs_str: &str) -> Option<String> {
-    let root = super::canonical_root(lib).ok()?;
-    let folder = Path::new(abs_str);
-    let mut depths: Vec<usize> = super::units_under_root(conn, &root)
+/// Never "exclude the folder": the collection's `exclude` governs this walk
+/// alone, and a pattern for each folder inside each unit is no way back from
+/// a changed depth.
+fn depth_way_out(
+    conn: &Connection,
+    lib: &CollectionConfig,
+    root: &str,
+    overlay: &PathOverlay,
+) -> Option<String> {
+    let mut depths: Vec<usize> = super::units_under_root(conn, root)
         .ok()?
         .into_iter()
         .filter_map(|u| u.current_path)
-        .filter(|p| folder.starts_with(p) || Path::new(p).starts_with(folder))
+        .chain(overlay.created.iter().map(|(_, path)| path.clone()))
         .filter_map(|p| {
             Path::new(&p)
-                .strip_prefix(&root)
+                .strip_prefix(root)
                 .ok()
                 .map(|below| below.components().count())
         })
@@ -888,26 +922,6 @@ fn depth_way_out(conn: &Connection, lib: &CollectionConfig, abs_str: &str) -> Op
             lib.unit_depth, lib.name
         )),
         _ => None,
-    }
-}
-
-/// A nested refusal with [`depth_way_out`]'s way out after it, when there is
-/// one; any other error as it is. Both branches of a sync's registration
-/// (with a dotfile and without) refuse a nested folder through this.
-fn nested_with_its_way_out(
-    conn: &Connection,
-    lib: &CollectionConfig,
-    abs_str: &str,
-    e: TapectlError,
-) -> TapectlError {
-    match e {
-        TapectlError::NestedUnit(conflict) => {
-            TapectlError::NestedUnit(match depth_way_out(conn, lib, abs_str) {
-                Some(way_out) => format!("{conflict}. {way_out}"),
-                None => conflict,
-            })
-        }
-        other => other,
     }
 }
 
@@ -932,8 +946,7 @@ fn plan_path_keyed_unit(
     // one, is refused: neither could ever be snapshotted, and no command
     // removes a unit. A `unit_depth` raised on a synced collection is how
     // such a folder is walked.
-    crate::unit::nesting::check_nesting(conn, abs_str)
-        .map_err(|e| nested_with_its_way_out(conn, lib, abs_str, e))?;
+    crate::unit::nesting::check_nesting(conn, abs_str)?;
     // Path-keyed units have no dotfile to read an archive set from, but the
     // `CollectionConfig` itself carries one — and the dotfile-backed branch
     // of the same `collection sync` already passes `lib.archive_set` through
@@ -1614,6 +1627,44 @@ mod tests {
                 report.problems.is_empty(),
                 "dotfiles={dotfiles}: {errors:?}"
             );
+        }
+    }
+
+    /// Review 16's second delta, item 2: units under one root at two depths
+    /// leave no depth to go back to. `showA` stands at depth 1; the sync at
+    /// depth 2 refuses `showA/s01` and, in the same walk, registers
+    /// `showC/e01` at depth 2. A depth offered for either refusal makes the
+    /// other, so neither names one: not the walk that made the second depth
+    /// (dry or real), not the walk at the depth the first offer named.
+    #[test]
+    fn a_nested_refusal_offers_no_depth_when_the_roots_units_stand_at_two() {
+        for dotfiles in [false, true] {
+            let conn = db::open_memory().unwrap();
+            seed_tenant(&conn, "media");
+            let root = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(root.path().join("showA/s01")).unwrap();
+            let mut lib = test_lib(root.path(), "media");
+            lib.dotfiles = dotfiles;
+            let (report, _) = sync_collection(&conn, &lib, false, &[]).unwrap();
+            assert_eq!(report.created, 1, "the control: showA registers at depth 1");
+
+            std::fs::create_dir_all(root.path().join("showC/e01")).unwrap();
+            for (unit_depth, dry_run, created) in [(2, true, 1), (2, false, 1), (1, false, 0)] {
+                let said = format!("dotfiles={dotfiles} depth={unit_depth} dry_run={dry_run}");
+                lib.unit_depth = unit_depth;
+                let (report, errors) = sync_collection(&conn, &lib, dry_run, &[]).unwrap();
+                assert_eq!(
+                    (report.created, report.refused_folders()),
+                    (created, 1),
+                    "{said}: {errors:?}"
+                );
+                assert!(
+                    errors
+                        .iter()
+                        .all(|m| m.contains("nested unit") && !m.contains("config set")),
+                    "{said}: {errors:?}"
+                );
+            }
         }
     }
 
