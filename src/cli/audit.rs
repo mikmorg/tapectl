@@ -449,6 +449,14 @@ const CHECKS: &[Check] = &[
         },
     },
     Check {
+        // r33 (the CTO's ruling of 2026-12-22): a version a tape holds that
+        // a rebuild did not record as the catalog's, until it is settled.
+        name: "version_conflict",
+        scope: Scope::Archive {
+            run: check_version_conflict,
+        },
+    },
+    Check {
         // Issue #308 (ADR-0012, 2026-10-07 item 29): a raised TapeAlert
         // on a live volume's cartridge (`policy::tape_alerts`).
         name: "tape_alert",
@@ -2557,6 +2565,25 @@ fn check_last_verify_failed(ctx: &Ctx<'_>) -> Result<Findings> {
                     checked = v.slices_checked,
                 ),
                 action: format!("clean the drive, then tapectl volume verify {}", v.label),
+            })
+            .collect(),
+    })
+}
+
+// VERSION CONFLICT (r33, the CTO's ruling of 2026-12-22). One warning per
+// open mark (`rebuild::version_conflicts_pending`, one statement), on every
+// run until a rebuild of the tape finds the version the same or the volume
+// is given up. A warning, never a violation (ADR-0004).
+fn check_version_conflict(ctx: &Ctx<'_>) -> Result<Findings> {
+    Ok(Findings {
+        violations: Vec::new(),
+        warnings: crate::volume::rebuild::version_conflicts_pending(ctx.conn, None)?
+            .into_iter()
+            .map(|c| AuditFinding {
+                unit: format!("volume:{}", c.volume),
+                check: "version_conflict".into(),
+                message: format!("{} ({})", c.fact(), c.details),
+                action: c.way_on(),
             })
             .collect(),
     })
@@ -5487,6 +5514,59 @@ mod tests {
         assert_eq!(run(&conn, &config, None, false, false).unwrap(), 0);
     }
 
+    /// r33 ruling 6: one advisory finding per open mark, on every run, with
+    /// how to read the tape; none once the volume is given up.
+    #[test]
+    fn an_open_version_conflict_is_a_warning_on_every_run() {
+        let conn = crate::db::open_memory().unwrap();
+        let config = Config::default();
+        conn.execute(
+            "INSERT INTO volumes (label, backend_type, backend_name, capacity_bytes, status)
+             VALUES ('L6-0001', 'lto', 'lto0', 1000, 'sealed')",
+            [],
+        )
+        .unwrap();
+        let named = |conn: &Connection| -> Vec<AuditFinding> {
+            let (violations, warnings) = collect_findings(conn, &config, None).unwrap();
+            assert!(
+                violations.iter().all(|f| f.check != "version_conflict"),
+                "advisory, never a violation"
+            );
+            warnings
+                .into_iter()
+                .filter(|f| f.check == "version_conflict")
+                .collect()
+        };
+        assert!(named(&conn).is_empty(), "control: no mark, no finding");
+        crate::volume::rebuild::mark_for_test(&conn, "L6-0001", "differ");
+        for _ in 0..2 {
+            let found = named(&conn);
+            assert_eq!(found.len(), 1, "one per mark, every run");
+            assert_eq!(found[0].unit, "volume:L6-0001");
+            assert!(
+                found[0]
+                    .message
+                    .contains("holds unit \"photos\" v3 with other content")
+                    && found[0].message.contains("1 path differs in size"),
+                "{}",
+                found[0].message
+            );
+            assert!(
+                found[0].action.contains("RESTORE.sh")
+                    && found[0].action.contains("tapectl volume retire L6-0001"),
+                "{}",
+                found[0].action
+            );
+        }
+        assert!(
+            run(&conn, &config, None, false, true).unwrap() >= 1,
+            "exit 1 or more"
+        );
+        conn.execute("UPDATE volumes SET status = 'retired'", [])
+            .unwrap();
+        assert!(named(&conn).is_empty(), "given up: answered");
+    }
+
     /// Review 15 Q5 (B7-2): a full readback that failed after an older
     /// pass. Every freshness reader takes the newest PASS, so the volume read
     /// as fresh; now `last_verify_failed` names it, and a newer pass (or a
@@ -7957,7 +8037,7 @@ mod tests {
     mod checks_table {
         use super::*;
 
-        /// The 29 distinct `check` name literals this file's findings can
+        /// The 30 distinct `check` name literals this file's findings can
         /// carry (grep-verified against every `check: "..."` / `check ==
         /// "..."` in this file, non-test code). Every `CHECKS` row name
         /// must be one of these, and every one of these must be covered by
@@ -7992,6 +8072,7 @@ mod tests {
             "released_unwritten",
             "source_missing",
             "last_verify_failed",
+            "version_conflict",
         ];
 
         #[test]
@@ -8015,8 +8096,8 @@ mod tests {
             // four range invariants (#478, X27).
             assert_eq!(
                 names.len(),
-                23,
-                "expected 11 per-unit + 12 archive-wide CHECKS rows, got: {names:?}"
+                24,
+                "expected 11 per-unit + 13 archive-wide CHECKS rows, got: {names:?}"
             );
 
             for &known in KNOWN_CHECK_NAMES {
