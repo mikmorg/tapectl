@@ -179,7 +179,7 @@ scripts/first-run.sh --profile ~/myhost.profile
 
 [docs/install.md](docs/install.md) is the runbook: what each step creates, how to
 resume, reinstall, upgrade, move to a new host, or uninstall. To build by hand:
-`cargo build --release` (binary at `target/release/tapectl`).
+`cargo build --release --locked` (binary at `target/release/tapectl`).
 
 ## Upgrading
 

@@ -1050,7 +1050,7 @@ toolchain_check() {
 # is the binary it made.
 build_release() {
   toolchain_check
-  ( cd "$REPO" && run flock -w 1200 -E 99 "$BUILD_LOCK" cargo build --release ) || die "release build failed (exit 99 = timed out waiting for $BUILD_LOCK: another build is linking)"
+  ( cd "$REPO" && run flock -w 1200 -E 99 "$BUILD_LOCK" cargo build --release --locked ) || die "release build failed (exit 99 = timed out waiting for $BUILD_LOCK: another build is linking)"
   BUILT="$REPO/target/release/tapectl"
   [ -x "$BUILT" ] || BUILT="${CARGO_TARGET_DIR:-$REPO/target}/release/tapectl"
 }
@@ -1369,7 +1369,7 @@ else
     explain <<'EOF'
 The release binary, built from the checkout under the build lock: a few minutes. It is a new artifact whatever an earlier build proved, which is why step 9 rehearses it on a test cartridge.
 EOF
-    confirm "Build the release binary from $TAG now (cargo build --release)?" || die "stopped before the build; nothing has changed since step 3"
+    confirm "Build the release binary from $TAG now (cargo build --release --locked)?" || die "stopped before the build; nothing has changed since step 3"
     build_release
     NEW_BIN="$BUILT"
   fi
@@ -1755,7 +1755,7 @@ if [ "$SKIP_BUILD" = 1 ]; then note "--skip-build"; else
 explain <<'EOF'
 Production runs the RELEASE binary: the same source with optimisation on, and it matters here — staging hashes and encrypts every byte, and a debug build does that roughly ten times slower than release (a 20 GiB stage took 19 minutes on the release binary on this host, 2026-09-23; the debug attempt was abandoned). Whatever an earlier build proved, the binary you build now is a new artifact, which is why step 12 rehearses it on a test cartridge before step 13 trusts it with data. Install it to /usr/local/bin: the service user cannot execute a binary under your home.
 EOF
-if confirm "Build the release binary now (cargo build --release; a few minutes)?"; then
+if confirm "Build the release binary now (cargo build --release --locked; a few minutes)?"; then
   build_release
   TAPECTL="$BUILT"
   if confirm "Install it to $INSTALL_BIN (sudo)?"; then run sudo install -m 0755 "$TAPECTL" "$INSTALL_BIN"; TAPECTL="$INSTALL_BIN"; fi

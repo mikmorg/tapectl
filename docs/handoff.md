@@ -175,11 +175,12 @@ escrow identity, its secret prints there once.
 
    - **step 2** checks the tar against the floor and refuses an older one, and requires age
      1.3 (installing the pinned v1.3.2, as above);
-   - **step 3** builds the release binary from the `v2.5.0` checkout and installs it;
+   - **step 3** builds the release binary from the `v2.5.0` checkout with
+     `cargo build --release --locked`, the dependencies CI tested, and installs it;
      `tapectl --version` reads `tapectl 2.5.0 (v2.5.0, <date>)`;
    - **step 5** creates the service user's home, **step 7** mints the new post-quantum escrow
-     (write its secret on the paper now; never run this step under `script` or `tee`) and the
-     new operator key, writes `[tar] binary`, and with `OPS_GROUP` writes `[ops] group` again;
+     (write its secret on the paper now; never run this step under `script` or `tee`; it goes
+     no further until you type `written`) and the new operator key, writes `[tar] binary`, and with `OPS_GROUP` writes `[ops] group` again;
    - **step 8** registers the drive with `post_warning_bytes = 99008M` from the profile;
    - **step 9** generates the Heir Kit in `~/tapectl-heir-kit` (empty, once the 1.9.2 kit is
      moved aside as above), with a copy of the installed tapectl and
