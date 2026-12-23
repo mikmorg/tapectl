@@ -556,7 +556,7 @@ heir kit written to ~/heir-kit
   COVER.txt        the printable cover sheet (print this)
   escrow-kit.html  same content with a QR, for a browser's print dialog
   catalog.db.age   encrypted catalog, 776.5 KiB, covering 1 sealed volume
-  RESTORE.sh       this build's restore script, as file 2 of every tape it writes, 303.3 KiB, sha256 c6ebcbd8f34dbe90f3da8ca8865bb0a31bc0af36cde318b91d92ac001c6e89c0 (named on the sheet)
+  RESTORE.sh       this build's restore script, as file 2 of every tape it writes, 306.6 KiB, sha256 df8736a29274d89df095adac577a286027b6824756b5b6d799afcd1cfc9b128e (named on the sheet)
   tapectl-2.4.0    the program that made this kit, <its size>, sha256 <its sha256> (named on the sheet)
   age              age v1.3.2, static, for the heir, 6.7 MiB, sha256 eb7dd1b518f0a307c99cd97782623c5321da049154b04acd2d98d21aa7bc9b2c (named on the sheet)
   age-keygen       age-keygen v1.3.2, static, 3.9 MiB, sha256 0a0009db842259d6717f7eeb30acb6b90d2a2eb924c6acd0a0db0ca1f1537899 (named on the sheet)
