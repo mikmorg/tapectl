@@ -2954,7 +2954,7 @@ filesystem that holds more than it reports free, such as a compressed or thin-pr
 ```
 
 `restore file` adds one more way out: "or put the file's extraction on another disk with --scratch DIR". A restore of
-a unit has no such way, because it writes no slice to disk and `--scratch` changes nothing about what it needs.
+a unit has no such way, and no `--scratch`, because it writes no slice to disk.
 
 `<why>` names which of two restores this is, because they need different room:
 
@@ -2967,7 +2967,7 @@ a unit has no such way, because it writes no slice to disk and `--scratch` chang
   slices that hold it are read.
 
 A repair of a damaged file from another copy extracts that copy's file in a hidden
-directory inside `--to` first (on its filesystem, whatever `--scratch` says). RESTORE.sh,
+directory inside `--to` first (on its filesystem, whatever `restore file --scratch` says). RESTORE.sh,
 the heir's path, asks for the units' size plus about two slices in its work directory
 (`--work DIR`).
 

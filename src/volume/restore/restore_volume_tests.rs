@@ -820,7 +820,6 @@ fn volume_command(label: &str, to: &Path, units: &[&str]) -> RestoreCommands {
         to: to.to_string_lossy().into_owned(),
         units: units.iter().map(|u| u.to_string()).collect(),
         device: Some(DEVICE.to_string()),
-        scratch: None,
         overwrite: false,
         no_space_check: false,
         no_file_check: false,

@@ -615,7 +615,6 @@ fn a_dry_run_through_the_cli_with_no_volume_named_previews_from_the_only_holder(
         to: "/nonexistent/tapectl-dry-run-dest".into(),
         device: Some("/nonexistent/tapectl-dry-run-nst".into()),
         version: None,
-        scratch: None,
         overwrite: false,
         no_space_check: false,
         no_file_check: false,

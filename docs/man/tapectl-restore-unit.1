@@ -4,7 +4,7 @@
 .SH NAME
 tapectl\-restore\-unit \- Restore a unit from a volume
 .SH SYNOPSIS
-\fBtapectl restore unit\fR [\fB\-\-json\fR] [\fB\-\-unit\fR] [\fB\-\-from\fR] <\fB\-\-to\fR> [\fB\-v\fR|\fB\-\-verbose\fR] [\fB\-\-device\fR] [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-\-version\fR] [\fB\-y\fR|\fB\-\-yes\fR] [\fB\-\-config\fR] [\fB\-\-scratch\fR] [\fB\-\-home\fR] [\fB\-\-overwrite\fR] [\fB\-\-no\-space\-check\fR] [\fB\-\-no\-file\-check\fR] [\fB\-\-key\fR] [\fB\-n\fR|\fB\-\-dry\-run\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fIUNIT\fR] 
+\fBtapectl restore unit\fR [\fB\-\-json\fR] [\fB\-\-unit\fR] [\fB\-\-from\fR] <\fB\-\-to\fR> [\fB\-v\fR|\fB\-\-verbose\fR] [\fB\-\-device\fR] [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-\-version\fR] [\fB\-y\fR|\fB\-\-yes\fR] [\fB\-\-config\fR] [\fB\-\-overwrite\fR] [\fB\-\-home\fR] [\fB\-\-no\-space\-check\fR] [\fB\-\-no\-file\-check\fR] [\fB\-\-key\fR] [\fB\-n\fR|\fB\-\-dry\-run\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fIUNIT\fR] 
 .SH DESCRIPTION
 Restore a unit from a volume
 .PP
@@ -31,11 +31,6 @@ Defaults to the only configured drive; required when more than one is configured
 Snapshot version to restore.
 
 Defaults to the newest version of the unit on this volume (the same rule RESTORE.sh applies); a version the volume does not carry is refused, naming the ones it does
-.TP
-\fB\-\-scratch\fR \fI<DIR>\fR
-Not used by a restore of a unit: only `restore file` extracts into a scratch directory.
-
-A restore of a unit writes no slice to disk: each member goes to tar as its slice is read. A repair of a damaged file from another copy of the version builds in a hidden directory inside \-\-to, on the destination\*(Aqs own filesystem so that the file keeps its owner, times, extended attributes and ACL, and removes it when it ends. Only `restore file` puts anything in \-\-scratch
 .TP
 \fB\-\-overwrite\fR
 Restore into a destination that already holds files, replacing any that collide.

@@ -79,3 +79,20 @@ fn unit_init_bulk_is_a_collection_or_unit_init() {
         ],
     );
 }
+
+#[test]
+fn restore_unit_and_volume_take_no_scratch() {
+    gone(
+        "restore unit u --from L1 --to /d --scratch /s",
+        ErrorKind::UnknownArgument,
+        &[
+            "restore unit u --from L1 --to /d",
+            "restore file u f --from L1 --to /d --scratch /s",
+        ],
+    );
+    gone(
+        "restore volume L1 --to /d --scratch /s",
+        ErrorKind::UnknownArgument,
+        &["restore volume L1 --to /d"],
+    );
+}

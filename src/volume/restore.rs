@@ -91,7 +91,8 @@ impl<'a> RestoreTarget<'a> {
 }
 
 /// How `restore unit` and `restore file` may use the disk (issue #406) —
-/// their `--scratch`, `--overwrite` and `--no-space-check` flags.
+/// their `--overwrite` and `--no-space-check` flags, and `restore file`'s
+/// `--scratch`.
 #[derive(Debug, Clone, Default)]
 pub struct RestoreOptions {
     /// Where `restore file`'s `.tapectl-restore-tmp` directory is made: the
@@ -173,7 +174,7 @@ pub fn restore_memory_warning(
 /// `restore file` makes one: it extracts the one file there, then places it.
 pub(crate) const SCRATCH_NAME: &str = ".tapectl-restore-tmp";
 
-/// Where a restore keeps its decrypted slices (issue #406):
+/// Where `restore file` extracts its file (issue #406):
 /// [`SCRATCH_NAME`] inside `--scratch DIR` when given, else inside the
 /// destination — never `$TMPDIR`. The directory is the restore's own: it is
 /// refused if it already exists, and removed when the restore ends.
