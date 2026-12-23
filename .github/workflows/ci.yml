@@ -171,7 +171,7 @@ jobs:
           TAPECTL_REQUIRE_HEIR_TOOLS: "1"
         run: |
           age --version
-          cargo test --locked --test heir_restore --test heir_restore_s6 --test recorded_tape_2_2_0 -- --skip lint_
+          cargo test --locked --test heir_restore --test heir_restore_s6 --test recorded_tape_2_2_0 --test file1_as_written -- --skip lint_
 
   static-asset:
     name: Static binary runs without AVX
