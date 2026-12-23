@@ -2968,9 +2968,10 @@ EOF
       # unplugged since step 2). Nothing in config.toml needs changing.
       die "volume init refused: no drive answers at $DEVICE — switch the drive on and check its cable, then re-run \`$(again13)\`"
     elif grep -q "device_sg is not set" "$INIT_OUT"; then
-      # Issue #431: no device_sg line and none derivable from device_tape (the
-      # drive is not attached, or device_tape is not a /dev/nstN tape node).
-      die "volume init refused: no sg node can be derived from device_tape $DEVICE — attach the drive (lsscsi -g), or set device_sg in [[backends.lto]], then re-run \`$(again13)\`"
+      # Issue #431: no device_sg line and none derivable from device_tape: the
+      # node is there and is not a /dev/nstN tape node the kernel binds an sg
+      # node to. (A node that is not there at all is the branch above.)
+      die "volume init refused: no sg node can be derived from device_tape $DEVICE — point device_tape at the drive's /dev/tape/by-id/…-nst link, or set device_sg in [[backends.lto]] (lsscsi -g lists the nodes), then re-run \`$(again13)\`"
     elif grep -E "already carries a SEALED volume|holds a volume of another layout" "$INIT_OUT" >/dev/null; then
       # The SEALED case (issue #223), and a tapectl volume of another layout
       # (Layout 2, as 1.9.2 wrote it, whose seal is never read: volume-format-v3.md
