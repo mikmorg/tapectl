@@ -2393,8 +2393,9 @@ enum Verdict {
 /// DIFFER: a count or a size both state and disagree on (a size apart by the
 /// unit's dotfile alone agrees: tapectl rewrites it), a path of the tape the
 /// catalog's version lacks, or a path of another kind, size, link target or
-/// sha256. An mtime alone is never evidence, and a path only the catalog
-/// lists is not compared. UNKNOWN: either side has no list, or a regular file
+/// sha256, or a path of the catalog's version the tape's list lacks (an
+/// empty directory is one no count states). An mtime alone is never
+/// evidence. UNKNOWN: either side has no list, or a regular file
 /// has no sha256 on a side and some path's mtime moved (with every mtime
 /// agreeing, the rule `stage create` trusts, #364, it is the same). A version
 /// with no entry at all has no list to have: where the tape lists no file,
@@ -2442,6 +2443,20 @@ fn judge_version(
             l.changed,
             l.examples.join(", ")
         ));
+    }
+    // Review of r33, S2: with a list on both sides, every row of the
+    // catalog's version is one the tape's list names.
+    if let Some(l) = list
+        .as_ref()
+        .filter(|l| l.tape_rows > 0 && l.only_in_catalog != 0)
+    {
+        differs.push(match l.only_in_catalog {
+            1 => "1 path of the catalog's version is not on this tape".to_string(),
+            n if n > 1 => format!("{n} paths of the catalog's version are not on this tape"),
+            _ => {
+                "this tape's list names a path of the catalog's version more than once".to_string()
+            }
+        });
     }
     if !differs.is_empty() {
         return Ok(Verdict::Differ(differs.join("; ")));

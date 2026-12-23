@@ -8038,6 +8038,56 @@ fn an_empty_version_staged_twice_is_the_same_on_its_second_tape() {
     }
 }
 
+/// Review of r33, S2: a path only the catalog's version lists is a
+/// difference too. The catalog's `photos/2019` v7 is the tape's list plus
+/// one empty directory, which no count states (`file_count` counts what is
+/// not a directory): other content, not a copy. Either tape first.
+#[test]
+fn a_path_only_the_catalogs_version_lists_is_other_content() {
+    const ONE_MORE_DIRECTORY: &str =
+        "INSERT INTO paths (unit_id, path) SELECT id, 'photos/2019/empty' FROM units
+          WHERE name = 'photos/2019';
+         INSERT INTO file_versions (snapshot_id, path_id, kind, size_bytes, mtime_ns)
+           SELECT s.id, p.id, 0, 0, 1 FROM snapshots s
+             JOIN paths p ON p.unit_id = s.unit_id AND p.path = 'photos/2019/empty'";
+    const AS_BUILT: &str = "UPDATE snapshots SET file_count = file_count";
+    for with_it_first in [true, false] {
+        let (mut a, mut b) = if with_it_first {
+            two_tapes_edited(Some(ONE_MORE_DIRECTORY), AS_BUILT)
+        } else {
+            two_tapes_edited(None, ONE_MORE_DIRECTORY)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let conn = fresh_db(dir.path());
+        let scratch = tempfile::tempdir().unwrap();
+        let secret = a.operator_secret.clone();
+        rebuild(&conn, &mut a, &secret, scratch.path()).expect("tape A");
+        let report = rebuild(&conn, &mut b, &secret, scratch.path()).expect("tape B");
+        let said: Vec<(&str, &str)> = report
+            .version_conflicts
+            .iter()
+            .map(|c| (c.unit.as_str(), c.verdict.as_str()))
+            .collect();
+        assert_eq!(
+            said,
+            [("photos/2019", "differ")],
+            "with it first: {with_it_first}: {report:?}"
+        );
+        let details = &report.version_conflicts[0].details;
+        if with_it_first {
+            assert!(
+                details.contains("1 path of the catalog's version is not on this tape"),
+                "{details}"
+            );
+        } else {
+            assert!(details.contains("photos/2019/empty"), "{details}");
+        }
+        assert_eq!(copies(&conn, "photos/2019"), 1, "{with_it_first}");
+        assert_eq!(writes_on(&conn, LABEL_B, "photos/2019"), 0);
+        assert_eq!(copies(&conn, "photos/2020"), 2, "the rest of the tape");
+    }
+}
+
 /// A missing hash AND a moved mtime cannot be told: handled as other
 /// content, under its own word, and judged again at the next rebuild of the
 /// tape. Once the catalog's version has its hashes (it was staged), the same

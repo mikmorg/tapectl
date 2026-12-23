@@ -291,6 +291,10 @@ pub struct ListComparison {
     pub catalog_rows: i64,
     /// Paths of the tape's list the catalog's version does not hold.
     pub only_on_tape: i64,
+    /// Rows of the catalog's version the tape's list does not name:
+    /// `catalog_rows` less the tape's rows that matched one (review of r33,
+    /// S2). 0 when the catalog has no row of the version.
+    pub only_in_catalog: i64,
     /// Paths both hold with another kind or link target, or, for a regular
     /// file, another size or another sha256 where both record one.
     pub changed: i64,
@@ -308,7 +312,8 @@ pub struct ListComparison {
 /// catalog, with the catalog's rows, writing nothing (r33, the CTO's ruling
 /// of 2026-12-22). The unit's own dotfile is compared by kind only, as
 /// `stage create` compares it (#562): tapectl rewrites it. A path the
-/// catalog holds and the tape does not is not counted.
+/// catalog holds and the tape does not is counted, not named
+/// (`only_in_catalog`).
 pub fn compare_version(
     conn: &Connection,
     snapshot_id: i64,
@@ -346,6 +351,7 @@ pub fn compare_version(
                     tape_rows: r.get(0)?,
                     catalog_rows: r.get(1)?,
                     only_on_tape: r.get(2)?,
+                    only_in_catalog: 0,
                     changed: r.get(3)?,
                     unhashed: r.get(4)?,
                     mtime_moved: r.get(5)?,
@@ -354,6 +360,7 @@ pub fn compare_version(
                 })
             },
         )?;
+        found.only_in_catalog = found.catalog_rows - (found.tape_rows - found.only_on_tape);
         if found.only_on_tape + found.changed > 0 {
             found.examples = conn
                 .prepare(&format!(
