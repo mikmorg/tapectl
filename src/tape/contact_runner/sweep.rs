@@ -269,6 +269,66 @@ pub(super) fn collect_and_record_health(
         header.as_deref(),
         identity,
     );
+    if let Some(line) = found_line(&sweep, trigger) {
+        crate::progress::say(&line);
+    }
+}
+
+/// The one line a command's own sweep says when it read a raised TapeAlert
+/// flag or an uncorrected error (review 17 IO-1); `None` when it read
+/// neither, and then the sweep says nothing, as before.
+///
+/// Until this the sweep journalled what it read and the command told the
+/// operator nothing: a write on a drive that had just raised "Hardware A"
+/// ended as a clean write. On a drive that clears page 0x2E when it is read
+/// the next `drive poll` saw nothing either, so the journal row was the
+/// only trace. The rows, the exit code and every `--json` document are as
+/// they were; this is a line on stderr and in the session log
+/// ([`crate::progress::say`], which `--quiet` does not silence: it silences
+/// progress, never a warning).
+///
+/// Said here, at the one place a contact's sweep is taken, so no command
+/// says it for itself. `drive poll` is not a caller: its sweep is
+/// [`strict_sweep`], and its report names the same facts on its own lines.
+///
+/// The flags are named as the poll, the report and the audit name them
+/// ([`crate::tape::alert_sightings::journal_flags`]), and the count is the
+/// one the `health_logs` row holds. Pages 0x02/0x03 count the tape loaded,
+/// so a second command on the same load says the same count again.
+fn found_line(sweep: &log_pages::Sweep, trigger: Operation) -> Option<String> {
+    let flags: Vec<String> = sweep
+        .page(0x2e)
+        .map(|c| {
+            crate::tape::alert_sightings::journal_flags(c.raw.as_deref(), c.decoded.as_deref()).0
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(n, name)| format!("{n} {name}"))
+        .collect();
+    let uncorrected = sweep
+        .health(None)
+        .and_then(|(counters, _)| counters.total_uncorrected)
+        .unwrap_or(0);
+    let mut found = Vec::new();
+    if !flags.is_empty() {
+        found.push(format!("TapeAlert raised: {}", flags.join(", ")));
+    }
+    if uncorrected > 0 {
+        found.push(format!(
+            "{} on log pages 0x02/0x03",
+            crate::render::plural(uncorrected, "uncorrected error", "uncorrected errors")
+        ));
+    }
+    if found.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "warning: the drive's health pages, read as this {} ended, show {}. This command's \
+         result does not count them; `tapectl report health` shows the reading and what \
+         each flag asks of you.",
+        trigger.as_str(),
+        found.join("; ")
+    ))
 }
 
 /// Where a health reading was taken — the facts about the CALLER a sweep's

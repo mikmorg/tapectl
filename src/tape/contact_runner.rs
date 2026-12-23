@@ -1822,6 +1822,129 @@ mod tests {
         }
     }
 
+    /// Review 17 IO-1. A TapeAlert flag or an uncorrected error that a
+    /// command's own sweep read was journalled and the command said nothing:
+    /// a write ended as a clean write on a drive that had just said it was
+    /// failing, and on a drive that clears page 0x2E when it is read the
+    /// next `drive poll` saw nothing either. The sweep now says what it
+    /// found, in ONE line, on stderr and in the session log, for a slot
+    /// contact and a site contact alike: the flags by number and name, the
+    /// count, and the command that shows the reading. The command's result
+    /// is untouched, and a sweep that found neither says nothing.
+    #[test]
+    fn a_sweep_that_finds_a_drive_alert_says_so_in_one_line() {
+        use crate::tape::log_pages::tests::{fixture_bytes_0x2e_raising, fixture_pages};
+
+        let alerting = || {
+            let mut source = FixtureSource::default();
+            source
+                .bytes
+                .insert(0x2e, fixture_bytes_0x2e_raising(&[4, 30]));
+            let p03 = fixture_pages()
+                .into_iter()
+                .find(|(p, _, _)| *p == 0x03)
+                .unwrap()
+                .2
+                .replace(
+                    "Total uncorrected errors = 0",
+                    "Total uncorrected errors = 2",
+                );
+            assert!(p03.contains("errors = 2"), "fixture edit took");
+            source.text.insert(0x03, p03);
+            source
+        };
+        // Each returns what the operator heard, the contact's result having
+        // come back `Ok` and its one reading recorded.
+        let slot = |source: FixtureSource| {
+            let conn = crate::db::open_memory().unwrap();
+            let config = runner_config();
+            let vid = volume(&conn, "RUN-ALERT");
+            let src = std::cell::RefCell::new(source);
+            let mut slot = ContactSlot::empty().with_log_source(&src);
+            let (r, heard) = crate::progress::heard::during(|| {
+                slot.run(
+                    &conn,
+                    at(&config, Operation::VolumeWrite, Some(vid)),
+                    || chip(1),
+                    |_, _| Ok(()),
+                    |_, _| {},
+                )
+            });
+            slot.finish_result(r).expect("the result is the body's");
+            assert_eq!(count(&conn, "SELECT COUNT(*) FROM health_logs"), 1);
+            heard
+        };
+        let site = |source: FixtureSource| {
+            let conn = crate::db::open_memory().unwrap();
+            let config = runner_config();
+            let vid = volume(&conn, "RUN-ALERT");
+            let src = std::cell::RefCell::new(source);
+            let site = read_site(&config, Operation::RestoreUnit, &src);
+            let (r, heard) = crate::progress::heard::during(|| {
+                site.run(&conn, Some(vid), Timings::None, |_| Ok(()), &mut Plain)
+            });
+            r.expect("the result is the body's");
+            assert_eq!(count(&conn, "SELECT COUNT(*) FROM health_logs"), 1);
+            heard
+        };
+
+        for (what, command, heard) in [
+            ("slot", "volume write", slot(alerting())),
+            ("site", "restore unit", site(alerting())),
+        ] {
+            let said: Vec<&String> = heard
+                .stderr
+                .iter()
+                .filter(|l| l.contains("TapeAlert") || l.contains("uncorrected"))
+                .collect();
+            assert_eq!(said.len(), 1, "{what}: one line: {:?}", heard.stderr);
+            let line = said[0];
+            assert!(line.starts_with("warning: "), "{what}: {line}");
+            assert!(
+                line.contains("TapeAlert raised: 4 Media, 30 Hardware A"),
+                "{what}: the flags by number and name: {line}"
+            );
+            assert!(
+                line.contains("2 uncorrected errors"),
+                "{what}: the count: {line}"
+            );
+            assert!(
+                line.contains(command),
+                "{what}: the command it ended: {line}"
+            );
+            assert_eq!(
+                heard.count("`tapectl report health`"),
+                (1, 1),
+                "{what}: the command that shows it, once on stderr and once in the session \
+                 log: {:?} / {:?}",
+                heard.stderr,
+                heard.log
+            );
+        }
+
+        // Control: the same contacts on a drive that reports nothing.
+        for (what, heard) in [
+            ("slot", slot(FixtureSource::default())),
+            ("site", site(FixtureSource::default())),
+        ] {
+            assert_eq!(
+                (heard.count("TapeAlert"), heard.count("uncorrected")),
+                ((0, 0), (0, 0)),
+                "{what}: nothing found, nothing said: {:?}",
+                heard.stderr
+            );
+        }
+
+        // One of the two alone is still one line, and names only itself.
+        let mut flags_only = FixtureSource::default();
+        flags_only
+            .bytes
+            .insert(0x2e, fixture_bytes_0x2e_raising(&[20]));
+        let heard = slot(flags_only);
+        assert_eq!(heard.count("TapeAlert raised: 20 "), (1, 1));
+        assert_eq!(heard.count("uncorrected"), (0, 0), "{:?}", heard.stderr);
+    }
+
     /// What a site's follow-up saw, for R5 and R9.
     struct Watching<'a> {
         conn: &'a Connection,

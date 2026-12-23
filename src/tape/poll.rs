@@ -493,7 +493,7 @@ fn cartridge_and_volumes(conn: &Connection, serial: &str) -> (Option<String>, Ve
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tape::log_pages::tests::FixtureSource;
+    use crate::tape::log_pages::tests::{fixture_bytes_0x2e_raising, FixtureSource};
     use std::os::unix::process::ExitStatusExt;
 
     fn backend() -> LtoBackendConfig {
@@ -598,28 +598,6 @@ mod tests {
             .unwrap()
             .2
             .to_string()
-    }
-
-    /// The mhvtl fixture's page 0x2E bytes with the flags `codes` raised:
-    /// 64 parameters of five bytes (code, control, length, value) after the
-    /// four-byte header, the flag in the value byte's bit 0.
-    fn fixture_bytes_0x2e_raising(codes: &[u16]) -> Vec<u8> {
-        let mut bytes = crate::tape::log_pages::tests::fixture_pages()
-            .into_iter()
-            .find(|(p, _, _)| *p == 0x2e)
-            .unwrap()
-            .1
-            .to_vec();
-        for code in codes {
-            let value_at = 4 + (*code as usize - 1) * 5 + 4;
-            assert_eq!(
-                u16::from_be_bytes([bytes[value_at - 4], bytes[value_at - 3]]),
-                *code,
-                "positive control: the fixture lists parameter {code} in order"
-            );
-            bytes[value_at] = 1;
-        }
-        bytes
     }
 
     fn run(conn: &Connection, source: FixtureSource, mam_read: MamRead) -> PollReport {

@@ -3234,6 +3234,19 @@ page 0x2E by hand (`sg_logs --page=0x2e`) can clear it the same way** —
 debugging with `sg_logs` can erase the evidence you are looking for; run
 `tapectl drive poll` instead, which keeps it.
 
+A command's own reading is not silent either. Every command that reaches the
+drive reads its health pages once as it ends; when that reading holds a raised
+TapeAlert or an uncorrected error, the command says so in one line on stderr
+(and in its session log), whatever `--quiet` is:
+
+```text
+warning: the drive's health pages, read as this volume write ended, show TapeAlert raised: 30 Hardware A; 2 uncorrected errors on log pages 0x02/0x03. This command's result does not count them; `tapectl report health` shows the reading and what each flag asks of you.
+```
+
+The command's exit code and `--json` output are what they would have been
+without it: the line is the only notice at the time, and `report health` and
+`audit` have the rest.
+
 | exit | meaning | unit result |
 |---|---|---|
 | 0 | recorded; the drive reported nothing | success |
