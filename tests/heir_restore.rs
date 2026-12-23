@@ -15414,7 +15414,7 @@ fn short_units_are_named(both: bool, again_unchecked: bool) {
     // checked, and closed again.
     let closed = to.join(UNIT_B).join("dir\\one");
     let mode = std::fs::metadata(&closed).unwrap().permissions();
-    std::fs::set_permissions(&closed, std::os::unix::fs::PermissionsExt::from_mode(0)).unwrap();
+    std::fs::set_permissions(&closed, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
     let o = walk(&h, &args[..if again_unchecked { 7 } else { 6 }]);
     assert_eq!(o.code, 1, "{what}: {}", o.all());
     let left = std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(&closed).unwrap());
