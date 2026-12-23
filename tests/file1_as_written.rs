@@ -1229,8 +1229,8 @@ fn no_envelope_slices(
         let magic = sh.run(&look[..1], &subs);
         let unpack = match magic.trim() {
             m if m.starts_with("1f 8b") => "gzip -dc",
-            m if m == "fd 37 7a 58" => "xz -dc",
-            m if m == "28 b5 2f fd" => "zstd -dc",
+            "fd 37 7a 58" => "xz -dc",
+            "28 b5 2f fd" => "zstd -dc",
             _ => "cat",
         };
         subs.push(("UNPACK", unpack.to_string()));
