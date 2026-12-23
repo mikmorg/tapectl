@@ -1,0 +1,138 @@
+//! `unit remove` through the real binary: what it says before it asks, what
+//! it drops, what it leaves, and that the command `audit` names for a unit no
+//! tape holds whose folder is gone ends that state.
+
+#[path = "common/cli.rs"]
+mod cli;
+use cli::{count, db, init_home, ok, run, shown, stderr, stdout};
+
+const COUNTS: [&str; 6] = [
+    "SELECT COUNT(*) FROM units",
+    "SELECT COUNT(*) FROM snapshots",
+    "SELECT COUNT(*) FROM stage_sets",
+    "SELECT COUNT(*) FROM stage_slices",
+    "SELECT COUNT(*) FROM paths",
+    "SELECT COUNT(*) FROM unit_tags",
+];
+
+/// `(rows of each table, staged files)`.
+fn held(home: &std::path::Path) -> (Vec<i64>, usize) {
+    let conn = db(home);
+    let files = std::fs::read_dir(home.join(".tapectl/staging"))
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".age")
+        })
+        .count();
+    (COUNTS.iter().map(|sql| count(&conn, sql)).collect(), files)
+}
+
+#[test]
+fn a_staged_never_written_unit_leaves_the_catalog_and_its_folder_stays() {
+    let home = init_home(&["--operator", "op"]);
+    let home = home.path();
+    let photos = home.join("photos");
+    for unit in ["a", "b"] {
+        std::fs::create_dir_all(photos.join(unit)).unwrap();
+        std::fs::write(photos.join(unit).join("f.txt"), "x").unwrap();
+    }
+    let root = photos.to_str().unwrap();
+    ok(
+        home,
+        &["collection", "add", "photos", root, "--tenant", "op"],
+    );
+    ok(home, &["collection", "sync"]);
+    ok(home, &["unit", "tag", "photos/a", "--add", "old"]);
+    ok(home, &["snapshot", "create", "photos/a"]);
+    ok(home, &["stage", "create", "photos/a"]);
+    let before = held(home);
+    // Its paths: the folder itself, the dotfile and f.txt.
+    assert_eq!(before.0, [2, 1, 1, 1, 3, 1], "{before:?}");
+    assert_eq!(before.1, 1);
+    let dotfile = photos.join("a/.tapectl-unit.toml");
+    let dotfile_was = std::fs::read(&dotfile).unwrap();
+
+    // No terminal and no --yes: refused, with what it would drop.
+    let out = run(home, &["unit", "remove", "photos/a"]);
+    assert_eq!(out.status.code(), Some(2), "{}", shown(&out));
+    let said = stderr(&out);
+    for fact in [
+        "re-run with --yes",
+        "unit \"photos/a\" (active), 1 snapshot (v1 staged)",
+        "1 staged file (",
+        "no tape holds this unit or ever held it",
+        ".tapectl-unit.toml in it are not touched",
+        "`tapectl collection sync` registers it again",
+    ] {
+        assert!(said.contains(fact), "{fact:?} in: {said}");
+    }
+    assert!(!said.contains("ONLY COPY"), "the folder is there: {said}");
+    // The dry run: the same words, and nothing changed.
+    let out = ok(home, &["--dry-run", "unit", "remove", "photos/a"]);
+    assert!(
+        stdout(&out).contains("1 snapshot (v1 staged)"),
+        "{}",
+        shown(&out)
+    );
+    let out = ok(home, &["--dry-run", "--json", "unit", "remove", "photos/a"]);
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["dry_run"], true, "{v}");
+    assert_eq!(held(home), before);
+
+    let out = ok(home, &["--yes", "unit", "remove", "photos/a"]);
+    let said = stdout(&out);
+    assert!(
+        said.contains("removed from the catalog, with 1 snapshot and 1 staged file"),
+        "{said}"
+    );
+    assert_eq!(held(home), (vec![1, 0, 0, 0, 0, 0], 0));
+    ok(home, &["db", "fsck"]);
+    assert_eq!(std::fs::read(&dotfile).unwrap(), dotfile_was);
+    assert!(photos.join("a/f.txt").exists());
+    let out = run(home, &["unit", "remove", "photos/a"]);
+    assert_eq!(out.status.code(), Some(2));
+
+    // As it said: the folder is registered again, and goes through again.
+    ok(home, &["collection", "sync"]);
+    assert_eq!(held(home).0[0], 2);
+    ok(home, &["snapshot", "create", "photos/a"]);
+    ok(home, &["stage", "create", "photos/a"]);
+}
+
+/// A unit never archived whose folder is gone had no way out: `unit
+/// mark-tape-only` refuses it, and there is nothing to snapshot. The command
+/// `audit` names now ends it.
+#[test]
+fn the_command_audit_names_ends_a_never_archived_unit_whose_folder_is_gone() {
+    let home = init_home(&["--operator", "op"]);
+    let home = home.path();
+    let dir = home.join("solo");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("f.txt"), "x").unwrap();
+    let path = dir.to_str().unwrap();
+    ok(
+        home,
+        &["unit", "init", path, "--tenant", "op", "--name", "solo"],
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let out = run(home, &["audit", "--action-plan", "--unit", "solo"]);
+    let plan = stdout(&out);
+    let named = "if it is gone for good, tapectl unit remove solo ";
+    assert!(plan.contains(named), "{plan}");
+    assert!(plan.contains("put the folder "), "{plan}");
+
+    let out = ok(home, &["--yes", "--json", "unit", "remove", "solo"]);
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(
+        (v["unit"].as_str(), v["removed"].as_bool()),
+        (Some("solo"), Some(true)),
+        "{v}"
+    );
+    let plan = stdout(&run(home, &["audit", "--action-plan"]));
+    assert!(!plan.contains("solo"), "{plan}");
+}

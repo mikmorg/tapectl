@@ -165,6 +165,27 @@ pub enum UnitCommands {
         #[arg(long)]
         force: bool,
     },
+
+    /// Remove a unit no tape holds or ever held from the catalog
+    ///
+    /// For a unit that was registered and never reached a tape. It drops the
+    /// unit, its snapshots and its staged slices, with their files in the
+    /// staging directory, and says so before it asks (--yes confirms in
+    /// advance; without a terminal and without it, it refuses). A unit that
+    /// any write put on a tape is refused, naming the volume, whatever the
+    /// flags and whatever became of that tape since.
+    ///
+    /// The unit's folder and the .tapectl-unit.toml in it are never touched.
+    /// A folder that is still there under a collection's root is registered
+    /// again by the next `collection sync`.
+    ///
+    /// Exit status: 0 = removed; 2 = an error or a refusal; 75 = the catalog
+    /// was busy.
+    Remove {
+        /// The unit
+        #[arg(value_name = "UNIT")]
+        name: String,
+    },
 }
 
 /// Table-only: `unit list --json` is [`unit_json`] of each unit, so there is
@@ -628,6 +649,8 @@ pub fn run(
             // `--yes`, which is only true if it arrives.
             unit_mark_tape_only(conn, config, name, *force || assume_yes, json_output)?;
         }
+
+        UnitCommands::Remove { name } => unit_remove(conn, config, name, globals)?,
     }
     Ok(crate::error::EXIT_SUCCESS)
 }
@@ -1206,6 +1229,139 @@ fn newest_version_fact(version: i64, status: &str, copies: i64) -> Option<String
     Some(format!(
         "the unit's newest version v{version} {says}: the content on disk now is not on tape"
     ))
+}
+
+/// `unit remove`: what it would drop, the question (Tier 2), the removal. The
+/// dry run is the plan: it refuses what the real run refuses.
+fn unit_remove(conn: &Connection, config: &Config, name: &str, globals: Globals) -> Result<()> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        yes: assume_yes,
+    } = globals;
+    let remove = crate::destructive::remove::plan_remove(conn, config, name)?;
+    let facts = unit_remove_facts(config, &remove);
+    let json = |more: serde_json::Value| {
+        let mut out = serde_json::json!({
+            "unit": name,
+            "snapshots": remove.versions.len(),
+            "staged_files": remove.staged.len(),
+        });
+        if let (Some(out), serde_json::Value::Object(more)) = (out.as_object_mut(), more) {
+            out.extend(more);
+        }
+        crate::render::print_json(&out);
+    };
+    if dry_run {
+        if json_output {
+            json(serde_json::json!({"dry_run": true}));
+        } else {
+            println!("would remove unit \"{name}\" (DRY RUN — no changes made)");
+            for fact in &facts {
+                println!("  {fact}");
+            }
+        }
+        return Ok(());
+    }
+    crate::cli::consent::confirm(&remove.action(), &facts, assume_yes)?;
+    let removed = match crate::destructive::remove::apply_remove(conn, config, &remove)? {
+        Commit::Done(removed) => removed,
+        Commit::FloorMoved(e) => return Err(e),
+    };
+    for path in &removed.stranded {
+        eprintln!(
+            "warning: could not remove {}: nothing in the catalog names it now, so remove it by hand",
+            path.display()
+        );
+    }
+    if json_output {
+        json(serde_json::json!({
+            "removed": true,
+            "staged_files_removed": removed.files_removed,
+        }));
+    } else {
+        println!(
+            "unit \"{name}\" removed from the catalog, with {} and {}",
+            crate::render::plural(remove.versions.len() as i64, "snapshot", "snapshots"),
+            crate::render::plural(removed.files_removed as i64, "staged file", "staged files"),
+        );
+        println!("{}", unit_remove_folder_fact(config, &remove.unit));
+    }
+    Ok(())
+}
+
+/// What `unit remove` drops and leaves, one line each.
+fn unit_remove_facts(
+    config: &Config,
+    remove: &crate::destructive::remove::UnitRemove,
+) -> Vec<String> {
+    let versions = if remove.versions.is_empty() {
+        "no snapshots".to_string()
+    } else {
+        format!(
+            "{} ({})",
+            crate::render::plural(remove.versions.len() as i64, "snapshot", "snapshots"),
+            remove
+                .versions
+                .iter()
+                .map(|(v, status)| format!("v{v} {status}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    let staged = if remove.staged.is_empty() {
+        "no staged files".to_string()
+    } else {
+        format!(
+            "{} ({}) in {}",
+            crate::render::plural(remove.staged.len() as i64, "staged file", "staged files"),
+            crate::util::format_bytes_binary(remove.staged_bytes() as i64),
+            config.staging.directory
+        )
+    };
+    let mut facts = vec![
+        format!(
+            "drops from the catalog: unit \"{}\" ({}), {versions}",
+            remove.unit.name, remove.unit.status
+        ),
+        format!("removes from disk: {staged}"),
+        "no tape holds this unit or ever held it".to_string(),
+        unit_remove_folder_fact(config, &remove.unit),
+    ];
+    if !remove.staged.is_empty() && !folder_is_there(&remove.unit) {
+        facts.push(
+            "its folder is not there, so THE STAGED FILES MAY BE THE ONLY COPY of its data: \
+             `tapectl volume write` puts them on a tape instead"
+                .to_string(),
+        );
+    }
+    facts
+}
+
+fn folder_is_there(unit: &crate::db::models::Unit) -> bool {
+    unit.current_path
+        .as_deref()
+        .is_some_and(|p| std::path::Path::new(p).exists())
+}
+
+/// What becomes of the unit's folder: nothing, and who registers it again.
+fn unit_remove_folder_fact(config: &Config, unit: &crate::db::models::Unit) -> String {
+    let dotfile = crate::unit::dotfile::UNIT_DOTFILE;
+    let Some(path) = unit.current_path.as_deref() else {
+        return "the catalog knows no folder of it, and touches none".to_string();
+    };
+    if !folder_is_there(unit) {
+        return format!("its folder {path} is not there now");
+    }
+    let again = match crate::collection::Roots::of(config).collection_of(Some(path)) {
+        Some(collection) => format!(
+            "`tapectl collection sync` registers it again as a new unit while it lies under \
+             collection \"{collection}\""
+        ),
+        None => "`tapectl unit init` (or `unit discover`, under a watch root) registers it again"
+            .to_string(),
+    };
+    format!("its folder {path} and the {dotfile} in it are not touched: {again}")
 }
 
 /// Mark a unit as tape-only with enforcement.

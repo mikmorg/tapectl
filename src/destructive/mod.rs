@@ -15,14 +15,15 @@
 //! unretire`), [`snapshot`] (`snapshot delete`, `snapshot purge`,
 //! `snapshot mark-reclaimable`), [`compact`] (`volume
 //! compact-finish`), [`cartridge`] (`cartridge retire`, `cartridge
-//! mark-erased`, `cartridge unretire`) and [`unit`] (`unit
-//! mark-tape-only`).
+//! mark-erased`, `cartridge unretire`), [`unit`] (`unit
+//! mark-tape-only`) and [`remove`] (`unit remove`).
 
 pub(crate) mod cartridge;
 mod commit;
 pub(crate) mod compact;
 mod impacts;
 mod json;
+pub(crate) mod remove;
 pub(crate) mod snapshot;
 pub(crate) mod unit;
 pub(crate) mod volume;

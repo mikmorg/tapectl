@@ -265,14 +265,7 @@ pub(crate) fn plan_delete<'c>(
     // collected inside the transaction, removed after commit, and only for
     // a directory no OTHER writes row still references — a multi-unit
     // `collection run` session shares one `session_dir` across snapshots.
-    let session_dirs: Vec<String> = {
-        let mut stmt = tx.prepare(
-            "SELECT DISTINCT session_dir FROM writes
-             WHERE snapshot_id = ?1 AND session_dir IS NOT NULL",
-        )?;
-        let rows = stmt.query_map(params![snap_id], |row| row.get::<_, String>(0))?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()?
-    };
+    let session_dirs = session_dirs_of(&tx, "?1", snap_id)?;
 
     Ok(SnapshotDelete {
         tx,
@@ -324,33 +317,7 @@ pub(crate) fn apply_delete(conn: &Connection, delete: SnapshotDelete<'_>) -> Res
     // same `write_positions` row. `verification_sessions` is evidence about
     // the *volume*, not this snapshot, and is never touched.
     before_the_commit();
-    tx.execute(
-        "DELETE FROM verification_results WHERE stage_slice_id IN
-         (SELECT sl.id FROM stage_slices sl
-          JOIN stage_sets ss ON ss.id = sl.stage_set_id
-          WHERE ss.snapshot_id = ?1)",
-        params![snap_id],
-    )?;
-    tx.execute(
-        "DELETE FROM write_positions WHERE write_id IN
-         (SELECT id FROM writes WHERE snapshot_id = ?1)",
-        params![snap_id],
-    )?;
-    tx.execute(
-        "DELETE FROM writes WHERE snapshot_id = ?1",
-        params![snap_id],
-    )?;
-    tx.execute(
-        "DELETE FROM stage_slices WHERE stage_set_id IN
-         (SELECT id FROM stage_sets WHERE snapshot_id = ?1)",
-        params![snap_id],
-    )?;
-    tx.execute(
-        "DELETE FROM stage_sets WHERE snapshot_id = ?1",
-        params![snap_id],
-    )?;
-    crate::db::files::delete_version(&tx, snap_id)?;
-    tx.execute("DELETE FROM snapshots WHERE id = ?1", params![snap_id])?;
+    delete_version_rows(&tx, snap_id)?;
 
     events::log_event(
         &tx,
@@ -394,12 +361,68 @@ pub(crate) fn apply_delete(conn: &Connection, delete: SnapshotDelete<'_>) -> Res
 
     // Same after-commit treatment as the staged slices above, for the same
     // reason: a rolled-back delete that had already removed a session
-    // directory would leave a live, resumable snapshot pointing at
-    // nothing. A directory another surviving `writes` row still names (a
-    // multi-unit `collection run` session) is left alone — `stage
-    // clean`'s RETAIN/RECLAIM rules still govern it.
+    // directory would leave a live, resumable snapshot pointing at nothing.
+    remove_unreferenced_session_dirs(conn, &session_dirs, &format!("{unit_name}/v{version}"));
+    Ok(status)
+}
+
+/// Delete every row of snapshot `snap_id`, itself last, inside the caller's
+/// transaction: `snapshot delete`'s cascade ([`apply_delete`], whose comment
+/// says why in this order), and `unit remove`'s for each version.
+pub(super) fn delete_version_rows(tx: &Connection, snap_id: i64) -> Result<()> {
+    tx.execute(
+        "DELETE FROM verification_results WHERE stage_slice_id IN
+         (SELECT sl.id FROM stage_slices sl
+          JOIN stage_sets ss ON ss.id = sl.stage_set_id
+          WHERE ss.snapshot_id = ?1)",
+        params![snap_id],
+    )?;
+    tx.execute(
+        "DELETE FROM write_positions WHERE write_id IN
+         (SELECT id FROM writes WHERE snapshot_id = ?1)",
+        params![snap_id],
+    )?;
+    tx.execute(
+        "DELETE FROM writes WHERE snapshot_id = ?1",
+        params![snap_id],
+    )?;
+    tx.execute(
+        "DELETE FROM stage_slices WHERE stage_set_id IN
+         (SELECT id FROM stage_sets WHERE snapshot_id = ?1)",
+        params![snap_id],
+    )?;
+    tx.execute(
+        "DELETE FROM stage_sets WHERE snapshot_id = ?1",
+        params![snap_id],
+    )?;
+    crate::db::files::delete_version(tx, snap_id)?;
+    tx.execute("DELETE FROM snapshots WHERE id = ?1", params![snap_id])?;
+    Ok(())
+}
+
+/// The write session directories the writes of some snapshots name;
+/// `snapshots` is SQL for their ids, over the parameter `id`.
+pub(super) fn session_dirs_of(tx: &Connection, snapshots: &str, id: i64) -> Result<Vec<String>> {
+    Ok(tx
+        .prepare(&format!(
+            "SELECT DISTINCT session_dir FROM writes
+             WHERE snapshot_id IN ({snapshots}) AND session_dir IS NOT NULL"
+        ))?
+        .query_map(params![id], |row| row.get(0))?
+        .collect::<std::result::Result<_, _>>()?)
+}
+
+/// Remove those of `session_dirs` that no `writes` row names any more, after
+/// the commit that deleted `of`'s rows. A directory another surviving row
+/// still names (a multi-unit `collection run` session) is left alone: `stage
+/// clean`'s RETAIN/RECLAIM rules still govern it.
+pub(super) fn remove_unreferenced_session_dirs(
+    conn: &Connection,
+    session_dirs: &[String],
+    of: &str,
+) {
     let mut session_dirs_removed = 0usize;
-    for dir in &session_dirs {
+    for dir in session_dirs {
         // Fail OPEN on the query and CLOSED on the removal. The delete is
         // already committed by this point, so propagating an error here
         // would report failure for work that actually succeeded — and the
@@ -439,11 +462,10 @@ pub(crate) fn apply_delete(conn: &Connection, delete: SnapshotDelete<'_>) -> Res
     if session_dirs_removed > 0 {
         tracing::info!(
             count = session_dirs_removed,
-            snapshot = %format!("{unit_name}/v{version}"),
-            "removed write session directories no snapshot references any more"
+            of = %of,
+            "removed write session directories no write references any more"
         );
     }
-    Ok(status)
 }
 
 /// `snapshot purge`'s facts ([`plan_purge`]): a `reclaimable` snapshot and

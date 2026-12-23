@@ -204,6 +204,13 @@ pub fn db_file_of(conn: &Connection) -> Option<PathBuf> {
     conn.path().filter(|p| !p.is_empty()).map(PathBuf::from)
 }
 
+/// Whether a `stage create` holds stage set `stage_set_id` right now, for the
+/// catalog `conn` is attached to: [`is_crashed`] the other way round, by the
+/// same conservative rule. An in-memory catalog has no other process.
+pub(crate) fn stage_live(conn: &Connection, stage_set_id: i64) -> bool {
+    db_file_of(conn).is_some_and(|db_file| !is_crashed(&db_file, stage_set_id))
+}
+
 /// Acquire volume `volume_id`'s session lock for the catalog `conn` is
 /// attached to (issue #376). Non-blocking: if another process holds it, a
 /// session is live on this volume right now, and this refuses with

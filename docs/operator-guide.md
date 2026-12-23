@@ -992,6 +992,20 @@ or failed. A watch root `discover` skips (not a directory, as when its disk is
 unmounted) is named but does not change the exit status. Each is named in the
 output; the rest are registered either way.
 
+**Taking a unit back out.** A unit that never reached a tape, registered by
+mistake or its folder deleted since, leaves the catalog with:
+
+```bash
+tapectl unit remove tv/breaking-bad/s01
+```
+
+It drops the unit, its snapshots and its staged slices, says so, and asks first
+(`--dry-run` only says; without a terminal it needs `--yes`). It refuses a unit any
+write put on a tape, whatever became of the tape since: the catalog is the record of
+what that tape holds. It never touches the unit's folder or the `.tapectl-unit.toml` in
+it, so a folder that is still there under a collection's root is registered again by the
+next `collection sync`.
+
 **Leaving files out.** Exclude patterns come from `[defaults] global_excludes`
 in config.toml (`init` writes an empty list: nothing is left out by default, ADR-0012 item 252)
 plus the `[excludes] patterns` list in a unit's dotfile. Matching ignores case.

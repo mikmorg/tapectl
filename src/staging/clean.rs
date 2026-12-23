@@ -1078,6 +1078,41 @@ pub(crate) fn release_covered_slices(
     Ok(report)
 }
 
+/// The files `stage_set_id` has in staging: each its `stage_slices` rows
+/// name, and each named for it that no row names ([`find_prefix_orphans`]).
+/// `unit remove`'s, which drops the rows that are the only handle on them.
+pub(crate) fn files_of_set(
+    conn: &Connection,
+    config: &Config,
+    stage_set_id: i64,
+) -> Result<Vec<PathBuf>> {
+    let mut files: Vec<PathBuf> = conn
+        .prepare(
+            "SELECT staging_path FROM stage_slices
+             WHERE stage_set_id = ?1 AND staging_path IS NOT NULL ORDER BY slice_number",
+        )?
+        .query_map(params![stage_set_id], |r| r.get::<_, String>(0))?
+        .map(|p| p.map(PathBuf::from))
+        .collect::<std::result::Result<_, _>>()?;
+    let staging_dir = Path::new(&config.staging.directory);
+    for path in find_prefix_orphans(conn, staging_dir, stage_set_id)? {
+        if !files.contains(&path) {
+            files.push(path);
+        }
+    }
+    Ok(files)
+}
+
+/// Unlink staged `files` whose rows are gone, as [`clean_staging`] unlinks
+/// what it released: one that stays is in [`CleanReport::stranded`].
+pub(crate) fn unlink_staged_files(files: &[PathBuf]) -> CleanReport {
+    let mut report = CleanReport::default();
+    for path in files {
+        remove_and_account(path, &mut report);
+    }
+    report
+}
+
 fn remove_and_account(path: &Path, report: &mut CleanReport) {
     // The mark a write's hash mismatch left beside the slice (W3, ADR-0012
     // item 347 Q18) goes with it, uncounted: it is not staged data.

@@ -349,6 +349,7 @@ const TABLE: &[(&[&str], Verdict)] = &[
             probe_args: &["nonexistent-unit"],
         },
     ),
+    (&["unit", "remove"], Verdict::Honours),
     (&["unit", "rename"], Verdict::Honours),
     (&["unit", "info"], Verdict::ReadOnly),
     (&["unit", "tag"], Verdict::Honours),

@@ -994,7 +994,7 @@ fn additional_copy_action(conn: &Connection, unit: &Unit, dest: &Dest<'_>) -> Re
 
     if !any_ready {
         if gone {
-            return Ok(put_source_back(unit));
+            return put_source_back(conn, unit);
         }
         let vs = stuck
             .iter()
@@ -1837,7 +1837,7 @@ fn first_copy_action(conn: &Connection, unit: &Unit, dest: &Dest<'_>) -> Result<
     };
     let unwritten = Unwritten::of(conn, unit)?;
     if !matches!(unwritten, Some(Unwritten::Staged { .. })) && source_gone(unit) {
-        return Ok(put_source_back(unit));
+        return put_source_back(conn, unit);
     }
     Ok(match unwritten {
         Some(Unwritten::Staged { .. }) => write,
@@ -2033,18 +2033,29 @@ fn source_gone(unit: &Unit) -> bool {
 
 /// The remedy for a unit whose folder is gone and that no tape can give
 /// back: `source_missing`'s, and every copy fix that would have to read the
-/// folder. The one place it is worded. No command ends that state for good
-/// yet (`unit mark-tape-only` refuses it, Tier 3); one that does is named
-/// here.
-fn put_source_back(unit: &Unit) -> String {
+/// folder. The one place it is worded. For a unit no tape holds or ever held,
+/// `unit remove` ends the state when the folder is gone for good; it is
+/// named only where it takes the unit ([`crate::destructive::remove::holders`]),
+/// and never while the unit is staged: the staged slices are then all there is
+/// of its data, and writing them is the way on.
+fn put_source_back(conn: &Connection, unit: &Unit) -> Result<String> {
     let folder = match unit.current_path.as_deref() {
         Some(p) => format!("the folder {p}"),
         None => "its folder".to_string(),
     };
-    format!(
+    let staged = matches!(Unwritten::of(conn, unit)?, Some(Unwritten::Staged { .. }));
+    let for_good = if !staged && crate::destructive::remove::holders(conn, unit.id)?.is_empty() {
+        format!(
+            "; if it is gone for good, tapectl unit remove {} takes the unit out of the catalog",
+            unit.name
+        )
+    } else {
+        String::new()
+    };
+    Ok(format!(
         "put {folder} back (or mount its disk) and run tapectl collection sync if it is a \
-         collection's"
-    )
+         collection's{for_good}"
+    ))
 }
 
 // Review 15 Q5 (B7-3, ADR-0012 item 365): the source folder is gone
@@ -2088,7 +2099,7 @@ fn check_source_missing(
                     "the source folder {path} is not there, and this unit has no copy in service \
                      on any tape{instead}: nothing new can be staged from it"
                 ),
-                put_source_back(unit),
+                put_source_back(ctx.conn, unit)?,
             )
         };
     f.warnings.push(AuditFinding {
@@ -5618,7 +5629,8 @@ mod tests {
     /// on tape are all there is" of a unit with none, sent the operator to
     /// `unit mark-tape-only`, which refuses it (Tier 3), and to a `snapshot
     /// create`, or its collection's run, of a folder that is not there. Every
-    /// finding now gives the one thing that is true: put the folder back.
+    /// finding now gives the one thing that is true: put the folder back, or,
+    /// for a unit no tape ever held, take it out of the catalog.
     #[test]
     fn a_unit_no_tape_holds_whose_folder_is_gone_is_told_to_put_it_back() {
         let no_version = "never archived";
@@ -5696,6 +5708,20 @@ mod tests {
                             && !fixes[0].contains("collection run"),
                         "{at}: {fixes:?}"
                     );
+                    // `unit remove` is named exactly where it takes the unit.
+                    assert_eq!(
+                        fixes[0].contains(
+                            "; if it is gone for good, tapectl unit remove media/showA takes"
+                        ),
+                        state != "retired",
+                        "{at}: {fixes:?}"
+                    );
+                    assert_eq!(
+                        crate::destructive::remove::plan_remove(&conn, &config, "media/showA")
+                            .is_ok(),
+                        state != "retired",
+                        "{at}"
+                    );
                 }
             }
         }
@@ -5732,7 +5758,8 @@ mod tests {
         assert!(
             gone.message
                 .contains("never written to tape (v1 staged, awaiting a write)")
-                && !gone.action.contains("mark-tape-only"),
+                && !gone.action.contains("mark-tape-only")
+                && !gone.action.contains("unit remove"),
             "{gone:?}"
         );
 
