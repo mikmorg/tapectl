@@ -560,12 +560,15 @@ pub struct ReturnedToService {
     /// What the live catalog says in one word: the status of a volume given
     /// up (`retired`, `erased`), else `quarantined`.
     pub now: String,
-    /// The barcode of the cartridge the live catalog has the volume's mount
-    /// on (open or closed), when it has one.
+    /// The barcode of the cartridge the OLDER catalog has the volume's mount
+    /// on (open or closed), when it has one: the commands that say it again
+    /// run on that catalog once it is imported, and a cartridge relabelled
+    /// since the backup is known there by its older barcode.
     pub cartridge: Option<String>,
-    /// That cartridge is `retired_permanent` in the live catalog, and the
-    /// older one holds it under that barcode as anything else: the import
-    /// puts a medium declared unfit back among the usable ones.
+    /// The cartridge the live catalog has the volume on is
+    /// `retired_permanent` there, and the one the older catalog has it on is
+    /// anything else: the import puts a medium declared unfit back among the
+    /// usable ones.
     pub cartridge_unretired: bool,
 }
 
@@ -582,22 +585,26 @@ pub fn returned_to_service_by(
     live: &Connection,
     older: &Connection,
 ) -> crate::error::Result<Vec<ReturnedToService>> {
-    use rusqlite::OptionalExtension;
-    let mut stmt = older.prepare(&format!(
-        "SELECT label, uuid FROM volumes WHERE {}",
-        eligible("volumes")
-    ))?;
-    let counted: Vec<(String, Option<String>)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<std::result::Result<_, _>>()?;
     // A volume has one mount row in its life (`UNIQUE(volume_id)`), so the
-    // cartridge it is, or was, on is one row.
-    let mut stmt = live.prepare(&format!(
-        "SELECT label, uuid, status, observed_condition,
-                CASE WHEN {given_up} THEN status ELSE 'quarantined' END,
+    // cartridge it is, or was, on is one row, in either catalog.
+    type Counted = (String, Option<String>, Option<String>, Option<String>);
+    let mut stmt = older.prepare(&format!(
+        "SELECT label, uuid,
                 (SELECT c.barcode FROM cartridge_volumes cv
                    JOIN cartridges c ON c.id = cv.cartridge_id
                   WHERE cv.volume_id = volumes.id),
+                (SELECT c.status FROM cartridge_volumes cv
+                   JOIN cartridges c ON c.id = cv.cartridge_id
+                  WHERE cv.volume_id = volumes.id)
+         FROM volumes WHERE {}",
+        eligible("volumes")
+    ))?;
+    let counted: Vec<Counted> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    let mut stmt = live.prepare(&format!(
+        "SELECT label, uuid, status, observed_condition,
+                CASE WHEN {given_up} THEN status ELSE 'quarantined' END,
                 (SELECT c.status FROM cartridge_volumes cv
                    JOIN cartridges c ON c.id = cv.cartridge_id
                   WHERE cv.volume_id = volumes.id)
@@ -609,39 +616,35 @@ pub fn returned_to_service_by(
         .query_map([], |r| {
             Ok((
                 r.get(1)?,
-                r.get(6)?,
+                r.get(5)?,
                 ReturnedToService {
                     label: r.get(0)?,
                     status: r.get(2)?,
                     condition: r.get(3)?,
                     now: r.get(4)?,
-                    cartridge: r.get(5)?,
+                    cartridge: None,
                     cartridge_unretired: false,
                 },
             ))
         })?
         .collect::<std::result::Result<_, _>>()?;
     let mut returned = Vec::new();
-    for (uuid, cartridge_status, mut v) in gone {
-        let counted_there = counted.iter().any(|(label, theirs)| match (&uuid, theirs) {
-            (Some(a), Some(b)) => a == b,
-            _ => *label == v.label,
-        });
-        if !counted_there {
+    for (uuid, retired_here, mut v) in gone {
+        let Some((_, _, barcode, status)) =
+            counted
+                .iter()
+                .find(|(label, theirs, _, _)| match (&uuid, theirs) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => *label == v.label,
+                })
+        else {
             continue;
-        }
-        if let (Some(barcode), Some("retired_permanent")) =
-            (&v.cartridge, cartridge_status.as_deref())
-        {
-            let there: Option<String> = older
-                .query_row(
-                    "SELECT status FROM cartridges WHERE barcode = ?1",
-                    params![barcode],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            v.cartridge_unretired = there.is_some_and(|status| status != "retired_permanent");
-        }
+        };
+        v.cartridge = barcode.clone();
+        v.cartridge_unretired = retired_here.as_deref() == Some("retired_permanent")
+            && status
+                .as_deref()
+                .is_some_and(|there| there != "retired_permanent");
         returned.push(v);
     }
     Ok(returned)

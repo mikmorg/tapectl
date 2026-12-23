@@ -2017,6 +2017,45 @@ mod tests {
                 };
             let a2 = returned.iter().find(|v| v.label == "A2").unwrap();
             assert!(!a2.cartridge_unretired);
+
+            // Review 16's second delta, item 5: a cartridge relabelled since
+            // the backup. The commands run on the imported catalog, which
+            // knows it by its older barcode: that is the one named, and its
+            // permanent retirement, undone by the import, is still found.
+            let ((_dt, dest), (_st, src)) = an_older_backup_and_a_live_catalog();
+            add_cartridge_holding(&src, "OLD-E", "in_use", "E2");
+            add_cartridge_holding(&dest, "NEW-E", "retired_permanent", "E2");
+            let source = src.db_file.to_str().unwrap();
+            let returned = match db_import(&dest, source, false, &mut yes).expect("the import") {
+                Import::Imported {
+                    returned_to_service,
+                    ..
+                } => returned_to_service.expect("compared"),
+                other => panic!("an import imports: {other:?}"),
+            };
+            let e2 = returned.iter().find(|v| v.label == "E2").unwrap();
+            assert_eq!(
+                (e2.cartridge.as_deref(), e2.cartridge_unretired),
+                (Some("OLD-E"), true)
+            );
+            let lines = db_import_closing_lines(source, None, Some(&returned));
+            let said = naming(&lines, "E2")[0];
+            assert!(
+                said.contains("`tapectl cartridge mark-erased OLD-E`"),
+                "{said}"
+            );
+            assert!(said.contains("`tapectl cartridge retire OLD-E`"), "{said}");
+            assert!(!said.contains("NEW-E"), "{said}");
+            // The barcode named is one the imported catalog holds.
+            let imported = crate::db::open(&dest.db_file).unwrap();
+            let known: i64 = imported
+                .query_row(
+                    "SELECT COUNT(*) FROM cartridges WHERE barcode = 'OLD-E'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(known, 1);
         }
 
         /// Issue #530: the copy of what `db import` replaces is made and
