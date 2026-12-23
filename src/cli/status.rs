@@ -2003,11 +2003,17 @@ mod tests {
         assert_eq!(screen.under_copied.len(), 4, "{screen:?}");
         let lines = screen.next_commands();
         assert_eq!(lines[0], run("'photo box'"));
-        assert!(lines[1].ends_with("(1 more under-copied: video/v)"), "{lines:?}");
+        assert!(
+            lines[1].ends_with("(1 more under-copied: video/v)"),
+            "{lines:?}"
+        );
         c.conn
             .execute("DELETE FROM writes", [])
             .and_then(|_| c.conn.execute("DELETE FROM stage_sets", []))
-            .and_then(|_| c.conn.execute("DELETE FROM snapshots WHERE source_path = '/src'", []))
+            .and_then(|_| {
+                c.conn
+                    .execute("DELETE FROM snapshots WHERE source_path = '/src'", [])
+            })
             .and_then(|_| c.conn.execute("DELETE FROM units WHERE name = 'solo'", []))
             .unwrap();
         assert_eq!(next()[..2], [run("'photo box'"), run("video")]);
