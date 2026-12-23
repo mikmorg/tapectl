@@ -63,16 +63,36 @@ impl Rig {
         std::fs::read_to_string(self.p("calls")).unwrap_or_default()
     }
     fn run(&self, args: &[&str], install_bin: Option<&Path>) -> Output {
+        let mut c = Command::new("bash");
+        c.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/first-run.sh"))
+            .args(["--no-service-user", "--auto", "--work-dir"])
+            .arg(self.p("work"))
+            .args(args);
+        self.spawn(c, install_bin)
+    }
+    /// The command line `line`, typed on a terminal, its questions answered:
+    /// yes, the default, and `words` in turn to "type WORD to proceed".
+    fn on_a_terminal(&self, line: &str, words: &[&str]) -> Output {
+        let rules = serde_json::json!([
+            [r"type \S+ to proceed: $", words],
+            [r"\[y/N\] $", ["y"]],
+            [r"mint a new one: $", [""]],
+            [r"\[[^\]\n]*\]: $", [""]],
+        ]);
+        let mut c = Command::new("python3");
+        c.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/common/first_run_tty.py"))
+            .arg(rules.to_string())
+            .args(["bash", "-c", line]);
+        self.spawn(c, None)
+    }
+    /// `c` with this rig's environment, from the repository.
+    fn spawn(&self, mut c: Command, install_bin: Option<&Path>) -> Output {
         let path = format!(
             "{}:{}",
             self.p("bin").display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        let mut c = Command::new("bash");
-        c.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/first-run.sh"))
-            .args(["--no-service-user", "--auto", "--work-dir"])
-            .arg(self.p("work"))
-            .args(args)
+        c.current_dir(env!("CARGO_MANIFEST_DIR"))
             .env("PATH", path)
             .env("HOME", self.p("h"))
             .env("USER", "fr-tester")
@@ -327,4 +347,97 @@ fn step_7_refuses_an_x25519_escrow_public_key_before_the_paper() {
             assert!(home.join("tapectl.db").exists(), "init did not run\n{all}");
         }
     }
+}
+
+/// `out`'s text, with each secret key in it replaced.
+fn redacted(o: &Output) -> String {
+    let (out, _) = text(o);
+    out.lines()
+        .map(|l| match l.find("AGE-SECRET-KEY") {
+            Some(at) => format!("{}<SECRET>\n", &l[..at]),
+            None => format!("{l}\n"),
+        })
+        .collect()
+}
+
+/// FR-2: once step 7 has printed a minted escrow secret, nothing more is
+/// asked or run until the operator types that it is on paper. Never typed,
+/// the step stops, and both ways on that it names are followed: the home
+/// kept, when the secret is on paper after all, and a new home with a new
+/// escrow when it is not. Under `--auto`, `--mint-escrow` was the consent
+/// (ADR-0012 item 188) and nothing waits.
+#[test]
+fn step_7_stops_after_the_escrow_secret_until_it_is_on_paper() {
+    const ASKED: &str = "type written to proceed: ";
+    let rig = Rig::new();
+    let step7 = |home: &str| {
+        format!(
+            "scripts/first-run.sh --no-service-user --work-dir {} --from 7 --to 7 --home {} \
+             --tapectl {} --staging {}",
+            rig.p("work").display(),
+            rig.p(home).display(),
+            env!("CARGO_BIN_EXE_tapectl"),
+            rig.p("work").display(),
+        )
+    };
+    let o = rig.on_a_terminal(&step7("home/a"), &["", "y", "written"]);
+    let out = redacted(&o);
+    assert!(o.status.success(), "{out}");
+    let secret = out.find("<SECRET>").expect("the secret is printed");
+    let asked: Vec<usize> = out.match_indices(ASKED).map(|(at, _)| at).collect();
+    assert_eq!(asked.len(), 3, "Enter and y are not the word: {out}");
+    let next = out.find("$ tc config check").expect("the step goes on");
+    assert!(secret < asked[0] && asked[2] < next, "{out}");
+    assert!(out[secret..].contains("shown this once"), "{out}");
+    assert!(
+        out[secret..].contains("stored nowhere on this machine"),
+        "{out}"
+    );
+
+    // Never typed.
+    let o = rig.on_a_terminal(&step7("home/b"), &["no"]);
+    let out = redacted(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(!out.contains("$ tc config check"), "{out}");
+    let stop = &out[out.find("was not confirmed").expect("the stop")..];
+    let named: Vec<&str> = stop.split('`').skip(1).step_by(2).collect();
+    assert_eq!(named.len(), 3, "{stop}");
+    let escrow = |home: &str| {
+        std::fs::read_to_string(rig.p(home).join("keys/fr-tester-escrow.age.pub")).unwrap()
+    };
+    let first = escrow("home/b");
+    let o = rig.on_a_terminal(named[0], &["written"]);
+    let out = redacted(&o);
+    assert!(o.status.success(), "{}: {out}", named[0]);
+    assert!(!out.contains("<SECRET>"), "{out}");
+    assert_eq!(escrow("home/b"), first);
+    let o = rig.on_a_terminal(&format!("{} && {}", named[1], named[2]), &["written"]);
+    let out = redacted(&o);
+    assert!(o.status.success(), "{} && {}: {out}", named[1], named[2]);
+    assert!(out.contains("<SECRET>"), "{out}");
+    assert_ne!(escrow("home/b"), first, "a new escrow");
+    assert_eq!(escrow("home/b-unused"), first, "the old home is kept");
+
+    // Unattended.
+    let home = rig.p("home/c");
+    let o = rig.run(
+        &[
+            "--mint-escrow",
+            "--from",
+            "7",
+            "--to",
+            "7",
+            "--home",
+            home.to_str().unwrap(),
+            "--tapectl",
+            env!("CARGO_BIN_EXE_tapectl"),
+            "--staging",
+            rig.p("work").to_str().unwrap(),
+        ],
+        None,
+    );
+    let out = redacted(&o);
+    assert!(o.status.success(), "{out}");
+    assert!(!out.contains(ASKED), "{out}");
+    assert!(out.contains("--auto does not wait for it"), "{out}");
 }

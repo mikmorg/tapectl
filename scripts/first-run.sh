@@ -1890,6 +1890,10 @@ install_tape_lock_dir
 }
 
 # ================================================================ step 7
+# The profile as upgrade_child passes it: --profile none stays none, or the
+# printed command is refused by item 187 on a host with a recorded profile.
+FR_CMD="scripts/first-run.sh"
+[ "$PROFILE_GIVEN" = 0 ] || FR_CMD+=" --profile $(printf %q "${PROFILE:-none}")"
 hdr 7 "Initialise the tapectl home"
 skip_if || {
 if svc_test -e "$EFFECTIVE_HOME/tapectl.db"; then
@@ -1996,7 +2000,22 @@ EOF
   note "PAPER READY? The escrow secret appears exactly once, next."
   confirm "Run init now? (type y — Enter means no, nothing has been created)" || die "stopped before init: nothing was minted or written. Re-run with --from $STEP and answer y when the paper is ready"
   run_nolog tc "${INIT_ARGS[@]}"
-  note "Written down? It will not be shown again."
+  # FR-2: a minted secret is shown once, so nothing scrolls it away before it
+  # is on paper. Under --auto, --mint-escrow was the consent (item 188) and
+  # nobody is there to answer.
+  if [ -z "$ADOPT" ]; then
+    note "The escrow secret above is shown this once. It is stored nowhere on this machine, and no command prints it again."
+    if [ "$AUTO" = 1 ]; then note "Write it down now, before anything else (--auto does not wait for it)."
+    else
+      _tries=0
+      until confirm_destructive "Is it on paper, and the paper read back against the screen?" written; do
+        _tries=$((_tries + 1))
+        [ "$_tries" -lt 5 ] || die "stopped: the escrow secret was not confirmed as written down. If it IS on paper, go on with \`$FR_CMD --from 7$GIVEN\`. If it is not, this home's escrow can never be opened: nothing is written to it yet, so move the home aside and make a new one: \`$([ "$SVC_MODE" = 1 ] && printf 'sudo ')mv $(printf %q "$EFFECTIVE_HOME") $(printf %q "$EFFECTIVE_HOME-unused")\`, then \`$FR_CMD --from $([ "$SVC_MODE" = 1 ] && echo 5 || echo 7)$GIVEN\`"
+        note "Nothing goes on until you type: written"
+      done
+      note "Now clear it from this terminal's scrollback (in tmux: tmux clear-history)."
+    fi
+  fi
 fi
 explain <<'EOF'
 Two read-only checks close the step. `config check` parses config.toml the way every command will, names any key this version does not know (unknown keys are errors, never ignored), checks the drive's two device nodes exist and belong to one drive, and warns about staging space. `db fsck` runs SQLite's own integrity check (which covers every CHECK and NOT NULL constraint) plus a foreign-key check, and is the same check to run after any restore of the database from backup.
@@ -2536,10 +2555,6 @@ drive_poll_resume
 }
 
 # ================================================================ step 13
-# The profile as upgrade_child passes it: --profile none stays none, or the
-# printed command is refused by item 187 on a host with a recorded profile.
-FR_CMD="scripts/first-run.sh"
-[ "$PROFILE_GIVEN" = 0 ] || FR_CMD+=" --profile $(printf %q "${PROFILE:-none}")"
 # again13 [LABEL-WORD]: the command that runs step 13 again as this run was
 # given it, for every "re-run" the step prints. The place is in it: without
 # --location the step takes its default place, and moves a tape this run
