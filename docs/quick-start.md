@@ -247,7 +247,8 @@ tapectl setup --yes --staging /srv/staging --collection-root /media/photos --min
 ```
 
 Setup is safe to run again. A step already done is skipped, so a run you stopped is
-finished by the next one, and a run on a finished home changes nothing and says so.
+finished by the next one, and a run on a finished home changes nothing and says so. If
+step 7's timers were written and never turned on, it says that too, with the command.
 
 A home put elsewhere with `tapectl --home DIR setup` is not the one a bare `tapectl`
 finds, so every later command needs it named too. Setup prints step 10's commands with

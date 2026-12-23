@@ -94,6 +94,16 @@ impl World {
         self.tapectl(&args)
     }
 
+    /// What `systemctl --user enable` leaves in the unit directory: a link
+    /// to each timer in `timers.target.wants`.
+    fn turn_timers_on(&self, timers: &[&str]) {
+        let wants = self.units().join("timers.target.wants");
+        std::fs::create_dir_all(&wants).unwrap();
+        for t in timers {
+            std::os::unix::fs::symlink(self.units().join(t), wants.join(t)).unwrap();
+        }
+    }
+
     /// Every path under the world, with its bytes (directories empty).
     fn tree(&self) -> BTreeMap<PathBuf, Vec<u8>> {
         fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
@@ -347,12 +357,14 @@ fn yes_with_the_needed_flags_finishes_a_working_home() {
 fn a_second_run_is_a_no_op_that_says_done() {
     let w = World::new();
     assert_ok(&w.setup(&[]), "the first setup");
+    w.turn_timers_on(&["tapectl-backup.timer", "tapectl-audit.timer"]);
     let before = w.tree();
     let (stdout, stderr) = assert_ok(&w.setup(&[]), "the second setup");
     assert!(
         stdout.contains("every step was already done; nothing changed"),
         "{stdout}"
     );
+    assert!(!stdout.contains("not turned on"), "{stdout}");
     assert!(stdout.contains("already done: the escrow identity is registered"));
     assert!(!stderr.contains("AGE-SECRET-KEY-"), "{stderr}");
     let after = w.tree();
@@ -365,6 +377,33 @@ fn a_second_run_is_a_no_op_that_says_done() {
         .filter(|p| !p.starts_with(w.home().join("logs")))
         .collect();
     assert!(changed.is_empty(), "the second run changed {changed:?}");
+}
+
+/// P-4: setup writes the timers' files and turns nothing on. A later run
+/// that finds the files says which timer was never turned on, with the
+/// command, and does not end "every step was already done".
+#[test]
+fn a_second_run_says_the_timers_were_never_turned_on() {
+    let w = World::new();
+    assert_ok(&w.setup(&[]), "the first setup");
+    for (on, off) in [
+        (None, "tapectl-backup.timer tapectl-audit.timer"),
+        (Some("tapectl-backup.timer"), "tapectl-audit.timer"),
+    ] {
+        if let Some(t) = on {
+            w.turn_timers_on(&[t]);
+        }
+        let (stdout, _) = assert_ok(&w.setup(&[]), "setup again");
+        assert!(
+            stdout.contains(&format!("systemctl --user enable --now {off}\n")),
+            "{off}: {stdout}"
+        );
+        assert!(
+            stdout.contains("not done: timers written and not turned on (step 7)"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("every step was already done"), "{stdout}");
+    }
 }
 
 /// `--dry-run` writes nothing: the whole tree is byte for byte the same.
@@ -805,6 +844,7 @@ fn a_rerun_names_the_steps_it_did_not_do() {
     );
     let control = World::new();
     assert_ok(&control.setup(&[]), "setup");
+    control.turn_timers_on(&["tapectl-backup.timer", "tapectl-audit.timer"]);
     let (stdout, _) = assert_ok(&control.setup(&[]), "setup again");
     assert!(
         stdout.contains("setup: every step was already done; nothing changed"),

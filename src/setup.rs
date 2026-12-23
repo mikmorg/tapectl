@@ -2018,6 +2018,7 @@ impl Setup<'_> {
                     UNIT_FILES[3],
                     dir.display()
                 );
+                self.timers_not_turned_on(&dir);
                 return Ok(());
             }
             for (path, text, done, would) in &replaced {
@@ -2042,6 +2043,7 @@ impl Setup<'_> {
                     println!("    systemctl --user daemon-reload");
                 }
             }
+            self.timers_not_turned_on(&dir);
             return Ok(());
         }
         println!(
@@ -2116,6 +2118,29 @@ impl Setup<'_> {
              tapectl-backup.timer tapectl-audit.timer"
         );
         Ok(())
+    }
+
+    /// The timers' files are there; say so when they were never turned on
+    /// (P-4): `systemctl --user enable` links each into
+    /// `timers.target.wants` beside them, and a timer with no link never
+    /// runs.
+    fn timers_not_turned_on(&mut self, dir: &Path) {
+        let off: Vec<&str> = [UNIT_FILES[1], UNIT_FILES[3]]
+            .into_iter()
+            .filter(|t| std::fs::symlink_metadata(dir.join("timers.target.wants").join(t)).is_err())
+            .collect();
+        if off.is_empty() {
+            return;
+        }
+        let names = off.join(" ");
+        println!(
+            "  not turned on: {}, so nothing runs {} yet. Turn on:",
+            off.join(" and "),
+            if off.len() == 1 { "it" } else { "them" }
+        );
+        println!("    systemctl --user daemon-reload && systemctl --user enable --now {names}");
+        self.not_done
+            .push("timers written and not turned on (step 7)");
     }
 
     // ── 8. Check ─────────────────────────────────────────────────────────
