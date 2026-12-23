@@ -46,7 +46,7 @@ fn main() {
     // document on stdout, those raised before clap has parsed the line
     // included, so whether it was asked for is read from the line first.
     let json = cli::json_requested(&args);
-    // The grouped top-level help (ADR-0012 item 211) is `cli::command()`'s.
+    // The layered help (ADR-0012 item 211) is `cli::command()`'s.
     let cli = match cli::try_parse_from(&args) {
         Ok(cli) => cli,
         Err(err) => {

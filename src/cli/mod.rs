@@ -162,10 +162,90 @@ again. A command with codes of its own (audit, host check, config check, db fsck
 cartridge erase, the commands that write a tape, the drive commands) names them in its own \
 --help, and the CLI reference has every code in one table.";
 
+/// What `tapectl -h` lists, and `tapectl --help` lists first: the commands of
+/// an ordinary session, then those of the yearly round and of a write that
+/// stopped, each by its path. Its text is the command's own about.
+pub const EVERYDAY: &[(&str, &[&str])] = &[
+    (
+        "Every session",
+        &[
+            "status",
+            "collection sync",
+            "collection run",
+            "volume write",
+            "drive eject",
+            "audit",
+            "db backup",
+        ],
+    ),
+    (
+        "Each year, and after a stop",
+        &[
+            "volume verify",
+            "key escrow-kit",
+            "drill record",
+            "volume resume",
+            "restore unit",
+            "restore file",
+        ],
+    ),
+];
+
+/// The commands a group's help lists in its second block, under
+/// [`RARE_HEADING`], by path. They are ordinary commands: the man pages, the
+/// CLI reference and the completions list them with the others.
+pub const RARE: &[&str] = &[
+    "volume retire",
+    "volume unretire",
+    "volume read-slices",
+    "volume compact-read",
+    "volume compact-finish",
+    "volume rewrite",
+    "volume deposit",
+    "volume import",
+    "report cartridge-health",
+    "report capacity",
+    "report age",
+    "report events",
+    "report compaction-candidates",
+    "report reclaimable",
+    "report failed-stages",
+    "report dirty",
+    "cartridge register",
+    "cartridge retire",
+    "cartridge unretire",
+    "cartridge mark-erased",
+    "cartridge edit",
+    "cartridge relabel",
+    "cartridge journal",
+    "unit discover",
+    "unit export",
+    "unit tag",
+    "unit remove",
+    "snapshot diff",
+    "snapshot delete",
+    "snapshot purge",
+    "snapshot mark-reclaimable",
+    "stage for-location",
+    "key generate",
+    "key rotate",
+    "key import",
+    "db export",
+    "db import",
+    "db stats",
+    "catalog stats",
+    "catalog rebuild",
+    "drive poll",
+    "drive cleaning-cartridge",
+];
+
+/// The heading of a group's second block of commands ([`RARE`]).
+pub const RARE_HEADING: &str = "Rare, recovery and maintenance";
+
 /// The top-level help's groups: by job, in workflow order (ADR-0012 item
 /// 211). Every visible top-level command is in exactly one group and no
-/// hidden one is in any (`tests/help_text.rs` holds it to the tree); the help
-/// lists them in this order.
+/// hidden one is in any (`tests/help_text.rs` holds it to the tree);
+/// `tapectl --help` lists them in this order, below [`EVERYDAY`].
 pub const HELP_GROUPS: &[(&str, &[&str])] = &[
     (
         "Set up",
@@ -191,18 +271,23 @@ pub const HELP_GROUPS: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// The command line tapectl parses: the derived [`Cli`] with its top-level
-/// help grouped by [`HELP_GROUPS`]. The binary parses with this, so
-/// `tapectl --help`, `tapectl -h` and `tapectl help` show the groups.
+/// The command line tapectl parses: the derived [`Cli`] with its help in
+/// layers. `tapectl -h` shows [`EVERYDAY`], `tapectl --help` that and then
+/// every command by [`HELP_GROUPS`], and a group with a command of [`RARE`]
+/// lists those in a block of their own.
 pub fn command() -> clap::Command {
     use clap::CommandFactory;
     let mut cmd = Cli::command();
     // Built first, so clap's own `help` command is there to be listed, and
     // the global options are propagated to every subcommand.
     cmd.build();
-    let template = grouped_help_template(&cmd);
-    cmd.help_template(template)
-        .mut_subcommands(hide_global_options)
+    let everyday = everyday_block(&cmd);
+    let groups = groups_block(&cmd);
+    let template = top_help_template(&cmd);
+    cmd.before_help(format!("{everyday}Every command, by job:  tapectl --help"))
+        .before_long_help(format!("{everyday}{}", groups.trim_end()))
+        .help_template(template)
+        .mut_subcommands(|sub| hide_global_options(split_rare(sub)))
 }
 
 /// The global options are listed once, in `tapectl --help` (UX-16, ADR-0012
@@ -254,41 +339,120 @@ pub fn usage_error_text(err: &clap::Error) -> String {
     text.to_string()
 }
 
-/// clap's default help template with the command list replaced by
-/// [`HELP_GROUPS`], each command with its one-line about, and every option
-/// (all of them global at the top level, `-h` and `-V` with them) under
-/// [`GLOBAL_OPTIONS`].
-fn grouped_help_template(cmd: &clap::Command) -> String {
+/// The width the lists of commands are laid out for, the narrowest terminal
+/// in use. An about that is longer goes on below its own first word.
+const LIST_WIDTH: usize = 80;
+
+/// A list of commands under a heading, each `(name, command)` with its
+/// one-line about, the abouts starting at one column (`width` past the name).
+fn command_block(
+    cmd: &clap::Command,
+    heading: &str,
+    commands: &[(&str, Option<&clap::Command>)],
+    width: usize,
+) -> String {
     let styles = cmd.get_styles();
     let header = styles.get_header();
     let literal = styles.get_literal();
-    let width = HELP_GROUPS
+    let mut block = format!("{header}{heading}:{header:#}\n");
+    for (name, command) in commands {
+        let about = command
+            .and_then(|c| c.get_about())
+            .map(|about| about.to_string())
+            .unwrap_or_default();
+        let pad = width - name.len();
+        block.push_str(&format!("  {literal}{name}{literal:#}{:pad$}  ", ""));
+        let start = width + 4;
+        let mut at = start;
+        for word in about.split_whitespace() {
+            let len = word.chars().count();
+            if at > start && at + 1 + len > LIST_WIDTH {
+                block.push_str(&format!("\n{:start$}", ""));
+                at = start;
+            } else if at > start {
+                block.push(' ');
+                at += 1;
+            }
+            block.push_str(word);
+            at += len;
+        }
+        block.push('\n');
+    }
+    block.push('\n');
+    block
+}
+
+/// The blocks of `table`, whose entries are command paths below `cmd`.
+fn blocks_of(cmd: &clap::Command, table: &[(&str, &[&str])]) -> String {
+    let width = table
         .iter()
-        .flat_map(|(_, names)| names.iter())
-        .map(|n| n.len())
+        .flat_map(|(_, paths)| paths.iter().map(|p| p.len()))
         .max()
         .unwrap_or(0);
-    let mut groups = String::new();
-    for (heading, names) in HELP_GROUPS {
-        groups.push_str(&format!("{header}{heading}:{header:#}\n"));
-        for name in *names {
-            let about = cmd
-                .find_subcommand(name)
-                .and_then(|sub| sub.get_about())
-                .map(|about| about.to_string())
-                .unwrap_or_default();
-            let pad = width - name.len();
-            groups.push_str(&format!(
-                "  {literal}{name}{literal:#}{:pad$}  {about}\n",
-                ""
-            ));
-        }
-        groups.push('\n');
-    }
+    table
+        .iter()
+        .map(|(heading, paths)| {
+            let commands: Vec<_> = paths
+                .iter()
+                .map(|path| {
+                    let at = path
+                        .split(' ')
+                        .try_fold(cmd, |at, word| at.find_subcommand(word));
+                    (*path, at)
+                })
+                .collect();
+            command_block(cmd, heading, &commands, width)
+        })
+        .collect()
+}
+
+fn everyday_block(cmd: &clap::Command) -> String {
+    blocks_of(cmd, EVERYDAY)
+}
+
+fn groups_block(cmd: &clap::Command) -> String {
+    blocks_of(cmd, HELP_GROUPS)
+}
+
+/// clap's default help template with the command list replaced by the text
+/// `-h` and `--help` each have of their own (clap's `before_help` and
+/// `before_long_help`), and every option (all of them global at the top
+/// level, `-h` and `-V` with them) under [`GLOBAL_OPTIONS`].
+fn top_help_template(cmd: &clap::Command) -> String {
+    let header = cmd.get_styles().get_header();
     format!(
-        "{{before-help}}{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{groups}\
+        "{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{{before-help}}\
          {header}{GLOBAL_OPTIONS}:{header:#}\n{{options}}{{after-help}}"
     )
+}
+
+/// `group` with its commands listed in two blocks when [`RARE`] names one of
+/// them, and unchanged when it names none.
+fn split_rare(group: clap::Command) -> clap::Command {
+    let prefix = format!("{} ", group.get_name());
+    let is_rare = |c: &clap::Command| RARE.contains(&format!("{prefix}{}", c.get_name()).as_str());
+    let (rare, common): (Vec<_>, Vec<_>) = group
+        .get_subcommands()
+        .filter(|c| !c.is_hide_set())
+        .map(|c| (c.get_name(), Some(c)))
+        .partition(|(_, c)| c.is_some_and(is_rare));
+    if rare.is_empty() {
+        return group;
+    }
+    let width = rare
+        .iter()
+        .chain(&common)
+        .map(|(name, _)| name.len())
+        .max()
+        .unwrap_or(0);
+    let header = group.get_styles().get_header();
+    let template = format!(
+        "{{before-help}}{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{}{}\
+         {header}Options:{header:#}\n{{options}}{{after-help}}",
+        command_block(&group, "Commands", &common, width),
+        command_block(&group, RARE_HEADING, &rare, width),
+    );
+    group.help_template(template)
 }
 
 #[derive(Subcommand, Debug)]

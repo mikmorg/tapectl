@@ -16,7 +16,7 @@ tapectl volume [OPTIONS] <COMMAND>
 - [`write`](#tapectl-volume-write) — Write staged data to volume
 - [`resume`](#tapectl-volume-resume) — Resume an interrupted write session
 - [`abort`](#tapectl-volume-abort) — Abandon a volume's unfinished write session for good
-- [`verify`](#tapectl-volume-verify) — Verify volume contents via the keyless chain walk (seal -> front index -> content)
+- [`verify`](#tapectl-volume-verify) — Verify volume contents against its seal and front index (no key needed)
 - [`identify`](#tapectl-volume-identify) — Identify the loaded tape: print its File 0 and what this catalog makes of it
 - [`move`](#tapectl-volume-move) — Move a volume to a location
 - [`retire`](#tapectl-volume-retire) — Retire a volume (with impact analysis)
@@ -217,7 +217,9 @@ tapectl volume abort [OPTIONS] <LABEL>
 
 ### tapectl volume verify
 
-Verify volume contents via the keyless chain walk (seal -> front index -> content).
+Verify volume contents against its seal and front index (no key needed)
+
+The keyless chain walk: seal -> front index -> content.
 
 Default tier is `--full` (integrity: hashes every content file); `--quick` opts down to navigable (seal binding + front index self-consistency only, no per-file content hashing).
 

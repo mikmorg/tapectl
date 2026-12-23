@@ -10,7 +10,7 @@
 //! day it is added.
 
 use clap::CommandFactory;
-use tapectl::cli::Cli;
+use tapectl::cli::{Cli, EVERYDAY, HELP_GROUPS, RARE, RARE_HEADING};
 
 /// `(command path, text)` for every help string under `cmd`.
 fn help_texts(cmd: &clap::Command, path: &str, out: &mut Vec<(String, String)>) {
@@ -367,14 +367,15 @@ fn help_names_no_code_paths() {
     );
 }
 
-/// ADR-0012 item 211: the top-level help groups the commands by job, in
+/// ADR-0012 item 211: `tapectl --help` groups the commands by job, in
 /// workflow order. Every visible top-level command is in exactly one group,
 /// no hidden stub of a removed spelling is in any, and the help the binary
-/// prints lists them so.
+/// prints lists them so. `tapectl -h` lists none of them: it is the everyday
+/// screen.
 #[test]
 fn the_top_level_help_lists_every_visible_command_once_in_its_group() {
-    use tapectl::cli::HELP_GROUPS;
-    let mut cmd = tapectl::cli::command();
+    // The lists are laid out for 80 columns: clap has nothing to wrap there.
+    let mut cmd = tapectl::cli::command().term_width(80);
     let visible: std::collections::BTreeSet<String> = cmd
         .get_subcommands()
         .filter(|s| !s.is_hide_set())
@@ -404,37 +405,114 @@ fn the_top_level_help_lists_every_visible_command_once_in_its_group() {
     }
     assert_eq!(seen, visible, "every visible command is in a group");
 
-    for help in [
-        cmd.render_long_help().to_string(),
-        cmd.render_help().to_string(),
-    ] {
-        let listed: Vec<String> = help
-            .lines()
-            .skip_while(|l| !l.starts_with("Usage:"))
-            .take_while(|l| !l.starts_with(tapectl::cli::GLOBAL_OPTIONS))
-            .filter_map(|l| l.strip_prefix("  "))
-            .filter_map(|l| l.split_whitespace().next())
-            .map(str::to_string)
-            .collect();
-        assert_eq!(
-            listed, grouped,
-            "the help lists the groups in order:\n{help}"
-        );
-        let headings: Vec<&str> = help
-            .lines()
-            .filter_map(|l| l.strip_suffix(':'))
-            .filter(|l| !l.starts_with(' '))
-            .collect();
-        let want: Vec<&str> = HELP_GROUPS
-            .iter()
-            .map(|(h, _)| *h)
-            .chain([tapectl::cli::GLOBAL_OPTIONS])
-            .collect();
-        assert_eq!(headings, want, "{help}");
-        for h in &hidden {
-            assert!(!listed.contains(h), "the hidden {h} is listed:\n{help}");
+    let help = cmd.render_long_help().to_string();
+    let everyday: Vec<(String, Vec<String>)> = titled(EVERYDAY);
+    let want: Vec<(String, Vec<String>)> = everyday
+        .iter()
+        .cloned()
+        .chain(titled(HELP_GROUPS))
+        .collect();
+    assert_eq!(blocks(&help), want, "{help}");
+
+    let short = cmd.render_help().to_string();
+    assert_eq!(blocks(&short), everyday, "{short}");
+    assert!(
+        short.contains("Every command, by job:  tapectl --help"),
+        "{short}"
+    );
+}
+
+fn titled(table: &[(&str, &[&str])]) -> Vec<(String, Vec<String>)> {
+    table
+        .iter()
+        .map(|(h, names)| {
+            let names = names.iter().map(|n| n.to_string()).collect();
+            (h.to_string(), names)
+        })
+        .collect()
+}
+
+/// Each block of commands `help` prints, in order: its heading and the names
+/// under it. A name ends at the two spaces before its about.
+fn blocks(help: &str) -> Vec<(String, Vec<String>)> {
+    let mut found: Vec<(String, Vec<String>)> = Vec::new();
+    for line in help
+        .lines()
+        .skip_while(|l| !l.starts_with("Usage:"))
+        .skip(1)
+    {
+        if let Some(heading) = line.strip_suffix(':').filter(|h| !h.starts_with(' ')) {
+            found.push((heading.to_string(), Vec::new()));
+        } else if let (Some((_, names)), Some(entry)) = (found.last_mut(), line.strip_prefix("  "))
+        {
+            // A long about's second line stands under its first word.
+            if !entry.starts_with(' ') {
+                names.push(entry.split("  ").next().unwrap().to_string());
+            }
         }
     }
+    found.retain(|(h, _)| h != "Options" && h != tapectl::cli::GLOBAL_OPTIONS);
+    found
+}
+
+/// The command at `path` (words separated by one space), if there is one.
+fn at<'c>(cmd: &'c clap::Command, path: &str) -> Option<&'c clap::Command> {
+    path.split(' ')
+        .try_fold(cmd, |at, word| at.find_subcommand(word))
+}
+
+/// Every path of the everyday screen and of the rare block is a command.
+#[test]
+fn every_everyday_and_rare_path_is_a_command() {
+    let cmd = tapectl::cli::command();
+    assert!(at(&cmd, "volume no-such").is_none(), "positive control");
+    let mut seen = std::collections::BTreeSet::new();
+    for path in EVERYDAY
+        .iter()
+        .flat_map(|(_, paths)| paths.iter())
+        .chain(RARE)
+    {
+        let found = at(&cmd, path).unwrap_or_else(|| panic!("no command `{path}`"));
+        assert!(!found.is_hide_set(), "{path}");
+        assert!(seen.insert(path), "{path} is named twice");
+    }
+}
+
+/// A group with a rare command lists each of its commands once, the rare ones
+/// under their own heading, in both of its helps, with the one-line about;
+/// any other group's help is clap's own.
+#[test]
+fn a_split_group_lists_each_of_its_commands_in_one_block() {
+    let mut split = 0;
+    for (path, mut cmd) in visible_commands() {
+        if path == "tapectl" || cmd.get_subcommands().next().is_none() {
+            continue;
+        }
+        let group = path.strip_prefix("tapectl ").unwrap().to_string();
+        let mut want = [("Commands", Vec::new()), (RARE_HEADING, Vec::new())];
+        for sub in cmd.get_subcommands() {
+            let rare = RARE.contains(&format!("{group} {}", sub.get_name()).as_str());
+            want[usize::from(rare)].1.push(sub.get_name().to_string());
+        }
+        let is_split = !want[1].1.is_empty();
+        split += usize::from(is_split);
+        let want: Vec<(String, Vec<String>)> = want
+            .into_iter()
+            .take(1 + usize::from(is_split))
+            .map(|(h, names)| (h.to_string(), names))
+            .collect();
+        for help in [
+            cmd.render_help().to_string(),
+            cmd.render_long_help().to_string(),
+        ] {
+            if is_split {
+                assert_eq!(blocks(&help), want, "{path}:\n{help}");
+            } else {
+                assert!(!help.contains(RARE_HEADING), "{path}:\n{help}");
+            }
+        }
+    }
+    assert!(split >= 9, "positive control: {split} groups are split");
 }
 
 /// UX-16 (ADR-0012 item 339): the global options are listed once, in the

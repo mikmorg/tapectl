@@ -447,7 +447,9 @@ pub enum VolumeCommands {
         // One declaration cannot drift from itself.
     },
 
-    /// Verify volume contents via the keyless chain walk (seal -> front index -> content).
+    /// Verify volume contents against its seal and front index (no key needed)
+    ///
+    /// The keyless chain walk: seal -> front index -> content.
     ///
     /// Default tier is `--full` (integrity: hashes every content file);
     /// `--quick` opts down to navigable (seal binding + front index

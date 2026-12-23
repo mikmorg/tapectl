@@ -95,7 +95,7 @@ definitions it parses. For what to *do* with them, start at the
 | &nbsp;&nbsp;[`volume write`](volume.md#tapectl-volume-write) | Write staged data to volume |
 | &nbsp;&nbsp;[`volume resume`](volume.md#tapectl-volume-resume) | Resume an interrupted write session |
 | &nbsp;&nbsp;[`volume abort`](volume.md#tapectl-volume-abort) | Abandon a volume's unfinished write session for good |
-| &nbsp;&nbsp;[`volume verify`](volume.md#tapectl-volume-verify) | Verify volume contents via the keyless chain walk (seal -> front index -> content) |
+| &nbsp;&nbsp;[`volume verify`](volume.md#tapectl-volume-verify) | Verify volume contents against its seal and front index (no key needed) |
 | &nbsp;&nbsp;[`volume identify`](volume.md#tapectl-volume-identify) | Identify the loaded tape: print its File 0 and what this catalog makes of it |
 | &nbsp;&nbsp;[`volume move`](volume.md#tapectl-volume-move) | Move a volume to a location |
 | &nbsp;&nbsp;[`volume retire`](volume.md#tapectl-volume-retire) | Retire a volume (with impact analysis) |

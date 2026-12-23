@@ -237,7 +237,7 @@ if [ -n "$BIN" ]; then
   commands_of() {
     "$BIN" "$@" --help 2>&1 | awk '
       /^Usage:/ { usage = 1; next }
-      usage && /^[A-Z][A-Za-z ]*:$/ { on = ($0 != "Arguments:" && $0 != "Options:" && $0 != "Global options:" && $0 != "Examples:"); next }
+      usage && /^[A-Z][A-Za-z ,]*:$/ { on = ($0 != "Arguments:" && $0 != "Options:" && $0 != "Global options:" && $0 != "Examples:"); next }
       on && /^  [a-z]/ { print $1 }'
   }
   top="$(commands_of)"
