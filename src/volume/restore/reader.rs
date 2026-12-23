@@ -413,16 +413,21 @@ impl<'j, 'a> Reading<'j, 'a> {
     ///
     /// Only folders an ended run was GIVEN: a folder whose member the next
     /// run holds gets its time from that run, and one a killed run was given
-    /// is lost. Never the root, whose member is applied last of all.
+    /// is lost. Not the root while its member is applied last of all
+    /// (`root_metadata`); under `--overwrite` it is not, and the root's time
+    /// is kept as any folder's.
     fn keep_set_folder_times(&mut self) {
         self.set_folder_times = self
             .fed
             .iter()
             .map(|k| self.members()[*k])
-            .filter(|m| m.kind == Kind::Folder && m.path != "." && !self.lost.contains_key(&m.path))
+            .filter(|m| m.kind == Kind::Folder && !self.lost.contains_key(&m.path))
+            .filter(|m| m.path != "." || !self.job.root_metadata)
             .filter(|m| crate::volume::filetable::check_member_path(&m.path).is_ok())
             .map(|m| self.job.dest.join(crate::volume::index::on_disk(&m.path)))
-            .filter(|at| !under_a_link(self.job.dest, at))
+            // The root is under no folder of the destination: its parent is
+            // outside, which `under_a_link` takes for a link.
+            .filter(|at| at.as_path() == self.job.dest || !under_a_link(self.job.dest, at))
             .filter_map(|at| super::opened::folder_time(&at).map(|time| (at, time)))
             .collect();
     }

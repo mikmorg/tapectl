@@ -1886,6 +1886,75 @@ pub(crate) mod tests {
         Chmod(paths)
     }
 
+    /// Review 16's second delta, item 8: under `--overwrite` the root's own
+    /// member is not applied last of all, so the run after a cut, which
+    /// makes members at the top, moves the root's time and nothing sets it
+    /// again. It is kept across the cut as any folder's is. Held against the
+    /// same restore without `--overwrite`, which applies the root's member
+    /// last.
+    #[test]
+    fn the_roots_time_survives_a_cut_under_overwrite() {
+        let mut h = Home::new("256K", None, 2);
+        h.unit(
+            TENANT,
+            UNIT,
+            &[
+                Item::file("big.bin", noise(400_000, 7)),
+                Item::file("z-after.txt", b"after the cut\n".to_vec()),
+            ],
+        );
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        fs::File::open(h.source(UNIT))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        h.stage(UNIT);
+        h.volume(A);
+        h.volume(B);
+        h.write(A);
+        let one = h.stage_set(UNIT, 1);
+        restage(&mut h, "192K");
+        h.write(B);
+        let rows = stage_files::load(&h.conn, one).unwrap();
+        let big = rows.iter().find(|r| r.path == "big.bin").unwrap();
+        assert!(
+            big.last_slice(SLICE_256K) > big.slice,
+            "positive control: the member is a run over slices"
+        );
+        damage_in(&mut h, A, one, big.slice as i64 + 1, 0);
+
+        let mut bay = h.bay(A, &[Reply::Load(B)]);
+        let (r, plain) = restore_unit(&h, A, &RestoreOptions::default(), &mut bay);
+        r.unwrap_or_else(|e| panic!("{e}"));
+        let recorded = fs::metadata(plain.path()).unwrap().modified().unwrap();
+
+        let dest = TempDir::new().unwrap();
+        let options = RestoreOptions {
+            overwrite: true,
+            ..RestoreOptions::default()
+        };
+        let mut bay = h.bay(A, &[Reply::Load(B)]);
+        h.restore_into(
+            UNIT,
+            What::Unit,
+            A,
+            &options,
+            &mut bay,
+            &dest.path().to_string_lossy(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            fs::read(dest.path().join("z-after.txt")).unwrap(),
+            b"after the cut\n",
+            "positive control: the run after the cut made it"
+        );
+        assert_eq!(
+            fs::metadata(dest.path()).unwrap().modified().unwrap(),
+            recorded,
+            "the root's time, as the restore without --overwrite leaves it"
+        );
+    }
+
     /// restore-7: one lost path that cannot be put in place (the destination
     /// has a folder where the copy has a file) stays lost with its reason, and
     /// the fill goes on: the other files of the copy are installed. Nothing in
