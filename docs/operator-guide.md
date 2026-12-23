@@ -2331,7 +2331,9 @@ too: write that one first, and audit again). Where a unit is short both by count
 the same fix, the one that says where the copy goes, and every further copy
 owed is named once after it: `(then the same again, one new copy each, for:
 <places>)`, and `for <n> more copies, kept wherever you choose` for what the
-copy floor asks beyond the named places.
+copy floor asks beyond the named places. After a fix that stages (a snapshot and stage,
+a re-stage, a collection's run) the note is instead that each further copy is a
+`volume write` of the same staged data.
 
 `location_presence` compares a unit's copy targets (its resolved `copies_at`
 map, an archive set's `required_locations` counted as one copy at each name),
