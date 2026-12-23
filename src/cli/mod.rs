@@ -77,8 +77,8 @@ pub struct Cli {
     ///
     /// Long operations still write their session log under <home>/logs/:
     /// stage create, stage for-location, collection run, volume init, write,
-    /// resume, verify, read-slices, compact-read, compact-write, compact,
-    /// rewrite, restore (not a dry run), and cartridge erase.
+    /// resume, verify, read-slices, compact-read, compact, rewrite,
+    /// restore (not a dry run), and cartridge erase.
     #[arg(long, short, global = true, help_heading = GLOBAL_OPTIONS)]
     pub quiet: bool,
 
@@ -775,8 +775,8 @@ Examples:
 ///
 /// - `volume verify`: [`ErrorContract::Verify`] (issue #356).
 /// - `audit`: [`ErrorContract::Audit`] (issue #408).
-/// - The write family — `volume write`, `volume resume`, `volume
-///   compact-write`, `volume compact`, `volume rewrite`, `collection run`:
+/// - The write family — `volume write`, `volume resume`, `volume compact`,
+///   `volume rewrite`, `collection run`:
 ///   [`ErrorContract::Write`] (ADR-0012, 2026-10-07 item 20).
 /// - `cartridge erase`: [`ErrorContract::Erase`] (ADR-0012 2026-10-12).
 /// - Everything else: [`ErrorContract::Ordinary`].
@@ -824,9 +824,7 @@ pub fn invocation_contract(args: &[std::ffi::OsString]) -> crate::error::ErrorCo
     match matches.subcommand() {
         Some(("volume", volume)) => match volume.subcommand_name() {
             Some("verify") => ErrorContract::Verify,
-            Some("write" | "resume" | "compact-write" | "compact" | "rewrite") => {
-                ErrorContract::Write
-            }
+            Some("write" | "resume" | "compact" | "rewrite") => ErrorContract::Write,
             _ => ErrorContract::Ordinary,
         },
         Some(("collection", c)) if c.subcommand_name() == Some("run") => ErrorContract::Write,
@@ -878,9 +876,6 @@ pub fn progress_session_name(command: &Commands) -> Option<String> {
             }
             V::ReadSlices { from, .. } => format!("volume read-slices {from}"),
             V::CompactRead { label, .. } => format!("volume compact-read {label}"),
-            V::CompactWrite { destination, .. } => {
-                format!("volume compact-write {destination}")
-            }
             V::Compact { label, .. } => format!("volume compact {label}"),
             V::Rewrite {
                 source,
@@ -1252,7 +1247,6 @@ mod tests {
                 "read-slices",
             ),
             (&["volume", "compact-read", "L"], "compact-read"),
-            (&["volume", "compact-write", "--to", "L"], "compact-write"),
             (&["volume", "compact", "S", "--to", "L"], "compact,"),
             (&["volume", "rewrite", "S", "--label", "L"], "rewrite"),
             (&["restore", "unit", "u", "--to", "/r"], "restore"),
@@ -1278,7 +1272,6 @@ mod tests {
         let cases: &[(&[&str], ErrorContract)] = &[
             (&["volume", "write", "L"], Write),
             (&["volume", "resume", "L"], Write),
-            (&["volume", "compact-write", "--to", "L"], Write),
             (&["volume", "compact", "S", "--to", "L"], Write),
             (&["volume", "rewrite", "S", "--label", "L"], Write),
             (&["volume", "rewrite", "--resume", "L"], Write),

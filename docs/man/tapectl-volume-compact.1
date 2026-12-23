@@ -8,7 +8,7 @@ tapectl\-volume\-compact \- Interactive compaction: read + write + finish in one
 .SH DESCRIPTION
 Interactive compaction: read + write + finish in one flow
 .PP
-One drive (`\-\-device`) serves both the read and the write, so the flow PAUSES after step 1 for you to unload the source and load the destination — always, with or without `\-\-to`. It therefore needs a terminal, and without one it refuses before reading anything. To compact unattended, run the steps separately: `volume compact\-read <SOURCE>`, swap cartridges, `volume compact\-write \-\-to <DEST>`, then `volume compact\-finish <SOURCE>`.
+One drive (`\-\-device`) serves both the read and the write, so the flow PAUSES after step 1 for you to unload the source and load the destination — always, with or without `\-\-to`. It therefore needs a terminal, and without one it refuses before reading anything. To compact unattended, run the steps separately: `volume compact\-read <SOURCE>`, swap cartridges, `volume write <DEST>`, then `volume compact\-finish <SOURCE>`.
 .PP
 Step 3 applies `compact\-finish`\*(Aqs ADR\-0008 Tier\-2 gate and may refuse non\-interactively without `\-\-force`. When it does, the destination tape is already written and sealed and nothing is lost: `volume compact\-finish <SOURCE> \-\-force` completes the flow without re\-reading or re\-writing anything.
 .PP
@@ -69,7 +69,7 @@ Raises the log level to DEBUG (never lowers a `[logging] level` set higher); it 
 \fB\-q\fR, \fB\-\-quiet\fR
 No live progress on stderr
 
-Long operations still write their session log under <home>/logs/: stage create, stage for\-location, collection run, volume init, write, resume, verify, read\-slices, compact\-read, compact\-write, compact, rewrite, restore (not a dry run), and cartridge erase.
+Long operations still write their session log under <home>/logs/: stage create, stage for\-location, collection run, volume init, write, resume, verify, read\-slices, compact\-read, compact, rewrite, restore (not a dry run), and cartridge erase.
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Answer yes to the confirmation prompts of risks you may accept

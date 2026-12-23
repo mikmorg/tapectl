@@ -3141,7 +3141,7 @@ pub fn sealed_ranges_adjoining(
 /// volumes this write carries a run FROM (a `volume rewrite`'s source, a
 /// compaction's), whose `range` rows count whatever their status, so the
 /// rewrite's rehearsal (source sealed), its write after the erase (source
-/// retired) and `compact-write` plan the same slices (T5.3; ADR-0012 items
+/// retired) and a compaction's write plan the same slices (T5.3; ADR-0012 items
 /// 106 and 288). `None` asks the rule alone; `Some` of no volume asks the
 /// same.
 pub fn has_sealed_range(

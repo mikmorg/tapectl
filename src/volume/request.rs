@@ -41,8 +41,7 @@ use super::write::{ContactStore, ResumeAsk, StagedScope, WriteScope};
 /// `full_confirm` is `--full-confirm` (resume: its one home; the
 /// [`ResumeAsk`] derives from it). `assume_yes` answers
 /// `host_check::preflight`'s question and nothing else (resume asks it too
-/// since ADR-0012 item 346). `compact_write`
-/// reads all but `force`, which it clears.
+/// since ADR-0012 item 346).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WriteFlags {
     pub force: bool,

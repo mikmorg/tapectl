@@ -150,7 +150,7 @@ echo "raised: every tape command, with global options anywhere before the subcom
 for args in \
   "volume write L1 --device /dev/x --yes" \
   "volume resume L1" "volume verify L1 --full --json" "volume rewrite L1 --label L1b" \
-  "volume compact-write L2" "volume compact L1 --to L2" \
+  "volume compact L1 --to L2" \
   "volume read-slices u --from L1" "volume compact-read L1" \
   "volume init L1 --device /dev/x" "volume init write" "volume identify --device /dev/x" \
   "restore unit u" "restore file u f" "restore volume L1" "restore raw-volume L1 /out" \
@@ -251,7 +251,7 @@ if [ -n "$BIN" ]; then
   # parse finds a command that is there, so an empty list cannot pass.
   printf '%s\n' "$top" | grep -x volume >/dev/null && pass "names: volume is a top-level command (the parse's positive control)" || fail "names: no top-level volume: the command list did not parse"
   printf '%s\n' "$top" | grep -x quick-archive >/dev/null && fail "names: quick-archive is still a top-level command" || pass "names: quick-archive is not a command"
-  for pair in "volume write" "volume resume" "volume verify" "volume rewrite" "volume compact-write" "volume compact" "volume read-slices" "volume compact-read" \
+  for pair in "volume write" "volume resume" "volume verify" "volume rewrite" "volume compact" "volume read-slices" "volume compact-read" \
               "volume init" "volume identify" "restore unit" "restore file" "restore volume" "restore raw-volume" "cartridge erase" "collection run" \
               "catalog rebuild" "drive poll" "drive eject"; do
     set -- $pair

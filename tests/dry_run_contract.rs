@@ -377,12 +377,6 @@ const TABLE: &[(&[&str], Verdict)] = &[
             probe_args: &["NOSUCHVOL"],
         },
     ),
-    (
-        &["volume", "compact-write"],
-        Verdict::Refuses {
-            probe_args: &["--to", "NOSUCHVOL"],
-        },
-    ),
     // Issue #483: `volume rewrite SRC --label NEW --dry-run` runs the
     // catalog-only plan (the same function the real run starts with) and
     // shows the consent it would need, touching nothing -- proven by

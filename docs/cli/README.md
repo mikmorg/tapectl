@@ -103,7 +103,6 @@ definitions it parses. For what to *do* with them, start at the
 | &nbsp;&nbsp;[`volume unretire`](volume.md#tapectl-volume-unretire) | Return a retired volume to service: the inverse of `volume retire` |
 | &nbsp;&nbsp;[`volume read-slices`](volume.md#tapectl-volume-read-slices) | Read encrypted slices from a volume into staging (then use `volume write` to write them) |
 | &nbsp;&nbsp;[`volume compact-read`](volume.md#tapectl-volume-compact-read) | Read live encrypted slices from a volume to staging (compaction step 1) |
-| &nbsp;&nbsp;[`volume compact-write`](volume.md#tapectl-volume-compact-write) | Write everything staged, compact-read's slices included (compaction step 2) |
 | &nbsp;&nbsp;[`volume plan`](volume.md#tapectl-volume-plan) | Show bin-packing plan for pending staged data |
 | &nbsp;&nbsp;[`volume compact-finish`](volume.md#tapectl-volume-compact-finish) | Retire source volume after compaction (compaction step 3) |
 | &nbsp;&nbsp;[`volume compact`](volume.md#tapectl-volume-compact) | Interactive compaction: read + write + finish in one flow |
@@ -204,7 +203,7 @@ Accepted by every command, before or after the subcommand.
     Raises the log level to DEBUG (never lowers a `[logging] level` set higher); it never changes what a command does or prints on stdout.
 - `-q, --quiet` — No live progress on stderr
   
-    Long operations still write their session log under <home>/logs/: stage create, stage for-location, collection run, volume init, write, resume, verify, read-slices, compact-read, compact-write, compact, rewrite, restore (not a dry run), and cartridge erase.
+    Long operations still write their session log under <home>/logs/: stage create, stage for-location, collection run, volume init, write, resume, verify, read-slices, compact-read, compact, rewrite, restore (not a dry run), and cartridge erase.
 - `-y, --yes` — Answer yes to the confirmation prompts of risks you may accept
   
     It never reaches a refusal: what is refused is a fact, not a risk to accept (ADR-0008, Tier 3). A command's own --force either confirms its prompt in advance, as --yes does, or overrides something --yes cannot reach; its help says which.
@@ -227,7 +226,7 @@ Every code tapectl exits with. A command's own `--help` names the codes it uses;
 | 1 | done, with warnings: the work stands and something deserves a look | `audit` (warnings only); `host check` (something tripped); `db fsck` (problems found, repaired or not); `collection sync`, `status`, `plan` and `run` (an entry outside any unit, a folder refused, a unit marked missing or refused); `drive poll` (a TapeAlert or an unrecovered error); `drive cleaned` (the cleaning cartridge at or past its rated life); `unit check-integrity` (a damaged or missing file); `unit init-bulk` and `unit discover` (a folder refused or failed); `restore raw-volume` (a damaged tape, every file named dumped and checked); `catalog rebuild` (a unit's name or owner disagrees with the catalog's, left as it is) |
 | 2 | an error, a usage error included: nothing was decided | every command, except the meanings below |
 | 2 | a verdict, not an error: at least one violation (`audit`); the medium proven bad and the volume quarantined (`volume verify`); the configuration invalid (`config check`); the database's integrity broken (`db fsck`); the catalog unreadable (`status`) | `audit`, `volume verify`, `config check`, `db fsck`, `status` |
-| 2 | refused, the medium untouched | the commands that write a tape (`volume write`, `volume resume`, `volume rewrite`, `volume compact-write`, `volume compact`, `collection run`) and `cartridge erase` |
+| 2 | refused, the medium untouched | the commands that write a tape (`volume write`, `volume resume`, `volume rewrite`, `volume compact`, `collection run`) and `cartridge erase` |
 | 3 | inconclusive: no verdict about the medium, which is untouched; every error of `volume verify`, a usage error after `verify` included | `volume verify`; the commands that write a tape (sealed, the confirm inconclusive); `cartridge erase` (erased, the read-back inconclusive) |
 | 4 | interrupted: `volume resume` continues the session (`cartridge erase`: the erase failed part-way, run it again) | the commands that write a tape, `cartridge erase` |
 | 5 | aborted: the session cannot resume, write the label again | the commands that write a tape |

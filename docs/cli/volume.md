@@ -23,7 +23,6 @@ tapectl volume [OPTIONS] <COMMAND>
 - [`unretire`](#tapectl-volume-unretire) — Return a retired volume to service: the inverse of `volume retire`
 - [`read-slices`](#tapectl-volume-read-slices) — Read encrypted slices from a volume into staging (then use `volume write` to write them)
 - [`compact-read`](#tapectl-volume-compact-read) — Read live encrypted slices from a volume to staging (compaction step 1)
-- [`compact-write`](#tapectl-volume-compact-write) — Write everything staged, compact-read's slices included (compaction step 2)
 - [`plan`](#tapectl-volume-plan) — Show bin-packing plan for pending staged data
 - [`compact-finish`](#tapectl-volume-compact-finish) — Retire source volume after compaction (compaction step 3)
 - [`compact`](#tapectl-volume-compact) — Interactive compaction: read + write + finish in one flow
@@ -364,6 +363,8 @@ tapectl volume read-slices [OPTIONS] --from <LABEL> <UNIT>
 
 Read live encrypted slices from a volume to staging (compaction step 1)
 
+Step 2 is `volume write` onto the destination, which writes everything staged, these slices included; step 3 is `volume compact-finish`.
+
 Exit status: 0 = done; 2 = an error or a refusal; 75 = the catalog was busy.
 
 ```text
@@ -379,31 +380,6 @@ tapectl volume compact-read [OPTIONS] <LABEL>
 - `--device <DEVICE>` — Tape device (by-id path).
   
     Defaults to the only configured drive; required when more than one is configured.
-
-### tapectl volume compact-write
-
-Write everything staged, compact-read's slices included (compaction step 2)
-
-It writes everything staged to the destination, as `volume write` does, not only the slices `compact-read` staged.
-
-Exit status: `volume write`'s (0 sealed and confirmed, 2 nothing written, 3 confirm inconclusive, 4 interrupted, 5 aborted, 6 quarantined, 75 catalog busy).
-
-```text
-tapectl volume compact-write [OPTIONS] --to <LABEL>
-```
-
-**Options**
-
-- `--to <LABEL>` *(required)* — Destination volume label
-- `--device <DEVICE>` — Tape device (by-id path).
-  
-    Defaults to the only configured drive; required when more than one is configured.
-- `--allow-missing-escrow` — See `volume write --allow-missing-escrow`.
-  
-    A compaction whose source volume predates the escrow recipient needs this to proceed.
-- `--prewrite-hash` — See `volume write --prewrite-hash`
-- `--fill-ceiling <FILL_CEILING>` — See `volume write --fill-ceiling`: this write only
-- `--full-confirm` — See `volume write --full-confirm`
 
 ### tapectl volume plan
 
@@ -461,7 +437,7 @@ tapectl volume compact-finish [OPTIONS] <LABEL>
 
 Interactive compaction: read + write + finish in one flow
 
-One drive (`--device`) serves both the read and the write, so the flow PAUSES after step 1 for you to unload the source and load the destination — always, with or without `--to`. It therefore needs a terminal, and without one it refuses before reading anything. To compact unattended, run the steps separately: `volume compact-read <SOURCE>`, swap cartridges, `volume compact-write --to <DEST>`, then `volume compact-finish <SOURCE>`.
+One drive (`--device`) serves both the read and the write, so the flow PAUSES after step 1 for you to unload the source and load the destination — always, with or without `--to`. It therefore needs a terminal, and without one it refuses before reading anything. To compact unattended, run the steps separately: `volume compact-read <SOURCE>`, swap cartridges, `volume write <DEST>`, then `volume compact-finish <SOURCE>`.
 
 Step 3 applies `compact-finish`'s ADR-0008 Tier-2 gate and may refuse non-interactively without `--force`. When it does, the destination tape is already written and sealed and nothing is lost: `volume compact-finish <SOURCE> --force` completes the flow without re-reading or re-writing anything.
 

@@ -1268,8 +1268,7 @@ hash of every staged slice from disk first, so a rotted slice is refused before
 any tape I/O, at the cost of one extra full read of the batch (hours for a
 full LTO-6). It is off by default (ADR-0012, 2026-09-30) because the streaming
 hash already keeps a bad slice off a sealed tape; `volume resume`,
-`volume compact-write`, `volume compact` and `collection run`
-take the same flag.
+`volume compact` and `collection run` take the same flag.
 
 **The fill ceiling.** A write fills at most 97% of the cartridge's capacity by
 default (`fill_ceiling` in the drive's `[[backends.lto]]` block; ADR-0012,
@@ -1475,8 +1474,8 @@ host check: quiet — nothing listed above is running or over its limit
 ```
 
 `volume write` runs the same check after its own fact checks and before it
-touches the drive (so do `volume compact-write` and `collection run`,
-which write through it, and `volume resume`; `volume rewrite`
+touches the drive (so do `collection run`,
+which writes through it, and `volume resume`; `volume rewrite`
 asks it once, before its read or, with `--resume`, before it goes on): when
 anything trips it prints each
 finding — what, what was measured, the limit — and asks. `--yes` answers the
@@ -2452,7 +2451,7 @@ code, is in the [command reference](cli/README.md#exit-codes)):
 | `unit check-integrity` | every file matches, or only changed since the snapshot (`CHANGED`) | a file is `BITROT`, `MISSING` or a `SIZE_MISMATCH` | an error | — |
 | `collection sync`, `status`, `plan`, `run` | clean, every unit ran | warnings: a unit or folder refused (its dotfile, an invalid name), something under the root that belongs to no unit, a unit marked missing; the rest ran | errors: a root that is not absolute or does not exist, an unknown tenant or archive set, permission denied, a dotfile that could not be written (`run`: the write family's codes, below). Every collection is still swept, and the exit is the worst seen | — |
 | `host check` | quiet | something tripped | an error | — |
-| the write family: `volume write`, `volume resume`, `volume rewrite`, `collection run`, `volume compact-write`, `volume compact` | sealed and confirmed | (`collection run` only) sealed, and a unit was refused | an error with the medium untouched: nothing was written | the confirm was inconclusive; more codes below |
+| the write family: `volume write`, `volume resume`, `volume rewrite`, `collection run`, `volume compact` | sealed and confirmed | (`collection run` only) sealed, and a unit was refused | an error with the medium untouched: nothing was written | the confirm was inconclusive; more codes below |
 | `config check` | the config loads | — | it does not, or an error | — |
 | `restore raw-volume` | every named file dumped and checked, from a whole tape | a damaged tape, every named file dumped and checked (`damage` under `--json`) | a file failed its checksum or did not read, or an error | — |
 | `drive poll` | recorded, the drive reported nothing | recorded, and the drive raised a TapeAlert or reported an unrecovered error (named) | no reading, or a reading the catalog could not record, or an error | — |
@@ -3731,10 +3730,11 @@ ways back: `cartridge unretire`, which leaves the volume retired, and then
 
 When tapes become underutilized (snapshots superseded and marked reclaimable),
 copy their still-live slices to a new cartridge and retire the old one. The
-destination must be a volume already initialised with `volume init`. Step 2,
-`compact-write`, writes everything staged to the destination, as `volume write`
-does: the slices `compact-read` staged, and any other unit staged and not yet
-written.
+destination must be a volume already initialised with `volume init`. Step 2 is
+an ordinary `volume write`. It writes everything staged to the destination: the
+slices `compact-read` staged, and any other unit staged and not yet written.
+Once it has sealed the destination it releases the staging of each unit whose
+copies are then enough, as after any write; step 3 does not need it.
 
 ```bash
 # Check candidates
@@ -3747,7 +3747,7 @@ tapectl snapshot mark-reclaimable tv/breaking-bad/s01 --version 1
 tapectl volume compact-read L6-0001                           # source loaded
 # (swap in a blank cartridge)
 tapectl volume init L6-0010
-tapectl volume compact-write --to L6-0010
+tapectl volume write L6-0010 --full-confirm
 tapectl volume compact-finish L6-0001                         # retires the source
 
 # Or all three in one flow, at a terminal: initialise the destination first
@@ -3813,7 +3813,7 @@ someone has to make the swap, `volume compact` needs a terminal: without one
 it refuses before reading anything and prints the three separate steps above,
 which are the way to compact unattended. Ctrl-D at the pause stops before
 step 2 with the source's live slices staged; the message names the
-`compact-write` and `compact-finish` that finish the job.
+`volume write` and `compact-finish` that finish the job.
 
 Step 3 retires the source without asking in an ordinary compaction, because
 the destination now carries every live slice the source did. It asks only

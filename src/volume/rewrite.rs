@@ -3,7 +3,7 @@
 //! 106).
 //!
 //! Compaction used to need a second cartridge: `compact-read` stages a
-//! volume's live slices, `compact-write` writes them to an initialised
+//! volume's live slices, `volume write` writes them to an initialised
 //! destination, `compact-finish` retires the source — and refuses outright
 //! when a live slice has no copy on another volume. `volume rewrite SOURCE
 //! --label NEW` reclaims the space on the cartridge it is on instead:
@@ -741,8 +741,8 @@ pub(crate) fn plan(conn: &Connection, config: &Config, opts: &RewriteOptions<'_>
         return Err(TapectlError::Other(format!(
             "volume rewrite refused: cartridge {cartridge_barcode} also carries {}, which the \
              catalog still holds as live; erasing the cartridge would erase it too. Retire it \
-             first if that is what you mean, or rewrite by `compact-read`/`compact-write` onto \
-             another cartridge. Nothing was changed.",
+             first if that is what you mean, or compact it by `volume compact-read` and `volume \
+             write` onto another cartridge. Nothing was changed.",
             others
                 .iter()
                 .map(|l| format!("volume \"{l}\""))

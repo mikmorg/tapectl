@@ -1,0 +1,38 @@
+//! The spellings 2.5.0 removed are ordinary clap errors (ADR-0012 items
+//! 258(d) and 365 Q23: no refusal by name), and what the operator types in
+//! each one's place parses. The table is `docs/releases/2.5.0.md`'s.
+
+use clap::error::ErrorKind;
+
+fn parse(line: &str) -> Result<tapectl::cli::Cli, clap::Error> {
+    let argv: Vec<std::ffi::OsString> = std::iter::once("tapectl")
+        .chain(line.split_whitespace())
+        .map(Into::into)
+        .collect();
+    tapectl::cli::try_parse_from(&argv)
+}
+
+/// `line` is refused as `kind`, and each of `instead` parses.
+fn gone(line: &str, kind: ErrorKind, instead: &[&str]) {
+    match parse(line) {
+        Ok(_) => panic!("`tapectl {line}` still parses"),
+        Err(e) => {
+            assert_eq!(e.kind(), kind, "`tapectl {line}`: {e}");
+            assert_eq!(e.exit_code(), 2);
+        }
+    }
+    for line in instead {
+        if let Err(e) = parse(line) {
+            panic!("`tapectl {line}`, its replacement: {e}");
+        }
+    }
+}
+
+#[test]
+fn volume_compact_write_is_volume_write() {
+    gone(
+        "volume compact-write --to L2",
+        ErrorKind::InvalidSubcommand,
+        &["volume write L2 --full-confirm"],
+    );
+}

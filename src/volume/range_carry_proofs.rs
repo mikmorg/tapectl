@@ -1112,12 +1112,6 @@ fn compact_read_from(h: &Home, label: &str) -> Result<CompactReadReport> {
     )
 }
 
-/// `volume compact-write` to `label`: an ordinary write of everything staged,
-/// with the full readback.
-fn compact_write_to(h: &mut Home, label: &str) {
-    write_full(h, label, Warn::Never);
-}
-
 fn compact_finish(h: &Home, label: &str) -> Result<()> {
     recovery::compact_finish(&h.conn, &h.config, label, true).map(|_| ())
 }
@@ -1194,7 +1188,7 @@ fn a_range_only_source_is_compacted_and_compact_finish_waits_for_the_other_holde
     );
     assert_eq!(volume_status(&h.conn, R1[0]), "sealed");
 
-    compact_write_to(&mut h, "RNG-C");
+    write_full(&mut h, "RNG-C", Warn::Never);
     assert_eq!(
         recorded::recorded_ranges(&h.conn, "RNG-C").unwrap(),
         [range(B1, 1, 2)],
@@ -1224,7 +1218,7 @@ fn a_volume_holding_a_tail_and_a_head_is_compacted_and_each_unit_restores_whole(
     let mut h = tail_and_head_home();
     h.volume("TLH-C");
     compact_read_from(&h, T2[1]).unwrap_or_else(|e| panic!("{e}"));
-    compact_write_to(&mut h, "TLH-C");
+    write_full(&mut h, "TLH-C", Warn::Never);
     assert_eq!(
         recorded::recorded_ranges(&h.conn, "TLH-C").unwrap(),
         [range(X2, 3, 3), range(Y2, 1, 2)]
@@ -1310,7 +1304,7 @@ fn a_rewritten_and_a_compacted_volume_rebuild_to_the_same_rows() {
     h.volume("RNG-C");
     // Compact tape 2 (slice 3) as well.
     compact_read_from(&h, R1[1]).unwrap_or_else(|e| panic!("{e}"));
-    compact_write_to(&mut h, "RNG-C");
+    write_full(&mut h, "RNG-C", Warn::Never);
     compact_finish(&h, R1[1]).unwrap_or_else(|e| panic!("{e}"));
     let labels = ["RNG-C", "RNG-T1R"];
     let mine = |rows: Vec<WriteRow>| -> Vec<WriteRow> {
@@ -1424,7 +1418,7 @@ fn a_head_compacted_to_another_generation_than_the_range_after_it_is_refused() {
     // Both tapes of the version into the same destination: slices 1-2 and 3
     // join into the whole staging, which adjoins no range.
     compact_read_from(&h, R1[1]).unwrap_or_else(|e| panic!("{e}"));
-    compact_write_to(&mut h, "RNG-C");
+    write_full(&mut h, "RNG-C", Warn::Never);
     assert_eq!(
         recorded::recorded_ranges(&h.conn, "RNG-C").unwrap(),
         Vec::<_>::new(),
@@ -1479,7 +1473,7 @@ fn a_middle_run_compacted_to_another_generation_than_the_range_after_it_is_refus
     // Positive control: once the range after it is of the destination's
     // generation too, the middle run is carried.
     make_lto8(&h, "MD-T3");
-    compact_write_to(&mut h, "MD-C");
+    write_full(&mut h, "MD-C", Warn::Never);
     assert_eq!(
         recorded::recorded_ranges(&h.conn, "MD-C").unwrap(),
         [range(unit, 3, 3)]
@@ -1664,7 +1658,7 @@ fn a_compaction_read_whose_gap_is_already_staged_is_not_refused() {
     compact_read_from(&h, S8_TAPES[2])
         .unwrap_or_else(|e| panic!("compact-read {}: {e}", S8_TAPES[2]));
     h.volume("SPL-C");
-    compact_write_to(&mut h, "SPL-C");
+    write_full(&mut h, "SPL-C", Warn::Never);
     assert_eq!(
         laid_on(&h, "SPL-C"),
         (1..=6).map(|n| (S8.to_string(), n)).collect::<Vec<_>>(),
@@ -1802,13 +1796,13 @@ fn a_rewrite_lays_an_owed_and_a_queued_carried_set_in_the_sources_order() {
 }
 
 /// Item 305 for a compaction: the same source, `compact-read` and
-/// `compact-write`.
+/// a compaction's write.
 #[test]
 fn a_compaction_lays_an_owed_and_a_queued_carried_set_in_the_sources_order() {
     let mut h = tail_whole_head_home();
     h.volume("ABC-C");
     compact_read_from(&h, ABC_TAPES[1]).unwrap_or_else(|e| panic!("{e}"));
-    compact_write_to(&mut h, "ABC-C");
+    write_full(&mut h, "ABC-C", Warn::Never);
     assert_eq!(laid_on(&h, "ABC-C"), a_c_b());
 }
 

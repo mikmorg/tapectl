@@ -1,17 +1,17 @@
 //! The write family's exit table, through the real binary (ADR-0012, the
 //! 2026-10-07 amendment, item 20; issue #408).
 //!
-//! `volume write`, `volume resume`, `collection run`,
-//! `volume compact-write` and `volume compact` exit 0 sealed and confirmed;
-//! 2 an error with the medium untouched (refused before anything was
-//! written, or a usage error); 3 confirm inconclusive; 4 interrupted,
-//! resumable; 5 aborted; 6 the medium proven bad; 75 the catalog busy.
+//! `volume write`, `volume resume`, `collection run` and
+//! `volume compact` exit 0 sealed and confirmed; 2 an error with the medium
+//! untouched (refused before anything was written, or a usage error); 3 confirm
+//! inconclusive; 4 interrupted, resumable; 5 aborted; 6 the medium proven bad;
+//! 75 the catalog busy.
 //!
 //! Codes 3 to 6 need a session that reached the tape: they are pinned in
 //! `src/volume/write.rs` (`exit_3_…` to `exit_6_…`, through `volume write`
 //! over an injected store) and the mapping in `src/error.rs`. What only the
 //! binary shows is that each command's refusals before the tape moved — and
-//! its usage errors — exit 2 through `main`, and that the six commands are
+//! its usage errors — exit 2 through `main`, and that the commands are
 //! the ones the table covers. No tape is touched: the drive paths here do
 //! not exist.
 
@@ -75,14 +75,6 @@ fn each_write_command_refused_before_the_tape_moved_exits_2() {
         // does not exist — refused before anything is written.
         &["volume", "write", "--loaded", "--device", NO_DRIVE][..],
         &["volume", "resume", "--loaded", "--device", NO_DRIVE][..],
-        &[
-            "volume",
-            "compact-write",
-            "--to",
-            "NOSUCH",
-            "--device",
-            NO_DRIVE,
-        ][..],
         &["--dry-run", "volume", "write", "NOSUCH"][..],
         &["--dry-run", "volume", "resume", "NOSUCH"][..],
         &["--dry-run", "volume", "compact", "NOSUCH", "--to", "OTHER"][..],
@@ -120,7 +112,6 @@ fn a_write_command_line_that_does_not_parse_exits_2() {
         &["volume", "resume", "L", "--loaded"][..],
         &["volume", "write", "--loaded", "--init"][..],
         &["volume", "resume", "L", "--fill-ceiling", "99%"][..],
-        &["volume", "compact-write"][..],
         &["collection", "run", "--bogus"][..],
     ] {
         let out = tapectl(home.path(), args);

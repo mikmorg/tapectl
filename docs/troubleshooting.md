@@ -126,8 +126,8 @@ The `contrib/` timer wrappers log 75 as "catalog busy" and do not ping
 
 ### The write family: 0, 2, 3, 4, 5, 6 or 75
 
-`volume write`, `volume resume`, `collection run`, `volume
-compact-write`, `volume compact` and `volume rewrite` (its resume below the table) share one exit table (ADR-0012, the
+`volume write`, `volume resume`, `collection run`,
+`volume compact` and `volume rewrite` (its resume below the table) share one exit table (ADR-0012, the
 2026-10-07 amendment, item 20). The code says what the tape and the session
 are left as, so a script knows what to do next without parsing the message:
 
@@ -750,7 +750,7 @@ error: no drive answers at <device> (No such file or directory (os error 2)): th
 
 The device node the command would open is not there. Every command that opens
 the drive says this one line where it would first touch the drive: the write
-family (`volume init`, `write`, `resume`, `rewrite`, `compact`, `compact-write`,
+family (`volume init`, `write`, `resume`, `rewrite`, `compact`,
 `collection run`, `cartridge erase`), every read (`volume verify`, `identify`,
 `read-slices`, `compact-read`, `restore`, `catalog rebuild`), `drive poll` and
 `drive cleaned` (that one only when the drive's SCSI generic node is not there either:
@@ -1523,7 +1523,7 @@ error: no cartridge loaded in <device>
 Every command that touches the tape asks the drive first whether a cartridge
 is in place, and refuses within a second when none is: `volume init`,
 `write`, `resume`, `verify`, `identify`, `read-slices`, `compact-read`,
-`compact`, `compact-write`, `restore unit`, `restore file`,
+`compact`, `restore unit`, `restore file`,
 `restore raw-volume` and `catalog rebuild --from-volume`. `collection run`
 meets the same check when it reaches its write, after
 staging. This holds on a rebuilt machine with no backend configured as well.
@@ -2045,7 +2045,7 @@ error: refusing to write: volume "<label>" is <generation>, and this tape would 
 ```
 
 To move a version that spans tapes onto a newer generation, `volume
-compact-read` every tape that holds a range of it, then `volume compact-write`
+compact-read` every tape that holds a range of it, then `volume write`
 once to the one destination: the runs join into the whole version, which
 adjoins no range. `volume rewrite` reuses the source's own cartridge, so it
 keeps the source's generation and meets the refusal only for a version a
@@ -2622,7 +2622,7 @@ seal marker at position <n> (ADR-0003: sealed volumes are immutable)`.
 - **"sealed but was not fully read back"**: run `tapectl volume verify NEW --full`, then
   `--resume`.
 - **The cartridge is unusable after the erase**: `volume init OTHER` on a blank cartridge, then
-  `volume compact-write --to OTHER --full-confirm`, which lifts the hold when it passes.
+  `volume write OTHER --full-confirm`, which lifts the hold when it passes.
   Do not run `--resume` (it would use the old cartridge); then `tapectl stage clean`.
 
 ### `volume compact` needs a terminal
@@ -2641,7 +2641,7 @@ swap cartridges between the two steps, and stdin is not a terminal — there is 
 done. Nothing was read. Run the three steps separately, which works unattended:
     tapectl volume compact-read L6-0001
     (unload "L6-0001", load the destination)
-    tapectl volume compact-write --to L6-0010
+    tapectl volume write L6-0010
     tapectl volume compact-finish L6-0001
 ```
 
@@ -2649,7 +2649,7 @@ Nothing was read and the drive was not touched. Without `--to`, the
 destination in the recipe reads `<DEST>`. Run the three steps as it lists them,
 adding `--device` when more than one drive is configured. Each step still asks
 its own Tier-2 question when there is one (the quiet-host pre-flight of
-`compact-write`; `compact-finish` when retiring the source would leave a unit
+`volume write`; `compact-finish` when retiring the source would leave a unit
 below its policy), and with no terminal it refuses with the facts
 ([above](#the-prompt-and-the-non-interactive-refusal)). Pass `--yes` to that
 step once you accept them.
@@ -2663,7 +2663,7 @@ to press Enter once the destination is loaded, and Ctrl-D stops:
 
 ```text
 error: volume compact stopped before step 2: no answer at the swap prompt — the live slices of "L6-0001" are
-staged; to finish, load the destination and run `tapectl volume compact-write --to L6-0010`, then
+staged; to finish, load the destination and run `tapectl volume write L6-0010`, then
 `tapectl volume compact-finish L6-0001`
 ```
 
@@ -2672,7 +2672,7 @@ or Enter with no label typed, stops with the destination left as `<DEST>`:
 
 ```text
 error: no destination label provided — the live slices of "L6-0001" are staged; to finish, load the destination
-and run `tapectl volume compact-write --to <DEST>`, then `tapectl volume compact-finish L6-0001`
+and run `tapectl volume write <DEST>`, then `tapectl volume compact-finish L6-0001`
 ```
 
 If you decline step 3's question, the destination is already written and

@@ -694,7 +694,7 @@ it, and skipped when the service user is the account running the installer.
 `tapectl-op audit`, `tapectl-op status`, and so on.
 
 A **tape command** is the exception: `volume write`, `resume`, `verify`,
-`rewrite`, `compact-write`, `compact`, `read-slices`, `compact-read`, `init` and
+`rewrite`, `compact`, `read-slices`, `compact-read`, `init` and
 `identify`; `restore unit`, `file`, `volume` and `raw-volume`; `cartridge erase`;
 `collection run`; `catalog rebuild`; and `drive poll` and
 `eject` (ADR-0012 items 58 and 196). They move or read the tape. The drive wants

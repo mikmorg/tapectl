@@ -185,9 +185,9 @@ pub const OUTCOME_FAILED: &str = "failed";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
     VolumeInit,
-    /// Also the operation recorded for `volume compact-write` and
-    /// `collection run`, which reach the drive *through*
-    /// `volume::write::volume_write` and so share its one contact.
+    /// Also the operation recorded for `collection run`, which reaches the
+    /// drive *through* `volume::write::volume_write` and so shares its one
+    /// contact.
     VolumeWrite,
     VolumeResume,
     VolumeVerify,

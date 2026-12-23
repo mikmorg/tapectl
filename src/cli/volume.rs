@@ -610,6 +610,9 @@ pub enum VolumeCommands {
 
     /// Read live encrypted slices from a volume to staging (compaction step 1)
     ///
+    /// Step 2 is `volume write` onto the destination, which writes everything
+    /// staged, these slices included; step 3 is `volume compact-finish`.
+    ///
     /// Exit status: 0 = done; 2 = an error or a refusal; 75 = the catalog was busy.
     CompactRead {
         /// Source volume label
@@ -620,41 +623,6 @@ pub enum VolumeCommands {
         /// is configured.
         #[arg(long)]
         device: Option<String>,
-    },
-
-    /// Write everything staged, compact-read's slices included (compaction step 2)
-    ///
-    /// It writes everything staged to the destination, as `volume write`
-    /// does, not only the slices `compact-read` staged.
-    ///
-    /// Exit status: `volume write`'s (0 sealed and confirmed, 2 nothing
-    /// written, 3 confirm inconclusive, 4 interrupted, 5 aborted, 6
-    /// quarantined, 75 catalog busy).
-    CompactWrite {
-        /// Destination volume label
-        #[arg(long = "to", value_name = "LABEL")]
-        destination: String,
-        /// Tape device (by-id path).
-        ///
-        /// Defaults to the only configured drive; required when more than one
-        /// is configured.
-        #[arg(long)]
-        device: Option<String>,
-        /// See `volume write --allow-missing-escrow`.
-        ///
-        /// A compaction whose source volume predates the escrow recipient needs
-        /// this to proceed.
-        #[arg(long)]
-        allow_missing_escrow: bool,
-        /// See `volume write --prewrite-hash`.
-        #[arg(long)]
-        prewrite_hash: bool,
-        /// See `volume write --fill-ceiling`: this write only.
-        #[arg(long, value_parser = crate::config::parse_fill_ceiling)]
-        fill_ceiling: Option<f64>,
-        /// See `volume write --full-confirm`.
-        #[arg(long)]
-        full_confirm: bool,
     },
 
     /// Show bin-packing plan for pending staged data
@@ -739,8 +707,8 @@ pub enum VolumeCommands {
     /// destination — always, with or without `--to`. It therefore needs a
     /// terminal, and without one it refuses before reading anything. To
     /// compact unattended, run the steps separately: `volume compact-read
-    /// <SOURCE>`, swap cartridges, `volume compact-write --to
-    /// <DEST>`, then `volume compact-finish <SOURCE>`.
+    /// <SOURCE>`, swap cartridges, `volume write <DEST>`, then `volume
+    /// compact-finish <SOURCE>`.
     ///
     /// Step 3 applies `compact-finish`'s ADR-0008 Tier-2 gate and may
     /// refuse non-interactively without `--force`. When it does, the
@@ -3507,50 +3475,6 @@ pub fn run(
             }
         }
 
-        VolumeCommands::CompactWrite {
-            destination,
-            device,
-            allow_missing_escrow,
-            prewrite_hash,
-            fill_ceiling,
-            full_confirm,
-        } => {
-            // Issue #241: same reasoning as `volume write` — a real
-            // preview would have to open the drive and re-derive the
-            // write-session layout for the staged compaction slices.
-            if dry_run {
-                return Err(crate::cli::refuse_dry_run(
-                    "volume compact-write",
-                    "a real preview would have to open the drive and re-derive the write \
-                     session layout for the staged compaction slices.",
-                ));
-            }
-            let device = write_device(config, device.as_deref())?;
-            // Issue #391: `--fill-ceiling` for this write only.
-            let config = &config.with_fill_ceiling(*fill_ceiling);
-            recovery::compact_write(
-                conn,
-                paths,
-                config,
-                destination,
-                write::WriteFlags {
-                    force: false,
-                    allow_missing_escrow: *allow_missing_escrow,
-                    prewrite_hash: *prewrite_hash,
-                    full_confirm: *full_confirm,
-                    assume_yes: yes,
-                },
-                write::WriteDrive::device(&device, DEFAULT_BLOCK_SIZE),
-            )?;
-            if json_output {
-                crate::render::print_json(
-                    &serde_json::json!({"destination": destination, "status": "completed"}),
-                );
-            } else {
-                println!("compact-write to \"{destination}\" completed");
-            }
-        }
-
         VolumeCommands::CompactFinish { label, force } => {
             // Issue #241: `compact_finish` (src/volume/write.rs) is
             // outside this fix's file scope, and it already shows its
@@ -3675,19 +3599,21 @@ pub fn run(
                 json_output,
                 &format!("=== Step 2: Writing compaction slices to \"{dest_label}\" ==="),
             );
-            recovery::compact_write(
+            write::volume_write(
                 conn,
                 paths,
                 // Issue #391: `--fill-ceiling` for step 2's write only.
                 &config.with_fill_ceiling(*fill_ceiling),
-                dest_label,
-                write::WriteFlags {
-                    force: false,
-                    allow_missing_escrow: *allow_missing_escrow,
-                    prewrite_hash: *prewrite_hash,
-                    full_confirm: *full_confirm,
-                    assume_yes: yes,
-                },
+                write::WriteRequest::new(
+                    dest_label,
+                    write::WriteFlags {
+                        force: false,
+                        allow_missing_escrow: *allow_missing_escrow,
+                        prewrite_hash: *prewrite_hash,
+                        full_confirm: *full_confirm,
+                        assume_yes: yes,
+                    },
+                ),
                 write::WriteDrive::device(&device, DEFAULT_BLOCK_SIZE),
             )?;
             compact_say(json_output, "  Write completed");
@@ -3905,7 +3831,7 @@ pub fn run(
 ///   without re-reading or re-writing anything.
 /// - anything else, notably `compact_finish`'s **Tier-3 refusals** (an
 ///   unprotected live slice; the last eligible copy of a live version):
-///   after a successful compact-write either means content was NOT carried
+///   after a successful write either means content was NOT carried
 ///   forward, so the copy does not stand in item 33's sense. `Err(err)`,
 ///   unchanged: the same message and non-zero exit as before item 33.
 ///   Naming `--force` for an absolute floor is the confusion ADR-0008 warns
@@ -4198,7 +4124,7 @@ fn run_deposit(conn: &Connection, command: &DepositCommands, globals: Globals) -
 /// wrote to the SOURCE tape still loaded, where File 0 refused it, after a
 /// read that can take hours. Refusing here costs nothing: no drive has been
 /// touched. The three separate steps are the unattended recipe, and the
-/// refusal names them — `compact-read`, the swap, `compact-write`,
+/// refusal names them — `compact-read`, the swap, `volume write`,
 /// `compact-finish` — with the destination filled in when `--to` gave one.
 ///
 /// An empty `--to` is refused here too, before step 1 rather than after it.
@@ -4226,7 +4152,7 @@ fn refuse_unattended_compact(
          Run the three steps separately, which works unattended:\n    \
          tapectl volume compact-read {source}\n    \
          (unload \"{source}\", load the destination)\n    \
-         tapectl volume compact-write --to {dest}\n    \
+         tapectl volume write {dest}\n    \
          tapectl volume compact-finish {source}"
     )))
 }
@@ -4304,7 +4230,7 @@ fn swap_to_destination_with(
     let finish_later = |dest: &str| {
         format!(
             "the live slices of \"{source}\" are staged; to finish, load the destination and \
-             run `tapectl volume compact-write --to {dest}`, then \
+             run `tapectl volume write {dest}`, then \
              `tapectl volume compact-finish {source}`"
         )
     };
@@ -4420,7 +4346,6 @@ pub fn error_contract(command: &VolumeCommands) -> crate::error::ErrorContract {
         // one exit table. `compact` writes in its step 2.
         VolumeCommands::Write { .. }
         | VolumeCommands::Resume { .. }
-        | VolumeCommands::CompactWrite { .. }
         | VolumeCommands::Compact { .. }
         | VolumeCommands::Rewrite { .. } => crate::error::ErrorContract::Write,
         _ => crate::error::ErrorContract::Ordinary,
@@ -6975,15 +6900,15 @@ mod tests {
             );
             // Every other production file under volume/, read from the tree
             // (review round 2's A3) so a file split out next is read without
-            // a list edit: verify.rs, recovery.rs (`volume compact-write`
-            // reaches `volume_write` from there), quarantine.rs (on the write
+            // a list edit: verify.rs, recovery.rs (compaction's
+            // read and finish), quarantine.rs (on the write
             // path) and recorded.rs, which A5 moved out of write.rs, among
             // them. `volume rewrite` (rewrite.rs) is a command, which follows
             // its own seal through post_seal like this one.
             let sources = crate::source_walk::production_sources();
             for (name, control) in [
                 ("volume/verify.rs", "pub fn volume_verify("),
-                ("volume/recovery.rs", "pub fn compact_write<'c>("),
+                ("volume/recovery.rs", "pub fn compact_read("),
                 (
                     "volume/quarantine.rs",
                     "pub(crate) fn quarantine_on_medium_evidence(",
@@ -8977,7 +8902,7 @@ mod tests {
             })
             .expect_err("no answer is not a confirmed swap");
             let msg = err.to_string();
-            assert!(msg.contains("volume compact-write --to L6-DST"), "{msg}");
+            assert!(msg.contains("volume write L6-DST"), "{msg}");
         }
 
         /// Never reached through `run` (the up-front refusal comes first),
@@ -9005,7 +8930,7 @@ mod tests {
                 assert!(msg.contains("terminal"), "{msg}");
                 for step in [
                     format!("tapectl volume compact-read {SRC}"),
-                    format!("tapectl volume compact-write --to {dest}"),
+                    format!("tapectl volume write {dest}"),
                     format!("tapectl volume compact-finish {SRC}"),
                 ] {
                     assert!(msg.contains(&step), "missing `{step}`: {msg}");
@@ -9170,7 +9095,7 @@ mod tests {
             let (read, swap, write) = (
                 code.find("recovery::compact_read(").ok_or("no step 1")?,
                 code.find(SWAP).unwrap(),
-                code.find("recovery::compact_write(").ok_or("no step 2")?,
+                code.find("write::volume_write(").ok_or("no step 2")?,
             );
             if !(read < swap && swap < write) {
                 return Err("the swap is not between step 1's read and step 2's write".into());
@@ -9226,7 +9151,7 @@ mod tests {
                         let to = refuse_unattended_compact(tty, label, to.as_deref())?;\n            \
                         let report = recovery::compact_read(conn)?;\n            \
                         let dest_label = swap_to_destination(to.as_deref(), label, &device, json_output)?;\n            \
-                        recovery::compact_write(conn, &dest_label)?;\n        }\n";
+                        write::volume_write(conn, &dest_label)?;\n        }\n";
             assert_eq!(swap_is_unconditional(good), Ok(()), "calibration");
             for (shape, bad) in [
                 (
@@ -9752,14 +9677,6 @@ mod tests {
                 full_confirm: false,
                 keep_staging: false,
                 move_to: None,
-            },
-            VolumeCommands::CompactWrite {
-                destination: "L".into(),
-                device: None,
-                allow_missing_escrow: false,
-                prewrite_hash: false,
-                fill_ceiling: None,
-                full_confirm: false,
             },
             VolumeCommands::Compact {
                 label: "S".into(),

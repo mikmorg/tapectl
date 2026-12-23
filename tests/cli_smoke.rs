@@ -45,15 +45,6 @@ fn every_write_planned_afresh_takes_fill_ceiling() {
         vec![
             "tapectl",
             "volume",
-            "compact-write",
-            "--to",
-            "L",
-            "--fill-ceiling",
-            "99%",
-        ],
-        vec![
-            "tapectl",
-            "volume",
             "compact",
             "S",
             "--to",

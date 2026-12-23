@@ -1,6 +1,7 @@
 //! The recovery reader and compaction: `volume read-slices` and `volume
-//! compact-read` (slices off a tape into staging), `volume compact-write`
-//! and `volume compact-finish`. Moved unchanged out of `volume/write.rs` (finding A5).
+//! compact-read` (slices off a tape into staging) and `volume
+//! compact-finish`; what stands between them is `volume write`. Moved unchanged
+//! out of `volume/write.rs` (finding A5).
 
 use crate::error::IoAt;
 use std::collections::HashSet;
@@ -10,7 +11,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, Connection};
 use tracing::{info, warn};
 
-use crate::config::{Config, TapectlPaths};
+use crate::config::Config;
 use crate::db::queries;
 use crate::error::{Result, TapectlError};
 use crate::policy::coverage;
@@ -22,8 +23,6 @@ use crate::tape::contact_runner::{Plain, Timings};
 use crate::util::{HashingWriter, TruncatingWriter};
 
 use super::binding;
-use super::request::{WriteDrive, WriteFlags, WriteRequest};
-use super::write::volume_write;
 
 /// The log target the moved events keep: they were `volume::write`'s before
 /// finding A5 moved them here, and an operator's log filter names that
@@ -917,14 +916,14 @@ fn compact_read_contacted(
         let mut message = if tally.slices_skipped > 0 {
             format!(
                 "compact-read \"{label}\": {} slice(s) skipped due to checksum mismatch \
-                 ({} read successfully) — investigate before proceeding with compact-write.",
+                 ({} read successfully) — investigate before writing what is staged.",
                 tally.slices_skipped, tally.slices_read,
             )
         } else {
             format!(
                 "compact-read \"{label}\": {} stage set(s) were not read in full from the \
-                 slices this volume holds of them — investigate before proceeding with \
-                 compact-write.",
+                 slices this volume holds of them — investigate before \
+                 writing what is staged.",
                 left_alone.len(),
             )
         };
@@ -1094,38 +1093,6 @@ fn unpromoted_set_line(
     Ok(format!(
         "\n  {unit_name} v{version} (stage set {stage_set_id}):\n    remedy: {remedy}"
     ))
-}
-
-/// Compact-write: write staged compaction slices to destination volume.
-/// Reuses the normal write pipeline — staged data from compact-read is
-/// treated the same as any other staged data. `flags.assume_yes` answers
-/// `volume_write`'s quiet-host pre-flight; `flags.force` is cleared.
-pub fn compact_write<'c>(
-    conn: &'c Connection,
-    paths: &TapectlPaths,
-    config: &Config,
-    dest_label: &str,
-    flags: WriteFlags,
-    drive: WriteDrive<'c, '_>,
-) -> Result<()> {
-    // The normal volume_write picks up all staged data. `force` is not
-    // exposed here (out of scope for #27, which is narrowly about
-    // `VolumeCommands::Init`/`Write`) — a compaction destination that fails
-    // contact discipline hard-refuses, same as `collection run`, which
-    // passes `force: false` too.
-    volume_write(
-        conn,
-        paths,
-        config,
-        WriteRequest::new(
-            dest_label,
-            WriteFlags {
-                force: false,
-                ..flags
-            },
-        ),
-        drive,
-    )
 }
 
 /// One unit affected by `compact_finish`'s retirement: its remaining

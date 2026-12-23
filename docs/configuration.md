@@ -354,7 +354,7 @@ Which commands read which keys:
 
 - **Every drive command** reads `device_tape` (and `device_sg`, derived from it unless set). Write paths
   ([`volume init`](cli/volume.md#tapectl-volume-init), `volume write`,
-  `volume resume`, `volume compact-write`, `volume compact` and `collection run`) are
+  `volume resume`, `volume compact` and `collection run`) are
   **strict**: they need a block, and a `--device` that matches no block is an error
   (`no [[backends.lto]] entry has device_tape = …`). The planners
   ([`volume plan`](cli/volume.md#tapectl-volume-plan), `collection plan`) read the
@@ -373,7 +373,7 @@ Which commands read which keys:
 - **`generation`** is what every write, and every read path named above, checks the
   loaded cartridge against. Every write refuses a cartridge this drive cannot write:
   `volume init`, `volume write`, `volume resume`, and through `volume write` also
-  `volume compact-write`, `volume compact` and `collection run`.
+  `volume compact` and `collection run`.
   So a volume initialised on an LTO-6 drive and written from an LTO-5 drive is
   refused at the write, not only at init. `--force` does not override this. The read
   paths refuse a cartridge this drive cannot read, but only when the device is one a
@@ -390,9 +390,9 @@ Which commands read which keys:
 - **`fill_ceiling`** is read by
   [`volume plan`](cli/volume.md#tapectl-volume-plan), `collection plan` and
   `collection run` budgeting, and by the pre-write capacity check of `volume write`
-  (so also `volume compact-write`, `volume compact` and `collection run`).
+  (so also `volume compact` and `collection run`).
 - **`enospc_buffer`** is read by the pre-write capacity check of `volume write` (so
-  also `volume compact-write`, `volume compact` and `collection run`), and by `collection plan` and `collection run` budgeting.
+  also `volume compact` and `collection run`), and by `collection plan` and `collection run` budgeting.
 - **`post_warning_bytes`** is read by `config check`, `config set` and `stage create`, to refuse a
   `slice_size` whose slice plus the seal does not fit in half the room, and by a write's plan: only
   a drive that declares it may plan a tape past the fill ceiling, up to the cartridge's nominal

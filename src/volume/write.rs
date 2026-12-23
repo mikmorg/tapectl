@@ -1215,9 +1215,9 @@ pub fn volume_write<'c>(
     req: WriteRequest<'_>,
     drive: WriteDrive<'c, '_>,
 ) -> Result<()> {
-    // ONE contact for the whole write, and the one `volume compact-write`
-    // and `collection run` inherit — both reach the
-    // drive only through this function, so a guard of their own would
+    // ONE contact for the whole write, and the one `collection run`
+    // inherits — it reaches the
+    // drive only through this function, so a guard of its own would
     // record one physical contact twice. See [`ContactSlot`] for why it
     // cannot simply be opened here; the contact runner opens and closes it.
     let (device, block_size, store, mut contact) = drive.into_parts();
@@ -1330,8 +1330,8 @@ fn volume_write_contacted<'c>(
     // `--move-to Y`) has its location half judged where it goes, and the
     // warning says it is moved there (#493): the copies at its present shelf
     // are not where it will be.
-    // Every write path inherits it — `collection run` and
-    // `volume compact-write` reach the tape only through here.
+    // Every write path inherits it — `collection run` reaches the tape only
+    // through here.
     //
     // The stage sets this write will put on tape, taken straight from
     // `find_staged_data`'s single selection above — the one place the write
@@ -1965,8 +1965,8 @@ fn build_span_layout(
 /// adjoins none there. `generation` is this volume's (`volumes.media_type`,
 /// decided at `volume init`).
 ///
-/// A compaction reaches the write only through here (`compact-write` is an
-/// ordinary write of what `compact-read` staged), and `volume rewrite` asks
+/// A compaction reaches the write only through here (its second step is an
+/// ordinary `volume write` of what `compact-read` staged), and `volume rewrite` asks
 /// it of its rehearsal ([`rehearse_write_capacity`]), before it erases.
 /// The ranges a run joins are [`coverage::sealed_ranges_adjoining`]'s
 /// (ADR-0012 item 343): `audit`'s `span_in_progress` asks the same.
@@ -6505,7 +6505,7 @@ fn plan_span_set(
     // nothing, so the run they hold is owed and the one Owed branch plans it
     // (T5.3; ADR-0012 items 106 and 288). The rewrite's rehearsal (source
     // still sealed), its write after the erase (source retired) and
-    // `compact-write` (source still sealed) therefore plan the same slices.
+    // a compaction's write (source still sealed) therefore plan the same slices.
     let sources = carrying_sources(conn, &rows)?;
     let staged: std::collections::BTreeSet<i64> = rows
         .iter()
@@ -7107,7 +7107,7 @@ mod tests {
     use crate::volume::recorded::{
         recorded_ending, recorded_ranges, waiting_units, RecordedEnding, RecordedRange,
     };
-    use crate::volume::recovery::{compact_read, compact_write, read_slices};
+    use crate::volume::recovery::{compact_read, read_slices};
     use crate::volume::test_support::*;
     use crate::volume::verify::{
         volume_identify_corroborated, volume_verify_with_store, Identified, VerifyReport,
@@ -13510,42 +13510,8 @@ mod tests {
             );
         }
 
-        /// `volume compact-write` INHERITS `volume_write`'s contact. Exactly
-        /// one row, and it says `volume write` — two rows would mean it
-        /// opened its own, recording one physical contact twice.
-        #[test]
-        fn compact_write_inherits_exactly_one_contact_from_volume_write() {
-            let conn = genchk_fixture("WC-COMPACT");
-            let tmp = tempfile::TempDir::new().unwrap();
-            let config = lto8_config(tmp.path());
-            let paths = TapectlPaths::new(tmp.path().join("home"));
-
-            compact_write(
-                &conn,
-                &paths,
-                &config,
-                "WC-COMPACT",
-                WriteFlags {
-                    force: false,
-                    allow_missing_escrow: false,
-                    prewrite_hash: false, // --prewrite-hash
-                    full_confirm: false,  // --full-confirm
-                    assume_yes: true,     // --yes: the host pre-flight is not under test here
-                },
-                WriteDrive::device(GENCHK_DEVICE, 512 * 1024),
-            )
-            .unwrap_err();
-
-            assert_eq!(
-                contact_count(&conn),
-                1,
-                "compact-write reaches the drive only through volume_write"
-            );
-            assert_eq!(only_contact(&conn).0, "volume write");
-        }
-
-        /// `collection run` INHERITS too, through `collection::batch::
-        /// execute_batch`'s write loop. Exactly one row, saying `volume
+        /// `collection run` INHERITS `volume_write`'s contact, through
+        /// `collection::batch::execute_batch`'s write loop. Exactly one row, saying `volume
         /// write`.
         ///
         /// The batch's staging loop is driven to its `(false, "staged")`

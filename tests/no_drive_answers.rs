@@ -232,18 +232,6 @@ fn commands_that_open_a_drive(home: &Path) -> Vec<(Vec<String>, i32, Reached)> {
             2,
             ItsOwnRefusal("stdin is not a terminal"),
         ),
-        (
-            s(&[
-                "volume",
-                "compact-write",
-                "--to",
-                "L6-0005",
-                "--device",
-                TAPE,
-            ]),
-            2,
-            TheLineAfterItsPlan,
-        ),
         // Its consent given (the source's label), so that it reaches the
         // drive: without it the consent is what it asks for first.
         (
@@ -358,7 +346,7 @@ fn every_command_says_the_one_line(sg: Option<&str>) {
     );
     assert_eq!(contacts(h), 0, "the fixture starts with no contact");
     let commands = commands_that_open_a_drive(h);
-    assert!(commands.len() >= 23, "the matrix is whole");
+    assert!(commands.len() >= 22, "the matrix is whole");
     let (mut wrong, mut the_line) = (Vec::new(), 0);
     for (args, code, with_an_sg) in &commands {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -416,7 +404,7 @@ fn every_command_says_the_one_line(sg: Option<&str>) {
         wrong.join("\n")
     );
     // Positive control: the matrix is about the line, not its exceptions.
-    let want = if sg.is_some() { 21 } else { 23 };
+    let want = if sg.is_some() { 20 } else { 22 };
     assert!(
         the_line >= want,
         "{the_line} commands said the line; at least {want} reach the drive"

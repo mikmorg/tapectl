@@ -557,8 +557,8 @@ fn density_phrase(code: Option<u8>) -> String {
 // is a hard refusal `--force` does not override — a physical fact, not a
 // consent tier (ADR-0008). Until issue #178/#166, that refusal was checked
 // only at `volume_init`, inline. It now lives here, ONCE, so `volume_init`,
-// `volume_write` and `volume_resume` (and everything that delegates to
-// `volume_write`: `compact_write`, `collection run`) all
+// `volume_write` and `volume_resume` (and `collection run`,
+// which delegates to `volume_write`) all
 // reach the exact same message rather than three copies that could drift.
 // The read half (`check_drive_can_read`) is the mirror ADR-0010's own ruling
 // ("Read paths stay usable without a configured drive") extends the same
@@ -1255,7 +1255,7 @@ mod tests {
     /// The write paths reach the drive through their own `detect`, not
     /// through `check_read_contact`, so each carries the probe itself —
     /// `volume init` (issue #152), and since issue #355 `volume write` (and
-    /// with it compact-write, `volume compact`'s step 2 and `collection
+    /// with it `volume compact`'s step 2 and `collection
     /// run`, which all go through it) and `volume resume`.
     ///
     /// Pinned by source: the real probe cannot answer "empty" with no drive
