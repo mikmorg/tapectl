@@ -523,10 +523,14 @@ pub struct HomeScreen {
     /// Units below their copy floor (Never Archived ones are pending, not
     /// counted here).
     pub under_copied: Vec<String>,
-    /// The command `audit` gives for the first under-copied unit's state
-    /// (`audit::under_copied_remedy`), so `status` suggests only a command
-    /// that runs (#539): a bare `stage create` refuses a unit whose current
-    /// version is unchanged.
+    /// The under-copied units the pending units' collection run does not
+    /// already remedy. A unit no tape holds, changed since its snapshot, is
+    /// both pending and under-copied, and one run is the whole fix.
+    pub short_beyond_run: Vec<String>,
+    /// The command `audit` gives for the state of the first of
+    /// `short_beyond_run` (`audit::under_copied_remedy`), so `status` suggests
+    /// only a command that runs (#539): a bare `stage create` refuses a unit
+    /// whose current version is unchanged.
     pub under_copied_remedy: Option<String>,
     /// Units whose policy does not resolve, so their copies cannot be judged.
     pub policy_unresolvable: Vec<String>,
@@ -623,11 +627,7 @@ impl HomeScreen {
         let collection_run = self.pending_collections.first().map(|(_, c)| c);
         if !pending.is_empty() || (collection_run.is_some() && !self.unstaged.is_empty()) {
             next.push(match self.pending_collections.first() {
-                Some((_, collection)) => {
-                    format!(
-                        "tapectl collection run {collection} --label <NEW-LABEL> --init --full-confirm --move-to <LOCATION>"
-                    )
-                }
+                Some((_, collection)) => crate::cli::audit::collection_run(collection),
                 // One pending unit is named; several are one flag (item 225).
                 None if pending.len() == 1 => format!("tapectl snapshot create {}", pending[0]),
                 None => {
@@ -654,18 +654,16 @@ impl HomeScreen {
                 "tapectl volume write <NEW-LABEL> --init --full-confirm --move-to <LOCATION>"
                     .to_string(),
             );
-        } else if let (false, Some(remedy)) =
-            (self.under_copied.is_empty(), &self.under_copied_remedy)
-        {
+        } else if let (Some((_, rest)), Some(remedy)) = (
+            self.short_beyond_run.split_first(),
+            &self.under_copied_remedy,
+        ) {
             // Nothing staged to write: the remedy `audit` gives for the first
             // unit's state (#539), not a bare `stage create` that refuses.
-            let more = match self.under_copied.len() {
-                1 => String::new(),
-                n => format!(
-                    "  ({} more under-copied: {})",
-                    n - 1,
-                    self.under_copied[1..].join(", ")
-                ),
+            let more = if rest.is_empty() {
+                String::new()
+            } else {
+                format!("  ({} more under-copied: {})", rest.len(), rest.join(", "))
             };
             next.push(format!("{remedy}{more}"));
         }
@@ -708,9 +706,11 @@ pub fn gather(conn: &Connection, config: &Config) -> Result<HomeScreen> {
             screen.unsynced.push((lib.name.clone(), n));
         }
     }
+    // The one lookup `audit`'s first-copy fix asks too (review 17 U3).
+    let roots = crate::collection::Roots::of(config);
     screen.pending_collections = pending_collections(
         conn,
-        config,
+        &roots,
         screen
             .never_archived
             .iter()
@@ -740,10 +740,27 @@ pub fn gather(conn: &Connection, config: &Config) -> Result<HomeScreen> {
         }
     }
 
-    if let Some(first) = screen.under_copied.first() {
-        if let Some(unit) = crate::db::queries::get_unit_by_name(conn, first)? {
-            screen.under_copied_remedy = Some(crate::cli::audit::under_copied_remedy(conn, &unit)?);
+    // The run `next_commands` gives for the pending units.
+    let run = screen
+        .pending_collections
+        .first()
+        .map(|(_, c)| (c.as_str(), crate::cli::audit::collection_run(c)));
+    for name in &screen.under_copied {
+        let Some(unit) = crate::db::queries::get_unit_by_name(conn, name)? else {
+            continue;
+        };
+        let collection = roots.collection_of(unit.current_path.as_deref());
+        let in_the_run = run.as_ref().filter(|(c, _)| collection == Some(*c));
+        // Asked for the first unit left, whose remedy is the one shown, and
+        // for each the run may cover.
+        if screen.under_copied_remedy.is_none() || in_the_run.is_some() {
+            let remedy = crate::cli::audit::under_copied_remedy(conn, &unit, collection)?;
+            if in_the_run.is_some_and(|(_, line)| *line == remedy) {
+                continue;
+            }
+            screen.under_copied_remedy.get_or_insert(remedy);
         }
+        screen.short_beyond_run.push(name.clone());
     }
 
     screen.due_verify = due_verify(conn, config.defaults.verify_interval_days)?;
@@ -783,11 +800,9 @@ fn setup_gap(conn: &Connection, config: &Config, screen: &HomeScreen) -> Result<
 /// `collection status` finds its units), in `pending`'s order.
 fn pending_collections<'a>(
     conn: &Connection,
-    config: &Config,
+    roots: &crate::collection::Roots,
     pending: impl Iterator<Item = &'a String>,
 ) -> Result<Vec<(String, String)>> {
-    // The one lookup `audit`'s first-copy fix asks too (review 17 U3).
-    let roots = crate::collection::Roots::of(config);
     if roots.is_empty() {
         return Ok(Vec::new());
     }
@@ -1720,6 +1735,7 @@ mod tests {
         assert_eq!(
             screen(&|s| {
                 s.under_copied = vec!["a".into(), "b".into()];
+                s.short_beyond_run = s.under_copied.clone();
                 s.under_copied_remedy = Some("tapectl stage create a --version 1 && W".into());
             }),
             ["tapectl stage create a --version 1 && W  (1 more under-copied: b)"]
@@ -1912,6 +1928,89 @@ mod tests {
             "no source to stage from, so no `stage create`: {remedy}"
         );
         assert_eq!(screen.next_commands()[0], remedy);
+    }
+
+    /// A collection's unit that no tape holds, changed since its snapshot, is
+    /// pending and under-copied at once: the collection's run is the whole
+    /// remedy, as in `audit --action-plan`. The home screen gave a `snapshot
+    /// create && stage create && volume write` of the unit beside it, which,
+    /// followed after the run, staged the version the run had superseded.
+    #[test]
+    fn a_collections_changed_unwritten_unit_is_one_next_command() {
+        let c = Catalog::new();
+        let root = |name: &str| {
+            let dir = c.dir.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir.canonicalize().unwrap()
+        };
+        let mut config = c.set_up();
+        for name in ["photo box", "video"] {
+            config.collections.push(crate::config::CollectionConfig {
+                name: name.into(),
+                root: root(name).to_string_lossy().to_string(),
+                tenant: "t".into(),
+                unit_depth: 1,
+                exclude: vec![],
+                archive_set: None,
+                dotfiles: true,
+                snapshot_command: None,
+                release_command: None,
+            });
+        }
+        let next = || gather(&c.conn, &config).unwrap().next_commands();
+        let changed = |unit: &str| {
+            c.unit(unit, true);
+            crate::staging::snapshot_create(&c.conn, unit, &config).unwrap();
+            std::fs::write(c.dir.path().join(unit).join("g.txt"), "more").unwrap();
+        };
+        let run = |name: &str| {
+            format!(
+                "tapectl collection run {name} --label <NEW-LABEL> --init --full-confirm \
+                 --move-to <LOCATION>"
+            )
+        };
+
+        changed("photo box/a");
+        let screen = gather(&c.conn, &config).unwrap();
+        assert_eq!(screen.dirty, ["photo box/a"], "{screen:?}");
+        assert_eq!(screen.under_copied, ["photo box/a"], "{screen:?}");
+        assert_eq!(screen.next_commands(), [run("'photo box'")]);
+
+        // Not changed, only never staged: the run too.
+        c.unit("photo box/b", true);
+        crate::staging::snapshot_create(&c.conn, "photo box/b", &config).unwrap();
+        assert_eq!(gather(&c.conn, &config).unwrap().unstaged, ["photo box/b"]);
+        assert_eq!(next(), [run("'photo box'")]);
+
+        // A unit the run does not remedy keeps its own line, named alone:
+        // one copy on tape, and its policy asks two.
+        let set = c.staged(c.snapshot(c.unit("solo", false)));
+        c.conn
+            .execute("UPDATE stage_sets SET status = 'cleaned'", [])
+            .unwrap();
+        c.write(set, c.volume("L-ONE", "sealed"), "completed");
+        let lines = next();
+        assert_eq!(lines[0], run("'photo box'"));
+        assert!(
+            lines[1].starts_with("tapectl volume read-slices solo --from L-ONE"),
+            "{lines:?}"
+        );
+        assert!(!lines[1].contains("under-copied"), "{lines:?}");
+
+        // Another collection's unit is fixed by that collection's run.
+        changed("video/v");
+        let screen = gather(&c.conn, &config).unwrap();
+        assert_eq!(screen.under_copied.len(), 4, "{screen:?}");
+        let lines = screen.next_commands();
+        assert_eq!(lines[0], run("'photo box'"));
+        assert!(lines[1].ends_with("(1 more under-copied: video/v)"), "{lines:?}");
+        c.conn
+            .execute("DELETE FROM writes", [])
+            .and_then(|_| c.conn.execute("DELETE FROM stage_sets", []))
+            .and_then(|_| c.conn.execute("DELETE FROM snapshots WHERE source_path = '/src'", []))
+            .and_then(|_| c.conn.execute("DELETE FROM units WHERE name = 'solo'", []))
+            .unwrap();
+        assert_eq!(next()[..2], [run("'photo box'"), run("video")]);
     }
 
     /// #534: a folder under a collection root that is no unit is counted on

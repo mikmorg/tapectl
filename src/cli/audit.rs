@@ -1038,9 +1038,22 @@ fn additional_copy_action(conn: &Connection, unit: &Unit, dest: &Dest<'_>) -> Re
 
 /// `copy_count`'s remedy for `unit`, for `status`'s next command (#539): one
 /// source of the command, so the home screen never suggests what `audit`
-/// would not.
-pub(crate) fn under_copied_remedy(conn: &Connection, unit: &Unit) -> Result<String> {
-    additional_copy_action(conn, unit, &Dest::ANYWHERE)
+/// would not. `collection`: the configured collection the unit lies under,
+/// as [`Ctx::collection_of`] finds it, whose run is the first copy of a unit
+/// no tape holds.
+pub(crate) fn under_copied_remedy(
+    conn: &Connection,
+    unit: &Unit,
+    collection: Option<&str>,
+) -> Result<String> {
+    additional_copy_action(conn, unit, &Dest::ANYWHERE.in_collection(collection))
+}
+
+/// The run of `collection`, no place named: `status`'s command for a pending
+/// unit under it, and [`under_copied_remedy`]'s for one no tape holds, word
+/// for word.
+pub(crate) fn collection_run(collection: &str) -> String {
+    Dest::ANYWHERE.collection_run(collection)
 }
 
 /// The remedy for "this unit's CURRENT-snapshot content at version
