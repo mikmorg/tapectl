@@ -26,7 +26,10 @@ line here first. One line not ticked: keep the originals.
 - [ ] The backup and audit timers are enabled: `systemctl list-timers 'tapectl-*'` (with
       `--user` for a `tapectl setup` install) shows each with a next run.
 - [ ] The ping of each was seen to arrive, and an alert reached you
-      ([install.md](install.md#7-the-timers-and-the-operator-wrapper)).
+      ([install.md](install.md#7-the-timers-and-the-operator-wrapper)). A `tapectl setup`
+      install's two units send no ping, so nothing tells you of a failed run: tick this there
+      only when you look each week yourself (`systemctl --user --failed` names a failed unit,
+      `journalctl --user -u tapectl-backup -u tapectl-audit` shows the runs).
 - [ ] You read `tapectl status` and `tapectl audit` once a week: a warning pings as success.
 
 **The originals**
@@ -40,6 +43,7 @@ tapectl unit check-integrity UNIT
 tapectl unit mark-tape-only UNIT
 ```
 
-The second asks before it goes on only when the unit is short of its copies or places; answer
-no then. By default a tape-only unit needs twice its copies
+The second asks before it goes on when the unit is short of its copies or places, when its
+folder changed since the snapshot, or when its newest version is on no tape yet; answer no
+then. By default a tape-only unit needs twice its copies
 ([Mark Tape-Only](operator-guide.md#mark-tape-only)).

@@ -379,7 +379,9 @@ an LTO-7), borrowed or bought.
   `mt`, `dd`, `age` and `tar`.
 
 The comparison, with the disk attached to home2 (here at `/mnt/drill`, the restore in `out`).
-A restore as an ordinary user makes the files that user's, so owners are not compared:
+A restore as an ordinary user makes the files that user's, so owners are not compared. Nor are
+each unit folder's own mode and time (the list starts inside it), hard links, ACLs and
+extended attributes:
 
 ```bash
 A=/srv/keepsake/original-data B=/mnt/drill/out/keepsake

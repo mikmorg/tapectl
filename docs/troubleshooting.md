@@ -2529,19 +2529,19 @@ seal marker at position <n> (ADR-0003: sealed volumes are immutable)`.
   verify or the re-confirm fails, the tape is no copy; take the other way.
   *Write the slices elsewhere.* Load another blank cartridge and write them with a full
   readback, `tapectl volume write <LABEL> --init --full-confirm` (it writes everything
-  staged). Once that tape is sealed and
+  staged). Before the release that follows, know what its `--force` also does, early or not.
+  It removes the kept session of every volume still waiting to be re-confirmed, NEW's
+  included, whatever `--unit` and `--version` say, and such a volume then counts as no copy
+  for good: a bare `tapectl stage clean` names them, so finish each other one first (`tapectl
+  volume verify`, then `tapectl volume resume`). And it releases a set that is still below its
+  copy floor, so write a copy that is still owed before it. Once that tape is sealed and
   read back in full, and not before, release the staging of each set the message names,
   `tapectl stage clean --unit <UNIT> --version <N> --force` (the message prints one line per
   set, filled in), then `tapectl volume rewrite --resume NEW` closes the record. A bare
   `stage clean` keeps those sets and says nothing of them, because NEW still has an unfinished
   write of them on record, so `--resume` would only repeat itself. `--force` cannot release
   them early: until another volume holds every slice read back in full, the rewrite's hold
-  keeps them. It does two more things, early or not. It removes the kept session of every
-  volume still waiting to be re-confirmed, NEW's included, whatever `--unit` and `--version`
-  say, and such a volume then counts as no copy for good: a bare `tapectl stage clean` names
-  them, so finish each other one first (`tapectl volume verify`, then `tapectl volume
-  resume`). And it releases a set that is still below its copy floor, so write a copy that is
-  still owed before it.
+  keeps them.
 - **"sealed but was not fully read back"**: run `tapectl volume verify NEW --full`, then
   `--resume`.
 - **The cartridge is unusable after the erase**: `volume init OTHER` on a blank cartridge, then

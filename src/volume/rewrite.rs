@@ -2328,17 +2328,17 @@ fn destination_cannot_be_written(
     // Review of r31-a, F2: what the releases also do. The session reclaim
     // behind `stage clean --force` is not scoped by `--unit`/`--version`.
     let reach = format!(
-        "Mind what `--force` also does: it removes the kept session of every volume still \
-         waiting to be re-confirmed, \"{destination}\" included, and such a volume then counts \
-         as no copy for good. A bare `stage clean` names them: first finish each other one \
-         (`volume verify`, then `volume resume`). It also releases a set that is still below \
-         its copy floor, so write a copy that is still owed first."
+        "Before any release below, mind what its `--force` also does: it removes the kept \
+         session of every volume still waiting to be re-confirmed, \"{destination}\" included, \
+         and such a volume then counts as no copy for good. A bare `stage clean` names them: \
+         first finish each other one (`volume verify`, then `volume resume`). It also releases \
+         a set that is still below its copy floor, so write a copy that is still owed first."
     );
     let way_on = if copied {
         format!(
             "Every staged slice of the rewrite now has a copy read back in full on another \
-             volume, so the hold is lifted and nothing is left to write. Release each set's \
-             staging {named}: {releases}. `{resume}` then closes the rewrite's record. {reach}"
+             volume, so the hold is lifted and nothing is left to write. {reach} Release each \
+             set's staging {named}: {releases}. `{resume}` then closes the rewrite's record."
         )
     } else {
         format!(
@@ -2346,10 +2346,10 @@ fn destination_cannot_be_written(
              held (`--force` does not release them). Write them onto another \
              cartridge with a full readback: load a blank one and run `tapectl volume write \
              <LABEL> --init --full-confirm` (it writes everything staged, these slices among \
-             them). Once that tape is sealed and read back in full, and not before, release \
-             each set's staging {named}: {releases}. `{resume}` then closes the rewrite's \
-             record. {reach} Run before that copy exists, the releases free no set and still \
-             remove those sessions."
+             them). {reach} Run before that copy exists, the releases free no set and still \
+             remove those sessions. Once that tape is sealed and read back in full, and not \
+             before, release each set's staging {named}: {releases}. `{resume}` then closes \
+             the rewrite's record."
         )
     };
     // Review 16 S1: a tape that sealed and whose session was then aborted
@@ -5978,6 +5978,10 @@ mod tests {
         );
         assert!(msg.contains("and not before"), "{msg}");
         assert!(msg.contains("can still finish on this cartridge"), "{msg}");
+        // Review 2 of r31-a: the caution stands before the commands it
+        // cautions, for a reader who types as they read.
+        let caution = msg.find("removes the kept session of every volume");
+        assert!(caution.is_some() && caution < release, "{msg}");
         for says in [
             "removes the kept session of every volume still waiting to be re-confirmed, \"NEW\" \
              included",
@@ -6023,6 +6027,11 @@ mod tests {
             "a bare `stage clean` says nothing of these sets: {msg}"
         );
         assert_eq!(releases(&msg), expected, "{msg}");
+        let caution = msg.find("removes the kept session of every volume");
+        assert!(
+            caution.is_some() && caution < msg.find("tapectl stage clean --unit"),
+            "the caution, then the releases: {msg}"
+        );
         for named in named_commands(&msg, &[]) {
             assert_parses(&named);
         }
