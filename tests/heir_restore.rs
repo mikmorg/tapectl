@@ -15410,8 +15410,22 @@ fn short_units_are_named(both: bool, again_unchecked: bool) {
     assert!(std::fs::symlink_metadata(to.join(UNIT_A).join(victim)).is_err());
     real_tar(&h);
     mend(t, &h);
+    // A folder of the whole unit that cannot be entered is opened to be
+    // checked, and closed again.
+    let closed = to.join(UNIT_B).join("dir\\one");
+    let mode = std::fs::metadata(&closed).unwrap().permissions();
+    std::fs::set_permissions(&closed, std::os::unix::fs::PermissionsExt::from_mode(0)).unwrap();
     let o = walk(&h, &args[..if again_unchecked { 7 } else { 6 }]);
     assert_eq!(o.code, 1, "{what}: {}", o.all());
+    let left = std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(&closed).unwrap());
+    assert_eq!(left & 0o7777, 0, "{what}");
+    std::fs::set_permissions(&closed, mode).unwrap();
+    assert!(
+        o.stderr
+            .contains("first move aside a directory that holds another version"),
+        "{what}: {}",
+        o.all()
+    );
     let cmds = printed_commands(&o.stderr);
     assert_eq!(cmds.len(), 2, "{what}: {}", o.all());
     let short = format!("{UNIT_B}: NOT whole: ");
@@ -15443,6 +15457,38 @@ fn short_units_are_named(both: bool, again_unchecked: bool) {
     for unit in [UNIT_A, UNIT_B, UNIT_C] {
         assert_restored(t, unit, &to.join(unit));
     }
+}
+
+/// A unit's folder that something filled while an earlier unit of the same run
+/// was restored is refused when its turn comes, and what is in it is left.
+#[test]
+fn a_units_folder_filled_during_the_run_is_not_written_over() {
+    let t = &three_copies()[1];
+    let h = walker(t);
+    let ke = key(&h, Who::Escrow);
+    let to = h.dest("r");
+    let (a, b) = (to.join(UNIT_A), to.join(UNIT_B));
+    let real = heir::host_tool("tar").unwrap();
+    h.put_tool(
+        "tar",
+        &format!(
+            "#!/bin/bash\ncase \"$*\" in\n  *\"-C {a}\"*) mkdir -p '{b}'; echo mine >'{b}/notes.txt' ;;\nesac\nexec {real} \"$@\"\n",
+            a = a.display(),
+            b = b.display(),
+            real = real.display()
+        ),
+    );
+    let args = ["--restore", "--key", &ke, "--to", dest_str(&to), "--all"];
+    let o = walk(&h, &args);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        o.stderr
+            .contains(&format!("FATAL: {} is not empty", b.display())),
+        "{}",
+        o.all()
+    );
+    assert_eq!(std::fs::read(b.join("notes.txt")).unwrap(), b"mine\n");
+    assert_restored(t, UNIT_A, &a);
 }
 
 /// Another version's list lies in the second of three units' folder. A restore
@@ -16339,6 +16385,37 @@ fn stopped_at(h: &Heir, args: &[&str], pos: usize) -> heir::Out {
     o
 }
 
+/// The bytes of the unit's own file of the list's name.
+fn archived_list(t: &Tape) -> Vec<u8> {
+    let own = |f: &&(String, Vec<u8>)| f.0 == heir::LIST_MEMBER.0;
+    unit_files(t, UNIT_B).iter().find(own).unwrap().1.clone()
+}
+
+/// `sig` at the second read of tape file `pos`, which comes after a first one
+/// and a read of `after` (the last pass of a repair).
+fn signalled_in_the_last_pass(h: &Heir, args: &[&str], after: usize, pos: usize, sig: &str) {
+    let held = faults::held_read(pos);
+    let slow = h.root.path().join("state/dd.slow");
+    let ops = h.root.path().join("state/ops");
+    let _ = std::fs::remove_file(&slow);
+    std::fs::write(&ops, "").unwrap();
+    let env = [&held.env()[..], &[NO_DEVICE]].concat();
+    let mut r = h.spawn(args, &env);
+    held.wait(h, &mut r);
+    std::fs::remove_file(&slow).unwrap();
+    held.release(h);
+    held.wait(h, &mut r);
+    let read = std::fs::read_to_string(&ops).unwrap();
+    assert!(
+        read.lines().any(|l| l == format!("dd {after}")),
+        "control: the first pass is over: {read}"
+    );
+    r.send(sig, false);
+    held.release(h);
+    let o = r.finish();
+    assert_ne!(o.code, 0, "{}", o.all());
+}
+
 fn signalled_at(h: &Heir, args: &[&str], pos: usize, sig: &str) -> heir::Out {
     let held = faults::held_read(pos);
     // What an earlier held read of this drive left.
@@ -16420,7 +16497,8 @@ fn a_units_own_damaged_file_list_is_restored_by_the_run_that_finishes_this_ones(
 /// that goes on from this script's list, and in a repair, tar is given the
 /// archived file last, when the list names nothing else: stopped before that,
 /// by Ctrl-C or a kill, the list is as it was, and the printed repair ends
-/// complete. Killed after that nothing is missing, and the repair given again,
+/// complete. Stopped in that last pass, with other files of the same slice
+/// given to tar before, the list stays and names that file. Killed after that nothing is missing, and the repair given again,
 /// which cannot know it, names the run that makes sure.
 #[test]
 fn a_stopped_run_over_a_units_own_damaged_file_list_is_gone_on_with() {
@@ -16472,9 +16550,30 @@ fn a_stopped_run_over_a_units_own_damaged_file_list_is_gone_on_with() {
             }
         }
         let printed = printed_command(&o.stdout);
+        for sig in ["INT", "TERM"] {
+            std::fs::write(&list, &before).unwrap();
+            signalled_in_the_last_pass(&h, &repair, last, slice_pos(t, UNIT_B, held), sig);
+            assert_eq!(
+                damaged_list(&to),
+                [name],
+                "{own}, {sig}: the list names what is left"
+            );
+            assert_ne!(std::fs::read(&list).unwrap(), archived_list(t), "{own}");
+        }
         let o = run_printed(&h, &printed, &kb);
         assert_eq!(o.code, 0, "{own}: {}", o.all());
         assert_restored(t, UNIT_B, &to);
+
+        std::fs::remove_file(&list).unwrap();
+        let o = run_printed(&h, &printed, &kb);
+        assert_eq!(o.code, 1, "{own}: {}", o.all());
+        let way = format!("--unit NAME --to {} --overwrite", to.display());
+        assert!(
+            o.stderr.contains("does not exist") && o.stderr.contains(&way),
+            "{own}, stopped as tar wrote it: {}",
+            o.all()
+        );
+        std::fs::write(&list, archived_list(t)).unwrap();
 
         let o = run_printed(&h, &printed, &kb);
         assert_eq!(o.code, 1, "{own}: {}", o.all());

@@ -3791,6 +3791,8 @@ scrub_inflight() {
       unesc "$esc"
       f="$INFLIGHT_DEST/$REPLY"
       [ -f "$f" ] || continue
+      # This run's list, where tar has not put the unit's own file yet.
+      if [ "$esc" = .tapectl-damaged-files.txt ] && own_list "$INFLIGHT_DEST"; then continue; fi
       if [ "$(wc -c <"$f" | tr -d ' ')" != "$sz" ] || [ "$(sha_of_file "$f" 2>/dev/null || true)" != "$sha" ]; then
         rm -f -- "$f" 2>/dev/null || true
         if [ -e "$f" ] || [ -L "$f" ]; then
@@ -4284,7 +4286,7 @@ restore_one() { # <chosen row> <destination>
   if other_list "$dest"; then
     [ "$OVERWRITE" = 1 ] || die "$(safe_str "$dest") is not empty, and $REPLY. Restore into an empty or new directory.$(units_left)"
     warn "$(safe_str "$dest"): $REPLY. --overwrite puts version $ver of unit $(safe_str "$name") over it: that list is gone, and a file only that restore held stays among this unit's."
-  elif [ "$OVERWRITE" = 0 ] && [ "$EACH_OWN" = 0 ] && [ "$TO_HELD_LIST" = 1 ]; then
+  elif [ "$OVERWRITE" = 0 ] && { [ "$dest" = "$TO" ] && [ "$TO_HELD_LIST" = 1 ] || { [ "$dest" != "$TO" ] && [ -n "$(ls -A -- "$dest" 2>/dev/null)" ]; }; }; then
     die "$(safe_str "$dest") is not empty and holds no damaged-file list of this unit and version. A run that restored a unit whole leaves none, and neither does one that was stopped (Ctrl-C, kill), or whose tar failed under --no-file-check: its unit is then only partly restored. Restore into an empty or new directory, or give --overwrite to replace files that are there.$(units_left)"
   fi
   # Space: the unit's files, and one slice twice (the cut, and its plain form).
@@ -5083,7 +5085,7 @@ do_paths() {
 LIST_UNIT="" LIST_UUID="" LIST_VER=""
 read_repair_list() {
   local first tag fmt f1 f2 f3
-  [ -f "$PATHS_FROM" ] && [ -r "$PATHS_FROM" ] || die "--paths-from $(safe_str "$PATHS_FROM"): the file does not exist or cannot be read"
+  [ -f "$PATHS_FROM" ] && [ -r "$PATHS_FROM" ] || die "--paths-from $(safe_str "$PATHS_FROM"): the file does not exist or cannot be read$(maybe_own)"
   first=$(head -n 1 "$PATHS_FROM" 2>/dev/null || true)
   IFS=$'\t' read -r tag fmt f1 f2 f3 <<<"$first" || true
   [ "${tag:-}" = "#tapectl-damaged-files" ] ||
@@ -5122,10 +5124,11 @@ choose_repair_unit() {
   die "unit $(safe_str "$LIST_UNIT") (uuid $(safe_str "$LIST_UUID")) is not in the envelope(s) your key opened on this tape: the list is left as it is. Is it the right key, and the right tape?$(maybe_own)"
 }
 
-# A repair killed at its very end leaves the unit's own file where the list was.
+# A repair stopped at its very end leaves the unit's own file, or none, where
+# the list was.
 maybe_own() {
-  [ ! "$PATHS_FROM" -ef "$TO/.tapectl-damaged-files.txt" ] ||
-    printf '\n       If a repair of this folder was killed at its end, that file may be one the unit itself holds, and the list is finished with. To make sure, restore the unit into the folder once more: --restore --key KEY --unit NAME --to %s --overwrite' "$(safe_str "$TO")"
+  [ "${PATHS_FROM##*/}" != .tapectl-damaged-files.txt ] || [ ! "$(dirname -- "$PATHS_FROM")" -ef "$TO" ] ||
+    printf '\n       If a repair of this folder was stopped at its end, the list may be finished with, and the unit hold a file of that name itself. To make sure, restore the unit into the folder once more: --restore --key KEY --unit NAME --to %s --overwrite' "$(safe_str "$TO")"
 }
 
 # After a restore of several units each unit's list lies in its own folder,
@@ -5308,8 +5311,10 @@ do_restore() {
           REPLY="$REPLY. It is left as it is: restore this unit into another directory"
         else
           say "Checking the files in $dest against the file table of unit $(safe_str "$name")..."
+          unseal "$dest"
           file_check "$U_TABLE" "$dest" "$WORK/failed.paths"
           others_missing "$U_TABLE" "$dest" "$WORK/other.missing"
+          reseal
           REPLY="whole: every file passes its check"
           if [ -s "$WORK/failed.paths" ] || [ -s "$WORK/other.missing" ]; then
             short+=("$name")
@@ -5324,7 +5329,7 @@ do_restore() {
         if [ ${#short[@]} -gt 0 ]; then
           continue_command check "${short[@]}" || true
           REPLY="
-       This restores what is not whole, over what is there:
+       This restores what is not whole, over what is there (first move aside a directory that holds another version: this would mix the two):
        $REPLY"
         fi
         die "$(safe_str "$TO") holds unit(s) of this restore in a directory that is not empty and holds no damaged-file list of this unit and version:$held$REPLY$(units_left absent)"
