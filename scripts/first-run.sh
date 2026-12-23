@@ -2582,6 +2582,16 @@ The pipeline is three phases: `snapshot create` walks the unit and records what 
 
 Label convention: something you can write on the cartridge, e.g. L6-0001. A new cartridge takes the label as its barcode, so the sticker and the tape say the same.
 EOF
+  # FR-1: the label offered when no --label names one, the profile's or
+  # L6-0001, is no default once that volume is sealed. Taking it would write
+  # nothing and record that tape at this run's place.
+  LABEL_DEF="${LABEL:-L6-0001}"; LABEL_SEALED=""
+  if [ "$LABEL_FROM_FLAG" = 0 ]; then
+    VINFO="$(dirname "$LOG")/volume-info-default.json"
+    if tc volume info "$LABEL_DEF" --json >"$VINFO" 2>/dev/null && [ "$(volume_step13_state "$VINFO")" = sealed ]; then
+      LABEL_SEALED="$LABEL_DEF"; LABEL_DEF=""; LABEL=""
+    fi
+  fi
   derive_nodes
   # B14: the rehearsal on THIS binary is required before the first production
   # write (ADR-0012, 2026-09-23). A marker per binary hash; interactive
@@ -2623,7 +2633,15 @@ try: print(json.load(sys.stdin)["tape_node"]["cartridge"] or "")
 except Exception: pass')" || true
   [ "$CART_STATE" = "empty" ] && die "no cartridge loaded in $DEVICE"
   [ "$CART_STATE" = "loaded" ] || note "drive status could not confirm a loaded cartridge (${CART_STATE:-no answer}); volume init refuses an empty drive on its own"
-  ask LABEL "volume label" "${LABEL:-L6-0001}"
+  if [ -n "$LABEL_SEALED" ]; then
+    [ "$AUTO" = 1 ] && die "$LABEL_SEALED, the label this run would take, is already sealed and takes no more data, and --auto picks no other: nothing was written or moved. For the next tape, re-run \`$(again13 '<new>')\` with its label. To finish what $LABEL_SEALED is still owed (its readback, the kit), pass --label $LABEL_SEALED and, as --location, the place it is at"
+    note "volume $LABEL_SEALED is already sealed and takes no more data, so it is not offered here: type the label of the tape you are about to write. (To finish what $LABEL_SEALED is still owed, its readback or the kit, type its label; the step then records it at ${LOCATION:-no place}.)"
+    LABEL=""; _tries=0
+    while [ -z "$LABEL" ]; do
+      _tries=$((_tries + 1)); [ "$_tries" -le 5 ] || die "no volume label was given: nothing was written or moved. Re-run \`$(again13 '<new>')\` with the next tape's label"
+      ask LABEL "volume label (no default)" ""
+    done
+  else ask LABEL "volume label" "$LABEL_DEF"; fi
   # The write moves the tape once it is sealed and confirmed (--move-to).
   if [ -n "$LOCATION" ]; then note "once $LABEL is sealed and confirmed, the write records it at $LOCATION (--location names another place)"
   else note "no location to record $LABEL at once it is sealed: step 10 adds one, and --location names it"; fi

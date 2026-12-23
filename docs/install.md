@@ -389,7 +389,9 @@ re-entry, and this list gives it for each:
 Step 13 is re-entrant (issue #414). A unit that was already staged by hand is
 skipped, and re-running `--from 13 --label <label>` with the label of a volume
 an earlier run left behind picks up where that run stopped, by what the
-catalog says the volume is (`tapectl volume info <label>`). Give it the
+catalog says the volume is (`tapectl volume info <label>`). Without `--label` the
+step offers the profile's label, or L6-0001, but never one that is already sealed:
+then it asks, with no default (under `--auto` it stops). Give it the
 `--location` the first run had: without one the step takes its default place and
 moves the tape there in the catalog. The re-run commands the step prints carry
 it, with the profile and the other flags that run was given:

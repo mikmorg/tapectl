@@ -251,7 +251,8 @@ tape as soon as the first one reads back.
    seal says where the tape ended, and `tapectl-op stage list --owing` shows what is owed.
 2. **Copy 2.** Eject L6-0001 (`tapectl-op drive eject`), load L6-0002, tell the coordinator
    first, and run the same command with `--label L6-0002 --location offsite`. Step 13 notes
-   `1 volume(s) already in the catalog`: answer yes to writing another tape. Its
+   `1 volume(s) already in the catalog`: answer yes to writing another tape. (Without
+   `--label` it offers none, the profile's L6-0001 being sealed, and asks for one.) Its
    `volume init` offers the erase for the old volume as for copy 1. If the refusal instead
    names a sealed volume of THIS catalog, L6-0001 is still in the drive: nothing is erased,
    so eject it, load L6-0002 and run the command again. This write completes the copy policy,
