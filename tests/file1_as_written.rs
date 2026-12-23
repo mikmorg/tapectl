@@ -25,6 +25,8 @@
 
 #[path = "common/heir/mod.rs"]
 mod heir;
+#[path = "common/recorded/mod.rs"]
+mod recorded;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -186,7 +188,7 @@ const OWNED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "If All Else Fails",
-        "layout.rs: the_zero_strip_recipe_keeps_interior_zero_bytes_and_decrypts",
+        "layout.rs: the_zero_strip_recipe_keeps_interior_zero_bytes_and_decrypts, and for \"When no envelope reads\" the no_envelope_ tests here",
     ),
 ];
 
@@ -1160,6 +1162,281 @@ fn file_1_tells_a_tenant_key_holder_what_restore_sh_does_with_one() {
     assert!(!o.all().contains("damaged"), "{}", o.all());
 }
 
+// ---- no envelope reads (File 1, "If All Else Fails", at its end) ----
+
+/// The slices the steps of "When no envelope reads" found on a tape, as the
+/// words of its step 3 take them: each unit's `.tapectl-unit.toml`, its UNPACK
+/// and its POSITIONS, and the slices before the first unit.
+struct NoEnvelope {
+    units: Vec<(String, String, Vec<String>)>,
+    before: Vec<String>,
+}
+
+fn no_envelope_section(g: &str) -> String {
+    let sec = section(g, "If All Else Fails");
+    sec[sec.find("**When no envelope reads.**").unwrap()..].to_string()
+}
+
+/// Steps 1 and 2 on the tape in the drive, whose files are `files`, with
+/// `letter` before each position in the file names. No envelope is read.
+fn no_envelope_slices(
+    sh: &mut Sh,
+    sec: &str,
+    files: &[Vec<u8>],
+    key: &str,
+    letter: &str,
+) -> NoEnvelope {
+    let read = block(sec, "mt -f /dev/nst0 fsf POSITION");
+    let look = block(sec, "head -c 4 slice.POSITION.dec");
+    let name = block(sec, "-xOf - ./.tapectl-unit.toml");
+    assert_eq!((read.len(), look.len(), name.len()), (5, 2, 1), "{sec}");
+    // The tables follow a header in prose.
+    let tables = |bytes: &[u8]| -> toml::Table {
+        let text = plain(bytes);
+        text[text.find("\n[").unwrap()..].parse().unwrap()
+    };
+    let front = tables(&files[3]);
+    let seal = tables(files.last().unwrap());
+    let ended = seal["seal"].get("ended_after").and_then(|v| v.as_integer());
+    let mut found = NoEnvelope {
+        units: Vec::new(),
+        before: Vec::new(),
+    };
+    for e in front["files"].as_array().unwrap() {
+        let after_end = ended.is_some_and(|n| e["position"].as_integer().unwrap() > n);
+        if e["type"].as_str() != Some("data_slice") || after_end {
+            continue;
+        }
+        let pos = e["position"].as_integer().unwrap().to_string();
+        let tag = format!("{letter}{pos}");
+        let mut subs = vec![
+            ("slice.POSITION", format!("slice.{tag}")),
+            ("POSITION", pos.clone()),
+            (
+                "SIZE_BYTES",
+                e["size_bytes"].as_integer().unwrap().to_string(),
+            ),
+            (
+                "SHA256_ENCRYPTED",
+                e["sha256_encrypted"].as_str().unwrap().to_string(),
+            ),
+            ("YOUR_KEY.age.key", key.to_string()),
+        ];
+        if let Err(why) = sh.try_run(&read, &subs) {
+            assert!(why.contains("no identity matched"), "{why}");
+            continue;
+        }
+        let magic = sh.run(&look[..1], &subs);
+        let unpack = match magic.trim() {
+            m if m.starts_with("1f 8b") => "gzip -dc",
+            "fd 37 7a 58" => "xz -dc",
+            "28 b5 2f fd" => "zstd -dc",
+            _ => "cat",
+        };
+        subs.push(("UNPACK", unpack.to_string()));
+        if sh.run(&look[1..], &subs).lines().next() == Some("././") {
+            let toml = sh.run(&name, &subs);
+            found.units.push((toml, unpack.to_string(), vec![tag]));
+        } else if let Some(u) = found.units.last_mut() {
+            u.2.push(tag);
+        } else {
+            found.before.push(tag);
+        }
+    }
+    found
+}
+
+/// Step 3 for one unit.
+fn no_envelope_restore(sh: &mut Sh, sec: &str, unpack: &str, positions: &[String], dest: &Path) {
+    let join = block(sec, "for p in POSITIONS");
+    let subs = [
+        ("UNPACK", unpack.to_string()),
+        ("POSITIONS", positions.join(" ")),
+        ("/destination/UNIT", dest.display().to_string()),
+    ];
+    sh.run(&join, &subs);
+}
+
+/// The steps as written, on tapes of this harness: a unit of eight slices with
+/// a file longer than a slice, which needs the one run; each compression; a
+/// tenant's key, which opens its own unit's slices alone; and one unit across
+/// three tapes, whose later tapes hold slices before any unit's first.
+#[test]
+fn no_envelope_steps_restore_every_unit_as_written() {
+    for (t, who) in [
+        (two(), Who::Escrow),
+        (two(), Who::TenantB),
+        (compressed("gzip"), Who::Escrow),
+        (compressed("xz"), Who::Escrow),
+        (compressed("zstd"), Who::Escrow),
+    ] {
+        let h = Heir::of(t);
+        let sec = no_envelope_section(&guide(t));
+        let mut sh = Sh::new(&h, h.root.path().join("work"));
+        let found = no_envelope_slices(&mut sh, &sec, &t.files, &key_of(&h, who), "");
+        assert!(found.before.is_empty());
+        let mine: Vec<&heir::UnitTruth> = t
+            .units
+            .iter()
+            .filter(|u| who == Who::Escrow || u.name == UNIT_B)
+            .collect();
+        assert_eq!(found.units.len(), mine.len());
+        for u in mine {
+            let (_, unpack, positions) = found
+                .units
+                .iter()
+                .find(|f| f.0.contains(&u.name))
+                .unwrap_or_else(|| panic!("no slice names {}", u.name));
+            let dest = sh.work.join("out").join(&u.name);
+            no_envelope_restore(&mut sh, &sec, unpack, positions, &dest);
+            assert_restored(t, &u.name, &dest);
+        }
+        every_line_ran(&sh, "When no envelope reads", &sec);
+    }
+
+    // A slice missing inside the long file: a run on each side of the gap.
+    let t = two();
+    let h = Heir::of(t);
+    let sec = no_envelope_section(&guide(t));
+    let mut sh = Sh::new(&h, h.root.path().join("work"));
+    let key = key_of(&h, Who::TenantB);
+    let found = no_envelope_slices(&mut sh, &sec, &t.files, &key, "");
+    let positions = &found.units[0].2;
+    let inside = |p: &String| {
+        let o = sh
+            .command(&format!("tar -tf slice.{p}.dec"))
+            .output()
+            .unwrap();
+        o.stdout.is_empty()
+    };
+    let gap = positions.iter().position(inside).unwrap();
+    let mut whole: BTreeSet<String> = BTreeSet::new();
+    let truth = &unit_truth(t, UNIT_B).files;
+    let join = block(&sec, "for p in POSITIONS");
+    for (n, side) in [&positions[..gap], &positions[gap + 1..]]
+        .iter()
+        .enumerate()
+    {
+        let dest = sh.work.join(format!("side{n}"));
+        let subs = [
+            ("UNPACK", "cat".to_string()),
+            ("POSITIONS", side.join(" ")),
+            ("/destination/UNIT", dest.display().to_string()),
+        ];
+        let why = sh.try_run(&join, &subs).expect_err("tar says the gap");
+        assert!(
+            why.contains(["Unexpected EOF", "Skipping to next header"][n]),
+            "{why}"
+        );
+        if n == 0 {
+            // The join, with the listing in place of the last tar.
+            let run = join.iter().find(|l| l.contains("for p in")).unwrap();
+            let (feed, _) = run.split_once(" | ").unwrap();
+            let feed = feed
+                .replace("UNPACK", "cat")
+                .replace("POSITIONS", &side.join(" "));
+            let o = sh
+                .command(&format!("{feed} | tar -tf - | tail -n 1"))
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&o.stdout).trim_end(),
+                "./bravo-unit-large.bin",
+                "the file cut short"
+            );
+        }
+        // The second name's first name is before the gap.
+        let link = "bravo-unit-small.txt: Cannot hard link to './bravo-unit-hardlink.txt'";
+        assert_eq!(why.contains(link), n == 1, "{why}");
+        for (path, bytes) in heir::tree(&dest) {
+            if truth.iter().any(|(p, b)| *p == path && *b == bytes) {
+                whole.insert(path);
+            }
+        }
+    }
+    let lost: Vec<&String> = truth
+        .iter()
+        .map(|(p, _)| p)
+        .filter(|p| !whole.contains(*p))
+        .collect();
+    assert_eq!(
+        lost,
+        ["bravo-unit-small.txt", "bravo-unit-large.bin"],
+        "the link tar named, and the one file across the gap"
+    );
+    assert!(whole.contains("bravo-unit-hardlink.txt"), "{whole:?}");
+
+    let t = span3();
+    let h = Heir::of_series(&[&t[0], &t[1], &t[2]]);
+    let sec = no_envelope_section(&guide(&t[0]));
+    let mut sh = Sh::new(&h, h.root.path().join("work"));
+    let key = key_of(&h, Who::Escrow);
+    let mut unit = None;
+    for (t, letter) in t.iter().zip(["a", "b", "c"]) {
+        h.load(&t.label);
+        let found = no_envelope_slices(&mut sh, &sec, &t.files, &key, letter);
+        match &mut unit {
+            None => unit = found.units.into_iter().next(),
+            Some(u) => {
+                assert!(found.units.is_empty() && !found.before.is_empty());
+                u.2.extend(found.before);
+            }
+        }
+    }
+    let (_, unpack, positions) = unit.unwrap();
+    assert_eq!(positions.len(), 8, "{positions:?}");
+    let dest = sh.work.join("out");
+    no_envelope_restore(&mut sh, &sec, &unpack, &positions, &dest);
+    assert_restored(&t[0], &t[0].units[0].name, &dest);
+}
+
+/// The same steps on the tape tapectl 2.2.0 wrote, with a real `age` 1.3 or
+/// later when one is on PATH (skipped as `tests/recorded_tape_2_2_0.rs` skips):
+/// every unit comes back as EXPECTED.toml has it, each file's sha256 included.
+#[test]
+fn no_envelope_steps_restore_the_recorded_tape_with_a_real_age() {
+    let age = heir::host_tool("age").filter(|a| {
+        let o = Command::new(a).arg("--version").output().unwrap();
+        let v = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        let mut n = v
+            .trim_start_matches('v')
+            .split('.')
+            .map(|x| x.parse::<u64>().ok());
+        matches!((n.next().flatten(), n.next().flatten()), (Some(a), Some(b)) if (a, b) >= (1, 3))
+    });
+    let Some(age) = age else {
+        assert!(
+            std::env::var("TAPECTL_REQUIRE_HEIR_TOOLS").as_deref() != Ok("1"),
+            "TAPECTL_REQUIRE_HEIR_TOOLS=1 and no real age 1.3 or later"
+        );
+        eprintln!("SKIPPED: no age 1.3 or later on PATH");
+        return;
+    };
+    let tape = &recorded::V2_2_0;
+    let want = recorded::expected(tape);
+    let files = recorded::tape_files(tape);
+    let keys = recorded::recorded_keys(tape);
+    let refs: Vec<(&'static str, &Path)> = keys.iter().map(|(n, p)| (*n, p.as_path())).collect();
+    let h = Heir::recorded(&files, b"", &want.tape.label, &refs);
+    h.link_tool("age", &age);
+    let sec = no_envelope_section(&guide(two()));
+    let mut sh = Sh::new(&h, h.root.path().join("work"));
+    let key = recorded::key_path(tape, "escrow");
+    let found = no_envelope_slices(&mut sh, &sec, &files, key.to_str().unwrap(), "");
+    assert!(found.before.is_empty());
+    assert_eq!(found.units.len(), want.unit.len());
+    for u in &want.unit {
+        let (_, unpack, positions) = found
+            .units
+            .iter()
+            .find(|f| f.0.contains(&u.name))
+            .unwrap_or_else(|| panic!("no slice names {}", u.name));
+        let dest = sh.work.join("out").join(&u.name);
+        no_envelope_restore(&mut sh, &sec, unpack, positions, &dest);
+        recorded::assert_unit_restored(tape, u, &dest, "File 1, no envelope read");
+    }
+}
+
 // ---- the inventory and the absences ----
 
 /// Every code block of File 1 is in a section a test owns above (or the two
@@ -1241,4 +1518,126 @@ fn neither_text_names_what_is_gone_or_a_name() {
     for uuid in t.unit_uuids.values() {
         assert!(!g.contains(uuid.as_str()), "File 1 states a unit uuid");
     }
+}
+
+/// HMT-1: how File 1 counts a unit's files in `--list` is the count RESTORE.sh
+/// checks: kinds `f` and `h` together, on a unit that has a hard link.
+#[test]
+fn file_1_counts_the_hard_links_the_file_check_counts() {
+    let t = two();
+    assert!(
+        flat(&guide(t)).contains("whose kind is `f` or `h`"),
+        "File 1 counts both kinds"
+    );
+    let h = Heir::of(t);
+    let kb = key_of(&h, Who::TenantB);
+    let o = h.run(&["--list", "--key", &kb, "--unit", UNIT_B]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    let of = |kind: &str| {
+        o.stdout
+            .lines()
+            .filter(|l| l.split_whitespace().next() == Some(kind))
+            .count()
+    };
+    let (f, hard) = (of("f"), of("h"));
+    assert!(f > 0 && hard > 0, "control: {}", o.stdout);
+    let dest = h.dest("counted");
+    let o = h.run(&["--restore", "--key", &kb, "--to", dest.to_str().unwrap()]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(
+        o.stdout.contains(&format!("File check: all {} ", f + hard)),
+        "{f} f, {hard} h: {}",
+        o.stdout
+    );
+}
+
+/// HMT-3: RESTORE.sh names the envelope a key opened, never which of several
+/// keys opened it, and File 1 says so.
+#[test]
+fn file_1_says_the_script_names_the_envelope_and_not_the_key() {
+    let t = two();
+    let g = flat(&guide(t));
+    assert!(
+        !g.contains("The keys that opened an envelope are printed"),
+        "{g}"
+    );
+    assert!(
+        g.contains("RESTORE.sh says which envelope opened, not which key opened it"),
+        "{g}"
+    );
+    let h = Heir::of(t);
+    let (ka, kb) = (key_of(&h, Who::TenantA), key_of(&h, Who::TenantB));
+    let o = h.run(&["--find-envelope", "--key", &ka, "--key", &kb]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert_eq!(
+        o.stdout.matches("opens the envelope at file ").count(),
+        2,
+        "control: {}",
+        o.stdout
+    );
+    assert!(
+        !o.all().contains(&ka) && !o.all().contains(&kb),
+        "{}",
+        o.all()
+    );
+}
+
+/// HMT-4: with File 3 unreadable the seal is "present ... complete", under a
+/// WARNING, not "NOT TRUSTED": File 1 says what that state means where the
+/// script puts it.
+#[test]
+fn file_1_puts_an_unreadable_front_index_under_the_line_restore_sh_prints() {
+    let t = two();
+    let g = flat(&section(&guide(t), "If the seal is missing or not trusted"));
+    let h = Heir::of(t);
+    h.replace(3, b"gone");
+    let o = h.run(&["--info"]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(
+        o.stdout
+            .contains("the tape is complete, every planned file is on it"),
+        "{}",
+        o.all()
+    );
+    assert!(!o.all().contains("NOT TRUSTED"), "{}", o.all());
+    assert!(
+        o.stderr.contains("is unreadable or inconsistent"),
+        "{}",
+        o.stderr
+    );
+    let complete = g.find("the tape is complete, every planned file").unwrap();
+    let early = g.find("this tape ended EARLY").unwrap();
+    let said = g
+        .find("WARNING that the front index (file 3) is unreadable or inconsistent")
+        .unwrap_or_else(|| panic!("File 1 does not say it: {g}"));
+    assert!(complete < said && said < early, "{g}");
+    assert!(!g.contains("or the front index will not read"), "{g}");
+}
+
+/// HMT-5: the size `--where` prints is what a unit takes on tape; File 1 sends
+/// the heir who chooses a disk to `--find-envelope` and `--list`.
+#[test]
+fn file_1_takes_the_size_on_disk_from_the_listing_that_prints_it() {
+    let t = compressed("gzip");
+    let g = flat(&guide(t));
+    assert!(
+        g.contains(
+            "`--find-envelope` and `--list` print a unit's size on disk (\"bytes of stream\")"
+        ),
+        "{g}"
+    );
+    assert!(!g.contains("print each unit's size"), "{g}");
+    let h = Heir::of(t);
+    let ka = key_of(&h, Who::TenantA);
+    let stream = |o: &str| -> u64 {
+        let at = o.find(" bytes of stream").unwrap_or_else(|| panic!("{o}"));
+        o[..at].rsplit(' ').next().unwrap().parse().unwrap()
+    };
+    let find = h.run(&["--find-envelope", "--key", &ka]);
+    let list = h.run(&["--list", "--key", &ka, "--unit", UNIT_A]);
+    let n = stream(&list.stdout);
+    assert!(find.stdout.contains(&n.to_string()), "{}", find.stdout);
+    let o = h.run(&["--where", UNIT_A, "--key", &ka]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(!o.stdout.contains(&n.to_string()), "{}", o.stdout);
 }

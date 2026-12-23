@@ -1067,19 +1067,21 @@ fn a_flagged_whole_restore_whose_tar_exited_zero_is_complete() {
 // ---- #596 heir2-6: what to do about slices not in the drive ----
 
 /// `--path` has no continuation: "run the same command again" dies "already
-/// in DEST". The remedy named is `--paths-from` with the damaged-file list.
+/// in DEST". The remedy named is `--paths-from` with the damaged-file list,
+/// whole, and it restores the path once that tape is loaded. Under
+/// `--no-file-check` no repair is named: the same command with the check is.
 #[test]
 fn not_in_the_drive_for_a_path_run_names_paths_from_not_the_same_command() {
     let t = span2();
-    let h = Heir::of_series(&[&t[1], &t[0]]);
-    h.shelve_blank("BLANK");
-    let dest = h.dest("out");
-    let ka = key(&h, Who::TenantA);
-    // Slice 1 (the first name) is asked for first; the blank cartridge is
-    // loaded and refused, and `notes.txt`, in a slice of the start tape, is
-    // then not read from the drive.
-    let o = h.run_prompted(
-        &[
+    for check in [true, false] {
+        let h = Heir::of_series(&[&t[1], &t[0]]);
+        h.shelve_blank("BLANK");
+        let dest = h.dest("out");
+        let ka = key(&h, Who::TenantA);
+        // Slice 1 (the first name) is asked for first; the blank cartridge is
+        // loaded and refused, and `notes.txt`, in a slice of the start tape,
+        // is then not read from the drive.
+        let mut args = vec![
             "--restore",
             "--key",
             &ka,
@@ -1091,20 +1093,39 @@ fn not_in_the_drive_for_a_path_run_names_paths_from_not_the_same_command() {
             "notes.txt",
             "--to",
             dstr(&dest),
-        ],
-        |k, _| match k {
+        ];
+        if !check {
+            args.push("--no-file-check");
+        }
+        let o = h.run_prompted(&args, |k, _| match k {
             1 => {
                 h.load("BLANK");
                 Some("done".into())
             }
             _ => panic!("asked {k} times"),
-        },
-    );
-    let all = o.all();
-    assert!(all.contains("NOT IN THE DRIVE"), "{all}");
-    assert!(all.contains("--paths-from"), "{all}");
-    assert!(!all.contains("run the same command again"), "{all}");
-    assert!(all.contains("Load HEIR02"), "{all}");
+        });
+        let all = o.all();
+        assert!(all.contains("NOT IN THE DRIVE"), "{all}");
+        let said = all
+            .split_once("Load HEIR02 and ")
+            .unwrap_or_else(|| panic!("{all}"))
+            .1;
+        if check {
+            assert!(!all.contains("run the same command again"), "{all}");
+            let line = said
+                .strip_prefix("give the damaged-file list to --paths-from (")
+                .and_then(|l| l.split_once("): "))
+                .unwrap_or_else(|| panic!("{all}"))
+                .0;
+            h.load("HEIR02");
+            let o = run_printed(&h, line, &ka);
+            assert!(dest.join("notes.txt").is_file(), "{line}\n{}", o.all());
+        } else {
+            let way = "run the same command again without --no-file-check and with --overwrite: the named paths are restored again.";
+            assert!(said.starts_with(way), "{all}");
+            assert!(!all.contains("--paths-from "), "{all}");
+        }
+    }
 }
 
 /// `--all` with a unit that came out whole: the same command is refused for
@@ -5699,8 +5720,7 @@ fn each_command_the_script_gives_runs_over_a_read_only_root_with_no_list() {
             what: "tar failed, no check",
             first: [&b[..], &["--no-file-check"]].concat(),
             fails: Some(OTHER),
-            says:
-                "Run the same command again without --no-file-check and with --overwrite to learn",
+            says: "Run the same command again without --no-file-check and with --overwrite: it",
             again: [&b[..], &["--overwrite"]].concat(),
         },
         Row {
@@ -5990,18 +6010,20 @@ fn a_tar_killed_in_a_first_run_leaves_its_folders_on_the_list() {
         assert_eq!(folders_of(&dest), want, "{check}: {}", two.all());
         assert_restored_files(t, &dest);
         assert_eq!(one.code, 1, "{check}: {}", one.all());
-        let way = if check {
-            "run the same command again: it gives tar"
+        // One way on: without the check it is the run tar's failure names.
+        let ways = if check {
+            [
+                "To set them:\n  run the same command again: it gives tar",
+                "Run the same command again",
+            ]
         } else {
-            "run the same command again without --no-file-check: it gives tar"
+            [
+                "will not help. The run above sets them.",
+                "run the same command again",
+            ]
         };
-        assert!(one.stdout.contains(way), "{check}: {}", one.all());
-        assert_eq!(
-            one.stdout.contains("With --no-file-check nothing says which files are whole: the command below, without it, does. To set them:"),
-            !check,
-            "{check}: {}",
-            one.all()
-        );
+        assert!(one.stdout.contains(ways[0]), "{check}: {}", one.all());
+        assert!(!one.stdout.contains(ways[1]), "{check}: {}", one.all());
     }
 }
 
