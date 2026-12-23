@@ -110,7 +110,75 @@ impl Stderr {
         }
         text
     }
+
+    /// tar's first [`STDERR_LINES_QUOTED`] lines for a refusal that is not
+    /// tar's own (review 17 IO-4), each ending in a newline, then a line
+    /// counting what was left out; `None` when tar said nothing.
+    ///
+    /// Foreign text, so nothing a terminal would act on is passed through:
+    /// a control character, or a byte that is not UTF-8, is shown as `\xHH`
+    /// (one line stays one line), and a line is cut at
+    /// [`STDERR_LINE_CHARS`]. tar's own backslashes are left as it wrote
+    /// them: under `LC_ALL=C` it has already escaped the names it quotes.
+    pub fn quoted(&self) -> Option<String> {
+        let mut lines = self
+            .kept
+            .split(|b| *b == b'\n')
+            .filter(|l| l.iter().any(|b| !b.is_ascii_whitespace()));
+        let mut out = String::new();
+        for line in lines.by_ref().take(STDERR_LINES_QUOTED) {
+            let mut shown = 0usize;
+            let mut cut = false;
+            'line: for chunk in line.utf8_chunks() {
+                for c in chunk.valid().chars() {
+                    if shown == STDERR_LINE_CHARS {
+                        cut = true;
+                        break 'line;
+                    }
+                    if c.is_control() {
+                        let mut utf8 = [0u8; 4];
+                        for b in c.encode_utf8(&mut utf8).bytes() {
+                            out.push_str(&format!("\\x{b:02X}"));
+                        }
+                    } else {
+                        out.push(c);
+                    }
+                    shown += 1;
+                }
+                for b in chunk.invalid() {
+                    out.push_str(&format!("\\x{b:02X}"));
+                    shown += 1;
+                }
+            }
+            if cut {
+                out.push_str(" [line cut]");
+            }
+            out.push('\n');
+        }
+        if out.is_empty() {
+            return None;
+        }
+        let more = lines.count();
+        match (more, self.dropped) {
+            (0, 0) => {}
+            (more, 0) => out.push_str(&format!(
+                "[{} of tar's not shown]\n",
+                crate::render::plural(more as i64, "more line", "more lines")
+            )),
+            (more, dropped) => out.push_str(&format!(
+                "[{} of tar's not shown, and {dropped} more bytes not kept]\n",
+                crate::render::plural(more as i64, "more line", "more lines")
+            )),
+        }
+        Some(out)
+    }
 }
+
+/// How many of tar's lines [`Stderr::quoted`] gives.
+pub const STDERR_LINES_QUOTED: usize = 5;
+
+/// How many characters of each line [`Stderr::quoted`] gives.
+pub const STDERR_LINE_CHARS: usize = 400;
 
 /// Read `pipe` to its end on a thread, keeping at most `cap` bytes.
 fn drain<R: Read + Send + 'static>(pipe: Option<R>, cap: usize) -> JoinHandle<Stderr> {

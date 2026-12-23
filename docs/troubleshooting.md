@@ -1295,11 +1295,34 @@ untouched. The rules:
 
 | Rule | What it means | What to do |
 |---|---|---|
-| a member is not the next entry of the list | tar wrote a different path, kind or size than the list says | a file changed or appeared under tar: stage again once the source is quiet, or from a snapshot |
+| a member is not the next entry of the list | tar wrote a different path, kind or size than the list says | a file changed or appeared under tar: stage again once the source is quiet, or from a snapshot. When the message carries `tar said:`, see below: staging again alone is refused again |
 | a header names a user or group, or an extended header names one | a name was written where only a number belongs: the tar is below the floor, or ignored `--numeric-owner` | use a GNU tar at the floor ([tar is missing, or below the writer's floor](#tar-is-missing-or-below-the-writers-floor)) |
 | an ACL entry's qualifier is not a number | the same cause, in an ACL record | the same |
 | a file's ACL is missing from the stream | the file had an ACL on disk and the stream carries none: a GNU tar 1.35 built without ACL support | build tar with `libacl1-dev` installed; `config check` names the tar |
 | a global extended header, a GNU long-name member, a header whose checksum is wrong, a member of a type the reader does not know, something other than zeros after the end, the stream is cut short, a listed entry is not in the stream, a hard link's target is not a file listed earlier, a header that cannot be read | tar wrote something tapectl's reader will not carry | note the line and stage again; if it repeats on the same unit, keep the message and report it |
+
+**When tar reported a problem of its own first**, the message leads with tar's words,
+and they name the cause:
+
+```text
+error: unit "<unit>" is not staged: tar reported a problem of its own before its stream was refused. tar said:
+/usr/bin/tar: ./<path>: Cannot open: Permission denied
+tar goes on without a file it cannot read, and the stream then lacks a listed entry. The refusal: the tar stream is refused at byte <n>, "<next path>": a member is not the next entry of the list: ...
+```
+
+tar could not read a file the snapshot lists (here: the user tapectl runs as may not
+open it), went on without it, and the stream's check refused the member after it. The
+path the refusal itself names is the *next* file, not the one at fault. Staging again
+gives the same refusal until the file tar names can be read or is no longer listed:
+
+- make it readable to the user tapectl runs as (`chmod`, `chown` or an ACL), and run
+  `tapectl stage create <unit>` again; or
+- leave it out: add a pattern for it to `patterns` under `[excludes]` in the unit's
+  `.tapectl-unit.toml` (or to `global_excludes` for every unit), then take a new
+  snapshot and stage that (`tapectl snapshot create <unit>`, `tapectl stage create
+  <unit>`).
+
+The message quotes tar's first five lines and counts the rest.
 
 A tar that exits non-zero after a good stream is refused too (`tar failed archiving
 unit "<unit>" (exit <status>)`).

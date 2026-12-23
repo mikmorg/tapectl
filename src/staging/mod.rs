@@ -1969,13 +1969,22 @@ fn stopped_archiving(source: &str) -> String {
 
 /// The refusal of a stream that broke one of §3.2's rules, or that could
 /// not be read, with tar's own exit beside it when tar did not exit 0.
+///
+/// What tar said comes first when it said anything (review 17 IO-4): tar
+/// goes on without a listed file it cannot open, the reader refuses the
+/// member after it and closes the pipe, and tar dies of SIGPIPE. The
+/// refusal's own rule is then true and beside the point; the one line that
+/// names the file and the reason is tar's. Quoted bounded and with nothing
+/// a terminal would act on ([`crate::tar::Stderr::quoted`]); the whole of
+/// it is in the catalog's tar report.
 fn stream_refused(
     unit: &str,
     e: crate::tar::StreamError,
     finish: Option<&crate::tar::TarFinish>,
 ) -> TapectlError {
     // tar that died of SIGPIPE was stopped by this refusal closing the pipe,
-    // not a failure of its own (#591 1-3): it is not blamed.
+    // not a failure of its own (#591 1-3): its exit is not blamed. What it
+    // wrote before that is still what it found.
     const SIGPIPE: i32 = 13;
     let sigpipe = matches!(
         finish,
@@ -1984,23 +1993,43 @@ fn stream_refused(
             ..
         })
     );
-    let tar_said = match finish {
-        Some(f) if !f.is_clean() && !sigpipe => format!(
-            " tar exited {}: {}",
+    let unclean = finish.filter(|f| !f.is_clean());
+    let exited = match unclean {
+        Some(f) if !sigpipe => format!(
+            " tar exited {}.",
             f.code()
                 .map_or_else(|| "by a signal".to_string(), |c| c.to_string()),
-            f.stderr().text().trim()
         ),
         _ => String::new(),
     };
-    match e {
-        crate::tar::StreamError::Refused(r) => TapectlError::Other(format!(
-            "unit \"{unit}\" is not staged: {r}.{tar_said} The stream's checks are tapectl's \
+    let said = unclean.and_then(|f| f.stderr().quoted());
+    match (e, said) {
+        (crate::tar::StreamError::Sink(e), _) => e,
+        (crate::tar::StreamError::Refused(r), Some(said)) => {
+            let why = match r.rule {
+                crate::tar::stream::Rule::NotNextEntry | crate::tar::stream::Rule::NeverSeen => {
+                    "tar goes on without a file it cannot read, and the stream then lacks a \
+                     listed entry. "
+                }
+                _ => "",
+            };
+            TapectlError::Other(format!(
+                "unit \"{unit}\" is not staged: tar reported a problem of its own before its \
+                 stream was refused. tar said:\n{said}{why}The refusal: {r}.{exited} The \
+                 stream's checks are tapectl's proof of what reaches tape \
+                 (volume-format-v3.md §3.2); nothing was staged."
+            ))
+        }
+        (crate::tar::StreamError::Refused(r), None) => TapectlError::Other(format!(
+            "unit \"{unit}\" is not staged: {r}.{exited} The stream's checks are tapectl's \
              proof of what reaches tape (volume-format-v3.md §3.2); nothing was staged."
         )),
-        crate::tar::StreamError::Sink(e) => e,
-        crate::tar::StreamError::Io(e) => TapectlError::Other(format!(
-            "unit \"{unit}\" is not staged: reading tar's stream failed: {e}.{tar_said} \
+        (crate::tar::StreamError::Io(e), Some(said)) => TapectlError::Other(format!(
+            "unit \"{unit}\" is not staged: reading tar's stream failed: {e}.{exited} tar \
+             said:\n{said}Nothing was staged."
+        )),
+        (crate::tar::StreamError::Io(e), None) => TapectlError::Other(format!(
+            "unit \"{unit}\" is not staged: reading tar's stream failed: {e}.{exited} \
              Nothing was staged."
         )),
     }
@@ -4068,6 +4097,128 @@ mod tests {
         assert!(!piped.contains("tar exited"), "{piped}");
         let killed = stream_refused("u", refusal(), Some(&died(9))).to_string();
         assert!(killed.contains("tar exited by a signal"), "{killed}");
+    }
+
+    /// Review 17 IO-4. tar skips a listed file it cannot open and goes on;
+    /// the reader refuses the next member and closes the pipe; tar dies of
+    /// SIGPIPE. What tar wrote before that is the only line naming the
+    /// cause, and the refusal leads with it: bounded, and with nothing a
+    /// terminal would act on. The SIGPIPE itself is still not tar's fault.
+    #[test]
+    fn a_refusal_carries_what_tar_said_before_it_was_stopped() {
+        let refusal = || {
+            crate::tar::StreamError::Refused(crate::tar::stream::Refusal {
+                rule: crate::tar::stream::Rule::NotNextEntry,
+                path: Some("zbig".into()),
+                offset: 11264,
+                detail: "the member is `f` \"./zbig\"; the list's next entry is `f` \"mode000\""
+                    .into(),
+            })
+        };
+        let died =
+            |code: Option<i32>, signal: Option<i32>, said: &[u8]| crate::tar::TarFinish::Failed {
+                code,
+                signal,
+                stderr: crate::tar::Stderr {
+                    kept: said.to_vec(),
+                    dropped: 0,
+                },
+            };
+        let cannot_open = b"/usr/bin/tar: ./mode000: Cannot open: Permission denied\n";
+
+        let piped = stream_refused("u", refusal(), Some(&died(None, Some(13), cannot_open)));
+        let piped = piped.to_string();
+        let tar_line = piped
+            .find("tar said:\n/usr/bin/tar: ./mode000: Cannot open: Permission denied\n")
+            .unwrap_or_else(|| panic!("tar's own line, on a line of its own: {piped}"));
+        let rule = piped
+            .find("a member is not the next entry of the list")
+            .unwrap_or_else(|| panic!("the refusal's rule is still there: {piped}"));
+        assert!(tar_line < rule, "tar's words come first: {piped}");
+        assert!(piped.contains("is refused at byte 11264"), "{piped}");
+        assert!(piped.contains("nothing was staged"), "{piped}");
+        assert!(!piped.contains("tar exited"), "{piped}");
+
+        // A tar that failed on its own says the same, and how it ended.
+        let own = stream_refused("u", refusal(), Some(&died(Some(2), None, cannot_open)));
+        let own = own.to_string();
+        assert!(
+            own.contains("tar said:\n/usr/bin/tar: ./mode000: Cannot open: Permission denied\n")
+                && own.contains("tar exited 2"),
+            "{own}"
+        );
+
+        // Bounded: the first lines, and how many more there were.
+        let many: Vec<u8> = (0..40)
+            .flat_map(|n| format!("tar: ./f{n:02}: Cannot open: Permission denied\n").into_bytes())
+            .collect();
+        let bounded = stream_refused("u", refusal(), Some(&died(None, Some(13), &many)));
+        let bounded = bounded.to_string();
+        assert!(
+            bounded.contains("./f00:") && bounded.contains("./f04:"),
+            "{bounded}"
+        );
+        assert!(!bounded.contains("./f05:"), "{bounded}");
+        assert!(bounded.contains("35 more lines"), "{bounded}");
+
+        // Sanitised: a control character or a byte outside UTF-8 is shown,
+        // never sent to the terminal, and one line stays one line.
+        let odd = b"tar: ./a\x1b[2Jb\xffc\rd: Cannot open: Permission denied\n";
+        let shown = stream_refused("u", refusal(), Some(&died(None, Some(13), odd))).to_string();
+        assert!(
+            shown.contains("tar: ./a\\x1B[2Jb\\xFFc\\x0Dd: Cannot open: Permission denied\n"),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains('\u{1b}') && !shown.contains('\r'),
+            "{shown}"
+        );
+    }
+
+    /// Review 17 IO-4, through the real tar: a file tar cannot open, in a
+    /// unit too large for tar to have finished when the reader refuses the
+    /// member after it. The refusal names the file and tar's reason. As any
+    /// user but root: root opens a mode-000 file.
+    #[test]
+    fn a_file_tar_cannot_open_is_named_in_the_refusal_with_tars_reason() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            eprintln!("SKIPPED: root opens a mode-000 file, so tar never fails here");
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        fs::write(src.join("a1"), b"readable").unwrap();
+        let locked = src.join("mode000");
+        fs::write(&locked, b"no one may read this").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::write(src.join("zbig"), noise(4 << 20)).unwrap();
+        let snap_id = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+
+        let result = stage_create(&conn, &paths, &config, snap_id, false);
+        // So the temporary directory can be removed whatever follows.
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
+        let msg = result
+            .expect_err("a file tar cannot open refuses the stage")
+            .to_string();
+        assert!(
+            msg.contains("mode000: Cannot open: Permission denied"),
+            "tar's own line names the file and the reason: {msg}"
+        );
+        assert!(msg.contains("tar said:"), "{msg}");
+        assert!(
+            msg.contains("unit \"unit1\" is not staged") && msg.contains("nothing was staged"),
+            "positive control: it is the stream's refusal: {msg}"
+        );
+        let stderr: Vec<u8> = conn
+            .query_row("SELECT tar_stderr FROM tar_create_reports", [], |r| {
+                r.get(0)
+            })
+            .expect("one tar report row");
+        assert!(
+            String::from_utf8_lossy(&stderr).contains("mode000: Cannot open"),
+            "positive control: tar said it, and the catalog kept it"
+        );
     }
 
     #[test]
