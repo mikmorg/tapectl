@@ -436,6 +436,10 @@ impl<'c, 'a> ReadCheck<'c, 'a> {
         operation: Operation,
         device: &str,
     ) -> Result<Self> {
+        // Review 17 U1: no node at the device path is a drive that is off,
+        // said in one line before the probe, the MAM read and the open. A
+        // read path's first touch of the drive is here and nowhere else.
+        crate::tape::drive_identity::ensure_drive_answers(device)?;
         let reads = MamReads::new(conn, operation);
         reads.check_read_contact(config, device)?;
         Ok(ReadCheck {
@@ -2676,7 +2680,11 @@ mod tests {
             );
         }
         // The owner's order: the check, then the MAM read, then the store.
+        // And before the check, whether a drive answers at all (review 17
+        // U1): a read path's first touch says "no drive answers" in one
+        // line, with no probe warning, MAM read or open before it.
         let at = |needle: &str| owner.find(needle).unwrap();
+        assert!(at("drive_identity::ensure_drive_answers(device)?;") < at("MamReads::new("));
         assert!(at("MamReads::new(") < at(".check_read_contact("));
         assert!(at(".check_read_contact(") < at("loaded_medium("));
         assert!(at("loaded_medium(") < at("TapeStore::open_read("));

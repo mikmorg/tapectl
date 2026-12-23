@@ -37,6 +37,10 @@ fn main() {
     // Review 15 delta w2-core-1: whether stdout is a terminal is decided
     // here, before any write, and kept: asked after a hangup it says no.
     tapectl::output::stdout_is_terminal();
+    // Review 17 U1: this is the program, and its device paths are real
+    // drives': one with no node is a drive that is off, said in one line at
+    // a command's first touch of it.
+    tapectl::tape::drive_identity::the_program_drives_real_drives();
     let args: Vec<OsString> = std::env::args_os().collect();
     // ADR-0012 item 212 (OQ7): under `--json` every error is one JSON
     // document on stdout, those raised before clap has parsed the line

@@ -2478,10 +2478,11 @@ pub fn resolve_lto_backend<'a>(
     // node is derived from the tape node, so a drive that is switched off
     // has neither. That is "no drive answers", not a configuration error
     // whose remedy is to write a `/dev/sgN` number into the config. One
-    // `stat`, asked only in this case: a backend that names its sg node
-    // resolves from the config alone, as it always did.
+    // `stat`, asked only in this case, where the refusal always was: a
+    // backend that names its sg node resolves from the config alone, and a
+    // drive that is off is then refused at the command's first touch of it.
     if backend.device_sg.is_empty() {
-        crate::tape::drive_identity::ensure_drive_answers(&backend.device_tape)?;
+        crate::tape::drive_identity::drive_answers(&backend.device_tape)?;
     }
     // Issue #329: a write binds and sizes the cartridge from the chip read
     // through `device_sg`, so a PROVEN mismatch with the drive `device_tape`
@@ -2644,6 +2645,17 @@ pub fn resolve_device<'a>(
     // drive attribution — it proceeds exactly as a no-backend (DR) read.
     let backend = match backend {
         Some(b) => match crate::tape::drive_identity::sg_pairing_problem(b) {
+            // Review 17 U1: no sg node to derive because no tape node is
+            // there is a drive that is off. A read that opens it says so in
+            // one line at its first touch (`contact_runner::ReadCheck`),
+            // and a warning here first, about a `device_sg` that is not
+            // set, was the same fact said a worse way.
+            Some(_)
+                if b.device_sg.is_empty()
+                    && crate::tape::drive_identity::node_absent(&b.device_tape).is_some() =>
+            {
+                None
+            }
             Some(problem) => {
                 tracing::warn!(
                     "{problem} Proceeding as if no backend matched: this read records no \
@@ -2656,13 +2668,6 @@ pub fn resolve_device<'a>(
         None => None,
     };
     Ok((dev, backend))
-}
-
-/// The device path [`resolve_device`] gives, with none of its pairing check
-/// (and so none of its warnings): what a read command asks first, to see
-/// whether a drive answers there at all (review 17 U1, `cli::read_drive`).
-pub fn resolve_device_path(config: &Config, device: Option<&str>) -> Result<String> {
-    Ok(resolve_device_unchecked(config, device)?.0)
 }
 
 /// [`resolve_device`] before its device-pairing check.

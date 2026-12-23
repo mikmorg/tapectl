@@ -9,9 +9,16 @@
 //! never answered (`device_sg` set); five WARN lines and a bare `os error 2`
 //! (every read path).
 //!
-//! Every command that opens a drive now says the same one line, before the
-//! open: no WARN line, no contact row, and its own exit code (2; 3 for
-//! `volume verify`, whose every error is "no verdict").
+//! Every command that opens a drive now says the same one line, at its
+//! first touch of the drive and before the open: no WARN line, no contact
+//! row, and its own exit code (2; 3 for `volume verify`, whose every error
+//! is "no verdict"). The first touch is where the empty-drive check is
+//! (`media_detect::ensure_medium_loaded` for a write,
+//! `contact_runner::ReadCheck` for a read), so a command refused for a
+//! reason of its own, from the catalog or the terminal, still says that
+//! reason first. With no `device_sg` line the write family and `drive
+//! poll` say it sooner, at the strict resolver, where their refusal
+//! always was.
 //!
 //! Ungated: the configured nodes are paths that do not exist, which is the
 //! state under test, so no device is opened.
@@ -27,10 +34,13 @@ use cli::{ok, run};
 const TAPE: &str = "/nonexistent/tapectl-no-drive-test/nst7";
 const SG: &str = "/nonexistent/tapectl-no-drive-test/sg7";
 
-/// A home with one drive whose nodes do not exist, a unit staged, and a
-/// sealed volume the catalog says holds it (so that a read command gets as
-/// far as the drive). `sg`: the drive's `device_sg`, or none (what `setup`
-/// writes; tapectl derives it when the drive is attached).
+/// A home with one drive whose nodes do not exist, and a catalog that lets
+/// each command get as far as the drive: a unit staged, a sealed volume
+/// `L6-0009` the catalog says holds it, on a recorded cartridge (a read, a
+/// rewrite), an initialized volume `L6-0005` (a write), and a collection
+/// with one unit never archived (a run). `sg`: the drive's `device_sg`, or
+/// none (what `setup` writes; tapectl derives it when the drive is
+/// attached).
 fn home_with_a_drive_that_is_off(sg: Option<&str>) -> TempDir {
     let home = TempDir::new().unwrap();
     let h = home.path();
@@ -78,6 +88,21 @@ fn home_with_a_drive_that_is_off(sg: Option<&str>) -> TempDir {
     );
     ok(h, &["snapshot", "create", "u"]);
     ok(h, &["stage", "create", "u"]);
+    let shows = h.join("shows");
+    std::fs::create_dir_all(shows.join("pilot")).unwrap();
+    std::fs::write(shows.join("pilot/p.bin"), b"pilot\n").unwrap();
+    ok(
+        h,
+        &[
+            "collection",
+            "add",
+            "media",
+            shows.to_str().unwrap(),
+            "--tenant",
+            "alice",
+        ],
+    );
+    ok(h, &["collection", "sync"]);
     let conn = rusqlite::Connection::open(h.join(".tapectl/tapectl.db")).unwrap();
     conn.execute_batch(
         "INSERT INTO volumes (label, uuid, backend_type, backend_name, media_type,
@@ -91,7 +116,18 @@ fn home_with_a_drive_that_is_off(sg: Option<&str>) -> TempDir {
          SELECT (SELECT MAX(id) FROM writes), sl.id, CAST(sl.slice_number + 1 AS TEXT),
                 'written'
            FROM stage_slices sl;
-         UPDATE snapshots SET status = 'current';",
+         UPDATE write_positions
+            SET sha256_on_volume =
+                'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+         UPDATE snapshots SET status = 'current';
+         INSERT INTO cartridges (barcode, media_type, serial_number, nominal_capacity, status)
+         VALUES ('C00009L6', 'LTO-6', 'SER9', 2500000000000, 'in_use');
+         INSERT INTO cartridge_volumes (cartridge_id, volume_id)
+         VALUES ((SELECT id FROM cartridges WHERE barcode = 'C00009L6'),
+                 (SELECT id FROM volumes WHERE label = 'L6-0009'));
+         INSERT INTO volumes (label, uuid, backend_type, backend_name, media_type,
+                              capacity_bytes, status)
+         VALUES ('L6-0005', 'uuid-5', 'lto', 'lto6', 'LTO-6', 2500000000000, 'initialized');",
     )
     .unwrap();
     home
@@ -119,25 +155,57 @@ fn a_key(home: &Path) -> String {
         .into_owned()
 }
 
+/// What a command says with a `device_sg` line in the config, where its
+/// first touch of the drive comes after its own checks.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Reached {
+    /// The one line and nothing else: an empty stdout.
+    TheLine,
+    /// The one line, after the plan a write shows before it touches the
+    /// drive.
+    TheLineAfterItsPlan,
+    /// Refused first for a reason of its own, which it still says (the text
+    /// is a part of it): the drive is not reached, nothing is said of it.
+    ItsOwnRefusal(&'static str),
+}
+
 /// Every command that opens a drive, as `(arguments, its exit code for an
-/// error raised before anything was read or written)`.
-fn commands_that_open_a_drive(home: &Path) -> Vec<(Vec<String>, i32)> {
+/// error raised before anything was read or written, what it says with a
+/// `device_sg` line)`. With no `device_sg` line each says the one line.
+fn commands_that_open_a_drive(home: &Path) -> Vec<(Vec<String>, i32, Reached)> {
+    use Reached::*;
     let out = home.join("out").to_string_lossy().into_owned();
     let key = a_key(home);
     let s = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
     vec![
-        (s(&["volume", "init", "L6-0001", "--device", TAPE]), 2),
+        (
+            s(&["volume", "init", "L6-0001", "--device", TAPE]),
+            2,
+            TheLine,
+        ),
         (
             s(&["volume", "write", "L6-0001", "--init", "--device", TAPE]),
             2,
+            TheLine,
         ),
         // No --device: the one configured drive.
-        (s(&["volume", "write", "L6-0001", "--init"]), 2),
-        (s(&["volume", "resume", "L6-0001", "--device", TAPE]), 2),
+        (s(&["volume", "write", "L6-0001", "--init"]), 2, TheLine),
+        (
+            s(&["volume", "write", "L6-0005", "--device", TAPE]),
+            2,
+            TheLineAfterItsPlan,
+        ),
+        // A sealed volume is no write target: the catalog says so first.
+        (
+            s(&["volume", "resume", "L6-0009", "--device", TAPE]),
+            2,
+            ItsOwnRefusal("is sealed and is not a write target"),
+        ),
         (
             s(&[
                 "collection",
                 "run",
+                "media",
                 "--label",
                 "L6-0002",
                 "--init",
@@ -145,34 +213,65 @@ fn commands_that_open_a_drive(home: &Path) -> Vec<(Vec<String>, i32)> {
                 TAPE,
             ]),
             2,
+            TheLine,
         ),
-        (s(&["cartridge", "erase", "--device", TAPE, "--yes"]), 2),
+        (
+            s(&["cartridge", "erase", "--device", TAPE, "--yes"]),
+            2,
+            TheLine,
+        ),
         // An erase's dry run identifies the loaded tape: it reads the drive.
-        (s(&["cartridge", "erase", "--device", TAPE, "--dry-run"]), 2),
-        (s(&["volume", "compact", "L6-0009", "--device", TAPE]), 2),
+        (
+            s(&["cartridge", "erase", "--device", TAPE, "--dry-run"]),
+            2,
+            TheLine,
+        ),
+        // One drive, two cartridges, and nobody at a terminal to swap them.
+        (
+            s(&["volume", "compact", "L6-0009", "--device", TAPE]),
+            2,
+            ItsOwnRefusal("stdin is not a terminal"),
+        ),
         (
             s(&[
                 "volume",
                 "compact-write",
                 "--to",
-                "L6-0003",
+                "L6-0005",
                 "--device",
                 TAPE,
             ]),
             2,
+            TheLineAfterItsPlan,
         ),
+        // Its consent given (the source's label), so that it reaches the
+        // drive: without it the consent is what it asks for first.
         (
             s(&[
-                "volume", "rewrite", "L6-0009", "--label", "L6-0004", "--device", TAPE,
+                "--yes",
+                "volume",
+                "rewrite",
+                "L6-0009",
+                "--label",
+                "L6-0004",
+                "--only-copy-on-staging",
+                "L6-0009",
+                "--device",
+                TAPE,
             ]),
             2,
+            TheLine,
         ),
-        (s(&["drive", "poll", "--device", TAPE]), 2),
-        (s(&["drive", "poll"]), 2),
-        (s(&["drive", "cleaned", "--device", TAPE]), 2),
+        (s(&["drive", "poll", "--device", TAPE]), 2, TheLine),
+        (s(&["drive", "poll"]), 2, TheLine),
+        (s(&["drive", "cleaned", "--device", TAPE]), 2, TheLine),
         // Every error of a verify is "no verdict" (issue #356).
-        (s(&["volume", "verify", "L6-0009", "--device", TAPE]), 3),
-        (s(&["volume", "identify", "--device", TAPE]), 2),
+        (
+            s(&["volume", "verify", "L6-0009", "--device", TAPE]),
+            3,
+            TheLine,
+        ),
+        (s(&["volume", "identify", "--device", TAPE]), 2, TheLine),
         (
             s(&[
                 "volume",
@@ -184,30 +283,36 @@ fn commands_that_open_a_drive(home: &Path) -> Vec<(Vec<String>, i32)> {
                 TAPE,
             ]),
             2,
+            TheLine,
         ),
         (
             s(&["volume", "compact-read", "L6-0009", "--device", TAPE]),
             2,
+            TheLine,
         ),
         (
             s(&["restore", "unit", "u", "--to", &out, "--device", TAPE]),
             2,
+            TheLine,
         ),
         (
             s(&[
                 "restore", "volume", "L6-0009", "--to", &out, "--device", TAPE,
             ]),
             2,
+            TheLine,
         ),
         (
             s(&[
                 "restore", "file", "u", "a.bin", "--to", &out, "--device", TAPE,
             ]),
             2,
+            TheLine,
         ),
         (
             s(&["restore", "raw-volume", "--to", &out, "--device", TAPE]),
             2,
+            TheLine,
         ),
         (
             s(&[
@@ -220,6 +325,7 @@ fn commands_that_open_a_drive(home: &Path) -> Vec<(Vec<String>, i32)> {
                 TAPE,
             ]),
             2,
+            TheLine,
         ),
     ]
 }
@@ -253,12 +359,21 @@ fn every_command_says_the_one_line(sg: Option<&str>) {
     );
     assert_eq!(contacts(h), 0, "the fixture starts with no contact");
     let commands = commands_that_open_a_drive(h);
-    assert!(commands.len() >= 22, "the matrix is whole");
-    let mut wrong = Vec::new();
-    for (args, code) in &commands {
+    assert!(commands.len() >= 23, "the matrix is whole");
+    let (mut wrong, mut the_line) = (Vec::new(), 0);
+    for (args, code, with_an_sg) in &commands {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let out = run(h, &args);
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        // With no `device_sg` line every command says the line, and says it
+        // before anything else: the write family at the resolver, a read at
+        // its first touch with nothing printed before it.
+        let reached = match sg {
+            None if *with_an_sg == Reached::TheLineAfterItsPlan => Reached::TheLine,
+            None if matches!(with_an_sg, Reached::ItsOwnRefusal(_)) => Reached::TheLine,
+            _ => *with_an_sg,
+        };
         // `drive poll` reads through the SCSI generic node alone, so with a
         // `device_sg` configured that is the node it names; the sentence is
         // the same one.
@@ -269,21 +384,43 @@ fn every_command_says_the_one_line(sg: Option<&str>) {
             ),
             _ => said.clone(),
         };
-        if stderr != expected || out.status.code() != Some(*code) || !out.stdout.is_empty() {
+        let as_it_should = out.status.code() == Some(*code)
+            && match reached {
+                Reached::TheLine => stderr == expected && stdout.is_empty(),
+                Reached::TheLineAfterItsPlan => {
+                    stderr.starts_with("about to write to volume \"L6-0005\":")
+                        && stderr.contains("\ntotal: 1 slices, ")
+                        && stderr.ends_with(&format!("\n{expected}"))
+                        && stdout.is_empty()
+                }
+                Reached::ItsOwnRefusal(reason) => {
+                    stderr.contains(reason) && !stderr.contains("no drive answers")
+                }
+            };
+        if !matches!(reached, Reached::ItsOwnRefusal(_)) {
+            the_line += 1;
+        }
+        if !as_it_should {
             wrong.push(format!(
-                "tapectl {}\n  exit {:?} (want {code})\n  stdout: {}\n  stderr: {stderr}",
+                "tapectl {}\n  want {reached:?}\n  exit {:?} (want {code})\n  stdout: {stdout}\n  \
+                 stderr: {stderr}",
                 args.join(" "),
                 out.status.code(),
-                String::from_utf8_lossy(&out.stdout)
             ));
         }
     }
     assert!(
         wrong.is_empty(),
-        "{} of {} commands did not say the one line and nothing else:\n{}",
+        "{} of {} commands did not say what they should:\n{}",
         wrong.len(),
         commands.len(),
         wrong.join("\n")
+    );
+    // Positive control: the matrix is about the line, not its exceptions.
+    let want = if sg.is_some() { 21 } else { 23 };
+    assert!(
+        the_line >= want,
+        "{the_line} commands said the line; at least {want} reach the drive"
     );
     assert_eq!(
         contacts(h),

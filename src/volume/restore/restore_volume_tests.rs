@@ -1031,11 +1031,6 @@ fn restore_volume_refuses_before_the_drive() {
     h.volume("RV-5");
     h.write("RV-5");
     let root = TempDir::new().unwrap();
-    // A drive that answers, and that neither refusal may open: with no node
-    // at the device path the command would say "no drive answers" first
-    // (review 17 U1).
-    let fake = crate::tape::fake::FakeTape::with_files(Vec::new(), super::fixture::BS);
-    let _drive = crate::store::injected::InjectedDrive::install(&fake);
     let go = |label: &str| {
         run(
             &h.conn,
@@ -1054,7 +1049,6 @@ fn restore_volume_refuses_before_the_drive() {
     assert!(err.contains("inside"), "{err}");
     assert!(err.contains("Nothing was read from tape"), "{err}");
     assert_eq!(restore_contacts(&h.conn), 0, "the drive was opened");
-    assert!(fake.opens().is_empty(), "the drive was opened");
     assert_eq!(rows(&h.conn).unwrap().len(), 0);
 }
 

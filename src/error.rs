@@ -688,10 +688,10 @@ pub enum TapectlError {
     NoCartridgeLoaded { device: String },
 
     /// No device node is where the drive should be: the drive is switched
-    /// off, unplugged, or at another path (review 17 U1). Raised before
-    /// anything is opened, read or recorded, by every command that opens a
-    /// drive (`tape::drive_identity::ensure_drive_answers`), so that a drive
-    /// left off is said one way and not as a configuration error, a
+    /// off, unplugged, or at another path (review 17 U1). Raised at a
+    /// command's first touch of the drive, before anything is opened, read
+    /// or recorded (`tape::drive_identity::ensure_drive_answers`), so that a
+    /// drive left off is said one way and not as a configuration error, a
     /// cartridge with no serial or a bare `os error 2`.
     ///
     /// Its own variant, as [`TapectlError::NoCartridgeLoaded`] is: nothing

@@ -747,13 +747,15 @@ error: no drive answers at <device> (No such file or directory (os error 2)): th
 ```
 
 The device node the command would open is not there. Every command that opens
-the drive says this one line, before it opens anything: the write family
-(`volume init`, `write`, `resume`, `rewrite`, `compact`, `compact-write`,
+the drive says this one line where it would first touch the drive: the write
+family (`volume init`, `write`, `resume`, `rewrite`, `compact`, `compact-write`,
 `collection run`, `cartridge erase`), every read (`volume verify`, `identify`,
 `read-slices`, `compact-read`, `restore`, `catalog rebuild`), `drive poll` and
-`drive cleaned`. Nothing is recorded: no contact, no health reading. The exit code
-is the command's own for an error raised before the drive was reached (2; 3 for
-`volume verify`, which means "no verdict").
+`drive cleaned`. That is after the command's own checks, so a label the catalog
+does not know, or nothing staged, is still refused first and for its own reason;
+and it is before anything is opened, so nothing is recorded: no contact, no health
+reading. The exit code is the command's own for an error raised before the drive
+was reached (2; 3 for `volume verify`, which means "no verdict").
 
 The usual cause is the plain one: the drive is switched off. Switch it on, wait
 for it to finish its self-test, and run the command again. Nothing in
@@ -772,11 +774,15 @@ message stays, `ls` lists the paths this machine has for it: `device_tape` in
 `drive poll` reads through the SCSI generic node alone, so with a `device_sg` line
 in the config that is the node it names: `no drive answers at <device> (its SCSI
 generic node /dev/sgN: No such file or directory …)`. A `/dev/sgN` number moves
-across reboots; remove the `device_sg` line and tapectl derives it. A command that
-plans or previews without opening the drive (`volume plan`, `collection plan`, a
-`--dry-run` that reads only the catalog) is not refused for a drive that is off,
-unless the config has no `device_sg` line and the command needs the drive's own
-settings: then it says the same line.
+across reboots; remove the `device_sg` line and tapectl derives it.
+
+With no `device_sg` line (what `setup` writes), the write family and `drive poll`
+say the line sooner, where they look the drive up in the config: they need its
+SCSI generic node, which is derived from the tape node and is not there either.
+A plan or preview that looks the drive up the same way says it too
+(`stage for-location`, and the dry runs of `collection run` and `volume
+rewrite`). `volume plan`, `collection plan` and a `restore --dry-run` read only
+the catalog and run with the drive off.
 
 ### Opening the drive fails: `tape I/O error: open <device>: …`
 

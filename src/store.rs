@@ -3350,14 +3350,6 @@ pub(crate) mod injected {
         }
     }
 
-    /// Whether a fake stands in for the drive on this test's thread. The
-    /// device path such a test passes names no node, on purpose, and the
-    /// fake is what answers there: `drive_identity::ensure_drive_answers`
-    /// asks here before it looks for the node (review 17 U1).
-    pub(crate) fn installed() -> bool {
-        DRIVE.with(|d| d.borrow().is_some())
-    }
-
     /// The store over the installed fake, opened `mode` — `None` when no
     /// fake is installed, and the caller opens its device as in production.
     pub(super) fn open(mode: OpenMode, usable_bytes: u64) -> Option<Result<TapeStore>> {
