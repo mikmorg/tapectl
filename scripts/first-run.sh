@@ -2595,8 +2595,11 @@ EOF
   LABEL_DEF="${LABEL:-L6-0001}"; LABEL_SEALED=""
   if [ "$LABEL_FROM_FLAG" = 0 ]; then
     VINFO="$(dirname "$LOG")/volume-info-default.json"
-    if tc volume info "$LABEL_DEF" --json >"$VINFO" 2>/dev/null && [ "$(volume_step13_state "$VINFO")" = sealed ]; then
-      LABEL_SEALED="$LABEL_DEF"; LABEL_DEF=""; LABEL=""
+    if tc volume info "$LABEL_DEF" --json >"$VINFO" 2>"$VINFO.err"; then
+      [ "$(volume_step13_state "$VINFO")" != sealed ] || { LABEL_SEALED="$LABEL_DEF"; LABEL_DEF=""; LABEL=""; }
+    elif ! grep "volume not found" "$VINFO.err" >/dev/null; then
+      cat "$VINFO.err" >&2; LABEL=""
+      die "could not read from the catalog whether $LABEL_DEF, the label this run would offer, is already sealed (above): nothing was written or moved. Fix that, then re-run \`$(again13)\`"
     fi
   fi
   derive_nodes

@@ -481,6 +481,7 @@ case "$1 $2" in
     case " $* " in *" --json "*) echo '{"tape_node":{"cartridge":"loaded"}}' ;; *) echo "drive: a cartridge is loaded" ;; esac ;;
   "host check") echo "host check: quiet" ;;
   "volume info")
+    if [ -f "$S/volume-info.err" ]; then cat "$S/volume-info.err" >&2; exit 75; fi
     if grep -qF "\"label\":\"$3\"" "$S/volume-info.json" 2>/dev/null; then cat "$S/volume-info.json"
     else echo "error: volume not found: $3" >&2; exit 2; fi ;;
   "unit list") echo '[{"name":"keepsake/a"}]' ;;
@@ -969,6 +970,30 @@ fn step_13_never_offers_a_sealed_volumes_label() {
         "{calls}"
     );
     assert_eq!(calls_of(&calls, "volume write").len(), 1, "{calls}");
+
+    // A catalog that cannot say whether it is sealed: no default is taken,
+    // and the re-run names none.
+    let rig = sealed_first();
+    rig.scen("volume-info.err", "error: the catalog is busy\n");
+    let mut c = Command::new("bash");
+    c.arg(&script).args(step13(&rig, true));
+    let (o, calls) = rig.spawn(c);
+    let (out, err) = texts(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}\n{err}\n{calls}");
+    assert!(calls_of(&calls, "volume move").is_empty(), "{calls}");
+    assert!(err.contains("is already sealed (above)"), "{err}");
+    let again = printed_reruns(&err);
+    assert_eq!(again.len(), 1, "{err}");
+    assert!(!again[0].contains("--label"), "{again:?}");
+    std::fs::remove_file(rig.p("scen/volume-info.err")).unwrap();
+    let (o, calls) = rig.run_printed(&again[0]);
+    assert_eq!(o.status.code(), Some(1), "{calls}");
+    assert!(
+        texts(&o)
+            .1
+            .contains("is already sealed and takes no more data"),
+        "{calls}"
+    );
 }
 
 /// OPS-4 (#633): step 13's `key escrow-kit` fails, and the step stops, as
