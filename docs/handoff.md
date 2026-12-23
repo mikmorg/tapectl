@@ -219,6 +219,43 @@ escrow identity, its secret prints there once.
    writes the `[[collections]]` table. Exit 1 of the sync is a warning (a folder refused for
    its name, an entry outside every unit): read it, it stops nothing. Exit 2 is an error: fix
    what it names first.
+7. **Turn on the pings.** A scheduled job that fails tells nobody unless its ping is set: the
+   units carry one, off by default. Make three checks at a healthchecks.io-style service, one
+   for the daily backup, one for the weekly audit and one for the daily drive poll, each with
+   that period and a day of grace, and give each check an alert that reaches you. Then, with
+   the three URLs in place of the examples:
+
+   ```bash
+   command -v curl                        # without it a unit pings nothing, and does not say so
+   ping_dropin() {
+     sudo install -d "/etc/systemd/system/tapectl-$1.service.d"
+     printf '[Service]\nEnvironment=%s=%s\n' "$2" "$3" \
+       | sudo tee "/etc/systemd/system/tapectl-$1.service.d/ping.conf" >/dev/null
+   }
+   ping_dropin backup     TAPECTL_HEALTHCHECK_URL       https://hc-ping.com/BACKUP-UUID
+   ping_dropin audit      TAPECTL_HEALTHCHECK_URL       https://hc-ping.com/AUDIT-UUID
+   ping_dropin drive-poll TAPECTL_DRIVE_HEALTHCHECK_URL https://hc-ping.com/DRIVE-UUID
+   sudo systemctl daemon-reload
+   ```
+
+   They are drop-ins, which a re-run of step 14 leaves alone and
+   `install-systemd.sh --uninstall` removes; the URLs are kept out of `home2.profile`, which is
+   in git. Check that each fired once, with no other tapectl command running:
+
+   ```bash
+   for u in backup audit drive-poll; do sudo systemctl start "tapectl-$u.service"; done
+   systemctl list-timers 'tapectl-*'      # three timers, each with a NEXT
+   ```
+
+   Each check's page must now show a start and an end. A failure ping counts as fired: the
+   audit sends one while a unit is short of its copies, and `systemctl start` then says the job
+   failed. A check that shows only a start is a job that found the catalog or the drive busy;
+   start it again. Then prove that an alert reaches you: `curl -fsS
+   https://hc-ping.com/AUDIT-UUID/fail`, wait for the alert, and start the audit again.
+
+   **A warning is not a failure.** Today an audit that only warns (a verify or the drill
+   overdue, a stale Heir Kit) pings as success, so read `tapectl-op status` and
+   `tapectl-op audit` yourself once a week.
 
 ## The cartridges (step 3 of the plan)
 
