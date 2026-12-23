@@ -1695,8 +1695,13 @@ turn, run `./RESTORE.sh --info` (its label and whether it was sealed) and
 `./RESTORE.sh --find-envelope --key YOUR_KEY.age.key` (its units, their
 versions, slices and sizes), and write them down. A unit that appears at
 the same version AND with the same unit uuid on two tapes has two copies
-only when each of the two tapes holds that version WHOLE: then they are the
-same content, and either restores it alone. A tape that holds only part of
+only when each of the two tapes holds that version WHOLE: then either
+restores it alone. The two are the same content, unless the archive's
+database was once put back from an older backup: a later, different version
+can then bear a number already used. `./RESTORE.sh --list` prints each
+file's size and path. Where the two tapes' lists differ, or to be sure,
+restore each tape's into a directory of its own, compare them with
+`diff -r`, and keep both if they differ. A tape that holds only part of
 a unit across tapes ("A unit on more than one cartridge") is not a copy:
 two tapes that each hold part of a unit are ONE copy, and restore it only
 together. To tell, run `./RESTORE.sh --list --key YOUR_KEY.age.key --unit
@@ -2462,15 +2467,64 @@ the tape was written, and the operator and escrow keys open every one.
    "Manual Recovery Steps" does.
 
 **When no envelope reads.** If every copy of every envelope (each one and
-its backup) is damaged, the data slices may be intact, but nothing else on
-the tape says which of them belong to which unit or in what order: that map
-is the envelope's MANIFEST.toml, and this guide gives no way to assemble the
-slices without it. Something that holds the same map can supply it: another
-copy of this tape (its envelopes carry it), or the Heir Kit's catalogue
-("The Heir Kit's catalogue"), whose tables `stage_slices` and
+its backup) is damaged, the data slices may be intact. What is lost is the
+map, the envelope's MANIFEST.toml: which slices belong to which unit, their
+numbers and compression, and every file's sha256. Something else may hold
+it: another copy of this tape (its envelopes carry it), or the Heir Kit's
+catalogue ("The Heir Kit's catalogue"), whose tables `stage_slices` and
 `write_positions` record each slice's number and its tape file, if the kit
 was made after this tape was written. With a map, read the slices as step 7
-of "Manual Recovery Steps" does.
+of "Manual Recovery Steps" does. Without one, the front index (step 3 there)
+still gives the `position`, `type`, `size_bytes` and `sha256_encrypted` of
+each file, and your key still opens the slices:
+
+1. Read and decrypt every entry of type `data_slice` (on a tape that ended
+   early, up to the seal marker's `ended_after`: step 4 there), with its
+   POSITION, SIZE_BYTES and SHA256_ENCRYPTED:
+
+       mt -f /dev/nst0 rewind
+       mt -f /dev/nst0 fsf POSITION
+       dd if=/dev/nst0 bs=512k of=slice.POSITION.age
+       truncate -s SIZE_BYTES slice.POSITION.age
+       echo "SHA256_ENCRYPTED  slice.POSITION.age" | sha256sum -c - && age -d -i YOUR_KEY.age.key slice.POSITION.age > slice.POSITION.dec && rm slice.POSITION.age
+
+   "no identity matched" is a slice of a unit your key does not open.
+2. Find the slices that begin a unit. The first bytes of a slice show its
+   compression: `1f 8b` is gzip, `fd 37 7a 58` xz, `28 b5 2f fd` zstd.
+   UNPACK is then `gzip -dc`, `xz -dc` or `zstd -dc`, and `cat` for
+   anything else:
+
+       head -c 4 slice.POSITION.dec | od -An -tx1
+       UNPACK < slice.POSITION.dec | tar -tf - | head -n 1
+
+   A slice whose first name is `././` begins a unit, and the slices after it
+   on the tape, up to the next that begins one, are the rest of that unit in
+   order. (tar calls a slice from the middle of a long file no tar archive:
+   it belongs there all the same.) Slices before the first that begins a unit
+   are the rest of one that another tape of the set begins, as a rule the
+   last on that tape: read that tape's into the same folder with a letter
+   before POSITION in each file name (`slice.a10.age`), and give step 3 the
+   earlier tape's first. A unit's name and uuid are in its file
+   `.tapectl-unit.toml`, as a rule in its first slice:
+
+       UNPACK < slice.POSITION.dec | tar -xOf - ./.tapectl-unit.toml
+
+   Two units with one uuid are two versions of it.
+3. Restore each unit, or version, from all its slices in ONE tar run, into an
+   empty directory of its own. POSITIONS are the positions of its slices in
+   order, with a space between them, and UNPACK is that of its first slice:
+
+       mkdir -p /destination/UNIT
+       for p in POSITIONS; do UNPACK < slice.$p.dec; done | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls --delay-directory-restore -f - -C /destination/UNIT
+
+   Where a slice is missing (it failed step 1), another unit may have begun
+   in it: run this once for the slices before the gap and once, into another
+   directory, for those after it. tar may then say `Unexpected EOF` or
+   `Skipping to next header`: a file that crosses the gap is cut short or
+   absent. After `NAME: Cannot hard link to 'OTHER'`, NAME is the same file
+   as OTHER, restored from before the gap: copy it. The others are whole.
+   Nothing checks the files after this: the sha256 of step 1 is the only
+   check left.
 
 
 ## Total files on this tape: {total_files}
@@ -6487,9 +6541,9 @@ verify any entry by hashing the file it describes.
         let g = guide17();
         let ladder = flat_text(guide_section(&g, "If All Else Fails"));
         for needle in [
-            "**When no envelope reads.** If every copy of every envelope (each one and its backup) is damaged, the data slices may be intact, but nothing else on the tape says which of them belong to which unit or in what order: that map is the envelope's MANIFEST.toml, and this guide gives no way to assemble the slices without it",
-            "another copy of this tape (its envelopes carry it), or the Heir Kit's catalogue (\"The Heir Kit's catalogue\"), whose tables `stage_slices` and `write_positions` record each slice's number and its tape file, if the kit was made after this tape was written",
+            "Something else may hold it: another copy of this tape (its envelopes carry it), or the Heir Kit's catalogue (\"The Heir Kit's catalogue\"), whose tables `stage_slices` and `write_positions` record each slice's number and its tape file, if the kit was made after this tape was written",
             "With a map, read the slices as step 7 of \"Manual Recovery Steps\" does",
+            "Nothing checks the files after this: the sha256 of step 1 is the only check left",
         ] {
             assert!(ladder.contains(needle), "{needle:?}: {ladder}");
         }
