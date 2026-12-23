@@ -5089,7 +5089,7 @@ read_repair_list() {
   first=$(head -n 1 "$PATHS_FROM" 2>/dev/null || true)
   IFS=$'\t' read -r tag fmt f1 f2 f3 <<<"$first" || true
   [ "${tag:-}" = "#tapectl-damaged-files" ] ||
-    die "--paths-from $(safe_str "$PATHS_FROM") is not a damaged-file list: its first line is not '#tapectl-damaged-files' (the list a restore writes in the restored directory as .tapectl-damaged-files.txt). To restore named paths, give each with --path under --unit."
+    die "--paths-from $(safe_str "$PATHS_FROM") is not a damaged-file list: its first line is not '#tapectl-damaged-files' (the list a restore writes in the restored directory as .tapectl-damaged-files.txt). To restore named paths, give each with --path under --unit.$(maybe_own)"
   [ "${fmt:-}" = 1 ] || die "the damaged-file list $(safe_str "$PATHS_FROM") is of format $(safe_str "${fmt:-?}"), which this RESTORE.sh does not know."
   LIST_UNIT=${f1:-}
   LIST_UUID=${f2:-}
@@ -5098,7 +5098,7 @@ read_repair_list() {
   case $LIST_UUID in uuid=?*) LIST_UUID=${LIST_UUID#uuid=} ;; *) LIST_UUID="" ;; esac
   case $LIST_VER in version=?*) LIST_VER=${LIST_VER#version=} ;; *) LIST_VER="" ;; esac
   { [ -n "$LIST_UNIT" ] && [ -n "$LIST_UUID" ] && is_uint "$LIST_VER"; } ||
-    die "the damaged-file list $(safe_str "$PATHS_FROM") has a header this RESTORE.sh cannot read (it names the unit, its uuid and its version)."
+    die "the damaged-file list $(safe_str "$PATHS_FROM") has a header this RESTORE.sh cannot read (it names the unit, its uuid and its version).$(maybe_own)"
   LIST_VER=$((10#$LIST_VER))
   write_held "$WORK/want.paths" "the list of the paths the damaged-file list names" listed_lines "$PATHS_FROM"
 }
@@ -5128,7 +5128,7 @@ choose_repair_unit() {
 # the list was.
 maybe_own() {
   [ "${PATHS_FROM##*/}" != .tapectl-damaged-files.txt ] || [ ! "$(dirname -- "$PATHS_FROM")" -ef "$TO" ] ||
-    printf '\n       If a repair of this folder was stopped at its end, the list may be finished with, and the unit hold a file of that name itself. To make sure, restore the unit into the folder once more: --restore --key KEY --unit NAME --to %s --overwrite' "$(safe_str "$TO")"
+    printf '\n       If a repair of this folder was stopped at its end, the list may be finished with, and the unit hold a file of that name itself. To make sure, restore the unit into the folder once more: --restore --key KEY --unit NAME --to %s --overwrite (and --version N, if what you restored there was version N and not the newest on this tape)' "$(safe_str "$TO")"
 }
 
 # After a restore of several units each unit's list lies in its own folder,

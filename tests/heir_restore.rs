@@ -16491,6 +16491,64 @@ fn a_units_own_damaged_file_list_is_restored_by_the_run_that_finishes_this_ones(
     }
 }
 
+/// A repair killed at its end can leave the list empty or with its header cut,
+/// the files already whole. Given again it is refused, and names the run that
+/// makes sure, with `--version` for a version that is not the newest: that run
+/// ends whole. A list that lies elsewhere is only refused.
+#[test]
+fn a_list_cut_short_by_a_killed_repair_names_the_run_that_makes_sure() {
+    let t = two();
+    let h = walker(t);
+    let kb = key(&h, Who::TenantB);
+    let to = h.dest("cut");
+    let o = walk(&h, &["--restore", "--key", &kb, "--to", dest_str(&to)]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    let list = to.join(heir::LIST_MEMBER.0);
+    let hint = format!(
+        "restore the unit into the folder once more: --restore --key KEY --unit NAME --to {} --overwrite (and --version N, if ",
+        to.display()
+    );
+    for (left, refusal) in [
+        ("", "is not a damaged-file list"),
+        (
+            "#tapectl-damaged-files\t1\tunit=x",
+            "has a header this RESTORE.sh cannot read",
+        ),
+    ] {
+        let elsewhere = h.root.path().join("copied-list.txt");
+        for (at, said) in [(&elsewhere, false), (&list, true)] {
+            std::fs::write(at, left).unwrap();
+            let from = at.to_str().unwrap();
+            let args = [
+                "--restore",
+                "--key",
+                &kb,
+                "--paths-from",
+                from,
+                "--to",
+                dest_str(&to),
+            ];
+            let o = walk(&h, &args);
+            assert_eq!(o.code, 1, "{left:?}: {}", o.all());
+            assert!(o.stderr.contains(refusal), "{left:?}: {}", o.all());
+            assert_eq!(o.stderr.contains(&hint), said, "{left:?}: {}", o.all());
+        }
+        let args = [
+            "--restore",
+            "--key",
+            &kb,
+            "--unit",
+            UNIT_B,
+            "--to",
+            dest_str(&to),
+        ];
+        let o = walk(&h, &[&args[..], &["--overwrite"]].concat());
+        assert_eq!(o.code, 0, "{left:?}: {}", o.all());
+        assert!(!list.exists(), "{left:?}: the cut list is gone");
+        assert_restored(t, UNIT_B, &to);
+    }
+}
+
 /// H6 and a Ctrl-C. In a first run it leaves the archived list where it was
 /// restored, which is no list of this restore, whatever its header says: the
 /// same command is refused and `--overwrite` restores the unit whole. In a run
