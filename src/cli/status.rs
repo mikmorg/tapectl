@@ -732,7 +732,7 @@ pub fn gather(conn: &Connection, config: &Config) -> Result<HomeScreen> {
 
     for row in crate::cli::report::fire_risk_rows(conn, config)? {
         match row.risk {
-            crate::cli::report::FireRisk::PolicyUnresolvable(_) => {
+            crate::cli::report::FireRisk::PolicyUnresolvable => {
                 screen.policy_unresolvable.push(row.unit)
             }
             _ if screen.never_archived.contains(&row.unit) => {}

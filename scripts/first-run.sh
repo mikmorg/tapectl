@@ -2328,7 +2328,7 @@ print(json.load(sys.stdin)["source"])')" \
 hdr 10 "A shelf location"
 skip_if || {
 explain <<'EOF'
-Cartridges live somewhere. A `shelf` location is a physical place — a rack, a drawer, a relative's house — and `volume move` records which cartridge is where, so `catalog locate` can answer "which building do I drive to". Policy can require copies in more than one location; that is how fire-risk is derived.
+Cartridges live somewhere. A `shelf` location is a physical place — a rack, a drawer, a relative's house — and `volume move` records which cartridge is where, so `catalog locate` can answer "which building do I drive to". Policy can require copies in more than one location; \`audit\` names each unit that falls short.
 EOF
 EXISTING="$(tc location list --json 2>/dev/null | python3 -c 'import json,sys
 try:
@@ -3334,7 +3334,7 @@ ${NEXT_HOW}
      and again after each key rotate or tenant add, to a medium ${SVC_USER} can write and you keep as safe as
      the escrow paper: ${OP_CMD} db backup /media/usb/tapectl.db --include-keys
      (docs/keys-and-recovery.md, "What your backups contain").
-   • \`${OP_CMD} report fire-risk\`, \`catalog locate <unit>\` answer the operator questions;
+   • \`${OP_CMD} audit\`, \`catalog locate <unit>\` answer the operator questions;
      \`report health\` shows the drive's error counters from every tape contact (ADR-0013).
    • Disaster recovery, the whole procedure: docs/operator-guide.md, "Disaster Recovery".
    • Reinstall, move to another host, uninstall: docs/install.md.

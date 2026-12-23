@@ -51,17 +51,11 @@ The home is the first of: \-\-home; TAPECTL_HOME; the directory of \-\-config; t
 As root the home pointer is never read, and on a host that has one tapectl refuses unless \-\-home or TAPECTL_HOME names the home: the service user\*(Aqs commands run through `tapectl\-op`.
 .SH SUBCOMMANDS
 .TP
-tapectl\-report\-fire\-risk(1)
-Units below their copy floor, judged by copies only
-.TP
 tapectl\-report\-needs(1)
 Each unit\*(Aqs copy target, copies and shortfall at every location
 .TP
 tapectl\-report\-copies(1)
 Each unit\*(Aqs copies and locations, and the tapes holding it
-.TP
-tapectl\-report\-tape\-only(1)
-Each tape\-only unit\*(Aqs copies and locations
 .TP
 tapectl\-report\-dirty(1)
 Units that changed since their last snapshot, or were never archived

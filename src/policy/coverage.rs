@@ -24,7 +24,7 @@
 //! drifted from the ADR in the first place — routing every call site
 //! through one function is what keeps destructive gates (`unit
 //! mark-tape-only`, `snapshot mark-reclaimable`, `volume retire`) and
-//! advisory surfaces (`report copies`/`fire-risk`/`tape-only`, `audit`)
+//! advisory surfaces (`report copies`, `status`, `audit`)
 //! from ever disagreeing about what a copy is again.
 
 use rusqlite::{params, Connection};

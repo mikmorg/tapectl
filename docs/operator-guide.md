@@ -1861,18 +1861,9 @@ cartridge with it, and `cartridge move` does the same from the other end.
 ### Copy Management
 
 ```bash
-# Check copy counts
+# Check copy counts, and what is short
 tapectl report copies
-tapectl report fire-risk
-```
-
-```text
-$ tapectl report fire-risk
-FIRE RISK: 4 units at risk
-  family/letters: 1 copy, 1 location — below its copy floor (needs 2)
-  photos/2019-italy: 1 copy, 1 location — below its copy floor (needs 2)
-  photos/2020-garden: 1 copy, 1 location — below its copy floor (needs 2)
-  work/invoices-2024: 1 copy, 1 location — below its copy floor (needs 2)
+tapectl audit
 ```
 
 The normal way to make another copy is to write the still-staged data to
@@ -2386,10 +2377,9 @@ the count as `not units`.
 
 ```bash
 tapectl status
-tapectl report fire-risk
 tapectl report copies --unit family/letters
 tapectl report needs --location offsite
-tapectl report tape-only
+tapectl report needs --all
 tapectl report capacity --per-volume
 tapectl report compaction-candidates
 tapectl report events --days 30
@@ -2400,6 +2390,11 @@ tapectl report failed-stages
 volumes due a verify and the next commands
 ([Status: where things stand](#status-where-things-stand)); `report summary`
 became it in 1.9.0, and `stage list` holds what its `Staging` line counted.
+
+Which units are short of copies is `audit`'s to say, with the fix for each;
+`status` counts them. `report needs` says how short, and at which place, and
+`report copies` which tapes hold a unit. `unit list --status tape_only` lists
+the units whose tapes are all there is.
 
 A unit may be held across cartridges, as
 ranges (runs of its slices, one per tape): every unit continues on the next cartridge at
@@ -2508,8 +2503,8 @@ is `"closed_without_writing"`, with the sentence that says why in `reason`,
 and it exits 0.
 
 Every other command reports what it finds in its output only, and exits 0
-whatever that is: `report fire-risk` exits 0 with units at risk, and gives
-`at_risk` under `--json`. `unit check-integrity`'s counts are in its `--json`
+whatever that is: `report needs` exits 0 with units short of a copy (`audit` is the
+command whose exit code judges). `unit check-integrity`'s counts are in its `--json`
 too: `bitrot`, `changed`, `missing` and `size_mismatch` (all 0 when every file
 matches), and a detail per file that does not:
 
@@ -2614,7 +2609,7 @@ like a tape does.
 **tapectl does not upload anything.** The scope was settled deliberately: you
 move the bytes yourself with the documented external procedure (`rclone` or
 `aws-cli` against the sealed volume), and then you *record* that copy in the
-catalog so every derivation — `audit`, `report fire-risk`, `report copies`,
+catalog so every derivation — `audit`, `status`, `report copies`,
 the retire and mark-tape-only gates — can reason about it. There is no
 upload command, no polling, and no credentials anywhere in the config.
 
@@ -2917,8 +2912,8 @@ coverage for unit "photos" rests on a warehouse deposit of L6-0003 at glacier
 (2026-01-02) — never re-verified, and warehouse copies do not refresh
 ```
 
-`report copies` and `report fire-risk` likewise print how many of a unit's
-copies are deposits rather than folding them into one number.
+`report copies` likewise prints how many of a unit's copies are deposits
+rather than folding them into one number.
 
 **It dies weeks after payment stops.** ADR-0006 states it plainly: a warehouse
 copy dies weeks after payment stops; tapes are the durable line. A card

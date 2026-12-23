@@ -2131,7 +2131,12 @@ tor_mark_tape_only_solo_refused() {
     lc_refusal_state "$a" && lc_state_unchanged "$b" "$a"
 }
 
-tor_report_tape_only() { TCTL report tape-only; }
+# `unit list --status tape_only` names the units, `report needs --all` their
+# copies against their floors: together what `report tape-only` said.
+tor_tape_only_listed() {
+    TCTL unit list --status tape_only || return 1
+    TCTL report needs --all
+}
 
 tor_mark_reclaimable_v1_photos() {
     if [ "$SINGLE_CARTRIDGE" = 1 ]; then
@@ -2254,7 +2259,7 @@ scenario_tape_only_and_reclaim() {
     check tor.purge_v1_photos              tor_purge_v1_photos
     check tor.mark_tape_only_photos_passes tor_mark_tape_only_photos_passes
     check tor.mark_tape_only_solo_refused  tor_mark_tape_only_solo_refused
-    check tor.report_tape_only             tor_report_tape_only
+    check tor.tape_only_listed             tor_tape_only_listed
     check tor.staging_clean                tor_staging_clean
     check tor.report_copies                tor_report_copies
     check tor.restore_latest               tor_restore_latest
@@ -3372,7 +3377,7 @@ pool = (
     + ["mark-reclaimable-oldest"] * 1 + ["check-integrity"] * 1
 )
 units = ["photos", "docs", "big"]
-reports = ["summary", "fire-risk", "copies", "tape-only", "dirty", "pending",
+reports = ["summary", "copies", "needs", "dirty", "pending",
            "verify-status", "health", "capacity", "age", "events",
            "compaction-candidates", "supersedable"]
 rng = random.Random(seed)

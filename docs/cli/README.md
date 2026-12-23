@@ -118,10 +118,8 @@ definitions it parses. For what to *do* with them, start at the
 | [`status`](status.md) | The home screen: the home, what is running, units by state, next steps |
 | [`audit`](audit.md) | Policy compliance audit |
 | [`report`](report.md) | Generate reports |
-| &nbsp;&nbsp;[`report fire-risk`](report.md#tapectl-report-fire-risk) | Units below their copy floor, judged by copies only |
 | &nbsp;&nbsp;[`report needs`](report.md#tapectl-report-needs) | Each unit's copy target, copies and shortfall at every location |
 | &nbsp;&nbsp;[`report copies`](report.md#tapectl-report-copies) | Each unit's copies and locations, and the tapes holding it |
-| &nbsp;&nbsp;[`report tape-only`](report.md#tapectl-report-tape-only) | Each tape-only unit's copies and locations |
 | &nbsp;&nbsp;[`report dirty`](report.md#tapectl-report-dirty) | Units that changed since their last snapshot, or were never archived |
 | &nbsp;&nbsp;[`report verify-status`](report.md#tapectl-report-verify-status) | Each volume's verifications, oldest evidence first |
 | &nbsp;&nbsp;[`report health`](report.md#tapectl-report-health) | Drive error trends, TapeAlerts, feed ratios and drive cleanings |

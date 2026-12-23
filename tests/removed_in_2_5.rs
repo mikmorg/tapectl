@@ -49,3 +49,21 @@ fn volume_compact_is_its_three_steps() {
         ],
     );
 }
+
+#[test]
+fn report_fire_risk_is_audit() {
+    gone(
+        "report fire-risk",
+        ErrorKind::InvalidSubcommand,
+        &["audit", "status"],
+    );
+}
+
+#[test]
+fn report_tape_only_is_the_unit_list_and_report_needs() {
+    gone(
+        "report tape-only",
+        ErrorKind::InvalidSubcommand,
+        &["unit list --status tape_only", "report needs --all"],
+    );
+}

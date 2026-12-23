@@ -1864,7 +1864,7 @@ fn ambiguous_backends_no_longer_brick_a_read_command_but_a_write_still_refuses()
 /// The same collision, for the rest of the named set (issue #261). Every
 /// one of these exits 0 on a freshly-`init`ed, empty catalog even WITHOUT
 /// the ambiguous backend config (none of them need any data to succeed —
-/// `audit`/`report fire-risk` on zero units, `catalog stats` on an empty
+/// `audit`/`report needs` on zero units, `catalog stats` on an empty
 /// catalog, `db backup`/`db fsck --repair` on a fresh database), so a bare
 /// success assertion is not vacuous here: anything other than exit 0 —
 /// the config-load refusal this issue is about, but equally a panic or a
@@ -1882,7 +1882,7 @@ fn ambiguous_backends_do_not_surface_as_a_config_load_failure_for_the_rest_of_th
     for args in [
         vec!["audit".to_string()],
         vec!["catalog".to_string(), "stats".to_string()],
-        vec!["report".to_string(), "fire-risk".to_string()],
+        vec!["report".to_string(), "needs".to_string()],
         // `report pending` until 1.9.0, which had this door (item 207).
         vec![
             "stage".to_string(),

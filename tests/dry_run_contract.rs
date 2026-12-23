@@ -240,11 +240,9 @@ const TABLE: &[(&[&str], Verdict)] = &[
     (&["report", "dirty"], Verdict::ReadOnly),
     (&["report", "events"], Verdict::ReadOnly),
     (&["report", "failed-stages"], Verdict::ReadOnly),
-    (&["report", "fire-risk"], Verdict::ReadOnly),
     (&["report", "health"], Verdict::ReadOnly),
     (&["report", "needs"], Verdict::ReadOnly),
     (&["report", "reclaimable"], Verdict::ReadOnly),
-    (&["report", "tape-only"], Verdict::ReadOnly),
     (&["report", "verify-status"], Verdict::ReadOnly),
     (
         &["restore", "file"],
