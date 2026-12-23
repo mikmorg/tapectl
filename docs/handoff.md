@@ -240,9 +240,12 @@ escrow identity, its secret prints there once.
 
    They are drop-ins, which a re-run of step 14 leaves alone and
    `install-systemd.sh --uninstall` removes; the URLs are kept out of `home2.profile`, which is
-   in git. Check that each fired once, with no other tapectl command running:
+   in git. Check that each fired once, with no other tapectl command running. The test
+   cartridge comes out first: a poll records the loaded cartridge in the production catalog,
+   and step 12 then refuses to rehearse on it.
 
    ```bash
+   tapectl-op drive eject
    for u in backup audit drive-poll; do sudo systemctl start "tapectl-$u.service"; done
    systemctl list-timers 'tapectl-*'      # three timers, each with a NEXT
    ```
@@ -263,7 +266,7 @@ Each cartridge is erased with `cartridge erase` and its typed label, then writte
 written one at a time, with the drive-poll timer stopped, so `keepsake` always has a copy on
 tape as soon as the first one reads back.
 
-1. **Copy 1.** Unload the test cartridge, load L6-0001, and run:
+1. **Copy 1.** With the test cartridge out, load L6-0001 and run:
 
    ```bash
    sudo systemctl stop tapectl-drive-poll.timer
@@ -347,7 +350,8 @@ tape as soon as the first one reads back.
 
 The tapes are not production until someone other than you has restored them from the paper.
 The drill is that restore, at real scale, and this is what it must show. Agree on a day, have
-an external disk with room for a whole tape, and a second drive that reads LTO-6 (an LTO-6 or
+an external disk with room for a whole tape, made ext4 or xfs (exFAT and NTFS keep no modes, and
+the comparison would fail), and a second drive that reads LTO-6 (an LTO-6 or
 an LTO-7), borrowed or bought.
 
 **It passes when every one of these is true:**
@@ -386,7 +390,9 @@ diff <(list "$A") <(list "$B"); echo "types, modes, times, links: $?"   # 0
 
 A file changed or added on disk since its snapshot differs for that reason: `tapectl-op unit
 check-integrity UNIT` names it as `CHANGED`. Leave the originals alone from the snapshot to the
-drill, and there is none to explain. For the one unit of (d), give both paths one folder deeper
+drill, and there is none to explain. An `Only in` line for something in the collection's own
+folder that belongs to no unit is not a difference: `tapectl-op collection sync --dry-run` names
+it as outside every unit, and it was never archived. For the one unit of (d), give both paths one folder deeper
 and `-mindepth 1`.
 
 Record both tapes:
