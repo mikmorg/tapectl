@@ -922,7 +922,9 @@ escrow key (a tenant's key has no route around it).
   writes in a unit's restored directory when it left a file out or a file
   failed its check: one path a line, with a header line that names the unit
   and version. It is the one repair's input ("If a slice or a file is
-  damaged").
+  damaged"). A unit can hold a file of that name itself: the list then lies
+  in its place until it is finished, and after `RESTORE COMPLETE` the file
+  there is the unit's own and no list.
 
 ## Which file is your key
 
@@ -1398,16 +1400,20 @@ for as long as you take, and reads your answer from its input, one line:
 The restore across cartridges is one tar run: nothing is kept on disk between
 cartridges but the one slice being read. Ctrl-C, a closed terminal or a lost
 connection to the computer, and `kill` end it too, and leave no work
-directory behind: a restore across tapes can take hours of cartridge
-changes, so run it inside `screen` or `tmux`.
+directory behind (`kill -9` and a power cut do: the next run there removes
+it): a restore across tapes can take hours of cartridge changes, so run it
+inside `screen` or `tmux`.
 
 A LATER RUN into the same destination, from another tape of the same unit,
 adds to the earlier run. Give the same command with the next tape in the
 drive and the same `--to`: where `--to` holds the damaged-file list of the
 same unit and version, RESTORE.sh restores only the files that tape holds
 whole and that do not already pass their sha256 in the unit's file table.
-A file that passes is never written again, and the list is rewritten with
-what is still missing, or removed. Two limits, both measured: a folder's
+(A restore of several units that finds one of them there without a list
+stops before it writes, says of each such unit whether it is whole, and
+prints the commands for what is left.) A file that passes is never written
+again, and the list is rewritten with what is still missing, and is gone
+when nothing is. Two limits, both measured: a folder's
 modification time is the one it got in the last run that touched it, and a
 hard-linked name whose first name was not read in the same run is not made
 by that run (the repair, "If a slice or a file is damaged", makes it once
@@ -1605,7 +1611,7 @@ The whole box, in short:
    - A unit whose every copy in the box is damaged counts once it is
    restored as far as its copies allow ("If a slice or a file is
    damaged": RESTORE.sh's one repair, then tapectl's own restore if your
-   key allows it), its `.tapectl-damaged-files.txt` is kept beside it,
+   key allows it), the damaged-file list that leaves is kept beside it,
    and you have written down that the files on that list are lost. An
    older version, restored into a directory of its own, may hold older
    copies of them.
@@ -1882,10 +1888,11 @@ to its end.
 A restore went right only if all of these hold:
 
 1. RESTORE.sh ended with `RESTORE COMPLETE` and exit status 0 (`echo $?`
-   straight after it). It prints that only when no file was left out and
-   every restored file passed its check. `RESTORE INCOMPLETE` (exit status
-   1) means some files were left out or failed the check: they are listed,
-   and "If a slice or a file is damaged" says how to fill them.
+   straight after it), run without `--no-file-check`. It prints that only
+   when no file was left out and every restored file passed its check.
+   `RESTORE INCOMPLETE` (exit status 1) means some files were left out or
+   failed the check: they are listed (with `--no-file-check` perhaps not
+   all), and "If a slice or a file is damaged" says how to fill them.
    `RESTORE STOPPED` is a restore you stopped at the prompt. Any other
    ending: read its message, and do not trust what was written.
 2. For each unit, its "File check" line says all of its regular files match
@@ -1943,7 +1950,7 @@ directory of that unit:
 It reads only the slices that hold the listed files, restores exactly them,
 over their damaged copies, and nothing else in the directory, and checks each
 against the file table. The list is then rewritten with whatever is still
-damaged (from yet another copy, run it again) and removed when nothing is. A
+damaged (from yet another copy, run it again) and is gone when nothing is. A
 hard-linked name whose first name is on the list is made from its first name
 once that is restored. Only a tape whose envelope lists the same unit, with
 the same uuid, at the same version is used; any other is refused by name,
