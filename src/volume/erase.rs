@@ -715,6 +715,9 @@ fn cross_check(
 
     let mut volumes: Vec<CatalogVolume> = Vec::new();
     let mut contradiction: Option<TapectlError> = None;
+    // The barcode of the row the catalog has File 0's volume on, whatever
+    // that row says of its serial: this cartridge is that row or none.
+    let mut named_row: Option<String> = None;
     let file0_uuid = report.file0.as_ref().and_then(|f| f.uuid.clone());
     if let Some(uuid) = &file0_uuid {
         let row = conn
@@ -747,6 +750,7 @@ fn cross_check(
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()?;
+            named_row = mounted_on.as_ref().map(|(_, barcode, ..)| barcode.clone());
             // Review 16 TC-1: the chip's serial found no row, and the volume
             // File 0 names is mounted on a row with no chip serial recorded.
             // That row is this cartridge, by the proof item 365 Q8 takes for
@@ -803,14 +807,14 @@ fn cross_check(
     let barcode_collision = match serial {
         Some(s) if !found_by_chip => match binding::select_cartridge(conn, "barcode", s)? {
             Some(wearer) if cartridge.as_ref().is_none_or(|c| c.id != wearer.id) => {
-                Some(TapectlError::Other(match &cartridge {
+                Some(TapectlError::Other(match (&cartridge, &named_row) {
                     // The row was taken above, by the volume File 0 names:
                     // it IS this cartridge, so the row wearing the serial as
                     // its barcode is another, and only its barcode is in the
                     // way. Never `cartridge edit {s} --serial {s}` here: the
                     // chip would then find that other row, and the erase
                     // would free it and leave this one bound.
-                    Some(taken) => format!(
+                    (Some(taken), _) => format!(
                         "cartridge erase refused: the chip reports serial {s}, and File 0 \
                          names a volume the catalog has on cartridge {}, which has no serial \
                          recorded: the erase would give it this one. But another cartridge is \
@@ -819,7 +823,20 @@ fn cross_check(
                          relabel {s} <new-barcode>`, then erase. Nothing was written.",
                         taken.barcode
                     ),
-                    None => format!(
+                    // File 0's volume names a row that was not taken (its
+                    // serial or its claim is not the chip's): still never
+                    // the edit, for the same reason. The barcode is moved
+                    // out of the way, and the erase then says what the row
+                    // and the chip disagree on.
+                    (None, Some(named)) if named != s => format!(
+                        "cartridge erase refused: the chip reports serial {s}, and File 0 \
+                         names a volume the catalog has on cartridge {named}. Another \
+                         cartridge is registered under the BARCODE \"{s}\", and a serial may \
+                         not be another cartridge's name. Give that one another barcode: \
+                         `tapectl cartridge relabel {s} <new-barcode>`, then erase. Nothing \
+                         was written."
+                    ),
+                    _ => format!(
                         "cartridge erase refused: the chip reports serial {s}, which no \
                          cartridge carries as its serial, but a cartridge is registered under \
                          the BARCODE \"{s}\". tapectl cannot tell whether it is this cartridge. \
@@ -2694,6 +2711,71 @@ mod tests {
                 0
             );
         }
+    }
+
+    /// Review 16's second delta, item 7: the volume File 0 names is on a row
+    /// whose claim is not the chip's serial, AND another row wears the serial
+    /// as its barcode. The row the volume is on says which cartridge this
+    /// is, so `cartridge edit <serial> --serial <serial>` is not offered
+    /// here either: the relabel is, and it is followed. The erase then says
+    /// the contradiction, whose two ways out
+    /// `both_ways_out_of_a_contradicted_claim_end_in_the_erase` follows.
+    #[test]
+    fn a_contradicted_claim_beside_a_barcode_collision_never_offers_the_edit() {
+        let conn = crate::db::open_memory().unwrap();
+        let c = add_cartridge_without_serial(&conn, "STICKER1", "pending_erase");
+        conn.execute(
+            "UPDATE cartridges SET operator_serial = 'CLAIMED9' WHERE id = ?1",
+            params![c],
+        )
+        .unwrap();
+        add_cartridge_without_serial(&conn, SERIAL, "available");
+        let v = add_volume(&conn, "L6-0001", UUID, "retired");
+        mount(&conn, c, v);
+        let fake = sealed_tape("L6-0001");
+        let erase = || {
+            run(
+                &conn,
+                &fake,
+                opts(EraseMode::Short, Some("L6-0001"), false),
+                &[Some(SERIAL)],
+            )
+        };
+        let msg = erase().expect_err("the collision refuses").to_string();
+        assert!(msg.contains("BARCODE"), "{msg}");
+        assert!(msg.contains("on cartridge STICKER1"), "{msg}");
+        assert!(
+            msg.contains(&format!(
+                "`tapectl cartridge relabel {SERIAL} <new-barcode>`, then erase"
+            )),
+            "{msg}"
+        );
+        assert!(!msg.contains("cartridge edit"), "{msg}");
+        assert!(writes(&fake).is_empty());
+
+        crate::cli::cartridge::run(
+            &conn,
+            &Config::default(),
+            &crate::cli::cartridge::CartridgeCommands::Relabel {
+                barcode: SERIAL.into(),
+                new_barcode: "SPARE-7".into(),
+            },
+            crate::cli::Globals {
+                yes: true,
+                ..crate::cli::Globals::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("the relabel the refusal names: {e}"));
+        let msg = erase().expect_err("then the claim refuses").to_string();
+        assert!(msg.contains("CLAIMED9"), "{msg}");
+        assert!(
+            msg.contains(&format!(
+                "`tapectl cartridge edit STICKER1 --serial {SERIAL}`"
+            )),
+            "{msg}"
+        );
+        assert!(writes(&fake).is_empty());
+        assert_eq!(status_of(&conn, "volumes", v), "retired");
     }
 
     /// Review 16 TC-1: the adoption never makes a second row wear the chip's
