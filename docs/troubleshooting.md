@@ -743,7 +743,7 @@ pages or drive.
 ### No drive answers
 
 ```text
-error: no drive answers at <device> (No such file or directory (os error 2)): the drive is off, unplugged, or not at this path. Nothing was sent to it and nothing was recorded. Switch it on and check its cable, then run this again; `tapectl drive status --device <device>` shows what answers there.
+error: no drive answers at <device> (No such file or directory (os error 2)): the drive is off, unplugged, or not at this path. Switch it on and check its cable, then run this again; `tapectl drive status --device <device>` shows what answers there.
 ```
 
 The device node the command would open is not there. Every command that opens
@@ -754,8 +754,10 @@ family (`volume init`, `write`, `resume`, `rewrite`, `compact`, `compact-write`,
 `drive cleaned` (that one only when the drive's SCSI generic node is not there either:
 it opens no tape node). That is after the command's own checks, so a label the catalog
 does not know, or nothing staged, is still refused first and for its own reason;
-and it is before anything is opened, so nothing is recorded: no contact, no health
-reading. The exit code is the command's own for an error raised before the drive
+and it is before anything is opened, so nothing is recorded of the drive: no contact,
+no health reading. (What the command did before it is kept: a `collection run` into an
+initialized volume has by then snapshotted and staged, and run again it names the
+`volume write` that is left.) The exit code is the command's own for an error raised before the drive
 was reached (2; 3 for `volume verify`, which means "no verdict").
 
 The usual cause is the plain one: the drive is switched off. Switch it on, wait

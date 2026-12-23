@@ -447,14 +447,14 @@ pub(crate) fn fill_derived_sg_under(root: &Path, backend: &mut LtoBackendConfig)
 /// `why` is the operating system's word for the missing node. The remedies
 /// are the ones that are true for a drive that is off: nothing in the config
 /// needs editing and no cartridge needs naming (the two the old messages
-/// gave). Held by `tests/no_drive_answers.rs` (the words, and every
+/// gave). Nor does it say what was recorded: that is the command's to know,
+/// and a `collection run` has snapshotted and staged by then. Held by `tests/no_drive_answers.rs` (the words, and every
 /// command) and `tests/runtime_text.rs` (worded here and nowhere else).
 pub fn no_drive_answers(device: &str, why: &str) -> String {
     format!(
         "no drive answers at {device} ({why}): the drive is off, unplugged, or not at this \
-         path. Nothing was sent to it and nothing was recorded. Switch it on and check its \
-         cable, then run this again; `tapectl drive status --device {device}` shows what \
-         answers there."
+         path. Switch it on and check its cable, then run this again; \
+         `tapectl drive status --device {device}` shows what answers there."
     )
 }
 

@@ -335,9 +335,8 @@ fn commands_that_open_a_drive(home: &Path) -> Vec<(Vec<String>, i32, Reached)> {
 fn no_drive_answers(device: &str, why: &str) -> String {
     format!(
         "no drive answers at {device} ({why}): the drive is off, unplugged, or not at this \
-         path. Nothing was sent to it and nothing was recorded. Switch it on and check its \
-         cable, then run this again; `tapectl drive status --device {device}` shows what \
-         answers there."
+         path. Switch it on and check its cable, then run this again; \
+         `tapectl drive status --device {device}` shows what answers there."
     )
 }
 
@@ -450,7 +449,6 @@ fn the_message_names_only_what_helps_a_drive_that_is_off() {
     let said = the_message();
     for needle in [
         "the drive is off, unplugged, or not at this path",
-        "Nothing was sent to it and nothing was recorded",
         "Switch it on",
         &format!("`tapectl drive status --device {TAPE}`"),
     ] {
@@ -461,6 +459,9 @@ fn the_message_names_only_what_helps_a_drive_that_is_off() {
         "/dev/sgN",
         "--cartridge",
         "configuration error",
+        // The check knows this of the drive, not of the command: a run may
+        // have snapshotted and staged by now.
+        "nothing was recorded",
     ] {
         assert!(!said.contains(wrong), "{wrong:?} in: {said}");
     }
@@ -568,4 +569,35 @@ fn a_node_that_exists_is_never_said_to_be_a_drive_that_is_off() {
             cli::shown(&out)
         );
     }
+}
+
+/// A `collection run` into a volume already initialized snapshots and
+/// stages before it touches the drive, so with the drive off the sentence
+/// may not say that nothing was recorded.
+#[test]
+fn a_run_that_staged_before_it_met_the_drive_is_not_told_nothing_was_recorded() {
+    let home = home_with_a_drive_that_is_off(Some(SG));
+    let h = home.path();
+    let snapshots = || {
+        let conn = rusqlite::Connection::open(h.join(".tapectl/tapectl.db")).unwrap();
+        cli::count(&conn, "SELECT COUNT(*) FROM snapshots")
+    };
+    let before = snapshots();
+    let out = run(
+        h,
+        &[
+            "collection",
+            "run",
+            "media",
+            "--label",
+            "L6-0005",
+            "--device",
+            TAPE,
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(2), "{}", cli::shown(&out));
+    assert!(stderr.ends_with(&the_message()), "{stderr}");
+    assert_eq!(snapshots(), before + 1, "the run had recorded a snapshot");
+    assert!(!stderr.contains("nothing was recorded"), "{stderr}");
 }
