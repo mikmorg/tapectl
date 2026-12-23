@@ -6454,11 +6454,41 @@ fn two_units_of_one_name_rebuild(b_first: bool) {
         "{detail}"
     );
 
+    // r33 ruling 5: a refused unit goes under the same mark, with its own
+    // reason, and so into `audit` and the retire family's warnings.
+    let marked = |conn: &rusqlite::Connection| {
+        let pending = rebuild::version_conflicts_pending(conn, None).unwrap();
+        assert_eq!(pending.len(), 1, "{pending:?}");
+        let m = &pending[0];
+        assert_eq!(
+            (
+                m.unit.as_str(),
+                m.unit_uuid.as_str(),
+                m.version,
+                m.verdict.as_str()
+            ),
+            ("photos/2019", second_uuid, 7, "refused"),
+            "{m:?}"
+        );
+        assert!(
+            m.fact().contains("refused as another unit of that name"),
+            "{}",
+            m.fact()
+        );
+    };
+    marked(&conn);
+
     // A re-run refuses it again and changes nothing.
     let again = rebuild(&conn, second, &secret, scratch.path()).unwrap();
     assert_eq!(again.refused_units, report.refused_units);
     assert!(again.is_noop(), "{again:?}");
     assert_eq!(copies(&conn, "photos/2019"), 1);
+    marked(&conn);
+    assert_eq!(
+        conflict_events(&conn, rebuild::VERSION_CONFLICT_EVENT),
+        1,
+        "not doubled"
+    );
 }
 
 #[test]
@@ -6490,6 +6520,11 @@ fn a_refused_unit_is_rebuilt_once_the_catalogs_unit_is_renamed() {
 
     assert!(report.refused_units.is_empty(), "{report:?}");
     assert_eq!((report.units, report.stage_sets), (1, 1), "{report:?}");
+    // r33: recorded now, so the refused unit's mark is answered.
+    assert_eq!(report.version_conflicts_settled, vec!["photos/2019 v7"]);
+    assert!(rebuild::version_conflicts_pending(&conn, None)
+        .unwrap()
+        .is_empty());
     assert_eq!(
         unit_with_uuid(&conn, OTHER_UNIT_UUID).as_deref(),
         Some("photos/2019")
@@ -7738,4 +7773,292 @@ fn a_damaged_file_0_that_states_an_unknown_feature_or_names_nothing_records_noth
             );
         }
     }
+}
+
+// ── r33 (the CTO's ruling of 2026-12-22): a version the catalog already
+// holds is the tape's only when its content is ───────────────────────────
+
+/// Tape A, and tape B of the same units at v7 whose `catalog.db` `sql_b`
+/// edited: another catalog's v7 of them. `sql_a` edits tape A's.
+fn two_tapes_edited(sql_a: Option<&str>, sql_b: &str) -> (SealedVolume, SealedVolume) {
+    let keys = FixtureKeys::fresh();
+    let tape = |label, uuid, serial, sql: Option<&str>| {
+        CATALOG_DB_EDIT.with(|e| *e.borrow_mut() = sql.map(str::to_string));
+        build_tape(TapeSpec {
+            catalog_db: CatalogDb::New,
+            mam_serial: serial,
+            cartridge_identity_source: Some("mam"),
+            label,
+            volume_uuid: uuid,
+            keys: &keys,
+            slices_per_unit: 2,
+        })
+    };
+    let a = tape(LABEL, VOL_UUID, "SERIAL-A", sql_a);
+    let b = tape(LABEL_B, VOL_UUID_B, "SERIAL-B", Some(sql_b));
+    (a, b)
+}
+
+/// `photos/2019`'s `file0.bin` one byte longer: other content.
+const ONE_FILE_LONGER: &str = "UPDATE file_versions SET size_bytes = size_bytes + 1
+     WHERE path_id IN (SELECT id FROM paths WHERE path = 'photos/2019/file0.bin')";
+
+fn conflict_events(conn: &rusqlite::Connection, action: &str) -> i64 {
+    conn.query_row(
+        "SELECT COUNT(*) FROM events WHERE action = ?1",
+        [action],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+fn writes_on(conn: &rusqlite::Connection, label: &str, unit_name: &str) -> i64 {
+    conn.query_row(
+        "SELECT COUNT(*) FROM writes w JOIN volumes v ON v.id = w.volume_id
+           JOIN snapshots s ON s.id = w.snapshot_id JOIN units u ON u.id = s.unit_id
+          WHERE v.label = ?1 AND u.name = ?2",
+        [label, unit_name],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// The tape rebuilt second holds other content under `photos/2019` v7 than
+/// the catalog's v7: nothing of it is recorded, no copy is counted, the
+/// rest of the tape rebuilds, and it is marked once, however often the tape
+/// is rebuilt. Both orders: the tape rebuilt first owns the number.
+fn other_content_under_one_version(b_first: bool) {
+    let (mut a, mut b) = two_tapes_edited(None, ONE_FILE_LONGER);
+    let dir = tempfile::tempdir().unwrap();
+    let conn = fresh_db(dir.path());
+    let scratch = tempfile::tempdir().unwrap();
+    let secret = a.operator_secret.clone();
+    let (first, second) = if b_first {
+        (&mut b, &mut a)
+    } else {
+        (&mut a, &mut b)
+    };
+    let (first_label, second_label) = (first.label.clone(), second.label.clone());
+    rebuild(&conn, first, &secret, scratch.path()).expect("the first tape");
+    let files_before = row_counts(&conn);
+
+    let report = rebuild(&conn, second, &secret, scratch.path()).expect("the second tape");
+    assert_eq!(report.version_conflicts.len(), 1, "{report:?}");
+    let c = &report.version_conflicts[0];
+    assert_eq!(
+        (
+            c.volume.as_str(),
+            c.unit.as_str(),
+            c.version,
+            c.verdict.as_str()
+        ),
+        (second_label.as_str(), "photos/2019", 7, "differ"),
+        "{c:?}"
+    );
+    assert!(c.details.contains("photos/2019/file0.bin"), "{c:?}");
+    assert!(
+        c.details.contains(&first_label),
+        "names the other side: {c:?}"
+    );
+    assert!(
+        c.fact().contains("no other copy of that content is known"),
+        "{}",
+        c.fact()
+    );
+    // Nothing of it under the catalog's version: no stage set, write or rows.
+    assert_eq!(stage_sets_of_v7(&conn, "photos/2019"), 1);
+    assert_eq!(writes_on(&conn, &second_label, "photos/2019"), 0);
+    assert_eq!(copies(&conn, "photos/2019"), 1, "not counted as a copy");
+    let count = |t: &str, rows: &[(String, i64)]| rows.iter().find(|r| r.0 == t).unwrap().1;
+    let files_after = row_counts(&conn);
+    assert_eq!(
+        (
+            count("paths", &files_after),
+            count("file_versions", &files_after)
+        ),
+        (
+            count("paths", &files_before),
+            count("file_versions", &files_before)
+        ),
+        "no file row was merged"
+    );
+    // The rest of the tape rebuilt.
+    for (unit_name, _, _) in &UNITS[1..] {
+        assert_eq!(copies(&conn, unit_name), 2, "{unit_name}");
+    }
+    // The mark, read by the one reader.
+    let pending = rebuild::version_conflicts_pending(&conn, None).unwrap();
+    assert_eq!(pending, report.version_conflicts);
+
+    // A second rebuild of that tape says it again and does not double it.
+    let again = rebuild(&conn, second, &secret, scratch.path()).unwrap();
+    assert_eq!(again.version_conflicts, report.version_conflicts);
+    assert!(again.is_noop(), "{again:?}");
+    assert_eq!(conflict_events(&conn, rebuild::VERSION_CONFLICT_EVENT), 1);
+    assert_eq!(
+        rebuild::version_conflicts_pending(&conn, None)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(copies(&conn, "photos/2019"), 1);
+}
+
+#[test]
+fn other_content_under_the_catalogs_version_is_marked_not_recorded_a_then_b() {
+    other_content_under_one_version(false);
+}
+
+#[test]
+fn other_content_under_the_catalogs_version_is_marked_not_recorded_b_then_a() {
+    other_content_under_one_version(true);
+}
+
+/// What is never evidence, and the two exemptions: an mtime alone with
+/// equal hashes; a missing hash with every mtime agreeing (#364's rule); the
+/// unit's own dotfile at another size and hash (#562). Each tape B is the
+/// same content, recorded beside tape A's and counted.
+#[test]
+fn an_mtime_a_missing_hash_and_the_dotfile_are_no_evidence_of_other_content() {
+    let dotfile = |size: i64, hash: &str| {
+        format!(
+            "INSERT INTO paths (unit_id, path) SELECT id, '.tapectl-unit.toml' FROM units;
+             INSERT INTO file_versions (snapshot_id, path_id, kind, size_bytes, sha256)
+               SELECT s.id, p.id, 1, {size}, {hash} FROM snapshots s
+                 JOIN paths p ON p.unit_id = s.unit_id AND p.path = '.tapectl-unit.toml';
+             UPDATE snapshots SET total_size = total_size + {size}, file_count = file_count + 1"
+        )
+    };
+    let (dot_a, dot_b) = (dotfile(300, "zeroblob(32)"), dotfile(317, "randomblob(32)"));
+    for (what, sql_a, sql_b) in [
+        ("mtime alone", None, "UPDATE file_versions SET mtime_ns = 5"),
+        (
+            "no hash on the tape",
+            None,
+            "UPDATE file_versions SET sha256 = NULL",
+        ),
+        ("the dotfile", Some(dot_a.as_str()), dot_b.as_str()),
+    ] {
+        let (mut a, mut b) = two_tapes_edited(sql_a, sql_b);
+        let dir = tempfile::tempdir().unwrap();
+        let conn = fresh_db(dir.path());
+        let scratch = tempfile::tempdir().unwrap();
+        let secret = a.operator_secret.clone();
+        rebuild(&conn, &mut a, &secret, scratch.path()).expect("tape A");
+        let report = rebuild(&conn, &mut b, &secret, scratch.path()).expect("tape B");
+        assert!(report.version_conflicts.is_empty(), "{what}: {report:?}");
+        assert_eq!(report.stage_sets, UNITS.len(), "{what}: {report:?}");
+        for (unit_name, _, _) in UNITS {
+            assert_eq!(copies(&conn, unit_name), 2, "{what}: {unit_name}");
+        }
+        assert_eq!(
+            conflict_events(&conn, rebuild::VERSION_CONFLICT_EVENT),
+            0,
+            "{what}"
+        );
+    }
+}
+
+/// A missing hash AND a moved mtime cannot be told: handled as other
+/// content, under its own word, and judged again at the next rebuild of the
+/// tape. Once the catalog's version has its hashes (it was staged), the same
+/// tape is the same content: recorded, counted, and the mark answered.
+#[test]
+fn a_version_that_cannot_be_told_is_judged_again_at_every_rebuild_of_the_tape() {
+    let (mut a, mut b) = two_tapes_of_one_version();
+    let dir = tempfile::tempdir().unwrap();
+    let conn = fresh_db(dir.path());
+    let scratch = tempfile::tempdir().unwrap();
+    let secret = a.operator_secret.clone();
+    rebuild(&conn, &mut a, &secret, scratch.path()).expect("tape A");
+    // The catalog's photos/2019 v7 as a version never staged: no hash, and
+    // an mtime the tape's rows do not carry.
+    let of_the_unit = "path_id IN (SELECT id FROM paths WHERE path LIKE 'photos/2019/%')";
+    conn.execute_batch(&format!(
+        "CREATE TEMP TABLE kept AS SELECT snapshot_id, path_id, sha256 FROM file_versions
+          WHERE {of_the_unit};
+         UPDATE file_versions SET sha256 = NULL, mtime_ns = 9 WHERE {of_the_unit}"
+    ))
+    .unwrap();
+
+    let report = rebuild(&conn, &mut b, &secret, scratch.path()).expect("tape B");
+    assert_eq!(report.version_conflicts.len(), 1, "{report:?}");
+    let c = &report.version_conflicts[0];
+    assert_eq!(
+        (c.unit.as_str(), c.verdict.as_str()),
+        ("photos/2019", "unknown")
+    );
+    assert!(c.fact().contains("cannot be told"), "{}", c.fact());
+    assert_eq!(copies(&conn, "photos/2019"), 1, "handled as other content");
+    assert_eq!(writes_on(&conn, LABEL_B, "photos/2019"), 0);
+    // Judged again, the same answer: said again, one mark.
+    let again = rebuild(&conn, &mut b, &secret, scratch.path()).unwrap();
+    assert_eq!(again.version_conflicts, report.version_conflicts);
+    assert_eq!(conflict_events(&conn, rebuild::VERSION_CONFLICT_EVENT), 1);
+
+    // The catalog's version is staged: its hashes are there.
+    conn.execute_batch(
+        "UPDATE file_versions SET sha256 = (SELECT k.sha256 FROM kept k
+            WHERE k.snapshot_id = file_versions.snapshot_id
+              AND k.path_id = file_versions.path_id)
+          WHERE EXISTS (SELECT 1 FROM kept k WHERE k.snapshot_id = file_versions.snapshot_id
+                          AND k.path_id = file_versions.path_id)",
+    )
+    .unwrap();
+    let settled = rebuild(&conn, &mut b, &secret, scratch.path()).unwrap();
+    assert!(settled.version_conflicts.is_empty(), "{settled:?}");
+    assert_eq!(settled.version_conflicts_settled, vec!["photos/2019 v7"]);
+    assert_eq!(copies(&conn, "photos/2019"), 2, "recorded and counted");
+    assert!(rebuild::version_conflicts_pending(&conn, None)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        conflict_events(&conn, rebuild::VERSION_CONFLICT_SETTLED_EVENT),
+        1
+    );
+    // And nothing more at the next run.
+    assert!(rebuild(&conn, &mut b, &secret, scratch.path())
+        .unwrap()
+        .is_noop());
+    assert_eq!(
+        conflict_events(&conn, rebuild::VERSION_CONFLICT_SETTLED_EVENT),
+        1
+    );
+}
+
+/// A catalog an earlier build already merged (ruling 7): the tape's staging
+/// is attached under the catalog's version and the lists differ. Reported and
+/// marked `merged`; nothing is detached, and the count stands.
+#[test]
+fn a_catalog_an_earlier_build_merged_is_reported_and_left_as_it_is() {
+    let (mut a, mut b) = two_tapes_of_one_version();
+    let dir = tempfile::tempdir().unwrap();
+    let conn = fresh_db(dir.path());
+    let scratch = tempfile::tempdir().unwrap();
+    let secret = a.operator_secret.clone();
+    rebuild(&conn, &mut a, &secret, scratch.path()).expect("tape A");
+    rebuild(&conn, &mut b, &secret, scratch.path()).expect("tape B");
+    // As the earlier build left it: both stagings under v7, and the list
+    // the other tape's, which won each path.
+    conn.execute_batch(ONE_FILE_LONGER).unwrap();
+    let before = row_counts(&conn);
+
+    let report = rebuild(&conn, &mut b, &secret, scratch.path()).expect("tape B again");
+    assert_eq!(report.version_conflicts.len(), 1, "{report:?}");
+    let c = &report.version_conflicts[0];
+    assert_eq!(
+        (c.unit.as_str(), c.verdict.as_str()),
+        ("photos/2019", "merged")
+    );
+    assert!(c.fact().contains("is counted as a copy"), "{}", c.fact());
+    assert!(c.way_on().contains("the count stands"), "{}", c.way_on());
+    assert_eq!(before, row_counts(&conn), "no repair");
+    assert_eq!(copies(&conn, "photos/2019"), 2, "the count stands");
+    assert_eq!(stage_sets_of_v7(&conn, "photos/2019"), 2);
+    assert_eq!(
+        rebuild::version_conflicts_pending(&conn, None)
+            .unwrap()
+            .len(),
+        1
+    );
 }

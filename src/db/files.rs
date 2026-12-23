@@ -211,37 +211,7 @@ pub fn insert_version(
     entries: impl IntoIterator<Item = Result<FileEntry>>,
 ) -> Result<usize> {
     let unit_id = unit_of(conn, snapshot_id)?;
-    conn.execute_batch(
-        "CREATE TEMP TABLE IF NOT EXISTS version_files_in (
-             seq         INTEGER PRIMARY KEY,
-             path        TEXT NOT NULL,
-             kind        INTEGER NOT NULL,
-             size_bytes  INTEGER NOT NULL,
-             mtime_ns    INTEGER,
-             sha256      BLOB,
-             link_target TEXT
-         );
-         DELETE FROM temp.version_files_in;",
-    )?;
-    let written = (|| -> Result<usize> {
-        {
-            let mut gather = conn.prepare(
-                "INSERT INTO temp.version_files_in
-                     (path, kind, size_bytes, mtime_ns, sha256, link_target)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )?;
-            for entry in entries {
-                let e = entry?;
-                gather.execute(params![
-                    e.path,
-                    e.kind,
-                    e.size_bytes,
-                    e.mtime_ns,
-                    e.sha256.as_ref().map(|h| h.as_slice()),
-                    e.link_target,
-                ])?;
-            }
-        }
+    gathered(conn, entries, || {
         conn.execute(
             "INSERT INTO paths (unit_id, path)
              SELECT ?1, t.path FROM temp.version_files_in t
@@ -260,6 +230,48 @@ pub fn insert_version(
               ORDER BY t.seq",
             params![snapshot_id, unit_id],
         )?)
+    })
+}
+
+/// Run `f` over `entries` gathered in the TEMP table `version_files_in`
+/// (`seq` is the order they came in), which is emptied before and after.
+fn gathered<R>(
+    conn: &Connection,
+    entries: impl IntoIterator<Item = Result<FileEntry>>,
+    f: impl FnOnce() -> Result<R>,
+) -> Result<R> {
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS version_files_in (
+             seq         INTEGER PRIMARY KEY,
+             path        TEXT NOT NULL,
+             kind        INTEGER NOT NULL,
+             size_bytes  INTEGER NOT NULL,
+             mtime_ns    INTEGER,
+             sha256      BLOB,
+             link_target TEXT
+         );
+         DELETE FROM temp.version_files_in;",
+    )?;
+    let written = (|| -> Result<R> {
+        {
+            let mut gather = conn.prepare(
+                "INSERT INTO temp.version_files_in
+                     (path, kind, size_bytes, mtime_ns, sha256, link_target)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for entry in entries {
+                let e = entry?;
+                gather.execute(params![
+                    e.path,
+                    e.kind,
+                    e.size_bytes,
+                    e.mtime_ns,
+                    e.sha256.as_ref().map(|h| h.as_slice()),
+                    e.link_target,
+                ])?;
+            }
+        }
+        f()
     })();
     // Emptied on every outcome: the TEMP table lives as long as the
     // connection, and a failed batch must not leak into the next one.
@@ -268,6 +280,91 @@ pub fn insert_version(
     let written = written?;
     cleared?;
     Ok(written)
+}
+
+/// What [`compare_version`] counted, of the paths a tape lists for a version
+/// against the catalog's rows of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListComparison {
+    /// Rows in the tape's list, and in the catalog's.
+    pub tape_rows: i64,
+    pub catalog_rows: i64,
+    /// Paths of the tape's list the catalog's version does not hold.
+    pub only_on_tape: i64,
+    /// Paths both hold with another kind or link target, or, for a regular
+    /// file, another size or another sha256 where both record one.
+    pub changed: i64,
+    /// Regular files both hold where a side records no sha256.
+    pub unhashed: i64,
+    /// Paths both hold, directories aside, with another mtime.
+    pub mtime_moved: i64,
+    /// The catalog's size of the unit's dotfile less the tape's.
+    pub dotfile_delta: i64,
+    /// The first ten paths counted in `only_on_tape` or `changed`.
+    pub examples: Vec<String>,
+}
+
+/// Compare `entries`, a tape's list of the version `snapshot_id` is in the
+/// catalog, with the catalog's rows, writing nothing (r33, the CTO's ruling
+/// of 2026-12-22). The unit's own dotfile is compared by kind only, as
+/// `stage create` compares it (#562): tapectl rewrites it. A path the
+/// catalog holds and the tape does not is not counted.
+pub fn compare_version(
+    conn: &Connection,
+    snapshot_id: i64,
+    entries: impl IntoIterator<Item = Result<FileEntry>>,
+) -> Result<ListComparison> {
+    // `fv.kind IS NULL` is a path the catalog's version lacks.
+    const CHANGED: &str = "(t.kind <> fv.kind OR t.link_target IS NOT fv.link_target
+          OR (t.kind = 1 AND t.path <> ?3
+              AND (t.size_bytes <> fv.size_bytes
+                   OR (t.sha256 IS NOT NULL AND fv.sha256 IS NOT NULL AND t.sha256 <> fv.sha256))))";
+    const BOTH: &str = "temp.version_files_in t
+          LEFT JOIN paths p ON p.unit_id = ?2 AND p.path = t.path
+          LEFT JOIN file_versions fv ON fv.snapshot_id = ?1 AND fv.path_id = p.id";
+    let unit_id = unit_of(conn, snapshot_id)?;
+    let dotfile = crate::unit::dotfile::UNIT_DOTFILE;
+    let bound = params![snapshot_id, unit_id, dotfile];
+    gathered(conn, entries, || {
+        let mut found = conn.query_row(
+            &format!(
+                "SELECT COUNT(*),
+                        (SELECT COUNT(*) FROM file_versions WHERE snapshot_id = ?1),
+                        COALESCE(SUM(fv.kind IS NULL), 0),
+                        COALESCE(SUM(fv.kind IS NOT NULL AND {CHANGED}), 0),
+                        COALESCE(SUM(t.kind = 1 AND fv.kind = 1 AND t.path <> ?3
+                                     AND (t.sha256 IS NULL OR fv.sha256 IS NULL)), 0),
+                        COALESCE(SUM(fv.kind IS NOT NULL AND t.kind <> 0 AND t.path <> ?3
+                                     AND t.mtime_ns IS NOT fv.mtime_ns), 0),
+                        COALESCE(SUM(CASE WHEN t.path = ?3 AND fv.kind IS NOT NULL
+                                          THEN fv.size_bytes - t.size_bytes ELSE 0 END), 0)
+                   FROM {BOTH}"
+            ),
+            bound,
+            |r| {
+                Ok(ListComparison {
+                    tape_rows: r.get(0)?,
+                    catalog_rows: r.get(1)?,
+                    only_on_tape: r.get(2)?,
+                    changed: r.get(3)?,
+                    unhashed: r.get(4)?,
+                    mtime_moved: r.get(5)?,
+                    dotfile_delta: r.get(6)?,
+                    examples: Vec::new(),
+                })
+            },
+        )?;
+        if found.only_on_tape + found.changed > 0 {
+            found.examples = conn
+                .prepare(&format!(
+                    "SELECT t.path FROM {BOTH} WHERE fv.kind IS NULL OR {CHANGED}
+                      ORDER BY t.seq LIMIT 10"
+                ))?
+                .query_map(bound, |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+        }
+        Ok(found)
+    })
 }
 
 /// Fill in the sha256 of every file of a staging's version that has none

@@ -81,9 +81,17 @@ pub enum CatalogCommands {
     /// unit the catalog gives another name or owner than the tape does is
     /// reported and left as it is; with none refused, the run then exits 1.
     ///
+    /// A version on the tape that the catalog already holds under that number
+    /// with other content, or that cannot be told from it, is not recorded
+    /// and counts as no copy; the rest of the tape is rebuilt and the run
+    /// exits 1. It is reported (`conflict:`), with how to read the tape, and
+    /// marked: `audit` and the commands that give the volume up name it
+    /// until a later rebuild of the tape finds it the same.
+    ///
     /// Exit status: 0 = done; 1 = done, a unit's name or owner disagrees with
-    /// the catalog's, left as it is; 2 = an error or a refusal, of the tape or
-    /// of one of its units; 75 = the catalog was busy.
+    /// the catalog's, left as it is, or a version on the tape is not the
+    /// catalog's version of that number; 2 = an error or a refusal, of the
+    /// tape or of one of its units; 75 = the catalog was busy.
     Rebuild {
         /// Rebuild from a sealed tape volume.
         ///
@@ -945,6 +953,12 @@ fn dispatch(
                 // Review 15 Q12 (SC2-1, ADR-0012 item 365): the units whose
                 // catalog name or owner this tape disagrees with.
                 obj["units_disagreeing"] = units_disagreeing_json(&report);
+                // r33: the versions not recorded as the catalog's, each
+                // marked, and the marks this run answered.
+                obj["version_conflicts"] =
+                    report.version_conflicts.iter().map(|c| c.json()).collect();
+                obj["version_conflicts_settled"] =
+                    serde_json::json!(report.version_conflicts_settled);
                 let (doc, code) = rebuild_json_end(obj, end)?;
                 crate::render::print_json(&doc);
                 return Ok(code);
@@ -965,7 +979,10 @@ fn dispatch(
                         report.load_count_at_write
                     )
                 );
-                if report.is_noop() && report.refused_units.is_empty() {
+                if report.is_noop()
+                    && report.refused_units.is_empty()
+                    && report.version_conflicts.is_empty()
+                {
                     println!("  no changes — the catalog already knew this volume");
                 } else if report.is_noop() {
                     println!("  no changes");
@@ -1069,6 +1086,15 @@ fn dispatch(
                 }
                 for line in disagreeing_lines(&report) {
                     println!("{line}");
+                }
+                // r33, said on every run as a refused unit is.
+                for c in &report.version_conflicts {
+                    println!("  conflict: {}", c.fact());
+                    println!("    {}", c.details);
+                    println!("    {}", c.way_on());
+                }
+                for settled in &report.version_conflicts_settled {
+                    println!("  settled: {settled} is the catalog's version, and is recorded");
                 }
                 // #478, outside the is_noop() branch for the same reason: a
                 // range is a fact about the tape, said on every run.
@@ -1882,9 +1908,26 @@ fn rebuild_end(report: &RebuildReport) -> RebuildEnd {
     if let Some(err) = refused_error(report) {
         return RebuildEnd::Refused(err);
     }
-    match disagreeing_text(report) {
-        Some(text) => RebuildEnd::Disagreeing(text),
-        None => RebuildEnd::Done,
+    // r33 ruling 2: exit 1, with whatever disagrees.
+    let mut texts: Vec<String> = disagreeing_text(report).into_iter().collect();
+    if !report.version_conflicts.is_empty() {
+        let names: Vec<String> = report
+            .version_conflicts
+            .iter()
+            .map(|c| format!("{} v{} ({})", c.unit, c.version, c.verdict))
+            .collect();
+        texts.push(format!(
+            "{} on this tape {} not the catalog's version of that number: {}; each is \
+             marked, and `tapectl audit` names it until it is settled",
+            crate::render::plural(names.len() as i64, "version", "versions"),
+            if names.len() == 1 { "is" } else { "are" },
+            names.join(", ")
+        ));
+    }
+    if texts.is_empty() {
+        RebuildEnd::Done
+    } else {
+        RebuildEnd::Disagreeing(texts.join("; "))
     }
 }
 
