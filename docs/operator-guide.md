@@ -2452,6 +2452,14 @@ code, is in the [command reference](cli/README.md#exit-codes)):
 | `status` | shown | — | the catalog could not be read (not initialized, or damaged); 75, not 2, when it was only busy | — |
 | every other command | it ran, whatever it found | — | an error, including a usage error | — |
 
+From 2.5.0, within 2.x: an exit code keeps its meaning and none is reused; the table
+here is the whole list. Under `--json` a key keeps its name and type, keys are only
+added, and a document that is a list stays a list. A code or key that must change
+moves the minor version and is named in that release's notes. Not stable: the words of
+messages, the strings in `status`'s `next` and `audit`'s `action` (they are commands
+for a person), and table layouts. `tapectl --version` says which release a script is
+talking to.
+
 Any command that opens the catalog exits 75 when another tapectl process held
 it too long: nothing changed, run it again (`volume verify` exits 3 there).
 

@@ -125,14 +125,25 @@ fn render_index(cmd: &Command) -> String {
     out
 }
 
+/// What a script may rely on within 2.x: the head of the exit-code table, and
+/// the operator guide's "Scripting against tapectl" in the same words.
+pub const CONTRACT: &str =
+    "From 2.5.0, within 2.x: an exit code keeps its meaning and none is reused; the table \
+     here is the whole list. Under `--json` a key keeps its name and type, keys are only \
+     added, and a document that is a list stays a list. A code or key that must change \
+     moves the minor version and is named in that release's notes. Not stable: the words of \
+     messages, the strings in `status`'s `next` and `audit`'s `action` (they are commands \
+     for a person), and table layouts. `tapectl --version` says which release a script is \
+     talking to.";
+
 /// The CLI's one exit-code table (ADR-0012 item 212), from
 /// `tapectl::error::EXIT_CODE_TABLE`: the reference renders the constant, so
 /// the table cannot drift from the codes the binary uses.
 pub fn render_exit_codes() -> String {
-    let mut out = String::from(
-        "\n## Exit codes\n\nEvery code tapectl exits with. A command's own `--help` names the codes it \
+    let mut out = format!(
+        "\n## Exit codes\n\n{CONTRACT}\n\nEvery code tapectl exits with. A command's own `--help` names the codes it \
          uses; under `--json` an error is one JSON document on stdout, \
-         `{\"error\": …, \"exit_code\": N}`, with the same code.\n\n\
+         `{{\"error\": …, \"exit_code\": N}}`, with the same code.\n\n\
          | Exit | Meaning | Commands |\n|---|---|---|\n",
     );
     for row in tapectl::error::EXIT_CODE_TABLE {

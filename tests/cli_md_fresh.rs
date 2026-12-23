@@ -91,3 +91,19 @@ fn a_commands_own_version_option_is_in_the_reference() {
         assert!(!page.contains("- `-h, --help`"), "{name}");
     }
 }
+
+/// What a script may rely on is said in the same words at the head of the
+/// reference's exit-code table and in the operator guide.
+#[test]
+fn the_operator_guide_repeats_the_references_contract_for_scripts() {
+    let words = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let guide = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/operator-guide.md"),
+    )
+    .unwrap();
+    let scripting = words(section(&guide, "### Scripting against tapectl"));
+    let contract = words(render::CONTRACT);
+    assert!(contract.contains("keeps its meaning"), "{contract}");
+    assert!(scripting.contains(&contract), "{scripting}");
+    assert!(words(&render::render_exit_codes()).contains(&contract));
+}

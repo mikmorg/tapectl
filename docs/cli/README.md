@@ -214,6 +214,8 @@ Accepted by every command, before or after the subcommand.
 
 ## Exit codes
 
+From 2.5.0, within 2.x: an exit code keeps its meaning and none is reused; the table here is the whole list. Under `--json` a key keeps its name and type, keys are only added, and a document that is a list stays a list. A code or key that must change moves the minor version and is named in that release's notes. Not stable: the words of messages, the strings in `status`'s `next` and `audit`'s `action` (they are commands for a person), and table layouts. `tapectl --version` says which release a script is talking to.
+
 Every code tapectl exits with. A command's own `--help` names the codes it uses; under `--json` an error is one JSON document on stdout, `{"error": …, "exit_code": N}`, with the same code.
 
 | Exit | Meaning | Commands |
