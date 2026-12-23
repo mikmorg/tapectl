@@ -542,7 +542,8 @@ fn drives_are_real() -> bool {
 /// - every WRITE path: [`crate::tape::media_detect::ensure_medium_loaded`];
 /// - every READ path: `contact_runner::ReadCheck::check`, the one way a
 ///   read path reaches the drive;
-/// - `drive cleaned`, before its identity read (`cli::drive`).
+/// - `drive cleaned`, before its identity read (`cli::drive`), when its sg
+///   node is not there either.
 ///
 /// A drive whose sg node is derived from the tape node has neither when it
 /// is off, and the strict resolver, which always refused that, now refuses

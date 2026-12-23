@@ -2263,8 +2263,15 @@ pub fn cleaned(
         Some(identity) => identity,
         None => {
             // Review 17 U1: a drive that is off gives no serial either, and
-            // "check that device_sg is this drive's" is not its remedy.
-            drive_identity::ensure_drive_answers(device)?;
+            // "check that device_sg is this drive's" is not its remedy. The
+            // identity comes from either node, so the drive is off only when
+            // its sg node is not there either: one that answers is a drive
+            // that is on, whatever became of its tape node.
+            if backend.device_sg.is_empty()
+                || drive_identity::node_absent(&backend.device_sg).is_some()
+            {
+                drive_identity::ensure_drive_answers(device)?;
+            }
             drive_identity::read_identity(backend)
         }
     };

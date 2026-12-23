@@ -751,7 +751,8 @@ the drive says this one line where it would first touch the drive: the write
 family (`volume init`, `write`, `resume`, `rewrite`, `compact`, `compact-write`,
 `collection run`, `cartridge erase`), every read (`volume verify`, `identify`,
 `read-slices`, `compact-read`, `restore`, `catalog rebuild`), `drive poll` and
-`drive cleaned`. That is after the command's own checks, so a label the catalog
+`drive cleaned` (that one only when the drive's SCSI generic node is not there either:
+it opens no tape node). That is after the command's own checks, so a label the catalog
 does not know, or nothing staged, is still refused first and for its own reason;
 and it is before anything is opened, so nothing is recorded: no contact, no health
 reading. The exit code is the command's own for an error raised before the drive
