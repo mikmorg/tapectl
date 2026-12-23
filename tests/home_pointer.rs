@@ -598,7 +598,9 @@ fn a_home_that_lost_its_catalog_comes_back_by_the_ways_the_error_names() {
         "the archive's own escrow identity"
     );
     ok(&["status"]);
-    // The rebuild gets as far as the drive.
+    // The rebuild gets as far as the drive: one that is off, which it says
+    // at its first touch of it (review 17 U1; until then, the open's own
+    // `os error 2`).
     let operator_key = old.join("op-primary.age.key");
     let no_drive = tmp.path().join("no-drive");
     let out = tapectl(&[
@@ -611,7 +613,7 @@ fn a_home_that_lost_its_catalog_comes_back_by_the_ways_the_error_names() {
         no_drive.to_str().unwrap(),
     ]);
     assert!(
-        stderr(&out).contains(&format!("open {}", no_drive.display())),
+        stderr(&out).contains(&format!("no drive answers at {}", no_drive.display())),
         "{}",
         stderr(&out)
     );
