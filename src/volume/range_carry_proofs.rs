@@ -1122,6 +1122,57 @@ fn compact_finish(h: &Home, label: &str) -> Result<()> {
     recovery::compact_finish(&h.conn, &h.config, label, true).map(|_| ())
 }
 
+/// The slices in staging: rows whose file is there.
+fn slices_in_staging(h: &Home) -> usize {
+    h.conn
+        .prepare("SELECT staging_path FROM stage_slices WHERE staging_path IS NOT NULL")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .filter(|p| std::path::Path::new(p.as_ref().unwrap()).exists())
+        .count()
+}
+
+/// Compaction's second step is `volume write`. What it adds to a bare write,
+/// the release of staging after the seal, takes the compaction's slices
+/// before `compact-finish` runs; the finish reads the catalog, never staging,
+/// and retires the source all the same.
+#[test]
+fn compactions_write_step_is_volume_write_and_its_release_leaves_compact_finish_whole() {
+    let mut h = Home::new(None, 1, "64K");
+    h.unit(
+        TENANT_ONE,
+        B1,
+        files("bravo-reel", &[50_000, 50_000, 50_000], 2),
+    );
+    h.stage(B1);
+    for label in ["CW-SRC", "CW-DST"] {
+        h.volume(label);
+    }
+    write_full(&mut h, "CW-SRC", Warn::Never);
+    assert_eq!(slices_in_staging(&h), 0, "the first write released them");
+
+    let read = compact_read_from(&h, "CW-SRC").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((read.slices_read, slices_in_staging(&h)), (3, 3));
+    write_full(&mut h, "CW-DST", Warn::Never);
+    assert_eq!(slices_in_staging(&h), 0, "`volume write` released them");
+    compact_finish(&h, "CW-SRC").unwrap_or_else(|e| panic!("{e}"));
+
+    assert_eq!(volume_status(&h.conn, "CW-SRC"), "retired");
+    assert_eq!(snapshot_status(&h.conn, B1), "current");
+    let mut b = bay(&h, "CW-DST", &[]);
+    let (r, dest) = restore(
+        &h,
+        B1,
+        What::Unit,
+        Some("CW-DST"),
+        &RestoreOptions::default(),
+        &mut b,
+    );
+    r.unwrap_or_else(|e| panic!("restore: {e}"));
+    assert_restored(&h, B1, dest.path());
+}
+
 /// A range-only source is compacted: read, written as the run it was onto a
 /// new volume, and retired by `compact-finish`, which first asks that every
 /// slice it holds is held elsewhere. The destination holds a range of 1-2,

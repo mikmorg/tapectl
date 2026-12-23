@@ -357,8 +357,8 @@ else
     REPORT="$RUN/REPORT.md"; : > "$REPORT"
 fi
 
-# Every command that writes a tape here (`volume write`, `volume compact-write`,
-# `collection run`) passes --yes: it answers the quiet-host
+# Every command that writes a tape here (`volume write`, `collection run`)
+# passes --yes: it answers the quiet-host
 # pre-flight (ADR-0012, 2026-09-24 amendment, item 7), which a non-interactive
 # run without --yes declines as an ADR-0008 Tier-2 question. None of those
 # commands asks anything else, and --yes reaches no Tier-3 refusal; the
@@ -2278,9 +2278,10 @@ scenario_tape_only_and_reclaim() {
 # leaving docs v1 and big v1 as VOL-E's only live content — under
 # bootstrap_config's utilization_threshold=0.95 that is enough for
 # `report compaction-candidates` to flag VOL-E. compact-read pulls those
-# live slices to staging; compact-finish is asserted to REFUSE before
-# compact-write has given docs/big a copy anywhere else, then to SUCCEED
-# once VOL-G holds one.
+# live slices to staging, and an ordinary `volume write` puts them on VOL-G;
+# compact-finish is asserted to REFUSE before that write has given docs/big a
+# copy anywhere else, then to SUCCEED once VOL-G holds one, whatever that
+# write released of staging after its seal.
 cp_skip_single_cartridge() {
     skip "cp.scenario" "compaction needs 4 simultaneously-distinct volumes (VOL-E/F/H/G) — impossible under --single-cartridge"
     return $?
@@ -2399,7 +2400,7 @@ cp_compact_finish_refused_first() {
 }
 
 # `vinit` is not optional here, and its absence was a third latent defect
-# (issue #198): `compact-write --destination VOL-G` resolves VOL-G as an
+# (issue #198): the write to VOL-G resolves VOL-G as an
 # existing volume row, so without `volume init` it fails with a bare
 # "volume not found: VOL-G". Nothing caught it because the scenario had
 # never reached this step — cp.reclaim_v1_photos died six checks earlier.
@@ -2408,7 +2409,7 @@ cp_compact_finish_refused_first() {
 cp_write_volg() {
     next_tape VOL-G || return 1
     vinit VOL-G || return 1
-    TCTL volume compact-write --to VOL-G --device "$TAPE_DEV" --yes
+    TCTL volume write VOL-G --device "$TAPE_DEV" --yes
 }
 
 # --yes because this act is now ADR-0008 Tier 2 (issue #147): finishing the
