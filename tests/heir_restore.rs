@@ -11863,6 +11863,7 @@ fn fatal_leg(
     );
 }
 
+const COUNT_WORDS: &str = "FATAL: could not count the paths the damaged-file list names: ";
 const NAMES_WORDS: &str =
     "FATAL: could not write the list of the paths the damaged-file list names: ";
 const REMOVAL_WORDS: &str = "FATAL: could not remove a list the unit before left: ";
@@ -11933,13 +11934,14 @@ fn a_merged_damaged_file_list_is_never_the_unit_befores() {
 /// writes one, the run ends with the work directory's FATAL naming that list,
 /// and the later unit's damaged-file list is left as it was: `rm` cannot
 /// remove each of the three; `sed` ends 4 and grep ends 2 on the later unit's
-/// list (no status of grep's but 1 is let through); `cat` ends 1 on
+/// list (no status of grep's but 1 is let through), as it is read before tar
+/// runs and as what is left on it is counted; `cat` ends 1 on
 /// `list.old` and `sort` ends 2 (each under `--no-file-check`); the awk that
 /// keeps the paths ends 2 (with the check). The list that keeps the paths is
 /// written once and counted once for each unit (write_held), so the later
 /// unit's write is the third call of `cat` or of that awk; so is each list of
-/// the damaged-file list's paths (the later unit's merge read is the third
-/// `sed` on its list, and the seventh grep of the run). A list that names no
+/// the damaged-file list's paths (the later unit's is the first `sed` on its
+/// list, and the fourth grep of the run). A list that names no
 /// path (grep's 1, the one status let through) is the truth.
 #[test]
 fn a_merged_list_that_cannot_be_made_anew_ends_the_run() {
@@ -11982,6 +11984,20 @@ fn a_merged_list_that_cannot_be_made_anew_ends_the_run() {
             faults::nth_call(site::LATER_MERGE_GREP, "    cat >/dev/null\n    exit 2"),
             NAMES_WORDS,
             "/list.old",
+        ),
+        (
+            "sed ends 4 as what is left on the list is counted",
+            true,
+            faults::nth_call(site::LATER_LEFT_SED, "    exit 4"),
+            COUNT_WORDS,
+            "status 4",
+        ),
+        (
+            "grep ends 2 as what is left on the list is counted",
+            true,
+            faults::nth_call(site::LATER_LEFT_GREP, "    cat >/dev/null\n    exit 2"),
+            COUNT_WORDS,
+            "status 1",
         ),
         (
             "cat ends 1 on list.old",
@@ -16489,6 +16505,123 @@ fn a_units_own_damaged_file_list_is_restored_by_the_run_that_finishes_this_ones(
         );
         assert_restored(t, UNIT_B, &to);
     }
+}
+
+/// A read of the damaged-file list, or of the named paths, that fails is never
+/// "nothing is left": a repair of a unit that holds a file of the list's name
+/// itself, and a run with `--no-file-check` whose list names no path of the
+/// unit, end with the work directory's FATAL and no verdict, the list as it was.
+/// The same command again, the fault gone, ends as it should.
+#[test]
+fn a_list_that_cannot_be_read_is_never_an_empty_one() {
+    use faults::{Nth, Site};
+    let sed = |n| Nth {
+        site: site::UNIT_LIST_PATHS,
+        n,
+    };
+    let grep = |args| Nth {
+        site: Site { tool: "grep", args },
+        n: 1,
+    };
+    let named = "'-xF .tapectl-damaged-files.txt '*/want.paths";
+    let rest = "'-vxF .tapectl-damaged-files.txt '*/want.paths";
+    for (what, at, status, words) in [
+        (
+            "the count",
+            sed(3),
+            4,
+            "could not count the paths the damaged-file list names",
+        ),
+        (
+            "the own name",
+            grep(named),
+            2,
+            "could not read the list of the named paths",
+        ),
+        (
+            "the rest",
+            grep(rest),
+            2,
+            "could not write the list of the named paths",
+        ),
+    ] {
+        let t = with_an_archived_list(false);
+        let h = walker(t);
+        let kb = key(&h, Who::TenantB);
+        let rows = list_rows(&h, &kb, UNIT_B);
+        let bad = if row(&rows, heir::LIST_MEMBER.0).1 == 2 {
+            3
+        } else {
+            2
+        };
+        h.flip(slice_pos(t, UNIT_B, bad), 300);
+        let to = h.dest("own");
+        let o = walk(&h, &["--restore", "--key", &kb, "--to", dest_str(&to)]);
+        assert_eq!(o.code, 1, "{what}: {}", o.all());
+        let before = damaged_list(&to);
+        assert_eq!(before.len(), 2, "{what}, control: {before:?}");
+        mend(t, &h);
+        let list = to.join(heir::LIST_MEMBER.0);
+        let args = [
+            "--restore",
+            "--key",
+            &kb,
+            "--paths-from",
+            list.to_str().unwrap(),
+            "--to",
+            dest_str(&to),
+        ];
+        h.inject(&faults::nth_call(at, &format!("    exit {status}")));
+        let o = walk(&h, &args);
+        assert!(
+            !state_mark(&h, "acted").is_empty(),
+            "{what}: no fault acted"
+        );
+        assert_eq!(o.code, 1, "{what}: {}", o.all());
+        assert!(o.stderr.contains(words), "{what}: {}", o.all());
+        assert!(!o.stdout.contains("RESTORE "), "{what}: {}", o.all());
+        assert_eq!(damaged_list(&to), before, "{what}");
+        // The stand-in acts once: its count goes on.
+        let o = walk(&h, &args);
+        assert_eq!(o.code, 0, "{what}: {}", o.all());
+        assert_restored(t, UNIT_B, &to);
+    }
+
+    let t = two();
+    let h = walker(t);
+    let kb = key(&h, Who::TenantB);
+    let to = h.dest("none");
+    let args = ["--restore", "--key", &kb, "--to", dest_str(&to)];
+    let o = walk(&h, &args);
+    assert_eq!(o.code, 0, "{}", o.all());
+    let list = to.join(heir::LIST_MEMBER.0);
+    let uuid = &t.unit_uuids[UNIT_B];
+    let text =
+        format!("#tapectl-damaged-files\t1\tunit={UNIT_B}\tuuid={uuid}\tversion=1\nno/such/path\n");
+    std::fs::write(&list, &text).unwrap();
+    let args = [&args[..], &["--no-file-check"]].concat();
+    h.inject(&faults::nth_call(sed(1), "    exit 4"));
+    let o = walk(&h, &args);
+    assert!(
+        !state_mark(&h, "acted").is_empty(),
+        "no fault acted: {}",
+        o.all()
+    );
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        o.stderr.contains("could not count the paths"),
+        "{}",
+        o.all()
+    );
+    assert!(!o.stdout.contains("RESTORE "), "{}", o.all());
+    assert_eq!(std::fs::read_to_string(&list).unwrap(), text);
+    let o = walk(&h, &args);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        o.stdout.contains("RESTORE INCOMPLETE: 1 path"),
+        "{}",
+        o.all()
+    );
 }
 
 /// A repair killed at its end can leave the list empty or with its header cut,

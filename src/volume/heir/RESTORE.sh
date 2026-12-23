@@ -3414,6 +3414,12 @@ write_held() { # <list> <what the list is> <command...>
 listed_lines() { # <damaged-file list>
   sed -n '2,$p' "$1" | { grep -v '^$' || [ "$?" -eq 1 ]; }
 }
+# How many they are, in LIST_LEFT. A list that cannot be read is never an
+# empty one.
+count_listed() { # <damaged-file list>
+  LIST_LEFT=$(listed_lines "$1" | wc -l | tr -d ' ') ||
+    die_io "could not count the paths the damaged-file list names" "the count ended with status $?"
+}
 
 # The paths (escaped) of every member of a table that begins in the slices
 # listed in $WORK/bad.numbers, or the file $2 (one number a line): a folder is a member
@@ -4529,7 +4535,8 @@ continue_unit() { # <destination>
   fi
   if [ ! -s "$WORK/want.paths" ] && [ "$NO_FILE_CHECK" = 1 ]; then
     note "--no-file-check: the restored files were not checked against the file table, and the damaged-file list in $dest names no path to restore: it is kept."
-    DAMAGED_TOTAL=$((DAMAGED_TOTAL + $(listed_lines "$dest/.tapectl-damaged-files.txt" | wc -l)))
+    count_listed "$dest/.tapectl-damaged-files.txt"
+    DAMAGED_TOTAL=$((DAMAGED_TOTAL + LIST_LEFT))
     reseal
     print_id_map "$U_POS" "$U_IDM"
     UNITS_DONE=$((UNITS_DONE + 1))
@@ -4762,7 +4769,7 @@ merge_damaged_list() { # <destination> <requested and brought paths file>
     die_io "could not write the merged damaged-file list" "$WORK/list.new"
   if [ -s "$WORK/list.new" ]; then
     write_damaged_list "$1" "$WORK/list.new"
-    LIST_LEFT=$(listed_lines "$list" | wc -l | tr -d ' ')
+    count_listed "$list"
   else
     drop_list "$1"
     LIST_LEFT=0
@@ -4778,13 +4785,18 @@ restore_listed() { # <destination> <how>
     restore_paths "$@"
     return
   fi
-  if grep -xF "$own" "$WORK/want.paths" >/dev/null; then named=1; fi
-  LIST_LEFT=$(listed_lines "$1/$own" | wc -l | tr -d ' ')
+  # grep ends 1 when it finds none, and that alone passes.
+  if grep -xF "$own" "$WORK/want.paths" >/dev/null; then named=1; elif [ "$?" -ne 1 ]; then
+    die_io "could not read the list of the named paths" "$WORK/want.paths"
+  fi
+  count_listed "$1/$own"
   if grep -vxF "$own" "$WORK/want.paths" >"$WORK/want.rest"; then
     mv -f -- "$WORK/want.rest" "$WORK/want.paths"
     restore_paths "$@"
     UNITS_DONE=$((UNITS_DONE - 1))
     U_IDM="" # shown once
+  elif [ "$?" -ne 1 ]; then
+    die_io "could not write the list of the named paths" "$WORK/want.rest"
   fi
   if [ "$LIST_LEFT" -le 1 ]; then
     printf '%s\n' "$own" >"$WORK/want.paths"

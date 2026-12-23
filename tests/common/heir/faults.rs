@@ -274,15 +274,25 @@ pub mod site {
         site: rm("*/list.new"),
         n: 2,
     };
-    /// The later unit's merge read of its list (the third `sed` on it).
+    /// The later unit's read of its list before tar runs (the first `sed` on
+    /// it; the second counts it, write_held).
     pub const LATER_MERGE_SED: Nth = Nth {
+        site: LATER_UNIT_LIST_PATHS,
+        n: 1,
+    };
+    /// The same read's grep: the fourth of the run, three for each unit.
+    pub const LATER_MERGE_GREP: Nth = Nth {
+        site: NONEMPTY_PIPED,
+        n: 4,
+    };
+    /// The count of what the later unit's merged list names.
+    pub const LATER_LEFT_SED: Nth = Nth {
         site: LATER_UNIT_LIST_PATHS,
         n: 3,
     };
-    /// The later unit's merge read (the seventh such grep of the run).
-    pub const LATER_MERGE_GREP: Nth = Nth {
+    pub const LATER_LEFT_GREP: Nth = Nth {
         site: NONEMPTY_PIPED,
-        n: 7,
+        n: 6,
     };
     /// The later unit's `cat` of `list.old`.
     pub const LATER_CAT_LIST_OLD: Nth = Nth {
