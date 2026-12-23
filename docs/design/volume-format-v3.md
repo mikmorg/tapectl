@@ -481,8 +481,17 @@ that left a member out or whose files failed their recorded sha256. Line 1:
 path relative to the unit's root, escaped as §1.5 escapes. **It is the heir's one
 repair** (ADR-0012 items 255, 264): given to `--paths-from` on another copy of the same
 unit and version, it restores only those paths, overwriting only them, and the list is
-rewritten with the paths still damaged, or removed. Another version or another unit is
-refused. A range is a source for the files whose slices it holds (item 260).
+rewritten with the paths still damaged, or, when none is left, removed. A list whose unit
+or version the tape does not hold is refused. A range is a source for the files whose
+slices it holds (item 260).
+
+**A unit may hold a member of that name itself** (an archived directory that once was a
+restore's). The reader tells the two apart by the unit's file table: a file there whose
+sha256 is the table's is the unit's own, and is no list. A list the reader writes lies in
+the member's place and names it too, and the member is given to `tar` last, by the run
+that finishes the list; the list is then finished with, and the unit's own file stays.
+The list of another unit or version is never added to: a restore into its directory is
+refused, `--overwrite` replaces it with a warning, and a repair leaves it alone.
 
 ### 1.8 What every Layout 3 tape declares up front (normative)
 
@@ -1487,8 +1496,24 @@ clears a `TAR_OPTIONS` in the heir's environment.
   restored directory holds a damaged-file list (§1.7) of the same unit and version, a whole
   restore of that unit continues it: only the files this tape holds whole that do not pass
   their sha256 are fed, a file that passes is never rewritten, and the list is rewritten.
+  Under `--no-file-check` nothing says which files pass, so every listed path is fed again,
+  and a listed path the file table lacks stays on the list and leaves the run INCOMPLETE
+  (with the check it leaves the list).
   A hard-linked name whose own member was not read is made from its first name when that is
   on disk, as tar makes it.
+- **A destination that is not empty and holds no such list** is refused without
+  `--overwrite`. A restore of several units is refused before any of them is touched. With
+  no file of the list's name anywhere under `--to` it is refused at once. Otherwise each
+  unit's directory that is not empty and holds no list of that unit and version is judged:
+  its files are hashed against the file table (under `--no-file-check` too, so the refusal
+  can take as long as reading them), and the refusal says of each whether it is whole, not
+  whole, or holds another restore's list. It prints one command for the units that are not
+  whole (with `--overwrite`) and one for the units left: those with a list, and those whose
+  directory is missing or empty, which are not begun. When all are whole it prints none.
+- **The way on from an INCOMPLETE run** is printed as a command, quoted for the shell: the
+  repair (§1.7), one for each unit. After a run with `--no-file-check` it is the restore
+  without that flag and with `--overwrite`, which checks every file and then names the
+  repair.
 - **The tool check** for each mode is drawn from one table, before the first tape read. The
   decompressor is checked for a unit that states compression, and only for such a unit.
 - **After a restore** it prints the damaged-file list, the id map of each unit restored,
@@ -1523,6 +1548,10 @@ command either text gives is run as written by a test, or it is not in the text.
   measured with that binary (D13) and written into File 1 and the guide;
 - how to tell a compressed unit, which tool reads each algorithm and which package holds
   it, and the manual path for one;
+- the last resort when no copy of any envelope reads and the key still opens the slices:
+  the front index gives the data slices, a slice whose first member is the unit's root
+  begins a unit, and one `tar` run restores its slices in order; nothing checks the files
+  after it but each slice's own sha256;
 - the one repair (§1.7); per-unit directories; the right route for each key holder; only
   messages `age` prints (#522, #523, #526).
 
