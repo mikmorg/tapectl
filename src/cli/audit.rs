@@ -946,6 +946,7 @@ fn additional_copy_action(conn: &Connection, unit: &Unit, dest: &Dest<'_>) -> Re
         return first_copy_action(conn, unit, dest);
     }
 
+    let gone = source_gone(unit);
     let mut steps: Vec<String> = Vec::new();
     let mut stuck: Vec<i64> = Vec::new();
     let mut any_ready = false;
@@ -963,7 +964,7 @@ fn additional_copy_action(conn: &Connection, unit: &Unit, dest: &Dest<'_>) -> Re
                 ));
                 any_ready = true;
             }
-            None if unit.status == "active" => {
+            None if unit.status == "active" && !gone => {
                 steps.push(format!(
                     "tapectl stage create {} --version {version}",
                     unit.name
@@ -975,6 +976,9 @@ fn additional_copy_action(conn: &Connection, unit: &Unit, dest: &Dest<'_>) -> Re
     }
 
     if !any_ready {
+        if gone {
+            return Ok(put_source_back(unit));
+        }
         let vs = stuck
             .iter()
             .map(|v| format!("v{v}"))
@@ -998,8 +1002,12 @@ fn additional_copy_action(conn: &Connection, unit: &Unit, dest: &Dest<'_>) -> Re
             .join(", ");
         action.push_str(&format!(
             " (this does not cover {vs}, which has no recoverable copy and cannot be \
-             re-staged because unit \"{}\" is not active)",
-            unit.name
+             re-staged because {})",
+            if gone {
+                format!("the source folder of unit \"{}\" is not there", unit.name)
+            } else {
+                format!("unit \"{}\" is not active", unit.name)
+            }
         ));
     }
     Ok(action)
@@ -1768,6 +1776,10 @@ impl Unwritten {
 ///
 /// The write is [`Dest::write_new`]'s one-command copy.
 ///
+/// All but the staged state's read the source, so with its folder gone the
+/// remedy is to put it back ([`put_source_back`]), never a snapshot, a stage
+/// or a collection's run of a folder that is not there.
+///
 /// Review 17 U3: a unit under a configured collection that has nothing
 /// staged gets that collection's run ([`Dest::collection_run`]), the one
 /// command `status` gives for it, which snapshots, stages and writes every
@@ -1787,7 +1799,11 @@ fn first_copy_action(conn: &Connection, unit: &Unit, dest: &Dest<'_>) -> Result<
             dest.then_writes()
         ),
     };
-    Ok(match Unwritten::of(conn, unit)? {
+    let unwritten = Unwritten::of(conn, unit)?;
+    if !matches!(unwritten, Some(Unwritten::Staged { .. })) && source_gone(unit) {
+        return Ok(put_source_back(unit));
+    }
+    Ok(match unwritten {
         Some(Unwritten::Staged { .. }) => write,
         Some(Unwritten::StagingReleased { version }) if unit.status == "active" => format!(
             "tapectl stage create {} --version {version} && {}{}",
@@ -1964,44 +1980,87 @@ fn released_unwritten(conn: &Connection, unit: &Unit) -> Result<Option<i64>> {
     Ok((!on_tape).then_some(version))
 }
 
-// Review 15 Q5 (B7-3, ADR-0012 item 365): the source folder is gone. A
-// `missing` unit (`collection sync` found its folder gone) always; an
-// `active` one when its recorded folder is not there, which the dirty scan
-// reads as clean. A folder that cannot be looked at is the dirty scan's
-// `unreadable`, not this. A warning: the tapes still hold every copy.
-fn check_source_missing(
-    _ctx: &Ctx<'_>,
-    unit: &Unit,
-    _policy: Option<&ResolvedPolicy>,
-) -> Result<Findings> {
-    let mut f = Findings::default();
-    let path = unit
-        .current_path
-        .as_deref()
-        .unwrap_or("its recorded folder");
-    let gone = match unit.status.as_str() {
+/// Whether `unit`'s source folder is gone. A `missing` unit (`collection
+/// sync` found its folder gone) always; an `active` one when its recorded
+/// folder is not there. A folder that cannot be looked at is the dirty scan's
+/// `unreadable`, not this, and a `tape_only` unit has no source by design.
+fn source_gone(unit: &Unit) -> bool {
+    match unit.status.as_str() {
         "missing" => true,
         "active" => unit.current_path.as_deref().is_some_and(|p| {
             !crate::collection::fingerprint::unit_dir_present(std::path::Path::new(p))
                 .unwrap_or(true)
         }),
         _ => false,
-    };
-    if gone {
-        f.warnings.push(AuditFinding {
-            unit: unit.name.clone(),
-            check: "source_missing".into(),
-            message: format!(
-                "the source folder {path} is not there: the copies on tape are all there is \
-                 of this unit, and nothing new can be staged from it"
-            ),
-            action: format!(
-                "put the folder back (or mount its disk) and run tapectl collection sync if it \
-                 is a collection's; if it is gone for good, tapectl unit mark-tape-only {}",
-                unit.name
-            ),
-        });
     }
+}
+
+/// The remedy for a unit whose folder is gone and that no tape can give
+/// back: `source_missing`'s, and every copy fix that would have to read the
+/// folder. The one place it is worded. No command ends that state for good
+/// yet (`unit mark-tape-only` refuses it, Tier 3); one that does is named
+/// here.
+fn put_source_back(unit: &Unit) -> String {
+    let folder = match unit.current_path.as_deref() {
+        Some(p) => format!("the folder {p}"),
+        None => "its folder".to_string(),
+    };
+    format!(
+        "put {folder} back (or mount its disk) and run tapectl collection sync if it is a \
+         collection's"
+    )
+}
+
+// Review 15 Q5 (B7-3, ADR-0012 item 365): the source folder is gone
+// ([`source_gone`]), which the dirty scan reads as clean. A warning: where a
+// tape holds the unit, its copies are all there is, and `unit
+// mark-tape-only` is the way out if the folder is gone for good. Where none
+// does (that command's own predicate, so the fix never names it where it
+// refuses), the folder is all there is.
+fn check_source_missing(
+    ctx: &Ctx<'_>,
+    unit: &Unit,
+    _policy: Option<&ResolvedPolicy>,
+) -> Result<Findings> {
+    let mut f = Findings::default();
+    if !source_gone(unit) {
+        return Ok(f);
+    }
+    let path = unit
+        .current_path
+        .as_deref()
+        .unwrap_or("its recorded folder");
+    let (message, action) =
+        if policy::coverage::has_a_copy_of_a_version_in_service(ctx.conn, unit.id)? {
+            (
+                format!(
+                    "the source folder {path} is not there: the copies on tape are all there is \
+                     of this unit, and nothing new can be staged from it"
+                ),
+                format!(
+                    "put the folder back (or mount its disk) and run tapectl collection sync if \
+                     it is a collection's; if it is gone for good, tapectl unit mark-tape-only {}",
+                    unit.name
+                ),
+            )
+        } else {
+            let instead = Unwritten::of(ctx.conn, unit)?
+                .map(|u| format!(" ({})", u.describe()))
+                .unwrap_or_default();
+            (
+                format!(
+                    "the source folder {path} is not there, and this unit has no copy in service \
+                     on any tape{instead}: nothing new can be staged from it"
+                ),
+                put_source_back(unit),
+            )
+        };
+    f.warnings.push(AuditFinding {
+        unit: unit.name.clone(),
+        check: "source_missing".into(),
+        message,
+        action,
+    });
     Ok(f)
 }
 
@@ -5011,8 +5070,18 @@ mod tests {
             .unwrap();
             let config = config_without_min_copies();
             crate::staging::snapshot_create(&conn, "gone", &config).unwrap();
-            conn.execute("UPDATE snapshots SET status = 'current'", [])
-                .unwrap();
+            // On a tape in service: `mark-tape-only` is a way out only then.
+            conn.execute_batch(
+                "UPDATE snapshots SET status = 'current';
+                 INSERT INTO stage_sets (snapshot_id, status, slice_size)
+                 SELECT id, 'cleaned', 524288 FROM snapshots;
+                 INSERT INTO volumes (label, backend_type, backend_name, media_type,
+                                      capacity_bytes, status)
+                 VALUES ('L1', 'lto', 'lto0', 'LTO-6', 2500000000000, 'sealed');
+                 INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+                 SELECT ss.id, ss.snapshot_id, v.id, 'completed' FROM stage_sets ss, volumes v;",
+            )
+            .unwrap();
             let missing = |conn: &Connection| -> Vec<AuditFinding> {
                 collect_findings(conn, &config, Some("gone"))
                     .unwrap()
@@ -5506,6 +5575,148 @@ mod tests {
                 .starts_with("tapectl snapshot create media/showA && "),
             "{}",
             dirty.action
+        );
+    }
+
+    /// A unit no tape holds whose folder is gone. The audit said "the copies
+    /// on tape are all there is" of a unit with none, sent the operator to
+    /// `unit mark-tape-only`, which refuses it (Tier 3), and to a `snapshot
+    /// create`, or its collection's run, of a folder that is not there. Every
+    /// finding now gives the one thing that is true: put the folder back.
+    #[test]
+    fn a_unit_no_tape_holds_whose_folder_is_gone_is_told_to_put_it_back() {
+        let no_version = "never archived";
+        for (state, says) in [
+            ("", no_version),
+            (
+                "created",
+                "never written to tape (v1 snapshotted, not yet staged)",
+            ),
+            (
+                "released",
+                "never written to tape (v1 was staged, and its staging released unwritten)",
+            ),
+            ("retired", "this unit has no copy in service on any tape"),
+        ] {
+            for status in ["active", "missing"] {
+                for collected in [true, false] {
+                    let at = format!("{state:?}, {status}, in a collection: {collected}");
+                    let root = tempfile::tempdir().unwrap();
+                    let (conn, mut config) = a_collection_of(root.path(), &["showA"]);
+                    if !collected {
+                        config.collections.clear();
+                    }
+                    ask_a_copy_at(&conn, "media/showA", &["home"]);
+                    if !state.is_empty() {
+                        crate::staging::snapshot_create(&conn, "media/showA", &config).unwrap();
+                    }
+                    if matches!(state, "released" | "retired") {
+                        conn.execute_batch(
+                            "UPDATE snapshots SET status = 'staged';
+                             INSERT INTO stage_sets (snapshot_id, status, slice_size)
+                             SELECT id, 'cleaned', 524288 FROM snapshots;",
+                        )
+                        .unwrap();
+                    }
+                    if state == "retired" {
+                        conn.execute_batch(
+                            "UPDATE snapshots SET status = 'current';
+                             INSERT INTO volumes (label, backend_type, backend_name, media_type,
+                                                  capacity_bytes, status)
+                             VALUES ('L1', 'lto', 'lto0', 'LTO-6', 2500000000000, 'retired');
+                             INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+                             SELECT ss.id, ss.snapshot_id, v.id, 'completed'
+                               FROM stage_sets ss, volumes v;",
+                        )
+                        .unwrap();
+                    }
+                    std::fs::remove_dir_all(root.path().join("showA")).unwrap();
+                    conn.execute("UPDATE units SET status = ?1", params![status])
+                        .unwrap();
+
+                    let (violations, warnings) = collect_findings(&conn, &config, None).unwrap();
+                    let gone = warnings
+                        .iter()
+                        .find(|w| w.check == "source_missing")
+                        .unwrap_or_else(|| panic!("{at}: {warnings:?}"));
+                    assert!(
+                        !gone.message.contains("the copies on tape") && gone.message.contains(says),
+                        "{at}: {}",
+                        gone.message
+                    );
+                    assert!(
+                        violations.iter().any(|v| v.check == "copy_count")
+                            && violations.iter().any(|v| v.check == "location_presence"),
+                        "{at}: positive control: {violations:?}"
+                    );
+                    let fixes = plan(&conn, &config);
+                    assert_eq!(fixes.len(), 1, "{at}: {fixes:?}");
+                    assert!(
+                        fixes[0].starts_with("put the folder ")
+                            && fixes[0].contains("mount its disk")
+                            && !fixes[0].contains("mark-tape-only")
+                            && !fixes[0].contains("snapshot create")
+                            && !fixes[0].contains("stage create")
+                            && !fixes[0].contains("collection run"),
+                        "{at}: {fixes:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// What a gone folder does not stop keeps its own fix: a staged version
+    /// is written from staging, and a unit a tape in service holds may still
+    /// be marked tape-only.
+    #[test]
+    fn a_gone_folder_leaves_the_fixes_that_do_not_read_it() {
+        let root = tempfile::tempdir().unwrap();
+        let (conn, config) = a_collection_of(root.path(), &["showA"]);
+        crate::staging::snapshot_create(&conn, "media/showA", &config).unwrap();
+        conn.execute_batch(
+            "UPDATE snapshots SET status = 'staged';
+             INSERT INTO stage_sets (snapshot_id, status, slice_size)
+             SELECT id, 'staged', 524288 FROM snapshots;",
+        )
+        .unwrap();
+        std::fs::remove_dir_all(root.path().join("showA")).unwrap();
+        let find = |check: &str| {
+            let (violations, warnings) = collect_findings(&conn, &config, None).unwrap();
+            violations
+                .into_iter()
+                .chain(warnings)
+                .find(|f| f.check == check)
+                .unwrap_or_else(|| panic!("no {check}"))
+        };
+        assert_eq!(
+            find("copy_count").action,
+            "tapectl volume write <NEW-LABEL> --init --full-confirm --move-to <location>"
+        );
+        let gone = find("source_missing");
+        assert!(
+            gone.message
+                .contains("never written to tape (v1 staged, awaiting a write)")
+                && !gone.action.contains("mark-tape-only"),
+            "{gone:?}"
+        );
+
+        conn.execute_batch(
+            "UPDATE snapshots SET status = 'current';
+             INSERT INTO volumes (label, backend_type, backend_name, media_type,
+                                  capacity_bytes, status)
+             VALUES ('L1', 'lto', 'lto0', 'LTO-6', 2500000000000, 'sealed');
+             INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+             SELECT ss.id, ss.snapshot_id, v.id, 'completed' FROM stage_sets ss, volumes v;",
+        )
+        .unwrap();
+        let gone = find("source_missing");
+        assert!(
+            gone.message
+                .contains("the copies on tape are all there is of this unit")
+                && gone
+                    .action
+                    .ends_with("tapectl unit mark-tape-only media/showA"),
+            "{gone:?}"
         );
     }
 
