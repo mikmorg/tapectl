@@ -104,6 +104,30 @@ pub fn entries_outside_units(root: &Path, lib: &CollectionConfig) -> Vec<Outside
     out
 }
 
+/// [`entries_outside_units`], less what stands inside one of `units` whose
+/// folder is read (`active` or `missing`; `units` are the catalog's under
+/// this root). After a changed `unit_depth` a registered unit can stand
+/// above the depth the walk goes down to, and a file inside it is its
+/// content, archived with it: "belongs to no unit" was untrue of it (the
+/// second delta review, item 9).
+pub fn entries_in_no_unit(
+    root: &Path,
+    lib: &CollectionConfig,
+    units: &[crate::db::models::Unit],
+) -> Vec<OutsideEntry> {
+    let read: Vec<&str> = units
+        .iter()
+        .filter(|u| u.status != "tape_only")
+        .filter_map(|u| u.current_path.as_deref())
+        .collect();
+    let mut out = entries_outside_units(root, lib);
+    out.retain(|e| {
+        let abs = root.join(&e.path);
+        !read.iter().any(|unit| abs.starts_with(unit))
+    });
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

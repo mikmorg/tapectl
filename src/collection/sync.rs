@@ -332,7 +332,8 @@ pub fn sync_collection_with_config(
     // Step 4 (issue #382): what step 1's walk could never register — loose
     // files and symlinks down to `unit_depth`, and symlinked directories at
     // it. Read-only, so a dry run reports it the same.
-    report.outside = super::outside::entries_outside_units(&root_path, lib);
+    report.outside =
+        super::outside::entries_in_no_unit(&root_path, lib, &super::units_under_root(conn, &root)?);
 
     Ok(report)
 }
@@ -1721,6 +1722,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The second delta review's item 9: after a changed `unit_depth` the
+    /// walk goes below a registered unit, and a file inside that unit is its
+    /// content. `sync` and `status` do not say it "belongs to no unit"; a
+    /// loose file beside the unit is still named, and so is the file once
+    /// the unit is `tape_only` (its folder is read by nothing).
+    #[test]
+    fn a_file_inside_a_registered_unit_is_not_outside_every_unit() {
+        let conn = db::open_memory().unwrap();
+        seed_tenant(&conn, "media");
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("showA/s01")).unwrap();
+        std::fs::write(root.path().join("showA/notes.txt"), b"x").unwrap();
+        std::fs::write(root.path().join("loose.txt"), b"x").unwrap();
+        let mut lib = test_lib(root.path(), "media");
+        let (report, _) = sync_collection(&conn, &lib, false, &[]).unwrap();
+        assert_eq!(report.created, 1, "the control: showA registers at depth 1");
+
+        lib.unit_depth = 2;
+        let named = |conn: &Connection| -> (Vec<String>, Vec<String>) {
+            let (report, _) = sync_collection(conn, &lib, true, &[]).unwrap();
+            let status =
+                crate::collection::status::status_for_collection(conn, &Config::default(), &lib)
+                    .unwrap();
+            let paths = |v: &[crate::collection::outside::OutsideEntry]| {
+                v.iter().map(|e| e.path.clone()).collect::<Vec<_>>()
+            };
+            (paths(&report.outside), paths(&status.outside))
+        };
+        let loose = vec!["loose.txt".to_string()];
+        assert_eq!(named(&conn), (loose.clone(), loose.clone()));
+
+        conn.execute("UPDATE units SET status = 'tape_only'", [])
+            .unwrap();
+        let all: Vec<String> = ["loose.txt", "showA/.tapectl-unit.toml", "showA/notes.txt"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(named(&conn), (all.clone(), all));
     }
 
     /// Seed an archive set and return its id.
