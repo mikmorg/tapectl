@@ -21,6 +21,13 @@
 //!    Rust's `{:?}` (`Some(..)`, `Variant { .. }`) into what the operator
 //!    reads. `%value` (Display) or a method that returns words is the form.
 //!
+//! 3. **"no drive answers" is worded in one place** (review 17 U1). A drive
+//!    that is off was explained three ways, two of them with a remedy that
+//!    made things worse; the one sentence is
+//!    `tape::drive_identity::no_drive_answers`, and a literal that words it
+//!    again anywhere else fails here. `tests/no_drive_answers.rs` holds the
+//!    words themselves and every command that says them.
+//!
 //! What it deliberately does not check: `{:?}` inside format strings, which
 //! is also how a `String` the operator typed is quoted — those sites are
 //! pinned one by one by the tests beside them.
@@ -403,6 +410,57 @@ fn runtime_strings_carry_no_issue_numbers() {
             "positive control: {file}'s on-tape text names issues, but the scan saw none — \
              either the lexer is blind to its raw strings, or the file no longer needs its \
              allowance and it should be removed from ON_TAPE_TEXT"
+        );
+    }
+}
+
+/// The words that begin the sentence for a drive that is off.
+const NO_DRIVE_ANSWERS: &str = "no drive answers";
+
+/// Where a literal may hold [`NO_DRIVE_ANSWERS`], each with its reason.
+const NO_DRIVE_ANSWERS_SAID_IN: &[(&str, &str)] = &[
+    (
+        "src/tape/drive_identity.rs",
+        "the sentence itself: `no_drive_answers`",
+    ),
+    (
+        "src/cli/drive.rs",
+        "`drive status`'s `tape node:` row, a report line with the OS error after it, not a \
+         refusal: the command the sentence sends the operator to",
+    ),
+];
+
+#[test]
+fn no_drive_answers_is_worded_in_one_place() {
+    let mut said = std::collections::BTreeMap::new();
+    let mut offenders = Vec::new();
+    for (path, text) in production_sources() {
+        for (line, lit) in &lex(&text).literals {
+            if !lit.contains(NO_DRIVE_ANSWERS) {
+                continue;
+            }
+            if NO_DRIVE_ANSWERS_SAID_IN.iter().any(|(f, _)| *f == path) {
+                *said.entry(path.clone()).or_insert(0) += 1;
+            } else {
+                offenders.push(format!("{path}:{line}: {lit:?}"));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "a drive that is off is said one way: call \
+         `tape::drive_identity::no_drive_answers` (or raise \
+         `TapectlError::NoDriveAnswers`), do not word it again:\n{}",
+        offenders.join("\n")
+    );
+    // Positive control, and no stale allowance: each named file words it
+    // exactly once.
+    for (file, why) in NO_DRIVE_ANSWERS_SAID_IN {
+        assert_eq!(
+            said.get(*file).copied().unwrap_or(0),
+            1,
+            "{file} is allowed one literal holding {NO_DRIVE_ANSWERS:?} ({why}); the scan \
+             found another number, so either it is blind there or the allowance is stale"
         );
     }
 }

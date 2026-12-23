@@ -768,7 +768,7 @@ fn dispatch(
             // path — the machine running it typically has keys and no
             // `drive add` yet, so the backend is optional and only names
             // the resulting volume row's `backend_name`.
-            let (device, backend) = crate::config::resolve_device(config, device.as_deref())?;
+            let (device, backend) = crate::cli::read_drive(config, device.as_deref())?;
             // Issue #166: refuse before the store is opened if this drive
             // cannot read the loaded medium. Proceeds silently with no
             // configured backend — this is the disaster-recovery path this

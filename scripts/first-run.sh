@@ -2963,6 +2963,10 @@ EOF
 volume init refused before touching the tape: the drive's two device nodes in config.toml no longer name the same drive (/dev/sgN numbering moved, usually after a reboot). The refusal above names the sg node the kernel binds to the tape node. Remove the device_sg line from [[backends.lto]] in config.toml and tapectl derives it from device_tape (issue #431), or set device_sg to that node (`tapectl config show` prints it; `tapectl config check` confirms the fix), then re-run with --from 13.
 EOF
       die "volume init refused: device_sg does not belong to device_tape — fix the [[backends.lto]] entry, then re-run \`$(again13)\`"
+    elif grep -q "no drive answers" "$INIT_OUT"; then
+      # Review 17 U1: the drive's device node is not there (switched off or
+      # unplugged since step 2). Nothing in config.toml needs changing.
+      die "volume init refused: no drive answers at $DEVICE — switch the drive on and check its cable, then re-run \`$(again13)\`"
     elif grep -q "device_sg is not set" "$INIT_OUT"; then
       # Issue #431: no device_sg line and none derivable from device_tape (the
       # drive is not attached, or device_tape is not a /dev/nstN tape node).

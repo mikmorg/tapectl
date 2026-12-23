@@ -687,6 +687,20 @@ pub enum TapectlError {
     #[error("no cartridge loaded in {device}")]
     NoCartridgeLoaded { device: String },
 
+    /// No device node is where the drive should be: the drive is switched
+    /// off, unplugged, or at another path (review 17 U1). Raised before
+    /// anything is opened, read or recorded, by every command that opens a
+    /// drive (`tape::drive_identity::ensure_drive_answers`), so that a drive
+    /// left off is said one way and not as a configuration error, a
+    /// cartridge with no serial or a bare `os error 2`.
+    ///
+    /// Its own variant, as [`TapectlError::NoCartridgeLoaded`] is: nothing
+    /// was read or written, so each contract gives it the code it gives any
+    /// error raised before the drive was reached (2; `volume verify`'s 3).
+    /// `why` is the operating system's word for the missing node.
+    #[error("{}", crate::tape::drive_identity::no_drive_answers(.device, .why))]
+    NoDriveAnswers { device: String, why: String },
+
     // The write family's classified failures (ADR-0012, 2026-10-07 item 20;
     // issue #408). Each is raised only once the write path KNOWS which
     // outcome it is, and carries the full operator text; [`WriteOutcome`]

@@ -2474,6 +2474,15 @@ pub fn resolve_lto_backend<'a>(
         )));
     }
     let backend = resolve_lto_backend_unchecked(config, device)?;
+    // Review 17 U1: with no `device_sg` line (what `setup` writes) the sg
+    // node is derived from the tape node, so a drive that is switched off
+    // has neither. That is "no drive answers", not a configuration error
+    // whose remedy is to write a `/dev/sgN` number into the config. One
+    // `stat`, asked only in this case: a backend that names its sg node
+    // resolves from the config alone, as it always did.
+    if backend.device_sg.is_empty() {
+        crate::tape::drive_identity::ensure_drive_answers(&backend.device_tape)?;
+    }
     // Issue #329: a write binds and sizes the cartridge from the chip read
     // through `device_sg`, so a PROVEN mismatch with the drive `device_tape`
     // names is refused here, before any MAM read or drive contact.
@@ -2647,6 +2656,13 @@ pub fn resolve_device<'a>(
         None => None,
     };
     Ok((dev, backend))
+}
+
+/// The device path [`resolve_device`] gives, with none of its pairing check
+/// (and so none of its warnings): what a read command asks first, to see
+/// whether a drive answers there at all (review 17 U1, `cli::read_drive`).
+pub fn resolve_device_path(config: &Config, device: Option<&str>) -> Result<String> {
+    Ok(resolve_device_unchecked(config, device)?.0)
 }
 
 /// [`resolve_device`] before its device-pairing check.
@@ -4015,11 +4031,19 @@ mod tests {
     }
 
     /// The write path refuses an undeclared, underivable `device_sg` naming
-    /// the backend, the field and the remedy — never an empty node.
+    /// the backend, the field and the remedy — never an empty node. That is
+    /// for a tape node that EXISTS (here a plain file, which the kernel
+    /// binds no sg node to).
     #[test]
     fn resolve_lto_backend_refuses_an_underivable_device_sg_by_name() {
-        let config = Config::from_text(&backend_toml(None), Path::new("config.toml")).unwrap();
-        for device in [None, Some("/nonexistent/tapectl-sg-config/nst-fake-7")] {
+        let dir = tempfile::tempdir().unwrap();
+        let node = dir.path().join("nst-not-a-drive");
+        std::fs::write(&node, b"").unwrap();
+        let node = node.to_str().unwrap();
+        let toml = backend_toml(None).replace("/nonexistent/tapectl-sg-config/nst-fake-7", node);
+        assert!(toml.contains(node), "fixture edit took: {toml}");
+        let config = Config::from_text(&toml, Path::new("config.toml")).unwrap();
+        for device in [None, Some(node)] {
             let msg = resolve_lto_backend(&config, device)
                 .unwrap_err()
                 .to_string();
@@ -4028,6 +4052,39 @@ mod tests {
             assert!(msg.contains("cannot be derived"), "{msg}");
             assert!(msg.contains("Set device_sg"), "{msg}");
         }
+    }
+
+    /// Review 17 U1: the same config with the tape node ABSENT is a drive
+    /// that is off. It is refused as that, in the one sentence, and not as a
+    /// configuration error whose remedy is a `/dev/sgN` number.
+    #[test]
+    fn resolve_lto_backend_says_no_drive_answers_for_an_absent_node_with_no_device_sg() {
+        const NODE: &str = "/nonexistent/tapectl-sg-config/nst-fake-7";
+        let config = Config::from_text(&backend_toml(None), Path::new("config.toml")).unwrap();
+        for device in [None, Some(NODE)] {
+            let err = resolve_lto_backend(&config, device).unwrap_err();
+            assert!(
+                matches!(&err, TapectlError::NoDriveAnswers { device, .. } if device == NODE),
+                "{err:?}"
+            );
+            let msg = err.to_string();
+            assert_eq!(
+                msg,
+                crate::tape::drive_identity::no_drive_answers(
+                    NODE,
+                    "No such file or directory (os error 2)"
+                )
+            );
+            assert!(!msg.contains("device_sg"), "{msg}");
+        }
+        // A backend that names its sg node resolves from the config alone,
+        // drive or no drive: a plan and a preview need no more.
+        let named = Config::from_text(
+            &backend_toml(Some("/nonexistent/tapectl-sg-config/sg-fake-7")),
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        resolve_lto_backend(&named, None).expect("resolved from the config alone");
     }
 
     /// ADR-0012 item 214: a plan resolves the drive the write path refuses

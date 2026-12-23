@@ -470,6 +470,19 @@ pub fn run(
                 }
                 return Ok(EXIT_DRIVE_BUSY);
             }
+            // Review 17 U1: the poll reads through the sg node alone, so
+            // that is the node asked. With none there the drive is off, and
+            // the poll says so in the one sentence, before its contact:
+            // four failed page reads and "is the service user in the group
+            // that owns the sg node?" were said of a drive that was not on.
+            // After the lock: a drive a tapectl command holds is on, and that
+            // poll is skipped (75) as it always was.
+            if let Some(why) = drive_identity::node_absent(&backend.device_sg) {
+                return Err(TapectlError::NoDriveAnswers {
+                    device: backend.device_tape.clone(),
+                    why: format!("its SCSI generic node {}: {why}", backend.device_sg),
+                });
+            }
             let conn = crate::db::open(&paths.db_file)?;
             let report = poll::poll(&conn, config, backend, Probe::default())?;
             // A cleaning cartridge loaded for its cleaning is a cartridge
@@ -1821,7 +1834,10 @@ pub fn eject(
                 }
                 NodeProbe::Absent => {
                     report.outcome = EjectOutcome::NodeUnreadable;
-                    report.message = format!("drive eject: no drive answers at {device}: {e}");
+                    report.message = format!(
+                        "drive eject: {}",
+                        drive_identity::no_drive_answers(device, &e.to_string())
+                    );
                 }
                 _ => {
                     report.outcome = EjectOutcome::NodeUnreadable;
@@ -2243,9 +2259,15 @@ pub fn cleaned(
             })?),
             None => None,
         };
-    let identity = probe
-        .identity
-        .unwrap_or_else(|| drive_identity::read_identity(backend));
+    let identity = match probe.identity {
+        Some(identity) => identity,
+        None => {
+            // Review 17 U1: a drive that is off gives no serial either, and
+            // "check that device_sg is this drive's" is not its remedy.
+            drive_identity::ensure_drive_answers(device)?;
+            drive_identity::read_identity(backend)
+        }
+    };
     let Some(drive_serial) = identity.serial.clone().filter(|s| !s.is_empty()) else {
         return Err(TapectlError::Other(format!(
             "drive cleaned: the drive at {device} gave no serial, and a cleaning is recorded \

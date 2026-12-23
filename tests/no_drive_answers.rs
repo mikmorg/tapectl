@@ -1,0 +1,437 @@
+//! Review 17 U1: a drive that is off or unplugged is said ONE way.
+//!
+//! The drive in a home is usually switched off, and its device node is then
+//! absent. What the operator was told depended on the config and the
+//! command: a "configuration error" whose remedy was to set `device_sg` to
+//! a `/dev/sgN` number that moves at every boot (no `device_sg` line, which
+//! is what `setup` writes); "this drive reports no medium serial ... name
+//! the cartridge" after nine WARN lines and a contact row for a drive that
+//! never answered (`device_sg` set); five WARN lines and a bare `os error 2`
+//! (every read path).
+//!
+//! Every command that opens a drive now says the same one line, before the
+//! open: no WARN line, no contact row, and its own exit code (2; 3 for
+//! `volume verify`, whose every error is "no verdict").
+//!
+//! Ungated: the configured nodes are paths that do not exist, which is the
+//! state under test, so no device is opened.
+
+use std::path::Path;
+
+use tempfile::TempDir;
+
+#[path = "common/cli.rs"]
+mod cli;
+use cli::{ok, run};
+
+const TAPE: &str = "/nonexistent/tapectl-no-drive-test/nst7";
+const SG: &str = "/nonexistent/tapectl-no-drive-test/sg7";
+
+/// A home with one drive whose nodes do not exist, a unit staged, and a
+/// sealed volume the catalog says holds it (so that a read command gets as
+/// far as the drive). `sg`: the drive's `device_sg`, or none (what `setup`
+/// writes; tapectl derives it when the drive is attached).
+fn home_with_a_drive_that_is_off(sg: Option<&str>) -> TempDir {
+    let home = TempDir::new().unwrap();
+    let h = home.path();
+    ok(h, &["init", "--operator", "alice", "--no-escrow"]);
+    ok(h, &["key", "generate", "--escrow"]);
+    let staging = h.join("staging");
+    let unit = h.join("src/u");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::create_dir_all(&unit).unwrap();
+    std::fs::write(unit.join("a.bin"), b"first\n").unwrap();
+    ok(
+        h,
+        &[
+            "config",
+            "set",
+            "staging.directory",
+            staging.to_str().unwrap(),
+        ],
+    );
+    let mut add = vec![
+        "drive",
+        "add",
+        "--name",
+        "lto6",
+        "--device-tape",
+        TAPE,
+        "--generation",
+        "LTO-6",
+    ];
+    if let Some(sg) = sg {
+        add.extend(["--device-sg", sg]);
+    }
+    ok(h, &add);
+    ok(
+        h,
+        &[
+            "unit",
+            "init",
+            unit.to_str().unwrap(),
+            "--tenant",
+            "alice",
+            "--name",
+            "u",
+        ],
+    );
+    ok(h, &["snapshot", "create", "u"]);
+    ok(h, &["stage", "create", "u"]);
+    let conn = rusqlite::Connection::open(h.join(".tapectl/tapectl.db")).unwrap();
+    conn.execute_batch(
+        "INSERT INTO volumes (label, uuid, backend_type, backend_name, media_type,
+                              capacity_bytes, status)
+         VALUES ('L6-0009', 'uuid-9', 'lto', 'lto6', 'LTO-6', 2500000000000, 'sealed');
+         INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+         SELECT ss.id, ss.snapshot_id, (SELECT id FROM volumes WHERE label = 'L6-0009'),
+                'completed'
+           FROM stage_sets ss;
+         INSERT INTO write_positions (write_id, stage_slice_id, position, status)
+         SELECT (SELECT MAX(id) FROM writes), sl.id, CAST(sl.slice_number + 1 AS TEXT),
+                'written'
+           FROM stage_slices sl;
+         UPDATE snapshots SET status = 'current';",
+    )
+    .unwrap();
+    home
+}
+
+fn contacts(home: &Path) -> i64 {
+    let conn = rusqlite::Connection::open(home.join(".tapectl/tapectl.db")).unwrap();
+    conn.query_row("SELECT COUNT(*) FROM cartridge_contacts", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// A key file of the home's, for the commands that take `--key`.
+fn a_key(home: &Path) -> String {
+    let keys = home.join(".tapectl/keys");
+    let mut found: Vec<_> = std::fs::read_dir(&keys)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.to_string_lossy().contains(".age"))
+        .collect();
+    found.sort();
+    found
+        .first()
+        .unwrap_or_else(|| panic!("no key file under {}", keys.display()))
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Every command that opens a drive, as `(arguments, its exit code for an
+/// error raised before anything was read or written)`.
+fn commands_that_open_a_drive(home: &Path) -> Vec<(Vec<String>, i32)> {
+    let out = home.join("out").to_string_lossy().into_owned();
+    let key = a_key(home);
+    let s = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+    vec![
+        (s(&["volume", "init", "L6-0001", "--device", TAPE]), 2),
+        (
+            s(&["volume", "write", "L6-0001", "--init", "--device", TAPE]),
+            2,
+        ),
+        // No --device: the one configured drive.
+        (s(&["volume", "write", "L6-0001", "--init"]), 2),
+        (s(&["volume", "resume", "L6-0001", "--device", TAPE]), 2),
+        (
+            s(&[
+                "collection",
+                "run",
+                "--label",
+                "L6-0002",
+                "--init",
+                "--device",
+                TAPE,
+            ]),
+            2,
+        ),
+        (s(&["cartridge", "erase", "--device", TAPE, "--yes"]), 2),
+        // An erase's dry run identifies the loaded tape: it reads the drive.
+        (s(&["cartridge", "erase", "--device", TAPE, "--dry-run"]), 2),
+        (s(&["volume", "compact", "L6-0009", "--device", TAPE]), 2),
+        (
+            s(&[
+                "volume",
+                "compact-write",
+                "--to",
+                "L6-0003",
+                "--device",
+                TAPE,
+            ]),
+            2,
+        ),
+        (
+            s(&[
+                "volume", "rewrite", "L6-0009", "--label", "L6-0004", "--device", TAPE,
+            ]),
+            2,
+        ),
+        (s(&["drive", "poll", "--device", TAPE]), 2),
+        (s(&["drive", "poll"]), 2),
+        (s(&["drive", "cleaned", "--device", TAPE]), 2),
+        // Every error of a verify is "no verdict" (issue #356).
+        (s(&["volume", "verify", "L6-0009", "--device", TAPE]), 3),
+        (s(&["volume", "identify", "--device", TAPE]), 2),
+        (
+            s(&[
+                "volume",
+                "read-slices",
+                "--from",
+                "L6-0009",
+                "u",
+                "--device",
+                TAPE,
+            ]),
+            2,
+        ),
+        (
+            s(&["volume", "compact-read", "L6-0009", "--device", TAPE]),
+            2,
+        ),
+        (
+            s(&["restore", "unit", "u", "--to", &out, "--device", TAPE]),
+            2,
+        ),
+        (
+            s(&[
+                "restore", "volume", "L6-0009", "--to", &out, "--device", TAPE,
+            ]),
+            2,
+        ),
+        (
+            s(&[
+                "restore", "file", "u", "a.bin", "--to", &out, "--device", TAPE,
+            ]),
+            2,
+        ),
+        (
+            s(&["restore", "raw-volume", "--to", &out, "--device", TAPE]),
+            2,
+        ),
+        (
+            s(&[
+                "catalog",
+                "rebuild",
+                "--from-volume",
+                "--key",
+                &key,
+                "--device",
+                TAPE,
+            ]),
+            2,
+        ),
+    ]
+}
+
+/// The sentence, spelled out here and not taken from the library: this is
+/// the pin on its words.
+fn no_drive_answers(device: &str, why: &str) -> String {
+    format!(
+        "no drive answers at {device} ({why}): the drive is off, unplugged, or not at this \
+         path. Nothing was sent to it and nothing was recorded. Switch it on and check its \
+         cable, then run this again; `tapectl drive status --device {device}` shows what \
+         answers there."
+    )
+}
+
+const NOT_THERE: &str = "No such file or directory (os error 2)";
+
+/// The one message, as every command but `drive poll` says it: the tape
+/// node is the node the command would open.
+fn the_message() -> String {
+    format!("error: {}\n", no_drive_answers(TAPE, NOT_THERE))
+}
+
+fn every_command_says_the_one_line(sg: Option<&str>) {
+    let home = home_with_a_drive_that_is_off(sg);
+    let h = home.path();
+    let said = the_message();
+    assert!(
+        said.starts_with(&format!("error: no drive answers at {TAPE} (")),
+        "positive control: the message under test: {said}"
+    );
+    assert_eq!(contacts(h), 0, "the fixture starts with no contact");
+    let commands = commands_that_open_a_drive(h);
+    assert!(commands.len() >= 22, "the matrix is whole");
+    let mut wrong = Vec::new();
+    for (args, code) in &commands {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = run(h, &args);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        // `drive poll` reads through the SCSI generic node alone, so with a
+        // `device_sg` configured that is the node it names; the sentence is
+        // the same one.
+        let expected = if args[..2] == ["drive", "poll"] && sg.is_some() {
+            format!(
+                "error: {}\n",
+                no_drive_answers(
+                    TAPE,
+                    &format!("its SCSI generic node {}: {NOT_THERE}", sg.unwrap())
+                )
+            )
+        } else {
+            said.clone()
+        };
+        if stderr != expected || out.status.code() != Some(*code) || !out.stdout.is_empty() {
+            wrong.push(format!(
+                "tapectl {}\n  exit {:?} (want {code})\n  stdout: {}\n  stderr: {stderr}",
+                args.join(" "),
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout)
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {} commands did not say the one line and nothing else:\n{}",
+        wrong.len(),
+        commands.len(),
+        wrong.join("\n")
+    );
+    assert_eq!(
+        contacts(h),
+        0,
+        "a drive that never answered is no contact: nothing was recorded"
+    );
+}
+
+/// What `setup` and `first-run.sh` write: no `device_sg` line.
+#[test]
+fn with_no_device_sg_every_command_says_no_drive_answers_and_nothing_else() {
+    every_command_says_the_one_line(None);
+}
+
+/// A config that names its sg node.
+#[test]
+fn with_a_device_sg_every_command_says_no_drive_answers_and_nothing_else() {
+    every_command_says_the_one_line(Some(SG));
+}
+
+/// The message names remedies that are true for a drive that is off, and
+/// neither of the two that made things worse: editing `device_sg` to a
+/// `/dev/sgN` number, and naming the cartridge by hand.
+#[test]
+fn the_message_names_only_what_helps_a_drive_that_is_off() {
+    let said = the_message();
+    for needle in [
+        "the drive is off, unplugged, or not at this path",
+        "Nothing was sent to it and nothing was recorded",
+        "Switch it on",
+        &format!("`tapectl drive status --device {TAPE}`"),
+    ] {
+        assert!(said.contains(needle), "{needle:?} in: {said}");
+    }
+    for wrong in [
+        "device_sg",
+        "/dev/sgN",
+        "--cartridge",
+        "configuration error",
+    ] {
+        assert!(!said.contains(wrong), "{wrong:?} in: {said}");
+    }
+    assert_eq!(said.lines().count(), 1, "one line: {said}");
+}
+
+/// What must NOT be refused with the drive off: a preview that opens no
+/// drive, and the command the message points at. Each is run where the old
+/// behaviour let it through (a `device_sg` configured), and none says "no
+/// drive answers" as an error of its own.
+#[test]
+fn a_command_that_opens_no_drive_is_not_refused_for_a_drive_that_is_off() {
+    let home = home_with_a_drive_that_is_off(Some(SG));
+    let h = home.path();
+    let out_dir = h.join("out").to_string_lossy().into_owned();
+    for args in [
+        vec!["restore", "unit", "u", "--to", &out_dir, "--dry-run"],
+        vec![
+            "restore",
+            "volume",
+            "L6-0009",
+            "--to",
+            &out_dir,
+            "--dry-run",
+        ],
+        vec![
+            "volume",
+            "rewrite",
+            "L6-0009",
+            "--label",
+            "L6-0004",
+            "--dry-run",
+        ],
+        vec![
+            "collection",
+            "run",
+            "--label",
+            "L6-0002",
+            "--init",
+            "--dry-run",
+        ],
+        vec!["volume", "plan"],
+        vec!["status"],
+        vec!["config", "check"],
+    ] {
+        let out = run(h, &args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("no drive answers"),
+            "`tapectl {}` opens no drive and was refused for one that is off:\n{stderr}",
+            args.join(" ")
+        );
+    }
+
+    // The command the message names runs with the drive off, says the same
+    // fact as a line of its report, and exits as it did.
+    let status = run(h, &["drive", "status", "--device", TAPE]);
+    assert_eq!(status.status.code(), Some(2), "{}", cli::shown(&status));
+    assert!(
+        String::from_utf8_lossy(&status.stdout).contains("no drive answers"),
+        "{}",
+        cli::shown(&status)
+    );
+
+    // `drive eject` reports rather than fails (its JSON document is its
+    // own), and its reason is the same sentence.
+    let eject = run(h, &["drive", "eject", "--device", TAPE]);
+    assert_eq!(eject.status.code(), Some(2), "{}", cli::shown(&eject));
+    let sentence = no_drive_answers(TAPE, NOT_THERE);
+    assert!(
+        String::from_utf8_lossy(&eject.stderr).contains(&sentence),
+        "{}",
+        cli::shown(&eject)
+    );
+    assert_eq!(contacts(h), 0);
+}
+
+/// Positive control for the check itself: a node that EXISTS is not "no
+/// drive answers", whatever else is then wrong with it. (A regular file is
+/// no tape drive; the command fails on its own later ground.)
+#[test]
+fn a_node_that_exists_is_never_said_to_be_a_drive_that_is_off() {
+    let home = home_with_a_drive_that_is_off(Some(SG));
+    let h = home.path();
+    let node = h.join("not-a-drive");
+    std::fs::write(&node, b"").unwrap();
+    let node = node.to_str().unwrap();
+    for args in [
+        vec!["volume", "identify", "--device", node],
+        vec![
+            "restore",
+            "raw-volume",
+            "--to",
+            "/nonexistent/out",
+            "--device",
+            node,
+        ],
+    ] {
+        let out = run(h, &args);
+        assert!(!out.status.success(), "{}", cli::shown(&out));
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains("no drive answers"),
+            "`tapectl {}`:\n{}",
+            args.join(" "),
+            cli::shown(&out)
+        );
+    }
+}

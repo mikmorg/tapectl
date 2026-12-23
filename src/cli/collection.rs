@@ -548,7 +548,12 @@ pub fn run(
             policy_aware,
         } => {
             let config = &config.with_fill_ceiling(*fill_ceiling);
-            let device = crate::cli::write_device(config, device.as_deref())?;
+            // A dry run plans from the catalog and opens no drive.
+            let device = if global_dry_run {
+                crate::cli::plan_device(config, device.as_deref())?
+            } else {
+                crate::cli::write_device(config, device.as_deref())?
+            };
             let drive = collection::batch::DeviceRunDrive {
                 conn,
                 paths,

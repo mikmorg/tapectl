@@ -3778,8 +3778,13 @@ pub fn run(
                      when it runs; `tapectl stage list` shows the held slices.",
                 ));
             }
-            // Strict, as every write path: a rewrite erases and writes.
-            let device = write_device(config, device.as_deref())?;
+            // Strict, as every write path: a rewrite erases and writes. Its
+            // dry run plans from the catalog and opens no drive.
+            let device = if dry_run {
+                crate::cli::plan_device(config, device.as_deref())?
+            } else {
+                write_device(config, device.as_deref())?
+            };
             // Issue #391: `--fill-ceiling` for this command only (the
             // capacity check and the write).
             let config = &config.with_fill_ceiling(*fill_ceiling);

@@ -4,8 +4,9 @@
 //! runs, records its contact, and — with no readable sg node — exits 2
 //! rather than a quiet 0.
 //!
-//! Ungated: the configured nodes are paths that do not exist, so no device
-//! is opened; the "other command" is this test holding the lockfile.
+//! Ungated: the tape node is a path that does not exist and the sg node is
+//! `/dev/null`, so no drive is opened; the "other command" is this test
+//! holding the lockfile.
 
 use std::fs::File;
 use std::path::Path;
@@ -19,7 +20,10 @@ mod cli;
 use cli::run;
 
 const TAPE: &str = "/nonexistent/tapectl-drive-poll-test/nst7";
-const SG: &str = "/nonexistent/tapectl-drive-poll-test/sg7";
+/// A node that exists and is no SCSI generic node: every page read fails.
+/// (An sg node that does not exist is a drive that is off, which the poll
+/// says in one line and records nothing for: `tests/no_drive_answers.rs`.)
+const SG: &str = "/dev/null";
 
 fn ok(out: &Output, what: &str) {
     assert!(
@@ -116,15 +120,20 @@ fn a_held_drive_is_skipped_with_75_and_a_free_one_is_polled() {
 }
 
 /// Issue #431: a drive configured with no `device_sg` whose tape node the
-/// kernel cannot bind (here, a path that does not exist) is refused BY NAME
-/// when something needs the sg node — not read through an empty path, not
+/// kernel binds no sg node to (here, a plain file) is refused BY NAME when
+/// something needs the sg node — not read through an empty path, not
 /// guessed. The poll reads and records nothing.
+///
+/// A tape node that does not exist at all is a drive that is off (review 17
+/// U1): that is said as "no drive answers", with nothing to set
+/// (`tests/no_drive_answers.rs`).
 #[test]
 fn a_poll_of_a_drive_with_no_derivable_sg_node_refuses_by_name() {
-    // A basename no host's /sys has: a derivation must not borrow a real
-    // drive's sg node for a tape node that does not exist.
-    const NO_SG_TAPE: &str = "/nonexistent/tapectl-drive-poll-test/nst-fake-431";
     let home = TempDir::new().unwrap();
+    // A node that exists and that no /sys binds an sg node to.
+    let node = home.path().join("nst-fake-431");
+    std::fs::write(&node, b"").unwrap();
+    let node = node.to_str().unwrap();
     ok(&run(home.path(), &["init"]), "init");
     ok(
         &run(
@@ -135,7 +144,7 @@ fn a_poll_of_a_drive_with_no_derivable_sg_node_refuses_by_name() {
                 "--name",
                 "lto0",
                 "--device-tape",
-                NO_SG_TAPE,
+                node,
                 "--generation",
                 "LTO-6",
             ],

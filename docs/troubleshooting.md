@@ -720,20 +720,63 @@ lsscsi -g        # optional cross-check: the tape line's last column is its sg n
 ### `device_sg` is not set and cannot be derived
 
 With no `device_sg` line, tapectl derives the node from `device_tape`. Where the
-kernel names no node for it, a drive command refuses by name:
+tape node exists and the kernel names no node for it, a drive command refuses by
+name:
 
 ```text
-drive "<name>": device_sg is not set and cannot be derived from device_tape = <path> — …
+drive "<name>": device_sg is not set and cannot be derived from device_tape = <path> — the kernel's sysfs does not name exactly one SCSI generic node for it (is it a /dev/nstN tape node?). …
 ```
 
-The rest of the message says why: the path does not exist on this machine (is the
-drive attached?), or sysfs does not name exactly one SCSI generic node for it (is
-`device_tape` a `/dev/nstN` tape node?). Attach the drive, or set
+Point `device_tape` at the drive's `/dev/tape/by-id/…-nst` link, or set
 `device_sg = "/dev/sgN"` in the `[[backends.lto]]` entry (`lsscsi -g` lists it), then
 run `tapectl config check`.
 
-On a read path the same mismatch only produces a warning. The read goes ahead
-as if no backend matched, so it records no cartridge chip, log pages or drive.
+Where the tape node does not exist at all, the drive is off or unplugged, and
+there is nothing to set: tapectl derives the node once the drive is on. A command
+that opens the drive says [No drive answers](#no-drive-answers); `config check`
+shows the same fact as a note (`… normal if the drive isn't attached`).
+
+On a read path a `device_sg` that is another drive's only produces a warning. The
+read goes ahead as if no backend matched, so it records no cartridge chip, log
+pages or drive.
+
+### No drive answers
+
+```text
+error: no drive answers at <device> (No such file or directory (os error 2)): the drive is off, unplugged, or not at this path. Nothing was sent to it and nothing was recorded. Switch it on and check its cable, then run this again; `tapectl drive status --device <device>` shows what answers there.
+```
+
+The device node the command would open is not there. Every command that opens
+the drive says this one line, before it opens anything: the write family
+(`volume init`, `write`, `resume`, `rewrite`, `compact`, `compact-write`,
+`collection run`, `cartridge erase`), every read (`volume verify`, `identify`,
+`read-slices`, `compact-read`, `restore`, `catalog rebuild`), `drive poll` and
+`drive cleaned`. Nothing is recorded: no contact, no health reading. The exit code
+is the command's own for an error raised before the drive was reached (2; 3 for
+`volume verify`, which means "no verdict").
+
+The usual cause is the plain one: the drive is switched off. Switch it on, wait
+for it to finish its self-test, and run the command again. Nothing in
+`config.toml` needs changing, and no cartridge needs naming.
+
+```bash
+tapectl drive status
+ls -l /dev/tape/by-id/
+```
+
+`drive status` shows what answers at the configured path (it runs with the drive
+off, and says the same thing as a line of its report). If the drive is on and the
+message stays, `ls` lists the paths this machine has for it: `device_tape` in
+`config.toml` (or the `--device` you passed) must be one of them.
+
+`drive poll` reads through the SCSI generic node alone, so with a `device_sg` line
+in the config that is the node it names: `no drive answers at <device> (its SCSI
+generic node /dev/sgN: No such file or directory …)`. A `/dev/sgN` number moves
+across reboots; remove the `device_sg` line and tapectl derives it. A command that
+plans or previews without opening the drive (`volume plan`, `collection plan`, a
+`--dry-run` that reads only the catalog) is not refused for a drive that is off,
+unless the config has no `device_sg` line and the command needs the drive's own
+settings: then it says the same line.
 
 ### Opening the drive fails: `tape I/O error: open <device>: …`
 
@@ -745,7 +788,7 @@ follows the prefix:
 | `Permission denied (os error 13)` | your user (or the service user) is not in the device's group | `ls -l` the `nst` and `sg` nodes and add the user to their group (usually `tape`); log in again |
 | `Device or resource busy (os error 16)` | another process has the drive open | find it (`fuser -v "$TAPE"`) and wait for it |
 | `No medium found (os error 123)` or `Input/output error (os error 5)` | the drive never became ready: still loading, or a fault. An empty drive is caught before this, by name ([No cartridge loaded](#no-cartridge-loaded)) | wait for the drive to settle, reseat the cartridge, check `mt -f "$TAPE" status` |
-| `No such file or directory (os error 2)` | `device_tape` (or the `--device` you passed) names a path that does not exist (a typo, or a by-id link for a drive that is not attached) | `ls -l /dev/tape/by-id/` and use the path it lists |
+| `No such file or directory (os error 2)` | the node went away between tapectl's check and the open: the drive was switched off or unplugged just then. A node that is not there to begin with is caught before this, by name ([No drive answers](#no-drive-answers)) | switch the drive on and run the command again |
 | `Read-only file system (os error 30)` | the cartridge's write-protect tab is set, and the command writes: `volume init`, `volume write`, or a `volume resume` whose seal is not yet recorded | slide the tab, or use another cartridge. Commands that only read open the drive read-only and work with the tab set: `volume verify`, `restore`, `volume identify`, `catalog rebuild`, and a `volume resume` that only re-confirms a recorded seal |
 
 When the path cannot be opened at all, the error follows a logged warning,

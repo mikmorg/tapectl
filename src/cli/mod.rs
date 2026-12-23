@@ -923,7 +923,25 @@ pub fn progress_session_name(command: &Commands) -> Option<String> {
 ///
 /// The counterpart for read paths is [`read_device`]; the split is the whole
 /// point, so every call site should say which one it is.
+///
+/// For a command that is about to OPEN the drive: a tape node that is not
+/// there is refused here, in the one sentence every such command says
+/// (review 17 U1, `drive_identity::ensure_drive_answers`), before the MAM
+/// read, the contact and the open. A command that only plans or previews
+/// resolves with [`plan_device`], which asks nothing of the drive.
 pub(crate) fn write_device(
+    config: &crate::config::Config,
+    device: Option<&str>,
+) -> crate::error::Result<String> {
+    let device = plan_device(config, device)?;
+    crate::tape::drive_identity::ensure_drive_answers(&device)?;
+    Ok(device)
+}
+
+/// [`write_device`]'s strict resolution for a command that opens no drive:
+/// a plan, or a dry run that previews from the catalog. The drive may be
+/// switched off.
+pub(crate) fn plan_device(
     config: &crate::config::Config,
     device: Option<&str>,
 ) -> crate::error::Result<String> {
@@ -940,11 +958,30 @@ pub(crate) fn write_device(
 /// (ADR-0005's DR path), so an explicit `--device` is taken exactly as given
 /// and no backend need exist at all. Only the no-`--device` case can fail,
 /// and then because there is genuinely nothing to read from.
+///
+/// A tape node that is not there is refused as [`write_device`] refuses it
+/// (review 17 U1): every call site is a command about to open the drive (a
+/// dry run that opens none does not resolve one).
 pub(crate) fn read_device(
     config: &crate::config::Config,
     device: Option<&str>,
 ) -> crate::error::Result<String> {
-    Ok(crate::config::resolve_device(config, device)?.0)
+    Ok(read_drive(config, device)?.0)
+}
+
+/// [`read_device`], with the backend that matches the device, if any.
+///
+/// The path is resolved first with no pairing check, and asked whether a
+/// drive answers there, so that a drive that is off is one line: the
+/// pairing check's warning about a `device_sg` that cannot be derived is
+/// the same fact said a worse way.
+pub(crate) fn read_drive<'a>(
+    config: &'a crate::config::Config,
+    device: Option<&str>,
+) -> crate::error::Result<(String, Option<&'a crate::config::LtoBackendConfig>)> {
+    let path = crate::config::resolve_device_path(config, device)?;
+    crate::tape::drive_identity::ensure_drive_answers(&path)?;
+    crate::config::resolve_device(config, device)
 }
 
 /// The one place every "`--dry-run` is not supported here" refusal is

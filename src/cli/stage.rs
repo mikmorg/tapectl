@@ -676,7 +676,9 @@ pub fn run(
                     staging::jobs::MAX_JOBS
                 )));
             }
-            let device = crate::cli::write_device(config, device.as_deref())?;
+            // The device names the drive whose budget the plan fills; the
+            // drive is not opened, and may be off.
+            let device = crate::cli::plan_device(config, device.as_deref())?;
             let plan = crate::for_location::plan(conn, config, location, volume, &device)?;
             let staged = if dry_run {
                 None
