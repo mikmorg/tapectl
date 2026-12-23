@@ -13289,7 +13289,7 @@ mod tests {
         //    reading per contact; verify's seam takes none of its own ──
 
         /// `volume identify`, `volume read-slices`, `volume compact-read`
-        /// and step 1 of `volume compact` — the read seams in this file —
+        /// and the read of `volume rewrite` — the read seams in this file —
         /// each take exactly one sweep and one `restore` reading naming
         /// their contact, journalled under the site's own command (so
         /// `compact_read`'s two commands stay distinct), naming the volume
@@ -13308,7 +13308,7 @@ mod tests {
                 Operation::VolumeIdentify,
                 Operation::VolumeReadSlices,
                 Operation::VolumeCompactRead,
-                Operation::VolumeCompact,
+                Operation::VolumeRewrite,
             ] {
                 let conn = crate::db::open_memory().unwrap();
                 let tmp = tempfile::TempDir::new().unwrap();

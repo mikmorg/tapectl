@@ -329,8 +329,8 @@ none = required == ["--none"]
 if none:
     required = []
 TAPE = {
-    "volume": {"write", "resume", "verify", "rewrite", "compact", "read-slices",
-               "compact-read", "init", "identify"},
+    "volume": {"write", "resume", "verify", "rewrite", "read-slices", "compact-read",
+               "init", "identify"},
     "restore": {"unit", "file", "volume", "raw-volume"},
     "cartridge": {"erase"}, "collection": {"run"}, "catalog": {"rebuild"}, "drive": {"poll", "eject"},
 }

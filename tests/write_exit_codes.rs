@@ -1,8 +1,8 @@
 //! The write family's exit table, through the real binary (ADR-0012, the
 //! 2026-10-07 amendment, item 20; issue #408).
 //!
-//! `volume write`, `volume resume`, `collection run` and
-//! `volume compact` exit 0 sealed and confirmed; 2 an error with the medium
+//! `volume write`, `volume resume`, `volume rewrite` and
+//! `collection run` exit 0 sealed and confirmed; 2 an error with the medium
 //! untouched (refused before anything was written, or a usage error); 3 confirm
 //! inconclusive; 4 interrupted, resumable; 5 aborted; 6 the medium proven bad;
 //! 75 the catalog busy.
@@ -77,7 +77,6 @@ fn each_write_command_refused_before_the_tape_moved_exits_2() {
         &["volume", "resume", "--loaded", "--device", NO_DRIVE][..],
         &["--dry-run", "volume", "write", "NOSUCH"][..],
         &["--dry-run", "volume", "resume", "NOSUCH"][..],
-        &["--dry-run", "volume", "compact", "NOSUCH", "--to", "OTHER"][..],
         &[
             "collection",
             "run",

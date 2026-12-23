@@ -2436,7 +2436,7 @@ pub(crate) fn device_matches(configured: &str, requested: &str) -> bool {
 }
 
 /// Resolve the configured LTO backend for a WRITE path (`volume init`,
-/// `write`, `resume`, `compact`) — STRICT (ADR-0010):
+/// `write`, `resume`, `rewrite`) — STRICT (ADR-0010):
 /// an explicit `device` that matches no configured `device_tape` is an
 /// error, never a silent fallback to "whichever backend happened to be
 /// first", which is the exact shape of issue #141.

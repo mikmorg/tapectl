@@ -194,12 +194,6 @@ pub enum Operation {
     VolumeIdentify,
     VolumeReadSlices,
     VolumeCompactRead,
-    /// The interactive three-step `volume compact`. Its step 1 is this
-    /// contact; its step 2 makes a SECOND, separate contact through
-    /// `volume_write` (the read-only store is closed in between, because the
-    /// `st` driver refuses a second concurrent open), which is physically
-    /// what happens.
-    VolumeCompact,
     /// `volume rewrite` (issue #483; ADR-0012 2026-10-19 item 106): its
     /// step 1, the read of the source's live slices. Only that read is this
     /// contact. The erase, the init and the write that follow are separate
@@ -245,7 +239,6 @@ impl Operation {
             Operation::VolumeIdentify => "volume identify",
             Operation::VolumeReadSlices => "volume read-slices",
             Operation::VolumeCompactRead => "volume compact-read",
-            Operation::VolumeCompact => "volume compact",
             Operation::VolumeRewrite => "volume rewrite",
             Operation::RestoreUnit => "restore unit",
             Operation::RestoreVolume => "restore volume",
@@ -266,7 +259,6 @@ impl Operation {
         Operation::VolumeIdentify,
         Operation::VolumeReadSlices,
         Operation::VolumeCompactRead,
-        Operation::VolumeCompact,
         Operation::VolumeRewrite,
         Operation::RestoreUnit,
         Operation::RestoreVolume,
@@ -301,7 +293,6 @@ impl Operation {
             Operation::VolumeIdentify
             | Operation::VolumeReadSlices
             | Operation::VolumeCompactRead
-            | Operation::VolumeCompact
             | Operation::VolumeRewrite
             | Operation::RestoreUnit
             | Operation::RestoreVolume
@@ -324,7 +315,6 @@ impl Operation {
             | Operation::VolumeIdentify
             | Operation::VolumeReadSlices
             | Operation::VolumeCompactRead
-            | Operation::VolumeCompact
             | Operation::VolumeRewrite
             | Operation::RestoreUnit
             | Operation::RestoreVolume
@@ -501,7 +491,7 @@ impl<'a> ContactSite<'a> {
         self
     }
 
-    /// The command this contact is being made for. `volume compact` and
+    /// The command this contact is being made for. `volume rewrite`'s read and
     /// `volume compact-read` share one function and differ only here, which
     /// is why the operation travels with the site instead of being a
     /// constant inside each seam.
@@ -1358,7 +1348,6 @@ pub(crate) mod tests {
                 ("volume identify", Reading::Restore, None),
                 ("volume read-slices", Reading::Restore, None),
                 ("volume compact-read", Reading::Restore, None),
-                ("volume compact", Reading::Restore, None),
                 ("volume rewrite", Reading::Restore, None),
                 ("restore unit", Reading::Restore, None),
                 ("restore volume", Reading::Restore, None),
@@ -1409,7 +1398,6 @@ pub(crate) mod tests {
                 "volume identify",
                 "volume read-slices",
                 "volume compact-read",
-                "volume compact",
                 "volume rewrite",
                 "restore unit",
                 "restore volume",
@@ -1460,8 +1448,9 @@ pub(crate) mod tests {
 
     /// Whether `needle` occurs in `corpus` as a WHOLE identifier path: the
     /// character after it must not continue an identifier. Issue #332:
-    /// `Operation::VolumeCompact` is a prefix of `Operation::VolumeCompactRead`,
-    /// so a bare `contains` let the latter's writers stand in for the former.
+    /// one variant's name can be a prefix of another's (`VolumeCompact`, gone
+    /// since 2.5.0, was of `VolumeCompactRead`), and a bare `contains` let the
+    /// latter's writers stand in for the former.
     /// Shared with `tape::health`'s reading-vocabulary scan (issue #342),
     /// which has the same prefix hazard (`Reading::Write` is not a prefix
     /// of anything today, but a bare `contains` is the #332 shape).

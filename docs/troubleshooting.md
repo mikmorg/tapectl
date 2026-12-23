@@ -126,8 +126,8 @@ The `contrib/` timer wrappers log 75 as "catalog busy" and do not ping
 
 ### The write family: 0, 2, 3, 4, 5, 6 or 75
 
-`volume write`, `volume resume`, `collection run`,
-`volume compact` and `volume rewrite` (its resume below the table) share one exit table (ADR-0012, the
+`volume write`, `volume resume`, `collection run`
+and `volume rewrite` (its resume below the table) share one exit table (ADR-0012, the
 2026-10-07 amendment, item 20). The code says what the tape and the session
 are left as, so a script knows what to do next without parsing the message:
 
@@ -161,7 +161,6 @@ that finishes it on its own:
 
 | Step that did not finish | Finish it with |
 |---|---|
-| `volume compact`'s step 3, retiring the source, refused for consent (no terminal and no `--yes`, or a "no" at the prompt) | `tapectl volume compact-finish <source> --force` |
 | releasing `collection run`'s staging (a catalog error) | `tapectl stage clean`, which retains whatever is still below its policy |
 | recording the copy's figures (`bytes_written`, `num_data_files`, `last_write`) and its `write_completed` event (a catalog error) | `tapectl volume verify <label> --full`: once it passes, it records the figures that are missing or wrong, from the front index it read and the catalog's own rows, and logs a `write_figures_recorded` event naming each one. It records nothing when the tape's slices are not the ones the catalog staged for that volume, and says why |
 
@@ -170,16 +169,9 @@ warning: volume "L6-0002" is sealed and confirmed and counts as a copy, but rele
 not finish: database error: disk I/O error. The tape needs nothing. To finish it: tapectl stage clean
 ```
 
-`volume compact --json` says `"source_retired": false` and carries the warning;
-`collection run --json` carries it as `release_warning`.
+`collection run --json` carries the warning as `release_warning`.
 
 Older builds exited 2 for every one of these failures.
-
-`volume compact`'s step 3 refused for any other reason still exits 2 with its
-`error:` line. Those are its absolute-floor refusals (a live slice with no
-copy elsewhere, the last eligible copy of a live version): after step 2 they
-mean some content was not carried forward to the destination, so that copy
-does not stand in this sense. Read the error; `--force` does not reach them.
 
 ### `audit`: 0, 1, 2 or 70
 
@@ -289,9 +281,7 @@ rather than assuming consent (re-run with --yes to proceed)
 <fact line>
 ```
 
-Read the fact lines. If you accept them, re-run with `--yes`. The one command
-this does not carry through is `volume compact`, which needs a terminal
-whatever its flags say ([below](#volume-compact-needs-a-terminal)).
+Read the fact lines. If you accept them, re-run with `--yes`.
 
 For example, `unit mark-tape-only` on a unit with one copy on tape, where the
 tape-only floor asks for four:
@@ -363,7 +353,7 @@ answers a prompt.
 | `volume write`, `volume resume`, `volume rewrite` (quiet-host pre-flight) | `--yes` |
 | `stage create`, `collection run` (a staging directory that may be too small) | `--yes` |
 | `volume retire`, `volume abort` | `--yes` |
-| `volume compact-finish`, and step 3 of `volume compact` | `--yes` or `--force` |
+| `volume compact-finish` | `--yes` or `--force` |
 | `cartridge edit --serial`, `db import` | `--yes` |
 | `cartridge retire`, `cartridge mark-erased` | `--yes` or `--force` |
 | `unit mark-tape-only` | `--yes` or `--force` |
@@ -750,7 +740,7 @@ error: no drive answers at <device> (No such file or directory (os error 2)): th
 
 The device node the command would open is not there. Every command that opens
 the drive says this one line where it would first touch the drive: the write
-family (`volume init`, `write`, `resume`, `rewrite`, `compact`,
+family (`volume init`, `write`, `resume`, `rewrite`,
 `collection run`, `cartridge erase`), every read (`volume verify`, `identify`,
 `read-slices`, `compact-read`, `restore`, `catalog rebuild`), `drive poll` and
 `drive cleaned` (that one only when the drive's SCSI generic node is not there either:
@@ -1523,7 +1513,7 @@ error: no cartridge loaded in <device>
 Every command that touches the tape asks the drive first whether a cartridge
 is in place, and refuses within a second when none is: `volume init`,
 `write`, `resume`, `verify`, `identify`, `read-slices`, `compact-read`,
-`compact`, `restore unit`, `restore file`,
+`restore unit`, `restore file`,
 `restore raw-volume` and `catalog rebuild --from-volume`. `collection run`
 meets the same check when it reaches its write, after
 staging. This holds on a rebuilt machine with no backend configured as well.
@@ -2568,8 +2558,8 @@ seal marker at position <n> (ADR-0003: sealed volumes are immutable)`.
 - **A source that holds a range** (a unit's slices that the tape took before its early
   warning) is carried like any other volume: the rewrite writes the slices the source
   holds, and a set it never took has no row (its slices stay staged until their version is
-  whole elsewhere; `--with-staged` carries them). `volume compact-read`, `volume
-  compact-finish` and `volume compact` carry it the same way. There is no refusal to look
+  whole elsewhere; `--with-staged` carries them). `volume compact-read` and `volume
+  compact-finish` carry it the same way. There is no refusal to look
   for.
 - **"refused: some of this volume's live data has no copy on any other volume"**: expected when
   the volume holds the only copy. Give `--only-copy-on-staging <SOURCE_LABEL>` (or type the label
@@ -2624,70 +2614,6 @@ seal marker at position <n> (ADR-0003: sealed volumes are immutable)`.
 - **The cartridge is unusable after the erase**: `volume init OTHER` on a blank cartridge, then
   `volume write OTHER --full-confirm`, which lifts the hold when it passes.
   Do not run `--resume` (it would use the old cartridge); then `tapectl stage clean`.
-
-### `volume compact` needs a terminal
-
-[`volume compact`](cli/volume.md#tapectl-volume-compact) runs compaction's three
-steps in one flow, through one drive. Between step 1, which reads the source,
-and step 2, which writes the destination, someone has to unload the one
-cartridge and load the other, so it always pauses there, with or without
-`--to`. With no terminal on stdin (cron, a systemd timer, a pipe, a script)
-nobody can make the swap, so it refuses before step 1, whatever `--yes`,
-`--force` or `--to` say:
-
-```text
-error: volume compact refused: it reads "L6-0001" and writes the destination through ONE drive, so someone has to
-swap cartridges between the two steps, and stdin is not a terminal — there is nobody to do it or to say it is
-done. Nothing was read. Run the three steps separately, which works unattended:
-    tapectl volume compact-read L6-0001
-    (unload "L6-0001", load the destination)
-    tapectl volume write L6-0010
-    tapectl volume compact-finish L6-0001
-```
-
-Nothing was read and the drive was not touched. Without `--to`, the
-destination in the recipe reads `<DEST>`. Run the three steps as it lists them,
-adding `--device` when more than one drive is configured. Each step still asks
-its own Tier-2 question when there is one (the quiet-host pre-flight of
-`volume write`; `compact-finish` when retiring the source would leave a unit
-below its policy), and with no terminal it refuses with the facts
-([above](#the-prompt-and-the-non-interactive-refusal)). Pass `--yes` to that
-step once you accept them.
-
-An empty `--to` is refused before step 1 too:
-`error: --to was given an empty destination label`.
-
-At a terminal, you can stop at the swap prompt, before step 2. Step 1's work
-is kept, and the message says how to finish. With `--to`, the prompt asks you
-to press Enter once the destination is loaded, and Ctrl-D stops:
-
-```text
-error: volume compact stopped before step 2: no answer at the swap prompt — the live slices of "L6-0001" are
-staged; to finish, load the destination and run `tapectl volume write L6-0010`, then
-`tapectl volume compact-finish L6-0001`
-```
-
-Without `--to`, the prompt asks for the destination's volume label. Ctrl-D,
-or Enter with no label typed, stops with the destination left as `<DEST>`:
-
-```text
-error: no destination label provided — the live slices of "L6-0001" are staged; to finish, load the destination
-and run `tapectl volume write <DEST>`, then `tapectl volume compact-finish L6-0001`
-```
-
-If you decline step 3's question, the destination is already written and
-sealed, and nothing needs redoing. The command warns on stderr, names the one
-command that finishes the job, and exits 0 (`--json`: `"status":
-"source_not_retired"`):
-
-```text
-warning: volume "L6-0010" is sealed and confirmed and counts as a copy, but step 3, retiring the source "L6-0001", did not finish: retire volume "L6-0001" (compact-finish): aborted, not confirmed. The tape needs nothing. To finish it: tapectl volume compact-finish L6-0001 --force
-
-compaction written: L6-0001 → L6-0010; "L6-0001" is not retired
-```
-
-The first line goes to stderr and the last to stdout. Off a terminal with no
-`--yes`, the embedded refusal is the non-interactive-session text instead.
 
 ---
 
@@ -2921,7 +2847,7 @@ error: volume "<label>" was erased; its bytes are gone. Restore from another cop
 ```
 
 `restore unit` and `restore file` (`--from`), `restore volume`, `volume
-read-slices`, `volume compact-read` and `volume compact` look up every name they
+read-slices` and `volume compact-read` look up every name they
 were given before they open the drive, so a typo is refused at once and nothing
 is read. Check the spelling with `tapectl volume list`, `tapectl unit list` or
 `tapectl location list`. A location name is matched as `location add` stored it,
@@ -3738,7 +3664,7 @@ RESTORE.sh or tapectl of 2.0 or 2.1 refuses it this way, naming `mlkem768x25519`
 the remedy is that tape's own RESTORE.sh, or tapectl 2.2.0 or later. tapectl
 itself refuses the same way, before a scratch directory, a key or a slice:
 `restore raw-volume` and `catalog rebuild`, and also `restore unit`, `restore file`, `restore volume`, `volume verify`,
-`volume read-slices`, `volume compact-read`, `volume compact` and `volume
+`volume read-slices`, `volume compact-read` and `volume
 resume`. `volume verify` exits 3 and records nothing for a File 0 it refuses,
 and reports a seal that needs an unknown feature as unreadable. Either way it
 is inconclusive, never a reason to quarantine the cartridge.

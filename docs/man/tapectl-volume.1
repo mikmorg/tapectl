@@ -31,7 +31,7 @@ Raises the log level to DEBUG (never lowers a `[logging] level` set higher); it 
 \fB\-q\fR, \fB\-\-quiet\fR
 No live progress on stderr
 
-Long operations still write their session log under <home>/logs/: stage create, stage for\-location, collection run, volume init, write, resume, verify, read\-slices, compact\-read, compact, rewrite, restore (not a dry run), and cartridge erase.
+Long operations still write their session log under <home>/logs/: stage create, stage for\-location, collection run, volume init, write, resume, verify, read\-slices, compact\-read, rewrite, restore (not a dry run), and cartridge erase.
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Answer yes to the confirmation prompts of risks you may accept
@@ -89,9 +89,6 @@ Show bin\-packing plan for pending staged data
 .TP
 tapectl\-volume\-compact\-finish(1)
 Retire source volume after compaction (compaction step 3)
-.TP
-tapectl\-volume\-compact(1)
-Interactive compaction: read + write + finish in one flow
 .TP
 tapectl\-volume\-rewrite(1)
 Compact a volume IN PLACE, on its own cartridge (stage, retire, erase, write back)

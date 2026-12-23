@@ -309,8 +309,7 @@ no flag passes either (Tier 3).
 
 The retire gate uses the same resolved policy. [`volume retire`](cli/volume.md#tapectl-volume-retire),
 [`cartridge retire`](cli/cartridge.md#tapectl-cartridge-retire) and
-[`volume compact-finish`](cli/volume.md#tapectl-volume-compact-finish) (so also step 3
-of `volume compact`) refuse outright when a live version would be left with no copy,
+[`volume compact-finish`](cli/volume.md#tapectl-volume-compact-finish) refuse outright when a live version would be left with no copy,
 and no flag gets past that. When a version would keep some copies but fewer than its
 copy floor, or fewer copies at a location of its resolved `copies_at` map than its
 target there (judged by name, as `audit` does; an archive set's `required_locations`
@@ -320,8 +319,8 @@ unit the copy floor is multiplied by `[compaction] tape_only_safety_multiplier`
 (ADR-0012, 2026-10-12), and so is each location's target; those facts end
 `(tape-only Nx)`: `below its policy of 4 (tape-only 2x)`. The
 number of places is not multiplied. The command lists the shortfalls and asks on a
-terminal. `--yes` confirms in advance (`--force` too, for `cartridge retire` and the
-compact commands), and a non-interactive run without it refuses.
+terminal. `--yes` confirms in advance (`--force` too, for `cartridge retire` and
+`volume compact-finish`), and a non-interactive run without it refuses.
 
 ### `[[backends.lto]]`
 
@@ -354,7 +353,7 @@ Which commands read which keys:
 
 - **Every drive command** reads `device_tape` (and `device_sg`, derived from it unless set). Write paths
   ([`volume init`](cli/volume.md#tapectl-volume-init), `volume write`,
-  `volume resume`, `volume compact` and `collection run`) are
+  `volume resume` and `collection run`) are
   **strict**: they need a block, and a `--device` that matches no block is an error
   (`no [[backends.lto]] entry has device_tape = …`). The planners
   ([`volume plan`](cli/volume.md#tapectl-volume-plan), `collection plan`) read the
@@ -373,7 +372,7 @@ Which commands read which keys:
 - **`generation`** is what every write, and every read path named above, checks the
   loaded cartridge against. Every write refuses a cartridge this drive cannot write:
   `volume init`, `volume write`, `volume resume`, and through `volume write` also
-  `volume compact` and `collection run`.
+  `collection run`.
   So a volume initialised on an LTO-6 drive and written from an LTO-5 drive is
   refused at the write, not only at init. `--force` does not override this. The read
   paths refuse a cartridge this drive cannot read, but only when the device is one a
@@ -390,9 +389,9 @@ Which commands read which keys:
 - **`fill_ceiling`** is read by
   [`volume plan`](cli/volume.md#tapectl-volume-plan), `collection plan` and
   `collection run` budgeting, and by the pre-write capacity check of `volume write`
-  (so also `volume compact` and `collection run`).
+  (so also `collection run`).
 - **`enospc_buffer`** is read by the pre-write capacity check of `volume write` (so
-  also `volume compact` and `collection run`), and by `collection plan` and `collection run` budgeting.
+  also `collection run`), and by `collection plan` and `collection run` budgeting.
 - **`post_warning_bytes`** is read by `config check`, `config set` and `stage create`, to refuse a
   `slice_size` whose slice plus the seal does not fit in half the room, and by a write's plan: only
   a drive that declares it may plan a tape past the fill ceiling, up to the cartridge's nominal

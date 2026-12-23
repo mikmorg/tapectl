@@ -482,7 +482,7 @@ the factory, and no drive can use it again.
   session finishes and the readback confirm passes. It is then never written
   again: there is no append. A later `volume write` to a sealed label is refused,
   and no flag overrides that. The cost is that a half-full tape stays half-full.
-  Batch your writes, and use `volume compact` later to consolidate underused
+  Batch your writes, and [compact](operator-guide.md#compaction) later to consolidate underused
   tapes. The rule's benefit is that every claim about a sealed tape is a claim
   about an object that can no longer change, which is the simplest thing to hand
   to an heir. See [ADR-0003](adr/0003-sealed-volumes-immutable-no-append.md).

@@ -187,8 +187,8 @@ impl Ending {
 
 /// What a site contact does with its session's phases once it has ended
 /// (issue #386). The label is the caller's: a restore records its own as
-/// `restore <kind>`, and the one function behind `volume compact-read`,
-/// `volume compact` and `volume rewrite` records each under the command its
+/// `restore <kind>`, and the one function behind `volume compact-read`
+/// and `volume rewrite` records each under the command its
 /// contact is (issue #650 D2).
 #[derive(Clone, Copy)]
 pub(crate) enum Timings<'w> {

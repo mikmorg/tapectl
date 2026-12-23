@@ -272,7 +272,7 @@ impl Bay for FixedBay<'_> {
 }
 
 /// The real drive: swaps by closing the device, asking on the terminal and
-/// opening it again, as `volume compact` does between its steps.
+/// opening it again.
 pub(crate) struct DeviceBay<'a> {
     pub device: &'a str,
     pub block_size: usize,

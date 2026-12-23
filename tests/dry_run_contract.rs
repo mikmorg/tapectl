@@ -360,12 +360,6 @@ const TABLE: &[(&[&str], Verdict)] = &[
         },
     ),
     (
-        &["volume", "compact"],
-        Verdict::Refuses {
-            probe_args: &["NOSUCHVOL"],
-        },
-    ),
-    (
         &["volume", "compact-finish"],
         Verdict::Refuses {
             probe_args: &["NOSUCHVOL"],

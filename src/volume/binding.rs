@@ -737,8 +737,7 @@ pub(crate) fn chip_blank_proof(mam: &MamInfo) -> Option<BlankProof> {
 /// default -- the catalog proof counts a contact that WROTE as the end of
 /// the erase's word.
 ///
-/// `volume write` is also the operation `collection run` records. `volume
-/// compact`'s first step reads; its second is a `volume write` contact. A later
+/// `volume write` is also the operation `collection run` records. A later
 /// `cartridge erase` is not a write here: a verified one is itself the newest
 /// proof, and one that found the tape already EMPTY (or only identified it)
 /// wrote nothing. A `drive eject` reads the chip and unloads: it writes nothing
@@ -750,7 +749,6 @@ fn operation_may_write_the_medium(op: Operation) -> bool {
         | Operation::VolumeIdentify
         | Operation::VolumeReadSlices
         | Operation::VolumeCompactRead
-        | Operation::VolumeCompact
         | Operation::VolumeRewrite
         | Operation::RestoreUnit
         | Operation::RestoreVolume

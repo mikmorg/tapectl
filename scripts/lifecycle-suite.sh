@@ -1283,7 +1283,7 @@ restore_matrix() {
 # `slice_size = "1M"` so the `big` fixture profile (12 MB) naturally spans
 # multiple slices without a separate archive-set. `compaction.
 # utilization_threshold` is raised for every scenario (harmless — only the
-# `compaction` scenario ever calls `volume compact*`) so that scenario
+# `compaction` scenario ever compacts) so that scenario
 # doesn't need its own config pass. `min_copies` /
 # `min_locations` are already 2/2 in a fresh `init`, matching
 # what `tape-only-and-reclaim` needs — no override required (verified via

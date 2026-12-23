@@ -44,16 +44,6 @@ fn every_write_planned_afresh_takes_fill_ceiling() {
         vec!["tapectl", "volume", "write", "L", "--fill-ceiling", "99%"],
         vec![
             "tapectl",
-            "volume",
-            "compact",
-            "S",
-            "--to",
-            "L",
-            "--fill-ceiling",
-            "0.99",
-        ],
-        vec![
-            "tapectl",
             "collection",
             "run",
             "--label",

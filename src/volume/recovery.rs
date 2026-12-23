@@ -594,9 +594,9 @@ enum OnMismatch<'a> {
         unit_name: &'a str,
         version: Option<i64>,
     },
-    /// `volume compact-read` (and `volume compact`'s step 1, and `volume
-    /// rewrite`'s read): the slice is skipped and counted, and the caller
-    /// judges each set by what was read of it.
+    /// `volume compact-read` (and `volume rewrite`'s read): the slice is
+    /// skipped and counted, and the caller judges each set by what was read of
+    /// it.
     SkipAndJudge,
 }
 
@@ -792,18 +792,14 @@ pub fn compact_read(
 ) -> Result<CompactReadReport> {
     // The operation travels with the SITE, not as a constant here: this one
     // function serves two commands. `volume compact-read` records
-    // `Operation::VolumeCompactRead`; the interactive `volume compact`
-    // records `Operation::VolumeCompact` for its step 1, and makes a second,
-    // separate contact through `volume_write` for step 2 — which is
-    // physically what happens, because the read-only store must close before
-    // the same device can be opened for writing.
+    // `Operation::VolumeCompactRead`; `volume rewrite` records
+    // `Operation::VolumeRewrite` for its read.
     let volume_id: Option<i64> = queries::volume_id(conn, label)?;
-    // The post-command health reading (issue #320), on every outcome — for
-    // `volume compact` this is step 1's contact; step 2's write contact
-    // takes its own through `volume_write`. Issue #386: this read's phases,
+    // The post-command health reading (issue #320), on every outcome.
+    // Issue #386: this read's phases,
     // on every outcome, recorded when the volume resolved — under the
-    // command this contact is, as its row names it (`volume compact-read`,
-    // `volume compact`, `volume rewrite`; issue #650 D2) — and drained when
+    // command this contact is, as its row names it (`volume compact-read`
+    // or `volume rewrite`; issue #650 D2) — and drained when
     // it did not (issue #650 D3).
     site.run(
         conn,
@@ -838,7 +834,6 @@ fn compact_read_contacted(
 
     refuse_runs_that_do_not_join(conn, config, label, &live_slices)?;
 
-    // `volume compact`'s step 1 is this same read (SIMPLIFY-1).
     let compact_dir = recovery_dir(
         config,
         &format!("compact-{label}"),
@@ -2481,9 +2476,8 @@ mod tests {
         assert_eq!(slice_staging_path(&conn, slice_id), None);
     }
 
-    /// SIMPLIFY-1 (ADR-0012 item 339, RV-6): `volume compact-read`, and
-    /// `volume compact`'s step 1 through the same function, check the
-    /// staging directory before the first slice is read, with the check
+    /// SIMPLIFY-1 (ADR-0012 item 339, RV-6): `volume compact-read`
+    /// checks the staging directory before the first slice is read, with the check
     /// `read-slices` makes (#474): a refusal naming both figures, the tape
     /// not read and nothing staged.
     #[test]
@@ -3023,16 +3017,14 @@ mod tests {
             assert_eq!(outcome.as_deref(), Some("failed"));
         }
 
-        /// `volume compact-read` and `volume compact` share ONE function and
-        /// differ only in the operation their site carries. Both halves are
-        /// asserted, because a constant inside `compact_read` would pass the
-        /// first and silently mislabel every step 1 of the interactive
-        /// command.
+        /// `volume compact-read` and `volume rewrite`'s read share ONE function
+        /// and differ only in the operation their site carries. Both halves
+        /// are asserted, because a constant inside `compact_read` would pass
+        /// the first and silently mislabel every rewrite's read.
         #[test]
         fn compact_read_records_the_operation_its_site_carries_not_a_constant() {
             for (operation, expected) in [
                 (Operation::VolumeCompactRead, "volume compact-read"),
-                (Operation::VolumeCompact, "volume compact"),
                 // Issue #483: `volume rewrite`'s read is its own command.
                 (Operation::VolumeRewrite, "volume rewrite"),
             ] {
@@ -3058,7 +3050,7 @@ mod tests {
                 let (recorded, outcome, _) = only_contact(&conn);
                 assert_eq!(
                     recorded, expected,
-                    "the operation must come from the SITE: `volume compact` step 1 and \
+                    "the operation must come from the SITE: `volume rewrite`'s read and \
                      `volume compact-read` are different commands through one function"
                 );
                 assert_eq!(outcome.as_deref(), Some("ok"));
@@ -3067,13 +3059,11 @@ mod tests {
 
         /// Issue #650 D2 (ADR-0012 item 345): the phases a compact-read
         /// records go under the command its contact is, as the contact row
-        /// does: `volume compact` and `volume rewrite` record theirs as
-        /// themselves, not as "volume compact-read".
+        /// does: `volume rewrite` records its own as itself, not as "volume compact-read".
         #[test]
         fn compact_read_records_its_phases_under_the_command_its_site_carries() {
             for (operation, expected) in [
                 (Operation::VolumeCompactRead, "volume compact-read"),
-                (Operation::VolumeCompact, "volume compact"),
                 (Operation::VolumeRewrite, "volume rewrite"),
             ] {
                 let conn = crate::db::open_memory().unwrap();

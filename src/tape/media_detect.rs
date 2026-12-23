@@ -1255,8 +1255,7 @@ mod tests {
     /// The write paths reach the drive through their own `detect`, not
     /// through `check_read_contact`, so each carries the probe itself —
     /// `volume init` (issue #152), and since issue #355 `volume write` (and
-    /// with it `volume compact`'s step 2 and `collection
-    /// run`, which all go through it) and `volume resume`.
+    /// with it `collection run`, which goes through it) and `volume resume`.
     ///
     /// Pinned by source: the real probe cannot answer "empty" with no drive
     /// attached, and every one of these functions needs a fully staged

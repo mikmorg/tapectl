@@ -36,3 +36,16 @@ fn volume_compact_write_is_volume_write() {
         &["volume write L2 --full-confirm"],
     );
 }
+
+#[test]
+fn volume_compact_is_its_three_steps() {
+    gone(
+        "volume compact L1 --to L2",
+        ErrorKind::InvalidSubcommand,
+        &[
+            "volume compact-read L1",
+            "volume write L2 --full-confirm",
+            "volume compact-finish L1",
+        ],
+    );
+}

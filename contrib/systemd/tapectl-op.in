@@ -49,7 +49,7 @@ done
 case "$first" in
   volume)
     case "$second" in
-      write | resume | verify | rewrite | compact | read-slices | compact-read | init | identify) tape=1 ;;
+      write | resume | verify | rewrite | read-slices | compact-read | init | identify) tape=1 ;;
     esac
     ;;
   restore)

@@ -25,7 +25,6 @@ tapectl volume [OPTIONS] <COMMAND>
 - [`compact-read`](#tapectl-volume-compact-read) — Read live encrypted slices from a volume to staging (compaction step 1)
 - [`plan`](#tapectl-volume-plan) — Show bin-packing plan for pending staged data
 - [`compact-finish`](#tapectl-volume-compact-finish) — Retire source volume after compaction (compaction step 3)
-- [`compact`](#tapectl-volume-compact) — Interactive compaction: read + write + finish in one flow
 - [`rewrite`](#tapectl-volume-rewrite) — Compact a volume IN PLACE, on its own cartridge (stage, retire, erase, write back)
 - [`deposit`](#tapectl-volume-deposit) — Record and inspect WAREHOUSE DEPOSITS of sealed volumes (ADR-0006)
 - [`list`](#tapectl-volume-list) — List every volume, most recently written first
@@ -432,42 +431,6 @@ tapectl volume compact-finish [OPTIONS] <LABEL>
 - `--force` — Waive the Tier-2 prompt (a version left below its policy); never a Tier-3 refusal.
   
     Waive the ADR-0008 Tier-2 prompt: proceed when the retirement leaves a live version below its policy but above zero. It defeats NEITHER Tier-3 refusal — a live slice with no copy on another volume, and the last eligible copy of a live version, each stop the retirement outright and no flag reaches them.
-
-### tapectl volume compact
-
-Interactive compaction: read + write + finish in one flow
-
-One drive (`--device`) serves both the read and the write, so the flow PAUSES after step 1 for you to unload the source and load the destination — always, with or without `--to`. It therefore needs a terminal, and without one it refuses before reading anything. To compact unattended, run the steps separately: `volume compact-read <SOURCE>`, swap cartridges, `volume write <DEST>`, then `volume compact-finish <SOURCE>`.
-
-Step 3 applies `compact-finish`'s ADR-0008 Tier-2 gate and may refuse non-interactively without `--force`. When it does, the destination tape is already written and sealed and nothing is lost: `volume compact-finish <SOURCE> --force` completes the flow without re-reading or re-writing anything.
-
-Exit status: `volume write`'s, for step 2's write (0 sealed and confirmed, 2 nothing written, 3 confirm inconclusive, 4 interrupted, 5 aborted, 6 quarantined, 75 catalog busy). A step 1 failure exits 2: step 1 writes nothing. Step 3 refused for consent (no terminal, no --yes) exits 0 with a warning naming `volume compact-finish --force`: the destination is sealed, confirmed and a full carry-forward. Step 3 refused because content was not carried forward exits 2.
-
-```text
-tapectl volume compact [OPTIONS] <LABEL>
-```
-
-**Arguments**
-
-- `<LABEL>` — Source volume label
-
-**Options**
-
-- `--to <TO>` — Destination volume label (already initialised).
-  
-    With it, the pause after step 1 only asks you to swap cartridges and press Enter; without it, that pause also asks for the label. It never skips the swap: the destination is written through the same drive the source was read from.
-- `--device <DEVICE>` — Tape device (by-id path).
-  
-    Defaults to the only configured drive; required when more than one is configured.
-- `--allow-missing-escrow` — See `volume write --allow-missing-escrow`
-- `--prewrite-hash` — See `volume write --prewrite-hash` (step 2's write)
-- `--fill-ceiling <FILL_CEILING>` — See `volume write --fill-ceiling` (step 2's write)
-- `--full-confirm` — See `volume write --full-confirm` (step 2's write)
-- `--force` — Waive step 3's Tier-2 prompt, as `volume compact-finish --force`.
-  
-    See `volume compact-finish --force`: step 3's ADR-0008 Tier-2 gate.
-  
-    With this (or the global `--yes`) step 3 asks nothing; the cartridge swap after step 1 still waits for you.
 
 ### tapectl volume rewrite
 

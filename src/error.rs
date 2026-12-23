@@ -75,8 +75,8 @@ pub const EXIT_CATALOG_BUSY: i32 = 75;
 pub const EXIT_AUDIT_ERROR: i32 = 70;
 
 /// The write family's exit table (ADR-0012, the 2026-10-07 amendment, item
-/// 20; issue #408): `volume write`, `volume resume`, `collection run`
-/// and `volume compact` all exit
+/// 20; issue #408): `volume write`, `volume resume`, `volume rewrite`
+/// and `collection run` all exit
 ///
 /// - 0 sealed and confirmed;
 /// - 2 an error with the medium untouched — refused before anything was
@@ -181,7 +181,7 @@ pub const EXIT_CODE_TABLE: &[ExitCodeRow] = &[
         EXIT_ERROR,
         "refused, the medium untouched",
         "the commands that write a tape (`volume write`, `volume resume`, `volume rewrite`, \
-         `volume compact`, `collection run`) and \
+         `collection run`) and \
          `cartridge erase`",
     ),
     exit_row(
@@ -1262,8 +1262,8 @@ pub fn exit_reporting_with(
 /// command does not exit 2. It names the copy, the `step` that did not
 /// finish and why, and `finish` — the command that finishes that step on
 /// its own — or says that none does. One wording for every such step:
-/// `volume compact`'s retirement of the source, `collection run`'s release
-/// of staging, and recording what followed a sealed copy.
+/// `collection run`'s release of staging, the move after a write, and recording
+/// what followed a sealed copy.
 pub fn unfinished_after_seal(
     volume: &str,
     step: &str,
