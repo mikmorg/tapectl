@@ -4072,6 +4072,19 @@ own_list() { # <directory>
 
 # The same of any unit of this run, by its row of chosen.txt. In a restore of
 # several, a folder of a unit this run did not choose is judged by the name.
+
+# Does directory $1 hold the list of another restore, neither of the unit and
+# version open nor a file of the unit itself? Its words are in REPLY.
+other_list() { # <directory>
+  local first
+  first=$(head -n 1 "$1/.tapectl-damaged-files.txt" 2>/dev/null || true)
+  case $first in "#tapectl-damaged-files"$'\t'*) ;; *) return 1 ;; esac
+  [ "$first" != "$(list_header)" ] || return 1
+  [ "$(awk -F'\t' '$7 == ".tapectl-damaged-files.txt" { print $6 }' "$U_TABLE")" != "$(sha_of_file "$1/.tapectl-damaged-files.txt")" ] || return 1
+  first=${first#*$'\t'*$'\t'}
+  REPLY="the damaged-file list in it is not this unit's and version's, but another restore's ($(safe_str "${first//$'\t'/, }"))"
+}
+
 has_list() { # <unit>
   local U_NAME=$1 U_UUID="" U_VER="" U_TABLE row p n v u ft dir=$TO
   [ "$EACH_OWN" = 0 ] || dir=$TO/$1
@@ -4203,8 +4216,8 @@ report_absent() { # <damaged paths file>
 # 363, Q110 and C's gap), after a newline, or nothing: the units whose
 # directories under --to hold a damaged-file list (a unit that stopped short)
 # and, with "absent" (a restore of several, refused at a unit it finished),
-# the units this run chose whose directory does not exist yet (the units a
-# run that stopped did not begin). --unit NAME --to TO/NAME for one,
+# the units this run chose whose directory is empty or does not exist yet (the
+# units a run that stopped did not begin). --unit NAME --to TO/NAME for one,
 # --unit A --unit B --to TO for several.
 CHECKS="checks every file of the unit, on the list or not, and restores each that is missing or differs"
 units_left() { # [absent]
@@ -4228,7 +4241,7 @@ units_left() { # [absent]
       n=${n#*|}
       n=${n%%|*}
       ! unit_name_refused "$n" || continue
-      [ ! -e "$TO/$n" ] && [ ! -L "$TO/$n" ] || continue
+      [ -z "$(ls -A -- "$TO/$n" 2>/dev/null)" ] && [ ! -L "$TO/$n" ] || continue
       names+=("$n")
       shown="${shown:+$shown, }$(safe_str "$n") (not begun)"
     done <"$WORK/chosen.txt"
@@ -4241,7 +4254,6 @@ units_left() { # [absent]
   if [ "$how" = list ] && [ "$NO_FILE_CHECK" = 1 ]; then printf '\n       It is given without --no-file-check: it %s.' "$CHECKS"; fi
 }
 
-PART_RESTORED="A run that restored a unit whole leaves none, and neither does one that was stopped (Ctrl-C, kill), or whose tar failed under --no-file-check: its unit is then only partly restored."
 restore_one() { # <chosen row> <destination>
   local dest=$2 table pos name ver uuid idm ns sb
   unit_open "$1"
@@ -4269,8 +4281,11 @@ restore_one() { # <chosen row> <destination>
     continue_unit "$dest"
     return 0
   fi
-  if [ "$OVERWRITE" = 0 ] && { { [ "$dest" != "$TO" ] && [ -n "$(ls -A -- "$dest" 2>/dev/null)" ]; } || { [ "$dest" = "$TO" ] && [ "$TO_HELD_LIST" = 1 ]; }; }; then
-    die "$(safe_str "$dest") is not empty and holds no damaged-file list of this unit and version. $PART_RESTORED Restore into an empty or new directory, or give --overwrite to replace files that are there.$(units_left)"
+  if other_list "$dest"; then
+    [ "$OVERWRITE" = 1 ] || die "$(safe_str "$dest") is not empty, and $REPLY. Restore into an empty or new directory.$(units_left)"
+    warn "$(safe_str "$dest"): $REPLY. --overwrite puts version $ver of unit $(safe_str "$name") over it: that list is gone, and a file only that restore held stays among this unit's."
+  elif [ "$OVERWRITE" = 0 ] && [ "$EACH_OWN" = 0 ] && [ "$TO_HELD_LIST" = 1 ]; then
+    die "$(safe_str "$dest") is not empty and holds no damaged-file list of this unit and version. A run that restored a unit whole leaves none, and neither does one that was stopped (Ctrl-C, kill), or whose tar failed under --no-file-check: its unit is then only partly restored. Restore into an empty or new directory, or give --overwrite to replace files that are there.$(units_left)"
   fi
   # Space: the unit's files, and one slice twice (the cut, and its plain form).
   local files_bytes biggest=0 k
@@ -5281,34 +5296,42 @@ do_restore() {
     # A unit directory that is not empty and holds no list is refused before
     # any unit is touched, while the lists of its siblings are still there to
     # be named (a unit continued first would have removed its own). It is one
-    # an earlier run restored whole, or was stopped in: that can be the last
-    # unit there alone, since they are restored in this order. One whose tar
-    # failed under --no-file-check can be any: given again, that run is told
-    # of the check for each.
+    # an earlier run restored whole, was stopped in, or whose tar failed under
+    # --no-file-check: its files are hashed, with that flag or without, so that
+    # each that is short is named, with the command, and none that is whole is
+    # restored again.
     if [ "$EACH_OWN" = 1 ] && [ "$OVERWRITE" = 0 ]; then
-      local bare=() last=""
+      local short=() held="" pos ft
       while IFS= read -r row; do
-        IFS='|' read -r _ _ name _ <<<"$row"
-        ! unit_name_refused "$name" || continue
-        if has_list "$name"; then
-          last=""
-        elif [ -n "$(ls -A -- "$TO/$name" 2>/dev/null)" ]; then
-          bare+=("$name")
-          last=$name
+        IFS='|' read -r pos _ name U_VER _ U_UUID _ _ ft _ <<<"$row"
+        dest=$TO/$name U_NAME=$name
+        ! unit_name_refused "$name" && [ -n "$(ls -A -- "$dest" 2>/dev/null)" ] || continue
+        U_TABLE=$(unit_table_path "$pos" "$ft")
+        ! own_list "$dest" || continue
+        if other_list "$dest"; then
+          REPLY="$REPLY. It is left as it is: restore this unit into another directory"
+        else
+          say "Checking the files in $dest against the file table of unit $(safe_str "$name")..."
+          file_check "$U_TABLE" "$dest" "$WORK/failed.paths"
+          others_missing "$U_TABLE" "$dest" "$WORK/other.missing"
+          REPLY="whole: every file passes its check"
+          if [ -s "$WORK/failed.paths" ] || [ -s "$WORK/other.missing" ]; then
+            short+=("$name")
+            REPLY="NOT whole: a run was stopped in it, or its tar failed, or it is another version"
+          fi
         fi
+        held="$held
+         $(safe_str "$name"): $REPLY"
       done <"$WORK/chosen.txt"
-      if [ ${#bare[@]} -gt 0 ]; then
-        REPLY="--unit NAME --to DIR/NAME --overwrite restores such a unit whole."
-        if [ "$NO_FILE_CHECK" = 1 ]; then
-          continue_command check "${bare[@]}" || true
-          REPLY="This, without --no-file-check, restores each such unit whole, over what is there:
-       $REPLY"
-        elif [ -n "$last" ]; then
-          continue_command over "$last" || true
-          REPLY="After a stop that is $(safe_str "$last"), the last unit there. This restores it whole, over what is there (for another unit, give its name in both places):
+      if [ -n "$held" ]; then
+        REPLY=""
+        if [ ${#short[@]} -gt 0 ]; then
+          continue_command check "${short[@]}" || true
+          REPLY="
+       This restores what is not whole, over what is there:
        $REPLY"
         fi
-        die "$(safe_str "$TO/${bare[0]}") is not empty and holds no damaged-file list of this unit and version. $PART_RESTORED $REPLY$(units_left absent)"
+        die "$(safe_str "$TO") holds unit(s) of this restore in a directory that is not empty and holds no damaged-file list of this unit and version:$held$REPLY$(units_left absent)"
       fi
     fi
     # fd 3, so that nothing a unit's restore runs can read the list from stdin.

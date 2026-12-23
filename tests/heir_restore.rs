@@ -14836,10 +14836,8 @@ fn a_refused_rerun_of_several_names_the_units_not_begun_as_well() {
     let o = h.run(&["--restore", "--key", &ke, "--to", dest_str(&to), "--all"]);
     assert_eq!(o.code, 1, "{}", o.all());
     assert!(
-        o.stderr.contains(&format!(
-            "{} is not empty and holds no damaged-file list",
-            to.join(UNIT_A).display()
-        )),
+        o.stderr
+            .contains(&format!("{UNIT_A}: whole: every file passes its check")),
         "{}",
         o.all()
     );
@@ -15333,7 +15331,7 @@ fn a_restore_of_several_stopped_by_a_signal_is_gone_on_with_as_printed() {
         assert_eq!(o.code, 1, "{}", o.all());
         if damaged {
             assert!(
-                o.stderr.contains("its unit is then only partly restored"),
+                o.stderr.contains(&format!("{UNIT_B}: NOT whole: ")),
                 "{}",
                 o.all()
             );
@@ -15363,19 +15361,40 @@ fn a_restore_of_several_stopped_by_a_signal_is_gone_on_with_as_printed() {
     }
 }
 
-/// The same refusal of a run given twice with `--no-file-check`: tar failed in
-/// the first of three units, which has no list and is not the last unit there.
-/// The command printed restores each such unit, without `--no-file-check`: one
-/// for the last unit alone, unchecked, ended RESTORE COMPLETE with the first
-/// one's file still missing.
+/// The same refusal after a run with `--no-file-check` in which tar failed in
+/// the first of three units, or the first two, and the third got a list; the
+/// same run again, or without that flag. Every unit whose files do not pass is
+/// named, with one command for them that carries the check, a whole one is said
+/// to be whole and not restored again, and what is printed, followed, ends with
+/// every file. The unit named was the last without a list, or none.
 #[test]
-fn an_unchecked_restore_of_several_given_again_is_told_of_the_check_for_each() {
+fn an_unchecked_restore_of_several_given_again_names_every_unit_that_is_short() {
+    for (both, again_unchecked) in [(false, true), (false, false), (true, true), (true, false)] {
+        short_units_are_named(both, again_unchecked);
+    }
+}
+
+fn short_units_are_named(both: bool, again_unchecked: bool) {
+    let what = format!("both {both}, again unchecked {again_unchecked}");
     let t = &three_copies()[1];
     let h = walker(t);
     let ke = key(&h, Who::Escrow);
     let to = h.dest("r");
     let victim = "a-symlink";
-    losing_tar(&h, &to.join(UNIT_A), victim, "tar: x: Cannot open");
+    if both {
+        let real = heir::host_tool("tar").unwrap();
+        h.put_tool(
+            "tar",
+            &format!(
+                "#!/bin/bash\ncase \"$*\" in\n  *\"-C {a}\"* | *\"-C {b}\"*)\n    {real} \"$@\"\n    rm -f -- '{a}/{victim}' '{b}/{victim}'\n    echo 'tar: x: Cannot open' >&2\n    exit 2 ;;\nesac\nexec {real} \"$@\"\n",
+                a = to.join(UNIT_A).display(),
+                b = to.join(UNIT_B).display(),
+                real = real.display()
+            ),
+        );
+    } else {
+        losing_tar(&h, &to.join(UNIT_A), victim, "tar: x: Cannot open");
+    }
     h.flip(slice_pos(t, UNIT_C, 1), 300);
     let args = [
         "--restore",
@@ -15391,14 +15410,29 @@ fn an_unchecked_restore_of_several_given_again_is_told_of_the_check_for_each() {
     assert!(std::fs::symlink_metadata(to.join(UNIT_A).join(victim)).is_err());
     real_tar(&h);
     mend(t, &h);
-    let o = walk(&h, &args);
-    assert_eq!(o.code, 1, "{}", o.all());
+    let o = walk(&h, &args[..if again_unchecked { 7 } else { 6 }]);
+    assert_eq!(o.code, 1, "{what}: {}", o.all());
     let cmds = printed_commands(&o.stderr);
-    assert_eq!(cmds.len(), 2, "{}", o.all());
-    let want = format!(
-        " --unit {UNIT_A} --unit {UNIT_B} --to {} --overwrite",
-        to.display()
+    assert_eq!(cmds.len(), 2, "{what}: {}", o.all());
+    let short = format!("{UNIT_B}: NOT whole: ");
+    let whole = format!("{UNIT_B}: whole: ");
+    assert!(
+        o.stderr.contains(&format!("{UNIT_A}: NOT whole: "))
+            && o.stderr.contains(if both { &short } else { &whole }),
+        "{what}: {}",
+        o.all()
     );
+    let want = if both {
+        format!(
+            " --unit {UNIT_A} --unit {UNIT_B} --to {} --overwrite",
+            to.display()
+        )
+    } else {
+        format!(
+            " --unit {UNIT_A} --to {} --overwrite",
+            to.join(UNIT_A).display()
+        )
+    };
     assert!(cmds[0].ends_with(&want), "{want}\n{}", cmds[0]);
     for cmd in &cmds {
         assert!(!cmd.contains("--no-file-check"), "{cmd}");
@@ -15406,6 +15440,118 @@ fn an_unchecked_restore_of_several_given_again_is_told_of_the_check_for_each() {
         assert_eq!(o.code, 0, "{cmd}\n{}", o.all());
     }
     assert!(std::fs::symlink_metadata(to.join(UNIT_A).join(victim)).is_ok());
+    for unit in [UNIT_A, UNIT_B, UNIT_C] {
+        assert_restored(t, unit, &to.join(unit));
+    }
+}
+
+/// Another version's list lies in the second of three units' folder. A restore
+/// of all three says whose it is and leaves it, names the first unit's command
+/// (and the third's, not begun), restores nothing that is whole, and once that
+/// is done prints no command. Only `--overwrite` puts this version over the
+/// other's restore, and says so.
+#[test]
+fn another_versions_list_in_a_units_folder_is_said_and_left() {
+    let t = &three_copies()[1];
+    for third in [true, false] {
+        let h = walker(t);
+        let ke = key(&h, Who::Escrow);
+        let to = h.dest("r");
+        let args = ["--restore", "--key", &ke, "--to", dest_str(&to), "--all"];
+        h.flip(slice_pos(t, UNIT_A, 1), 300);
+        h.flip(slice_pos(t, UNIT_B, 2), 300);
+        assert_eq!(walk(&h, &args).code, 1);
+        mend(t, &h);
+        let list = to.join(UNIT_B).join(".tapectl-damaged-files.txt");
+        let other =
+            std::fs::read_to_string(&list)
+                .unwrap()
+                .replacen("\tversion=1\n", "\tversion=2\n", 1);
+        std::fs::write(&list, &other).unwrap();
+        if !third {
+            std::fs::remove_dir_all(to.join(UNIT_C)).unwrap();
+        }
+        let said = "the damaged-file list in it is not this unit's and version's, but another restore's (unit=bravo-unit, uuid=";
+        let o = walk(&h, &args);
+        assert_eq!(o.code, 1, "{}", o.all());
+        assert!(
+            o.stderr.contains(&format!("{UNIT_B}: {said}")) && o.stderr.contains("version=2)"),
+            "{}",
+            o.all()
+        );
+        let cmds = printed_commands(&o.stderr);
+        assert_eq!(cmds.len(), 1, "{}", o.all());
+        let want = if third {
+            format!(" --unit {UNIT_A} --to {}", to.join(UNIT_A).display())
+        } else {
+            format!(" --unit {UNIT_A} --unit {UNIT_C} --to {}", to.display())
+        };
+        assert!(cmds[0].ends_with(&want), "{want}\n{}", cmds[0]);
+        let o = run_printed(&h, &cmds[0], &ke);
+        assert_eq!(o.code, 0, "{}", o.all());
+        for unit in [UNIT_A, UNIT_C] {
+            assert_restored(t, unit, &to.join(unit));
+        }
+        // `--all` once more: a list is there, and no command is left to give.
+        let o = walk(&h, &args);
+        assert_eq!(o.code, 1, "{}", o.all());
+        assert!(o.stderr.contains(said), "{}", o.all());
+        assert!(printed_commands(&o.stderr).is_empty(), "{}", o.all());
+        assert_eq!(std::fs::read_to_string(&list).unwrap(), other);
+
+        let own = to.join(UNIT_B);
+        let one = [
+            "--restore",
+            "--key",
+            &ke,
+            "--unit",
+            UNIT_B,
+            "--to",
+            dest_str(&own),
+        ];
+        let o = walk(&h, &one);
+        assert_eq!(o.code, 1, "{}", o.all());
+        assert!(
+            o.stderr.contains(said) && !o.stderr.contains("--overwrite"),
+            "{}",
+            o.all()
+        );
+        assert_eq!(std::fs::read_to_string(&list).unwrap(), other);
+        let o = walk(&h, &[&one[..], &["--overwrite"]].concat());
+        assert_eq!(o.code, 0, "{}", o.all());
+        assert!(
+            o.stderr.contains(said) && o.stderr.contains("puts version 1 of unit bravo-unit over"),
+            "{}",
+            o.all()
+        );
+        assert_restored(t, UNIT_B, &own);
+    }
+}
+
+/// Ctrl-C while the third unit's first slice is read: its folder is there and
+/// empty. It is not begun, and the command that goes on names it.
+#[test]
+fn a_unit_whose_folder_is_empty_after_a_stop_is_not_begun() {
+    let t = &three_copies()[1];
+    let h = walker(t);
+    let ke = key(&h, Who::Escrow);
+    let to = h.dest("r");
+    let args = ["--restore", "--key", &ke, "--to", dest_str(&to), "--all"];
+    h.flip(slice_pos(t, UNIT_A, 1), 300);
+    stopped_at(&h, &args, slice_pos(t, UNIT_C, 1));
+    let begun = std::fs::read_dir(to.join(UNIT_C)).map(|d| d.count());
+    assert_eq!(begun.ok(), Some(0), "control: the folder is there, empty");
+    mend(t, &h);
+    let o = walk(&h, &args);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        o.stderr.contains(&format!("{UNIT_C} (not begun)")),
+        "{}",
+        o.all()
+    );
+    let cmd = printed_command(&o.stderr);
+    let o = run_printed(&h, &cmd, &ke);
+    assert_eq!(o.code, 0, "{}", o.all());
     for unit in [UNIT_A, UNIT_B, UNIT_C] {
         assert_restored(t, unit, &to.join(unit));
     }
@@ -15972,7 +16118,8 @@ fn a_full_destination_of_several_without_the_check_prints_the_command_with_it() 
 /// units that hold a list carries no `--no-file-check`, and says why. Here the
 /// same command is given again after a run that left one of two units with a
 /// list; as printed it ends with the file tar lost, which is on no list. The
-/// other unit has no list and was not checked: its command comes first.
+/// other unit has no list and is whole: it is said to be, and not restored
+/// again.
 #[test]
 fn the_units_left_are_gone_on_with_from_their_lists_with_the_check() {
     let t = two();
@@ -16002,9 +16149,14 @@ fn the_units_left_are_gone_on_with_from_their_lists_with_the_check() {
         o.all()
     );
     let cmds = printed_commands(&o.stderr);
-    assert_eq!(cmds.len(), 2, "{}", o.all());
+    assert_eq!(cmds.len(), 1, "{}", o.all());
+    assert!(
+        o.stderr.contains(&format!("{UNIT_A}: whole: ")),
+        "{}",
+        o.all()
+    );
     let own = format!(" --unit {UNIT_B} --to {}", to.join(UNIT_B).display());
-    assert!(cmds[1].ends_with(&own), "{}", cmds[1]);
+    assert!(cmds[0].ends_with(&own), "{}", cmds[0]);
     assert!(
         o.stderr
             .contains("It is given without --no-file-check: it checks every file of the unit"),
