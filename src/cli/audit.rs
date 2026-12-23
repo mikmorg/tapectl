@@ -654,7 +654,7 @@ fn collect_findings(
         };
 
         ctx.copies_short.set(0);
-        let first = violations.len();
+        let (first, first_warning) = (violations.len(), warnings.len());
         for check in CHECKS {
             if let Scope::PerUnit {
                 statuses,
@@ -668,7 +668,7 @@ fn collect_findings(
                 }
             }
         }
-        one_fix_per_missing_copy(&mut violations[first..]);
+        one_fix_per_missing_copy(&mut violations[first..], &mut warnings[first_warning..]);
     }
     ctx.copies_short.set(0);
 
@@ -698,10 +698,12 @@ fn collect_findings(
 /// ([`Dest::extra`], from [`Ctx::copies_short`]). The findings themselves
 /// are untouched (their checks, messages and number), so `--json` keeps its
 /// shape and the exit code its meaning; the plan, which lists each distinct
-/// fix once, lists one.
+/// fix once, lists one. A `dirty` warning that gave `copy_count`'s own fix (a
+/// unit no tape holds, changed since its snapshot: [`check_dirty`]) goes on
+/// sharing it.
 ///
-/// `found`: the violations of one unit.
-fn one_fix_per_missing_copy(found: &mut [AuditFinding]) {
+/// `found` and `warned`: the violations and the warnings of one unit.
+fn one_fix_per_missing_copy(found: &mut [AuditFinding], warned: &mut [AuditFinding]) {
     let Some(fix) = found
         .iter()
         .find(|f| f.check == "location_presence")
@@ -710,7 +712,13 @@ fn one_fix_per_missing_copy(found: &mut [AuditFinding]) {
         return;
     };
     for f in found.iter_mut().filter(|f| f.check == "copy_count") {
-        f.action = fix.clone();
+        let counted = std::mem::replace(&mut f.action, fix.clone());
+        for w in warned
+            .iter_mut()
+            .filter(|w| w.check == "dirty" && w.action == counted)
+        {
+            w.action = fix.clone();
+        }
     }
 }
 
@@ -1810,10 +1818,22 @@ fn first_copy_action(conn: &Connection, unit: &Unit, dest: &Dest<'_>) -> Result<
 // snapshot, so `snapshot create` always mints a fresh `'created'` row here
 // (ADR-0012 only short-circuits on a match) and the bare `stage create`
 // that follows always finds it.
+//
+// A collection's unit no tape holds, with nothing staged of it, has the
+// collection's run for its first copy (`first_copy_action`), and the run
+// snapshots what is there now: the same command is the fix here, so the plan
+// says it once. Followed after the run, a chain of its own would stage the
+// version the run superseded. With a version staged, that fix is the write of
+// what is staged, which does not carry the change, and the chain stands.
 fn check_dirty(ctx: &Ctx<'_>, unit: &Unit, _policy: Option<&ResolvedPolicy>) -> Result<Findings> {
     let mut f = Findings::default();
     if let Some(row) = ctx.dirty_rows.iter().find(|r| r.name == unit.name) {
         if row.state == "dirty" {
+            let the_run = ctx.collection_of(unit).is_some()
+                && matches!(
+                    Unwritten::of(ctx.conn, unit)?,
+                    Some(Unwritten::Snapshotted { .. } | Unwritten::NotCurrent { .. })
+                );
             f.warnings.push(AuditFinding {
                 unit: unit.name.clone(),
                 check: "dirty".into(),
@@ -1823,11 +1843,15 @@ fn check_dirty(ctx: &Ctx<'_>, unit: &Unit, _policy: Option<&ResolvedPolicy>) -> 
                     row.removed.len(),
                     row.modified.len(),
                 ),
-                action: format!(
-                    "tapectl snapshot create {0} && tapectl stage create {0} && {1}",
-                    unit.name,
-                    Dest::ANYWHERE.write_new()
-                ),
+                action: if the_run {
+                    first_copy_action(ctx.conn, unit, &ctx.anywhere(unit))?
+                } else {
+                    format!(
+                        "tapectl snapshot create {0} && tapectl stage create {0} && {1}",
+                        unit.name,
+                        Dest::ANYWHERE.write_new()
+                    )
+                },
             });
         } else if row.state == "unstaged" && Unwritten::of(ctx.conn, unit)?.is_none() {
             // #529: the newest snapshot matches the source but was never
@@ -5362,6 +5386,127 @@ mod tests {
         use clap::Parser;
         crate::cli::Cli::try_parse_from(run.split(' '))
             .unwrap_or_else(|e| panic!("{run:?} does not parse: {e}"));
+    }
+
+    /// A catalog with a collection `media` rooted at `root` and one active,
+    /// never-archived unit `media/<show>` per show, its folder on disk.
+    fn a_collection_of(root: &std::path::Path, shows: &[&str]) -> (Connection, Config) {
+        let root = std::fs::canonicalize(root).unwrap();
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO tenants (id, name, is_operator, status) VALUES (1, 't', 0, 'active');
+             INSERT INTO locations (name, kind) VALUES ('home', 'shelf'), ('offsite', 'shelf');",
+        )
+        .unwrap();
+        for show in shows {
+            let dir = root.join(show);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("a.bin"), b"first").unwrap();
+            conn.execute(
+                "INSERT INTO units (uuid, name, tenant_id, checksum_mode, encrypt, status,
+                                    current_path)
+                 VALUES (?1, ?1, 1, 'mtime_size', 1, 'active', ?2)",
+                params![format!("media/{show}"), dir.to_string_lossy()],
+            )
+            .unwrap();
+        }
+        let mut config = Config::default();
+        config.collections.push(crate::config::CollectionConfig {
+            name: "media".into(),
+            root: root.to_string_lossy().to_string(),
+            tenant: "t".into(),
+            unit_depth: 1,
+            exclude: vec![],
+            archive_set: None,
+            dotfiles: false,
+            snapshot_command: None,
+            release_command: None,
+        });
+        (conn, config)
+    }
+
+    /// `unit`'s policy asks one copy at each of `places` (an archive set's).
+    fn ask_a_copy_at(conn: &Connection, unit: &str, places: &[&str]) {
+        conn.execute(
+            "INSERT INTO archive_sets (name, required_locations) VALUES (?1, ?2)",
+            params![unit, serde_json::to_string(places).unwrap()],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE units SET archive_set_id = ?1 WHERE name = ?2",
+            params![conn.last_insert_rowid(), unit],
+        )
+        .unwrap();
+    }
+
+    /// The plan's fixes, without their `fix: `.
+    fn plan(conn: &Connection, config: &Config) -> Vec<String> {
+        let (violations, warnings) = collect_findings(conn, config, None).unwrap();
+        render(&violations, &warnings, 2, true, false, None)
+            .lines()
+            .filter_map(|l| l.strip_prefix("  fix: ").map(str::to_string))
+            .filter(|l| l.contains("media/"))
+            .collect()
+    }
+
+    /// A collection's unit snapshotted, never written, then changed: the
+    /// collection's run is the whole remedy (it snapshots, stages and writes
+    /// what is there now). `dirty` gave its own `snapshot create && stage
+    /// create && volume write` beside it, a second fix for one act, which
+    /// followed after the first staged the superseded version.
+    #[test]
+    fn a_collections_changed_unwritten_unit_is_one_fix() {
+        let root = tempfile::tempdir().unwrap();
+        let (conn, config) = a_collection_of(root.path(), &["showA"]);
+        crate::staging::snapshot_create(&conn, "media/showA", &config).unwrap();
+        std::fs::write(root.path().join("showA/b.bin"), b"second").unwrap();
+        let (_, warnings) = collect_findings(&conn, &config, None).unwrap();
+        assert!(
+            warnings.iter().any(|w| w.check == "dirty"),
+            "positive control: the drift is found: {warnings:?}"
+        );
+        let run = "tapectl collection run media --label <NEW-LABEL> --init --full-confirm \
+                   --move-to <LOCATION>";
+        assert_eq!(
+            plan(&conn, &config),
+            vec![format!("{run} — for media/showA")]
+        );
+
+        // With no copy floor `no_archive` says it, and shares the fix too.
+        let mut no_floor = config.clone();
+        no_floor.defaults.min_copies = 0;
+        assert_eq!(
+            plan(&conn, &no_floor),
+            vec![format!("{run} — for media/showA")]
+        );
+
+        // Where its policy names a place, all share the fix that says it.
+        ask_a_copy_at(&conn, "media/showA", &["home"]);
+        let fixes = plan(&conn, &config);
+        assert_eq!(fixes.len(), 1, "{fixes:?}");
+        assert!(
+            fixes[0].starts_with("tapectl collection run media ")
+                && fixes[0].contains(" --move-to home"),
+            "{fixes:?}"
+        );
+
+        // Staged, then changed: the write of what is staged does not carry
+        // the change, so `dirty` keeps a fix of its own.
+        conn.execute_batch(
+            "UPDATE snapshots SET status = 'staged';
+             INSERT INTO stage_sets (snapshot_id, status, slice_size)
+             SELECT id, 'staged', 524288 FROM snapshots;",
+        )
+        .unwrap();
+        let (_, warnings) = collect_findings(&conn, &config, None).unwrap();
+        let dirty = warnings.iter().find(|w| w.check == "dirty").unwrap();
+        assert!(
+            dirty
+                .action
+                .starts_with("tapectl snapshot create media/showA && "),
+            "{}",
+            dirty.action
+        );
     }
 
     /// ADR-0012 item 220: identical fixes collapse into one line naming
