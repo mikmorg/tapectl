@@ -291,7 +291,8 @@ fn step_2_takes_an_age_of_1_3_or_newer_and_names_it() {
 /// Review 2 of r31-a, S1: the stop is remembered. Ctrl-C at the question (a
 /// dropped terminal is the same to the script), then a plain re-run: the home
 /// is there, so nothing is minted, and the question comes again before
-/// anything goes on. Answered, the next run asks nothing.
+/// anything goes on. Answered, the next run asks nothing. Under `--auto`,
+/// which cannot ask, the re-run stops and names the run without it.
 #[test]
 fn step_7_asks_for_written_again_after_an_interrupted_run() {
     const ASKED: &str = "type written to proceed: ";
@@ -312,7 +313,23 @@ fn step_7_asks_for_written_again_after_an_interrupted_run() {
     assert!(!out.contains("$ tc config check"), "{out}");
     assert!(rig.p("home/a/tapectl.db").exists(), "the home was made");
 
-    let o = rig.on_a_terminal(&step7, &["", "written"]);
+    // Unattended, nobody can be asked: a stop, and the command to go on
+    // with, which is the plain re-run.
+    let o = rig.on_a_terminal(&format!("{step7} --auto"), &["no"]);
+    let out = redacted(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(!out.contains(ASKED), "{out}");
+    assert!(!out.contains("$ tc config check"), "{out}");
+    let stop = &out[out.find("--auto cannot ask").expect("the stop")..];
+    let named = stop.split('`').nth(1).expect("the command it names");
+    let words = |line: &str| {
+        let mut w: Vec<String> = line.split_whitespace().map(String::from).collect();
+        w.sort();
+        w
+    };
+    assert_eq!(words(named), words(&step7), "{stop}");
+
+    let o = rig.on_a_terminal(named, &["", "written"]);
     let out = redacted(&o);
     assert!(o.status.success(), "{out}");
     assert!(out.contains("already initialised"), "{out}");
