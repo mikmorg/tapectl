@@ -2748,7 +2748,7 @@ EOF
         explain <<'EOF'
 Do not trust this tape. The data you staged is still on disk (nothing is released from staging before a copy is sealed and confirmed), so the recovery is a fresh cartridge: load a new tape and re-run this step with a NEW label. Keep this one out of the rotation until you know why it failed; `tapectl volume info` and the drive's own health pages (`tapectl report health`, `sg_logs`) are where to look.
 EOF
-        die "the $what proved the medium bad (exit 6) — $LABEL is out of service, heir kit NOT generated" ;;
+        die "the $what proved the medium bad (exit 6) — $LABEL is out of service, heir kit NOT generated. With a new tape loaded, re-run \`$(again13 '<new>')\` with its label" ;;
       75) die "the catalog was busy (exit 75): another tapectl command held it, and nothing was written. Wait for that command, then re-run \`$(again13)\`" ;;
       *) die "write did not seal (exit $rc) — read the output; the catalog knows exactly why. If it was interrupted, reload the same cartridge and re-run \`$(again13)\`: it resumes the session" ;;
     esac
@@ -3155,7 +3155,7 @@ print("yes" if d.get("quarantined") else "no")' "$VERIFY_JSON" 2>/dev/null || ec
             explain <<'EOF'
 Do not trust this tape. If its units are still staged, the recovery is a fresh cartridge: load a new tape and re-run this step with a NEW label. If staging was released, `stage list --owing` and `audit` name what is short of copies, and another copy's tape is where those slices are read back from (`volume read-slices`). Keep this one out of the rotation until you know why it failed; `tapectl volume info` and the drive's own health pages (`tapectl report health`, `sg_logs`) are where to look.
 EOF
-            die "verify proved the medium bad — $LABEL is out of service, heir kit NOT generated"
+            die "verify proved the medium bad — $LABEL is out of service, heir kit NOT generated. If its units are still staged, load a new tape and re-run \`$(again13 '<new>')\` with its label"
             ;;
           no)
             note "The verify did not complete, but it proved NOTHING about the medium: this reads as a"

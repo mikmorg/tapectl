@@ -466,7 +466,8 @@ struct Step13 {
 /// real one would for what step 13 reads, from `$STUB_SCEN`:
 /// `volume-info.json` (absent, or another label's: "volume not found", exit 2), `init.out` and
 /// `init.rc`, `write.rc`, `resume.rc`, `verify-status.json` and
-/// `verify-status.rc`, `verify.rc`, `kit.rc` (`key escrow-kit`'s),
+/// `verify-status.rc`, `verify.rc` and `verify.json` (`volume verify`'s exit
+/// and its `--json`; absent, not quarantined), `kit.rc` (`key escrow-kit`'s),
 /// `volumes` (the catalog's count), `locations.json` (`location list`'s).
 const STUB_TAPECTL: &str = r#"#!/bin/bash
 S="$STUB_SCEN"
@@ -496,7 +497,7 @@ case "$1 $2" in
   "volume write") rc="$(rc_of write.rc)"; [ "$rc" = 0 ] && echo "volume \"$3\" write completed"; exit "$rc" ;;
   "volume resume") rc="$(rc_of resume.rc)"; [ "$rc" = 0 ] && echo "volume \"$3\" write resumed and completed"; exit "$rc" ;;
   "report verify-status") cat "$S/verify-status.json" 2>/dev/null || echo '[]'; exit "$(rc_of verify-status.rc)" ;;
-  "volume verify") echo '{"quarantined": false}'; exit "$(rc_of verify.rc)" ;;
+  "volume verify") cat "$S/verify.json" 2>/dev/null || echo '{"quarantined": false}'; exit "$(rc_of verify.rc)" ;;
   "volume move") echo "volume \"$3\" moved to \"$5\"" ;;
   "audit") echo "audit: copy_count (advisory)"; exit 2 ;;
   "key escrow-kit")
@@ -732,7 +733,15 @@ fn step_13_reads_how_the_write_ended_from_its_exit_status() {
                 "exit {rc}: {again}\nin: {err}"
             );
         }
-        assert_eq!(printed_reruns(&err).is_empty(), rc == "6", "{err}");
+        // Each stop names its re-run as a command (review 2 of r31-a, S3):
+        // a medium proved bad is replaced, so its re-run takes a new label.
+        let again = printed_reruns(&err);
+        let label = if rc == "6" { "<new>" } else { LABEL };
+        assert!(
+            again.len() == 1
+                && again[0].contains(&format!("--from 13 --label {label} --location fr-rack")),
+            "exit {rc}: {again:?}\nin: {err}"
+        );
         for none in ["volume verify", "key escrow-kit", "volume move", "audit"] {
             assert!(
                 calls_of(&calls, none).is_empty(),
@@ -749,6 +758,68 @@ fn step_13_reads_how_the_write_ended_from_its_exit_status() {
     assert!(texts(&o)
         .0
         .contains("so L8-TEST is untouched and still in service"));
+}
+
+/// Review 2 of r31-a, S3: the two stops that say "a NEW label" print the
+/// command, with this run's place in it (without `--location` the new tape
+/// would be recorded at the step's default place). Each is followed as
+/// printed, the next label in `<new>`'s place: the new tape is written and
+/// moved to that place.
+#[test]
+fn a_medium_proved_bad_names_the_rerun_with_a_new_label_and_this_runs_place() {
+    let next = || registered_line().replace(LABEL, "L8-NEXT");
+    let follow = |rig: &Step13, err: &str| {
+        let again = printed_reruns(err);
+        assert_eq!(again.len(), 1, "{err}");
+        assert!(
+            again[0].contains("--from 13 --label <new> --location offsite"),
+            "{again:?}"
+        );
+        std::fs::remove_file(rig.p("scen/calls")).unwrap();
+        let (o, calls) = rig.run_printed(&again[0].replace("<new>", "L8-NEXT"));
+        let (out, err) = texts(&o);
+        assert!(o.status.success(), "{out}\n{err}\n{calls}");
+        assert_eq!(
+            calls_of(&calls, "volume write"),
+            ["volume write L8-NEXT --device /dev/null --yes --full-confirm --move-to offsite"],
+            "{calls}"
+        );
+        assert_eq!(
+            calls_of(&calls, "volume move"),
+            ["volume move L8-NEXT --to offsite"],
+            "{calls}"
+        );
+    };
+
+    // The write's exit 6.
+    let rig = Step13::new();
+    rig.scen("init.out", &registered_line())
+        .scen("write.rc", "6");
+    let (o, _) = rig.run_at("offsite", &[]);
+    let (out, err) = texts(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}\n{err}");
+    assert!(
+        err.contains("the write proved the medium bad (exit 6)"),
+        "{err}"
+    );
+    rig.scen("init.out", &next()).scen("write.rc", "0");
+    follow(&rig, &err);
+
+    // A sealed tape whose readback here proves the medium bad.
+    let rig = Step13::new();
+    rig.scen("volume-info.json", &info_json("sealed", &["completed"]))
+        .scen("volumes", "1")
+        .scen("verify.rc", "6")
+        .scen("verify.json", "{\"quarantined\": true}");
+    let (o, calls) = rig.run_at("offsite", &[]);
+    let (out, err) = texts(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}\n{err}\n{calls}");
+    assert!(err.contains("verify proved the medium bad"), "{err}");
+    assert!(calls_of(&calls, "key escrow-kit").is_empty(), "{calls}");
+    rig.scen("init.out", &next())
+        .scen("verify.rc", "0")
+        .scen("verify.json", "{\"quarantined\": false}");
+    follow(&rig, &err);
 }
 
 /// The resume keeps what the write asked for: --full-confirm and the shelf,
