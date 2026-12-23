@@ -5911,6 +5911,14 @@ fn abort_json(label: &str, seal: &write::AbortSeal) -> serde_json::Value {
 mod tests {
     use super::*;
 
+    /// A node that exists and is no tape drive, for a test that runs a
+    /// command's real arm and wants the drive never reached, or reached and
+    /// failing: its ioctls are refused and no chip is read through it. A
+    /// path that does not exist is a drive that is off, which every arm
+    /// refuses before anything else (review 17 U1,
+    /// `tests/no_drive_answers.rs`), so it no longer serves.
+    const NOT_A_DRIVE: &str = "/dev/null";
+
     /// Review 16 WP-1: a `volume rewrite --resume` that found nothing left to
     /// write and closed its record wrote no volume. It does not print
     /// "complete", "sealed and fully read back", "erased" or "copy of
@@ -6742,7 +6750,7 @@ mod tests {
                 let mut c = config(dir.path(), 2);
                 c.backends.lto.push(crate::config::LtoBackendConfig {
                     name: "lto0".into(),
-                    device_tape: "/nonexistent/tapectl-release-nst".into(),
+                    device_tape: NOT_A_DRIVE.into(),
                     device_sg: "/nonexistent/tapectl-release-sg".into(),
                     generation: "LTO-6".into(),
                     capacity_override: None,
@@ -6757,7 +6765,7 @@ mod tests {
             let cmd = VolumeCommands::Write {
                 label: Some(s.volumes[1].clone()),
                 loaded: false,
-                device: Some("/nonexistent/tapectl-release-nst".into()),
+                device: Some(NOT_A_DRIVE.into()),
                 force: false,
                 init: false,
                 barcode: None,
@@ -7843,7 +7851,7 @@ mod tests {
         /// Review 15 #39 (X4-1): `volume read-slices` and `volume
         /// compact-read` refuse an unknown label, and read-slices an unknown
         /// unit, before the drive is reached, as `volume verify` and the
-        /// restore family do (#406): the device here does not exist, so any
+        /// restore family do (#406): the device here is no drive, so any
         /// other answer means the drive was tried first.
         #[test]
         fn the_recovery_reads_refuse_a_typo_before_the_drive() {
@@ -7851,7 +7859,7 @@ mod tests {
             let conn = crate::db::open_memory().unwrap();
             let config = drive_config(dir.path());
             let paths = TapectlPaths::new(dir.path().join("home"));
-            let device = Some("/nonexistent/tapectl-438-nst".to_string());
+            let device = Some(NOT_A_DRIVE.to_string());
             for cmd in [
                 VolumeCommands::ReadSlices {
                     unit: "photos".into(),
@@ -7887,7 +7895,7 @@ mod tests {
             let mut c = config(dir, 2);
             c.backends.lto.push(crate::config::LtoBackendConfig {
                 name: "lto0".into(),
-                device_tape: "/nonexistent/tapectl-438-nst".into(),
+                device_tape: NOT_A_DRIVE.into(),
                 device_sg: "/nonexistent/tapectl-438-sg".into(),
                 generation: "LTO-6".into(),
                 capacity_override: None,
@@ -7902,7 +7910,7 @@ mod tests {
             VolumeCommands::Write {
                 label: Some(label.into()),
                 loaded: false,
-                device: Some("/nonexistent/tapectl-438-nst".into()),
+                device: Some(NOT_A_DRIVE.into()),
                 force: false,
                 init,
                 barcode: None,
@@ -8353,7 +8361,7 @@ mod tests {
                         conn: &f.conn,
                         paths: &paths,
                         config: &config,
-                        device: "/nonexistent/tapectl-438-nst",
+                        device: NOT_A_DRIVE,
                         flags: write::WriteFlags {
                             force: false,
                             allow_missing_escrow: false,
@@ -9079,9 +9087,11 @@ mod tests {
             let tmp = tempfile::TempDir::new().unwrap();
             let paths = TapectlPaths::new(tmp.path().join("home"));
             let mut config = Config::default();
+            // A node that exists: the refusal under test is about the
+            // terminal, and a drive that is off is refused before it.
             config.backends.lto.push(crate::config::LtoBackendConfig {
                 name: "lto0".into(),
-                device_tape: DEV.into(),
+                device_tape: NOT_A_DRIVE.into(),
                 device_sg: "/nonexistent/tapectl-compact-sg".into(),
                 generation: "LTO-6".into(),
                 capacity_override: None,
@@ -9092,7 +9102,7 @@ mod tests {
             let cmd = VolumeCommands::Compact {
                 label: SRC.into(),
                 to: Some("L6-DST".into()),
-                device: Some(DEV.into()),
+                device: Some(NOT_A_DRIVE.into()),
                 allow_missing_escrow: false,
                 prewrite_hash: false,
                 fill_ceiling: None,

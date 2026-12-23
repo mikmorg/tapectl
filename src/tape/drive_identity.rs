@@ -478,6 +478,12 @@ pub fn node_absent(path: &str) -> Option<String> {
 /// write and read paths: those run in tests over a store that stands in for
 /// the device, at paths that do not exist on purpose.
 pub fn ensure_drive_answers(device_tape: &str) -> Result<()> {
+    // A test's injected fake stands in for the drive at a path that names
+    // no node (`store::injected`): it is what answers there.
+    #[cfg(test)]
+    if crate::store::injected::installed() {
+        return Ok(());
+    }
     match node_absent(device_tape) {
         Some(why) => Err(crate::error::TapectlError::NoDriveAnswers {
             device: device_tape.to_string(),
