@@ -7959,6 +7959,85 @@ fn an_mtime_a_missing_hash_and_the_dotfile_are_no_evidence_of_other_content() {
     }
 }
 
+/// `photos/2019` as a unit with no entry at all, on a tape's `catalog.db`:
+/// no file row, no path, no file table row; `counts` is what its snapshot
+/// row states.
+fn no_entry_at_all(counts: &str) -> String {
+    const OF_THE_UNIT: &str = "(SELECT s.id FROM snapshots s JOIN units u ON u.id = s.unit_id
+          WHERE u.name = 'photos/2019')";
+    format!(
+        "DELETE FROM stage_files WHERE stage_set_id IN
+           (SELECT id FROM stage_sets WHERE snapshot_id IN {OF_THE_UNIT});
+         DELETE FROM file_versions WHERE snapshot_id IN {OF_THE_UNIT};
+         DELETE FROM paths WHERE unit_id IN (SELECT id FROM units WHERE name = 'photos/2019');
+         UPDATE snapshots SET {counts} WHERE id IN {OF_THE_UNIT}"
+    )
+}
+
+/// Review of r33, F1: an EMPTY version (a unit with no entry at all:
+/// `file_count` 0 and no file row) staged twice, once per tape. Its second
+/// tape lists no file because there is none: both snapshot rows say so, so
+/// it is the same content, recorded and counted. The control: with a count
+/// that is not 0 on either side, a tape that lists no file cannot be told.
+#[test]
+fn an_empty_version_staged_twice_is_the_same_on_its_second_tape() {
+    let empty = no_entry_at_all("file_count = 0, total_size = 0");
+    let (mut a, mut b) = two_tapes_edited(Some(&empty), &empty);
+    let dir = tempfile::tempdir().unwrap();
+    let conn = fresh_db(dir.path());
+    let scratch = tempfile::tempdir().unwrap();
+    let secret = a.operator_secret.clone();
+    rebuild(&conn, &mut a, &secret, scratch.path()).expect("tape A");
+    let rows: (i64, Option<i64>) = conn
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM file_versions WHERE snapshot_id = s.id), s.file_count
+               FROM snapshots s JOIN units u ON u.id = s.unit_id WHERE u.name = 'photos/2019'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(rows, (0, Some(0)), "the catalog's version is empty");
+    let report = rebuild(&conn, &mut b, &secret, scratch.path()).expect("tape B");
+    assert!(report.version_conflicts.is_empty(), "{report:?}");
+    assert_eq!(report.stage_sets, UNITS.len(), "{report:?}");
+    for (unit_name, _, _) in UNITS {
+        assert_eq!(copies(&conn, unit_name), 2, "{unit_name}");
+    }
+    assert_eq!(conflict_events(&conn, rebuild::VERSION_CONFLICT_EVENT), 0);
+    assert!(rebuild(&conn, &mut b, &secret, scratch.path())
+        .unwrap()
+        .is_noop());
+
+    // The control: no list, and counts that say there are files.
+    for (what, on_a, on_b) in [
+        ("neither says 0", "file_count = 2", "file_count = 2"),
+        (
+            "the catalog's is not stated",
+            "file_count = NULL",
+            "file_count = 0",
+        ),
+        (
+            "the tape's is not stated",
+            "file_count = 0",
+            "file_count = NULL",
+        ),
+    ] {
+        let (mut a, mut b) = two_tapes_edited(Some(&no_entry_at_all(on_a)), &no_entry_at_all(on_b));
+        let dir = tempfile::tempdir().unwrap();
+        let conn = fresh_db(dir.path());
+        let secret = a.operator_secret.clone();
+        rebuild(&conn, &mut a, &secret, scratch.path()).expect("tape A");
+        let report = rebuild(&conn, &mut b, &secret, scratch.path()).expect("tape B");
+        let said: Vec<(&str, &str)> = report
+            .version_conflicts
+            .iter()
+            .map(|c| (c.unit.as_str(), c.verdict.as_str()))
+            .collect();
+        assert_eq!(said, [("photos/2019", "unknown")], "{what}: {report:?}");
+        assert_eq!(copies(&conn, "photos/2019"), 1, "{what}");
+    }
+}
+
 /// A missing hash AND a moved mtime cannot be told: handled as other
 /// content, under its own word, and judged again at the next rebuild of the
 /// tape. Once the catalog's version has its hashes (it was staged), the same

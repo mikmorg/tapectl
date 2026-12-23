@@ -2396,7 +2396,10 @@ enum Verdict {
 /// sha256. An mtime alone is never evidence, and a path only the catalog
 /// lists is not compared. UNKNOWN: either side has no list, or a regular file
 /// has no sha256 on a side and some path's mtime moved (with every mtime
-/// agreeing, the rule `stage create` trusts, #364, it is the same).
+/// agreeing, the rule `stage create` trusts, #364, it is the same). A version
+/// with no entry at all has no list to have: where the tape lists no file,
+/// the catalog's version has no file row and both snapshot rows state
+/// `file_count` 0, it is the same (review of r33, F1).
 fn judge_version(
     tx: &Connection,
     unit: &envelope::ManifestUnit,
@@ -2443,7 +2446,19 @@ fn judge_version(
     if !differs.is_empty() {
         return Ok(Verdict::Differ(differs.join("; ")));
     }
+    // An empty version, staged once per tape: nothing to list on either
+    // side, and both rows say that is all of it.
+    let empty_on_both = list.is_none()
+        && supplement.db.is_some()
+        && count == Some(0)
+        && tape.and_then(|f| f.file_count) == Some(0)
+        && !tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM file_versions WHERE snapshot_id = ?1)",
+            params![snapshot_id],
+            |r| r.get::<_, bool>(0),
+        )?;
     Ok(match list {
+        None if empty_on_both => Verdict::Same,
         None => Verdict::Unknown("this tape's catalog.db lists no files for it".to_string()),
         Some(l) if l.tape_rows == 0 || l.catalog_rows == 0 => {
             Verdict::Unknown("one side lists no files for the version".to_string())
