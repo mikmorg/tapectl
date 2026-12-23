@@ -3567,12 +3567,29 @@ pub fn run(
                      mutating anything; run it interactively (without --force/--yes) to see it.",
                 ));
             }
-            let report = recovery::compact_finish(conn, config, label, *force || yes)?;
+            // Review of r33, N3: the source's open marks, read before it is
+            // given up, in both `--json` objects, as its three siblings'.
+            let conflicts: Vec<serde_json::Value> =
+                match crate::db::queries::volume_id(conn, label)? {
+                    Some(id) => crate::volume::rebuild::version_conflicts_pending(conn, Some(id))?
+                        .iter()
+                        .map(|c| c.json())
+                        .collect(),
+                    None => Vec::new(),
+                };
+            let report =
+                recovery::compact_finish(conn, config, label, *force || yes).map_err(|e| {
+                    TapectlError::with_json(
+                        serde_json::json!({ "version_conflicts": conflicts }),
+                        e,
+                    )
+                })?;
             if json_output {
                 crate::render::print_json(&serde_json::json!({
                     "label": label,
                     "status": "retired",
                     "affected_units": compact_finish_evidence_json(&report),
+                    "version_conflicts": conflicts,
                 }));
             } else {
                 println!("compact-finish \"{label}\": volume retired");
