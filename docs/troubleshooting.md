@@ -3489,9 +3489,10 @@ FATAL: the damaged-file list <list> has a header this RESTORE.sh cannot read (it
 
 or, where the unit holds a file of that name itself, with `unit … is not in the
 envelope(s) your key opened on this tape` or `… path(s) are not in the file table of
-unit …`. The second and the third do not say what to do; it is the same for all. Restore
-the unit into the directory once more, which checks every file (with `--version N` too, if
-it was not the newest version on the tape that you restored):
+unit …`. Where the list lies in the directory given with `--to`, the message goes on and names
+the way on; it is the same for all. Restore the unit into the directory once more, which
+checks every file (with `--version N` too, if it was not the newest version on the tape
+that you restored):
 
 ```bash
 ./RESTORE.sh --restore --key your.age.key --unit UNIT --to /dest/UNIT --overwrite
