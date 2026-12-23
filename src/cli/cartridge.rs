@@ -2120,7 +2120,7 @@ pub fn cartridge_retire(
             }
             return Ok(());
         }
-        CartridgeRetirePlan::Retire(retire) => retire,
+        CartridgeRetirePlan::Retire(retire) => *retire,
     };
     let (status, volume_labels) = (&retire.status, &retire.volume_labels);
     let (merged, at_risk) = (&retire.merged, &retire.at_risk);

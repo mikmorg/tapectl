@@ -234,8 +234,9 @@ pub(crate) fn record_cartridge_erased(
 pub(crate) enum CartridgeRetirePlan {
     /// The cartridge is already `retired_permanent`: nothing to do.
     AlreadyRetired { status: String },
-    /// The cartridge and the volumes retired with it.
-    Retire(CartridgeRetire),
+    /// The cartridge and the volumes retired with it (boxed: the plan is
+    /// far larger than the other variant).
+    Retire(Box<CartridgeRetire>),
 }
 
 /// `cartridge retire`'s facts: the cartridge, the volumes mounted on it and
@@ -352,7 +353,7 @@ pub(crate) fn plan_retire(
         .map(|impact| impact.unit_name.clone())
         .collect();
 
-    Ok(CartridgeRetirePlan::Retire(CartridgeRetire {
+    Ok(CartridgeRetirePlan::Retire(Box::new(CartridgeRetire {
         id,
         barcode: barcode.to_string(),
         status,
@@ -364,7 +365,7 @@ pub(crate) fn plan_retire(
         at_risk,
         action: format!("retire cartridge \"{barcode}\" permanently"),
         _volume_locks,
-    }))
+    })))
 }
 
 impl CartridgeRetire {
