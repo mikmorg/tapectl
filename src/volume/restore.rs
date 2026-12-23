@@ -2682,8 +2682,9 @@ fn copied_into_place(why: Option<&std::io::Error>) -> String {
     match why {
         Some(e) if e.raw_os_error() == Some(nix::libc::EXDEV) => format!(
             "the scratch directory is on another filesystem than the destination, so the \
-             file was copied into place: {A_COPY_CARRIES_NO}. Restore it without --scratch, \
-             or with --scratch on the destination's filesystem, to keep them."
+             file was copied into place: {A_COPY_CARRIES_NO}. To keep them, restore it again \
+             with --overwrite (the file is there now), and without --scratch or with --scratch \
+             on the destination's filesystem."
         ),
         Some(e) => format!(
             "it could not be moved into place ({e}), so it was copied: {A_COPY_CARRIES_NO}."
@@ -3857,6 +3858,7 @@ mod tests {
         assert!(across.contains("extended attributes"), "{across}");
         assert!(across.contains("ACL"), "{across}");
         assert!(across.contains("without --scratch"), "{across}");
+        assert!(across.contains("again with --overwrite"), "{across}");
         // Any other refusal of the rename is named as itself, never as
         // another filesystem.
         let busy = std::io::Error::from_raw_os_error(nix::libc::EBUSY);

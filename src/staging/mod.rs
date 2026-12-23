@@ -1768,9 +1768,11 @@ fn insert_stage_set(
 /// and none of those passes can reach a file of another catalog's making.
 ///
 /// Read before the IMMEDIATE transaction that inserts the row, under the
-/// admission lock, which every `stage create` holds from before its staging
-/// directory is made until its stage set is committed: no other stage can
-/// put a name here in between that the id would miss.
+/// admission lock, which every `stage create` takes once its staging
+/// directory is there and holds until its stage set is committed. A stage
+/// writes its first slice after that commit, so a name another stage puts
+/// here in between carries an id its committed set already holds, and the
+/// table's own highest id covers it.
 ///
 /// The directory exists ([`files::StagingDir::prepare`] made it), so a
 /// directory that cannot be read is an error: an id chosen without it could

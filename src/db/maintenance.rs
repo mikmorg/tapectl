@@ -737,7 +737,10 @@ fn compare_with_the_live_catalog(
 /// read as an immutable file. When the catalog has changes still only in its
 /// `-wal` (the file is there and not empty), they are read too if the
 /// `-shm` is also there, by an ordinary read-only open, which then makes
-/// neither file and removes none. Where that cannot be done (no `-shm`, or
+/// neither file and removes none. It is not a read that writes nothing: a
+/// reader of a catalog in WAL mode takes its locks in the `-shm` and may set
+/// its read mark there, as the session using the catalog expects of any
+/// other reader. Where that cannot be done (no `-shm`, or
 /// the open fails), the main file is read alone and the second value says
 /// that later changes may be missing; the real run reads them under the
 /// locks.
@@ -760,9 +763,9 @@ fn previewed_return(
     (
         returned_to_service(live, source, live_exists, LiveRead::Immutable),
         Some(format!(
-            "the live catalog has changes that are not yet in its main file ({} is not \
+            "the live catalog may have changes that are not yet in its main file ({} is not \
              empty), and this dry run read the main file alone: a volume retired, erased or \
-             quarantined in those changes is missing here. The import itself reads them",
+             quarantined in such a change is missing here. The import itself reads them",
             wal.display()
         )),
     )
@@ -776,10 +779,12 @@ pub fn db_import_returned_facts(
 ) -> Vec<String> {
     match returned {
         // One line for each way of not comparing: no catalog here (lost, or
-        // a home that never held one), or one that does not read.
+        // a home that never held one), one that does not read, or a backup
+        // that does not.
         None => vec![format!(
-            "no catalog here could be compared with {import_path} (there is none, or the one \
-             here does not read): a volume retired, erased or quarantined since that backup \
+            "no catalog here could be compared with {import_path} (there is none, the one \
+             here does not read, or the backup does not): a volume retired, erased or \
+             quarantined since that backup \
              was made counts as a copy again after the import, and tapectl cannot list them. \
              A home that never held a catalog has none"
         )],
