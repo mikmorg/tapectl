@@ -2324,7 +2324,9 @@ collection's run instead, the command `status` gives for it, on one line for
 every such unit of the collection (2.5.0):
 `tapectl collection run <name> --label <NEW-LABEL> --init --full-confirm --move-to <LOCATION>`.
 
-One missing copy is one fix (2.5.0). Where a unit is short both by count
+One missing copy is one fix (2.5.0), but for a tape-only unit's `location_count`,
+which keeps its own (a copy another fix sends to a place that holds none counts for it
+too: write that one first, and audit again). Where a unit is short both by count
 (`copy_count`) and at a named place (`location_presence`), both findings carry
 the same fix, the one that says where the copy goes, and every further copy
 owed is named once after it: `(then the same again, one new copy each, for:

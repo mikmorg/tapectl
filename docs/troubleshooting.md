@@ -4035,9 +4035,16 @@ once for all such units (2.5.0):
   fix: tapectl collection run media --label <NEW-LABEL> --init --full-confirm --move-to <LOCATION> — for 3 units: media/showA, media/showB, media/showC
 ```
 
-One missing copy is one `fix:` line. A unit short both by count and at a named
+A run takes every pending unit of its collection, so where the units' policies name
+different places for that first copy, the plan has a line for each place and says to run
+one of them, then audit again: the next plan gives the copies still owed elsewhere.
+
+One missing copy is one `fix:` line, a tape-only unit's `location_count` apart. A unit short both by count and at a named
 place has two findings (`copy_count`, `location_presence`) and one fix, the one
 that says where the copy goes; the further copies owed are named once after it.
+`location_count` (too few distinct places) keeps a line of its own, to
+`<OTHER-LOCATION>`: a copy another line already sends to a place that holds none counts
+for it too, so write that one first and audit again.
 
 `--json` gives the same findings as objects with `severity`, `unit`, `check`,
 `message` and `action`.

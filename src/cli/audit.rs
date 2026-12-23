@@ -857,7 +857,8 @@ impl<'a> Dest<'a> {
     /// The note after a FIRST copy's recipe. That recipe cannot be run again
     /// (the unit is by then snapshotted, staged and on one tape): each
     /// further copy is a write of the same staged data, which stays staged
-    /// while the unit is short of its copies (`staging::release`).
+    /// while the unit is short of its copies (`staging::release`). A re-stage's
+    /// recipe is the same.
     fn then_writes(&self) -> String {
         let mut owed: Vec<String> = Vec::new();
         if !self.further.is_empty() {
@@ -883,9 +884,18 @@ impl<'a> Dest<'a> {
             None => "<LOCATION>".to_string(),
             Some(_) => self.place(),
         };
+        // A run takes every pending unit of its collection, whatever place
+        // each wants, so a second line running it finds nothing left.
+        let whole = match self.location {
+            None => "",
+            Some(_) => {
+                " (it takes every pending unit of the collection: where another fix here runs \
+                 it too, run one, then audit again)"
+            }
+        };
         format!(
             "tapectl collection run {} --label <NEW-LABEL> --init --full-confirm --move-to \
-             {place}{}",
+             {place}{whole}{}",
             crate::unit::shell_word(collection),
             self.then_writes()
         )
@@ -906,10 +916,15 @@ impl<'a> Dest<'a> {
     /// unit that has a copy already: init, write, full readback and the
     /// move to the named place in one command, then the note.
     fn write_other(&self) -> String {
+        format!("{}{}", self.write_other_once(), self.again())
+    }
+
+    /// [`Dest::write_other`] with no note: the last step of a re-stage, whose
+    /// note is [`Dest::then_writes`].
+    fn write_other_once(&self) -> String {
         format!(
-            "tapectl volume write <OTHER-LABEL> --init --full-confirm --move-to {}{}",
-            self.place(),
-            self.again()
+            "tapectl volume write <OTHER-LABEL> --init --full-confirm --move-to {}",
+            self.place()
         )
     }
 
@@ -950,6 +965,7 @@ fn additional_copy_action(conn: &Connection, unit: &Unit, dest: &Dest<'_>) -> Re
     let mut steps: Vec<String> = Vec::new();
     let mut stuck: Vec<i64> = Vec::new();
     let mut any_ready = false;
+    let mut restaged = false;
 
     for (version, live) in &versions {
         if *live {
@@ -969,6 +985,7 @@ fn additional_copy_action(conn: &Connection, unit: &Unit, dest: &Dest<'_>) -> Re
                     "tapectl stage create {} --version {version}",
                     unit.name
                 ));
+                restaged = true;
                 any_ready = true;
             }
             None => stuck.push(*version),
@@ -991,7 +1008,13 @@ fn additional_copy_action(conn: &Connection, unit: &Unit, dest: &Dest<'_>) -> Re
         ));
     }
 
-    steps.push(dest.write_other());
+    // Not "the same again" after a re-stage: `stage create --version` refuses
+    // a version whose staged data is there, as it is once this has run.
+    steps.push(if restaged {
+        format!("{}{}", dest.write_other_once(), dest.then_writes())
+    } else {
+        dest.write_other()
+    });
     let mut action = steps.join(" && ");
 
     if !stuck.is_empty() {
@@ -5720,6 +5743,30 @@ mod tests {
         );
     }
 
+    /// One run takes every pending unit of its collection, so where two units
+    /// want their first copy at two places the second run finds nothing: each
+    /// line says to run one of them.
+    #[test]
+    fn runs_of_one_collection_for_two_places_say_to_run_one() {
+        let root = tempfile::tempdir().unwrap();
+        let (conn, mut config) = a_collection_of(root.path(), &["showA", "showB"]);
+        config.defaults.min_copies = 1;
+        ask_a_copy_at(&conn, "media/showA", &["home"]);
+        ask_a_copy_at(&conn, "media/showB", &["offsite"]);
+        let fixes = plan(&conn, &config);
+        assert_eq!(fixes.len(), 2, "{fixes:?}");
+        for (fix, place) in fixes.iter().zip(["home", "offsite"]) {
+            assert!(
+                fix.starts_with(&format!(
+                    "tapectl collection run media --label <NEW-LABEL> --init --full-confirm \
+                     --move-to {place} (it takes every pending unit of the collection: where \
+                     another fix here runs it too, run one, then audit again)"
+                )),
+                "{fix}"
+            );
+        }
+    }
+
     /// ADR-0012 item 220: identical fixes collapse into one line naming
     /// the units, and plain `audit` ends by pointing at `--action-plan`.
     #[test]
@@ -6877,6 +6924,32 @@ mod tests {
                     "  fix: tapectl volume write <OTHER-LABEL> --init --full-confirm --move-to \
                      offsite (then the same again for 1 more copy, kept wherever you choose) — \
                      for named"
+                ]
+            );
+        }
+
+        /// A re-stage cannot be run again as it stands: once the first copy is
+        /// written, `stage create --version` refuses the version it staged. So
+        /// "then the same again" is not said after one; each further copy is a
+        /// write of the same staged data.
+        #[test]
+        fn a_restage_is_not_the_same_again_for_a_second_copy() {
+            let conn = setup(&["garage"]);
+            conn.execute_batch(
+                "UPDATE volumes SET status = 'retired';
+                 UPDATE stage_sets SET status = 'cleaned';",
+            )
+            .unwrap();
+            let (violations, warnings) =
+                collect_findings(&conn, &Config::default(), Some("named")).unwrap();
+            assert_eq!(
+                copy_fixes(&violations, &warnings),
+                vec![
+                    "  fix: tapectl stage create named --version 1 && tapectl volume write \
+                     <OTHER-LABEL> --init --full-confirm --move-to home-rack (then each further \
+                     copy is `tapectl volume write <NEW-LABEL> --init --full-confirm --move-to \
+                     <ITS-LOCATION>`, from the same staged data: one each for: offsite) — for \
+                     named"
                 ]
             );
         }
