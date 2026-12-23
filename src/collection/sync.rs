@@ -435,9 +435,7 @@ pub(crate) fn candidate_unit_dirs(
 /// walk's own candidates ([`candidate_unit_dirs`], never a second walk) that
 /// no unit holds. A folder is a unit's when a unit's recorded path is it or
 /// is above it (the folder is inside that unit, and its content is the
-/// unit's: review 16 WP-2; only a unit whose folder is read, `active` or
-/// `missing`: what stands under a `tape_only` unit's path is in no
-/// snapshot, and is named), or,
+/// unit's, whatever the unit's status: review 16 WP-2), or,
 /// for a collection with dotfiles, when its dotfile names a unit the catalog
 /// knows (a moved unit is `sync`'s to resolve, not a new folder). A folder
 /// that HOLDS a unit is not listed either: `sync` refuses it as nested, so
@@ -450,15 +448,10 @@ pub fn unregistered_folders(conn: &Connection, lib: &CollectionConfig) -> Result
         return Ok(Vec::new());
     };
     let (dirs, _unreadable) = candidate_unit_dirs(Path::new(&root), lib);
-    let units = super::units_under_root(conn, &root)?;
-    let paths = |read: bool| -> std::collections::HashSet<String> {
-        units
-            .iter()
-            .filter(|u| !read || u.status != "tape_only")
-            .filter_map(|u| u.current_path.clone())
-            .collect()
-    };
-    let (held, read) = (paths(false), paths(true));
+    let held: std::collections::HashSet<String> = super::units_under_root(conn, &root)?
+        .into_iter()
+        .filter_map(|u| u.current_path)
+        .collect();
     let mut out = Vec::new();
     for dir in dirs {
         if held.contains(dir.to_string_lossy().as_ref())
@@ -474,7 +467,7 @@ pub fn unregistered_folders(conn: &Connection, lib: &CollectionConfig) -> Result
             .ancestors()
             .skip(1)
             .take_while(|above| above.starts_with(&root))
-            .any(|above| read.contains(above.to_string_lossy().as_ref()))
+            .any(|above| held.contains(above.to_string_lossy().as_ref()))
         {
             continue;
         }
@@ -1680,13 +1673,15 @@ mod tests {
         }
     }
 
-    /// Review 16's second delta, items 3 and 4: what `status` and `audit`
-    /// list under "`collection sync` registers them". A folder that HOLDS a
-    /// unit is not listed (`sync` refuses it as nested). A folder inside a
-    /// unit is that unit's content only while the unit's folder is read: one
-    /// under a `tape_only` unit's path is in no snapshot, and is listed.
+    /// Review 16's second delta, item 3: what `status` and `audit` list
+    /// under "`collection sync` registers them" is nothing `sync` refuses. A
+    /// folder that HOLDS a unit is not listed, and neither is a folder
+    /// inside a unit, whatever the unit's status: under a `tape_only` unit
+    /// too `sync` refuses it as nested, and what takes its content is a new
+    /// version of that unit (`snapshot create`), not this list's command
+    /// (r41 item 5, which took the second delta's item 4 out again).
     #[test]
-    fn unregistered_folders_lists_no_folder_sync_refuses_and_hides_none_under_a_tape_only_unit() {
+    fn unregistered_folders_lists_no_folder_sync_refuses() {
         for dotfiles in [false, true] {
             let conn = db::open_memory().unwrap();
             seed_tenant(&conn, "media");
@@ -1708,19 +1703,23 @@ mod tests {
             lib.unit_depth = 3;
             std::fs::create_dir_all(root.path().join("showA/s01/extras")).unwrap();
             let inside = vec![root.path().canonicalize().unwrap().join("showA/s01/extras")];
-            for (status, listed) in [
-                ("active", Vec::new()),
-                ("missing", Vec::new()),
-                ("tape_only", inside),
-            ] {
+            for status in ["active", "missing", "tape_only"] {
                 conn.execute("UPDATE units SET status = ?1", params![status])
                     .unwrap();
                 assert_eq!(
                     unregistered_folders(&conn, &lib).unwrap(),
-                    listed,
+                    Vec::<PathBuf>::new(),
                     "dotfiles={dotfiles}: under a unit that is {status}"
                 );
             }
+            // The control: with no unit above it, the folder is listed.
+            conn.execute("UPDATE units SET current_path = NULL", [])
+                .unwrap();
+            assert_eq!(
+                unregistered_folders(&conn, &lib).unwrap(),
+                inside,
+                "dotfiles={dotfiles}"
+            );
         }
     }
 
