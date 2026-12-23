@@ -668,54 +668,6 @@ impl Drop for Atomic<'_> {
     }
 }
 
-/// Bulk-initialize units from a list of directories under a parent, each
-/// as `init_unit_with_config` would under `config`.
-pub fn init_bulk(
-    conn: &Connection,
-    config: &Config,
-    parent_dir: &str,
-    tenant_name: &str,
-    tags: &[String],
-) -> Result<Vec<(String, std::result::Result<i64, TapectlError>)>> {
-    // Review 15 #23 (UX2-1): the tenant is checked once, before the walk
-    // (ADR-0012 item 212: an unknown `--tenant` is an error everywhere), not
-    // once per folder as a skip.
-    crate::tenant::require_active_tenant(conn, tenant_name)?;
-    let parent = std::fs::canonicalize(parent_dir)
-        .map_err(|_| TapectlError::UnitPathNotFound(parent_dir.to_string()))?;
-
-    let mut results = Vec::new();
-
-    // Walk immediate subdirectories (depth 1 by default)
-    let entries = std::fs::read_dir(&parent)?;
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        // Skip hidden directories
-        if entry.file_name().to_string_lossy().starts_with('.') {
-            continue;
-        }
-
-        // A unit's root stays UTF-8 text (item 297): one that is not is
-        // refused by name, as `unit init` refuses it, never lossily renamed.
-        let path_str = match utf8_root_or_refuse(&path) {
-            Ok(p) => p,
-            Err(refusal) => {
-                let shown = crate::volume::index::escape_os(path.as_os_str()).into_owned();
-                results.push((shown, Err(refusal)));
-                continue;
-            }
-        };
-        let result = init_unit_with_config(conn, config, &path_str, tenant_name, None, tags, None);
-        results.push((path_str, result));
-    }
-
-    Ok(results)
-}
-
 /// Rename a unit.
 pub fn rename_unit(conn: &Connection, current_name: &str, new_name: &str) -> Result<()> {
     let unit = queries::get_unit_by_name(conn, current_name)?

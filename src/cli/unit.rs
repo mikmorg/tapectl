@@ -34,24 +34,6 @@ pub enum UnitCommands {
         archive_set: Option<String>,
     },
 
-    /// Register each subdirectory of a directory as a unit
-    ///
-    /// Each is registered as `unit init` registers it; one that cannot be is
-    /// skipped and named, and the others are registered.
-    ///
-    /// Exit status: 0 = every folder registered, or already the unit at its
-    /// path; 1 = a folder was refused or failed (each is named).
-    InitBulk {
-        /// The directory whose subdirectories become units
-        path: String,
-        /// The tenant the units belong to
-        #[arg(long)]
-        tenant: String,
-        /// A tag to give every unit (repeat it for several)
-        #[arg(long, short)]
-        tag: Vec<String>,
-    },
-
     /// List the units, with their tenant, path and tags
     List {
         /// Only this tenant's units
@@ -341,65 +323,6 @@ pub fn run(
                         crate::unit::dotfile::UNIT_DOTFILE
                     ),
                 }
-            }
-        }
-
-        UnitCommands::InitBulk { path, tenant, tag } => {
-            // Issue #241: same reasoning as `unit init`, multiplied over
-            // every subdirectory.
-            if dry_run {
-                return Err(crate::cli::refuse_dry_run(
-                    "unit init-bulk",
-                    "it writes `.tapectl-unit.toml` into every subdirectory it registers; a \
-                     faithful preview would duplicate `unit init`'s own logic.",
-                ));
-            }
-            let results = crate::unit::init_bulk(conn, config, path, tenant, tag)?;
-            let mut success = 0;
-            let mut failed = 0;
-            let mut refused = false;
-            // Q71: the text's per-folder lines, as a new `units` key.
-            let mut listed = Vec::new();
-            for (dir, result) in &results {
-                listed.push(match result {
-                    Ok(id) => serde_json::json!({"path": dir, "id": id, "error": null}),
-                    Err(e) => {
-                        serde_json::json!({"path": dir, "id": null, "error": e.to_string()})
-                    }
-                });
-                match result {
-                    Ok(id) => {
-                        if !json_output {
-                            println!("  ok: {dir} (id={id})");
-                        }
-                        success += 1;
-                    }
-                    Err(e) => {
-                        if !json_output {
-                            println!("  skip: {dir}: {e}");
-                        }
-                        failed += 1;
-                        // ADR-0012 item 365 (Q13, review 15 UX2-1): a folder
-                        // that is already the unit at its path is a re-run's
-                        // skip, not a refusal.
-                        if queries::get_unit_by_path(conn, dir)?.is_none() {
-                            refused = true;
-                        }
-                    }
-                }
-            }
-            if json_output {
-                crate::render::print_json(
-                    &serde_json::json!({"success": success, "failed": failed, "units": listed}),
-                );
-            } else {
-                println!(
-                    "{} created, {failed} skipped",
-                    crate::render::plural(success, "unit", "units")
-                );
-            }
-            if refused {
-                return Ok(crate::error::EXIT_WARNING);
             }
         }
 
@@ -2204,72 +2127,6 @@ mod checksum_mode_tests {
             None,
         );
         assert_eq!(stored_mode(&conn, "a"), "mtime_size");
-    }
-
-    #[test]
-    fn unit_init_bulk_takes_checksum_mode_from_defaults() {
-        let (conn, _tmp, paths) = harness();
-        // init-bulk derives each unit's name from its path, and a unit name
-        // may not have a dot-led segment -- so not under TempDir's `.tmpXXX`.
-        let tmp = tempfile::Builder::new().prefix("bulk").tempdir().unwrap();
-        let parent = tmp.path().join("parent");
-        for d in ["x", "y"] {
-            std::fs::create_dir_all(parent.join(d)).unwrap();
-        }
-        let mut config = Config::default();
-        config.defaults.checksum_mode = "sha256".into();
-        run(
-            &conn,
-            &paths,
-            &config,
-            &UnitCommands::InitBulk {
-                path: parent.to_string_lossy().to_string(),
-                tenant: "alice".into(),
-                tag: vec![],
-            },
-            Globals::default(),
-        )
-        .unwrap();
-        let units = queries::list_units(&conn, None, None).unwrap();
-        assert_eq!(units.len(), 2);
-        for u in units {
-            assert_eq!(u.checksum_mode, "sha256", "unit {}", u.name);
-        }
-    }
-
-    /// ADR-0012 item 365 (Q13, review 15 UX2-1): `unit init-bulk` exits 1
-    /// when a folder was refused or errored, and 0 when every folder was
-    /// registered or already is the unit at its path (a re-run).
-    #[test]
-    fn unit_init_bulk_exits_1_when_a_folder_is_refused() {
-        let (conn, _tmp, paths) = harness();
-        // Not under TempDir's dot-led `.tmpXXX`: a unit name may not have one.
-        let tmp = tempfile::Builder::new().prefix("bulk").tempdir().unwrap();
-        let parent = tmp.path().join("bulk");
-        for d in ["one", "two"] {
-            std::fs::create_dir_all(parent.join(d)).unwrap();
-        }
-        let mut config = Config::default();
-        config.defaults.checksum_mode = "sha256".into();
-        let bulk = || UnitCommands::InitBulk {
-            path: parent.to_string_lossy().to_string(),
-            tenant: "alice".into(),
-            tag: vec![],
-        };
-        let code = run(&conn, &paths, &config, &bulk(), Globals::default()).unwrap();
-        assert_eq!(code, crate::error::EXIT_SUCCESS, "both registered");
-        let code = run(&conn, &paths, &config, &bulk(), Globals::default()).unwrap();
-        assert_eq!(
-            code,
-            crate::error::EXIT_SUCCESS,
-            "a re-run: both are units already"
-        );
-        // A third folder that carries a dotfile the catalog never saw is
-        // refused by name.
-        std::fs::create_dir_all(parent.join("three")).unwrap();
-        std::fs::write(parent.join("three/.tapectl-unit.toml"), "not toml [").unwrap();
-        let code = run(&conn, &paths, &config, &bulk(), Globals::default()).unwrap();
-        assert_eq!(code, crate::error::EXIT_WARNING, "a folder refused");
     }
 
     /// ADR-0012 item 365 (Q13, review 15 UX2-1): `unit discover` exits 1

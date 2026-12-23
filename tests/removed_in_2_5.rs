@@ -67,3 +67,15 @@ fn report_tape_only_is_the_unit_list_and_report_needs() {
         &["unit list --status tape_only", "report needs --all"],
     );
 }
+
+#[test]
+fn unit_init_bulk_is_a_collection_or_unit_init() {
+    gone(
+        "unit init-bulk /data --tenant t",
+        ErrorKind::InvalidSubcommand,
+        &[
+            "collection add photos /data --tenant t",
+            "unit init /data/a --tenant t",
+        ],
+    );
+}

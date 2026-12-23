@@ -63,7 +63,6 @@ definitions it parses. For what to *do* with them, start at the
 | &nbsp;&nbsp;[`collection run`](collection.md#tapectl-collection-run) | Stage one batch of a collection and write it to one tape |
 | [`unit`](unit.md) | Manage archival units |
 | &nbsp;&nbsp;[`unit init`](unit.md#tapectl-unit-init) | Register a directory as a unit |
-| &nbsp;&nbsp;[`unit init-bulk`](unit.md#tapectl-unit-init-bulk) | Register each subdirectory of a directory as a unit |
 | &nbsp;&nbsp;[`unit list`](unit.md#tapectl-unit-list) | List the units, with their tenant, path and tags |
 | &nbsp;&nbsp;[`unit info`](unit.md#tapectl-unit-info) | Show a unit's details, or with --dirty whether it changed |
 | &nbsp;&nbsp;[`unit export`](unit.md#tapectl-unit-export) | Copy a unit's staged slices, still encrypted, to a directory |
@@ -220,7 +219,7 @@ Every code tapectl exits with. A command's own `--help` names the codes it uses;
 | Exit | Meaning | Commands |
 |---|---|---|
 | 0 | done: the command did what it was asked, or what it checks is clean | every command |
-| 1 | done, with warnings: the work stands and something deserves a look | `audit` (warnings only); `host check` (something tripped); `db fsck` (problems found, repaired or not); `collection sync`, `status`, `plan` and `run` (an entry outside any unit, a folder refused, a unit marked missing or refused); `drive poll` (a TapeAlert or an unrecovered error); `drive cleaned` (the cleaning cartridge at or past its rated life); `unit check-integrity` (a damaged or missing file); `unit init-bulk` and `unit discover` (a folder refused or failed); `restore raw-volume` (a damaged tape, every file named dumped and checked); `catalog rebuild` (a unit's name or owner disagrees with the catalog's, left as it is) |
+| 1 | done, with warnings: the work stands and something deserves a look | `audit` (warnings only); `host check` (something tripped); `db fsck` (problems found, repaired or not); `collection sync`, `status`, `plan` and `run` (an entry outside any unit, a folder refused, a unit marked missing or refused); `drive poll` (a TapeAlert or an unrecovered error); `drive cleaned` (the cleaning cartridge at or past its rated life); `unit check-integrity` (a damaged or missing file); `unit discover` (a folder refused or failed); `restore raw-volume` (a damaged tape, every file named dumped and checked); `catalog rebuild` (a unit's name or owner disagrees with the catalog's, left as it is) |
 | 2 | an error, a usage error included: nothing was decided | every command, except the meanings below |
 | 2 | a verdict, not an error: at least one violation (`audit`); the medium proven bad and the volume quarantined (`volume verify`); the configuration invalid (`config check`); the database's integrity broken (`db fsck`); the catalog unreadable (`status`) | `audit`, `volume verify`, `config check`, `db fsck`, `status` |
 | 2 | refused, the medium untouched | the commands that write a tape (`volume write`, `volume resume`, `volume rewrite`, `collection run`) and `cartridge erase` |

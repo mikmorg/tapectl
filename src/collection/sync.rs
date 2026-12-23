@@ -932,8 +932,7 @@ fn depth_way_out(
 
 /// Every check registering a unit with no dotfile at all (`dotfiles =
 /// false`, path-keyed identity) makes. Skips with a clear error on a name
-/// collision rather than a raw `UNIQUE` violation, mirroring
-/// `unit::init_bulk`'s per-directory skip-and-report. `name` is already
+/// collision rather than a raw `UNIQUE` violation. `name` is already
 /// validated (`DirSync::checked_name`), as the dotfile branch's is.
 fn plan_path_keyed_unit(
     conn: &Connection,

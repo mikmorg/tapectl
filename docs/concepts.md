@@ -214,18 +214,13 @@ stage, restore, and count copies of. Every unit belongs to exactly one tenant.
 A unit cannot sit inside another unit: `unit init` and `snapshot create` both
 refuse nested units.
 
-[`unit init`](cli/unit.md#tapectl-unit-init) registers one directory, and
-[`unit init-bulk`](cli/unit.md#tapectl-unit-init-bulk) registers each immediate
-subdirectory of a parent (hidden directories are skipped):
+[`unit init`](cli/unit.md#tapectl-unit-init) registers one directory. For a folder
+whose every subfolder is to be a unit, make it a [collection](#collection) instead:
+`collection sync` registers what is there now and what is added later.
 
 ```text
 $ tapectl unit init /media/family/letters --tenant family --tag letters
 unit "family/letters" initialized (id=1)
-
-$ tapectl unit init-bulk /media/family/photos --tenant family --tag photos
-  ok: /media/family/photos/2020-garden (id=2)
-  ok: /media/family/photos/2019-italy (id=3)
-2 units created, 0 skipped
 ```
 
 **How names are made.** Unless you pass `--name`, the unit's name is its

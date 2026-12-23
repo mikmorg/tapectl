@@ -965,19 +965,16 @@ becomes `tv/breaking-bad/s01`); `--name` overrides it.
 # Single directory
 tapectl unit init /media/tv/breaking-bad/s01 --tenant family --tag tv
 
-# Every immediate subdirectory becomes its own unit (s01, s02, …)
-tapectl unit init-bulk /media/tv/breaking-bad --tenant family --tag tv
+# Every immediate subdirectory its own unit (s01, s02, …), later ones too
+tapectl collection add breaking-bad /media/tv/breaking-bad --tenant family
+tapectl collection sync
 
 # Re-register units whose .tapectl-unit.toml dotfiles already exist under watch_roots
 tapectl unit discover
 ```
 
-```text
-$ tapectl unit init-bulk /media/family/photos --tenant family --tag photos
-  ok: /media/family/photos/2020-garden (id=2)
-  ok: /media/family/photos/2019-italy (id=3)
-2 units created, 0 skipped
-```
+A collection names its units after itself (`breaking-bad/s01`);
+[Adding a collection](#adding-a-collection) has the rest.
 
 `unit init` writes a `.tapectl-unit.toml` dotfile into the directory, which is
 why the service user needs write on each unit's top directory. `unit discover`
@@ -985,10 +982,8 @@ does not invent new units; it finds directories that already carry a dotfile,
 registering any the catalog does not know and updating the path of any that
 moved (for example after the catalog was lost, or on a new host).
 
-Both exit 1 when something was left out, so a script sees it (2.5.0): `init-bulk`
-when a folder was refused or failed (a folder already registered as the unit at
-its path, as on a re-run, is not a refusal), `discover` when a folder was refused
-or failed. A watch root `discover` skips (not a directory, as when its disk is
+`unit discover` exits 1 when a folder was refused or failed, so a script sees it
+(2.5.0). A watch root it skips (not a directory, as when its disk is
 unmounted) is named but does not change the exit status. Each is named in the
 output; the rest are registered either way.
 
@@ -2452,7 +2447,7 @@ code, is in the [command reference](cli/README.md#exit-codes)):
 | `drive poll` | recorded, the drive reported nothing | recorded, and the drive raised a TapeAlert or reported an unrecovered error (named) | no reading, or a reading the catalog could not record, or an error | — |
 | `drive cleaned` | recorded | recorded, and the cleaning cartridge is at or past its rated life (replace it) | not recorded: the drive gave no serial, or the cartridge named is not registered; or an error | — |
 | `cartridge erase` | erased and verified, nothing to erase, or `--dry-run` | — | refused, the tape untouched, or an error | erased, the read-back reached no verdict; also 4 (the erase failed part-way) and 6 (the read-back contradicts the erase), nothing recorded for any of the three: run it again on 3 or 4 |
-| `unit init-bulk`, `unit discover` | every folder registered, or already the unit at its path | a folder was refused or failed; the rest were registered | an error | — |
+| `unit discover` | every folder registered, or already the unit at its path | a folder was refused or failed; the rest were registered | an error | — |
 | `catalog rebuild` | rebuilt | rebuilt, and a unit's name or owner on the tape disagrees with the catalog's, which is left as it is (`units_disagreeing` under `--json`) | an error | — |
 | `status` | shown | — | the catalog could not be read (not initialized, or damaged); 75, not 2, when it was only busy | — |
 | every other command | it ran, whatever it found | — | an error, including a usage error | — |

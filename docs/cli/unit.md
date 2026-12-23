@@ -13,7 +13,6 @@ tapectl unit [OPTIONS] <COMMAND>
 **Subcommands**
 
 - [`init`](#tapectl-unit-init) — Register a directory as a unit
-- [`init-bulk`](#tapectl-unit-init-bulk) — Register each subdirectory of a directory as a unit
 - [`list`](#tapectl-unit-list) — List the units, with their tenant, path and tags
 - [`info`](#tapectl-unit-info) — Show a unit's details, or with --dirty whether it changed
 - [`export`](#tapectl-unit-export) — Copy a unit's staged slices, still encrypted, to a directory
@@ -44,27 +43,6 @@ tapectl unit init [OPTIONS] --tenant <TENANT> <PATH>
 - `--name <NAME>` — The unit's name (default: made from its path, with a leading /media or /mnt dropped)
 - `-t, --tag <TAG>` — A tag to give the unit (repeat it for several)
 - `--archive-set <ARCHIVE_SET>` — The archive set whose policy the unit follows
-
-### tapectl unit init-bulk
-
-Register each subdirectory of a directory as a unit
-
-Each is registered as `unit init` registers it; one that cannot be is skipped and named, and the others are registered.
-
-Exit status: 0 = every folder registered, or already the unit at its path; 1 = a folder was refused or failed (each is named).
-
-```text
-tapectl unit init-bulk [OPTIONS] --tenant <TENANT> <PATH>
-```
-
-**Arguments**
-
-- `<PATH>` — The directory whose subdirectories become units
-
-**Options**
-
-- `--tenant <TENANT>` *(required)* — The tenant the units belong to
-- `-t, --tag <TAG>` — A tag to give every unit (repeat it for several)
 
 ### tapectl unit list
 

@@ -109,15 +109,16 @@ tapectl init --operator alice                            # write the printed esc
 tapectl drive add --name lto6 --device-tape "$TAPE" --generation LTO-6
 tapectl location add home-rack -d "the shelf beside the drive"
 tapectl tenant add family -d "family photos and letters"
-tapectl unit init-bulk /media/family/photos --tenant family
+tapectl collection add photos /media/family/photos --tenant family   # each folder in it a unit
+tapectl collection sync                                  # registers them: photos/2019-italy, …
 
-tapectl snapshot create family/photos/2019-italy         # fast: what is there
-tapectl stage create family/photos/2019-italy            # tar + sha256 + age, into staging
+tapectl snapshot create photos/2019-italy                # fast: what is there
+tapectl stage create photos/2019-italy                   # tar + sha256 + age, into staging
 tapectl volume write L6-0001 --init --full-confirm --move-to home-rack   # init, plan, write, seal, read it all back, shelve
 
 tapectl status                                           # where things stand, and the next command
 tapectl audit --action-plan                              # "has 1 copy, needs 2" — and the fix
-tapectl restore unit family/photos/2019-italy --from L6-0001 --to /tmp/restore
+tapectl restore unit photos/2019-italy --from L6-0001 --to /tmp/restore
 ```
 
 The [walkthrough](docs/walkthrough.md) runs a complete session like this — two tapes,

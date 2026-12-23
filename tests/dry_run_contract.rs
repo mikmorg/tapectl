@@ -330,16 +330,6 @@ const TABLE: &[(&[&str], Verdict)] = &[
             ],
         },
     ),
-    (
-        &["unit", "init-bulk"],
-        Verdict::Refuses {
-            probe_args: &[
-                "/tmp/tapectl-dry-run-contract-nonexistent",
-                "--tenant",
-                "nonexistent-tenant",
-            ],
-        },
-    ),
     (&["unit", "list"], Verdict::ReadOnly),
     (
         &["unit", "mark-tape-only"],
