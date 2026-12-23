@@ -2289,6 +2289,30 @@ pub fn version_conflicts_pending(
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// A mark as a rebuild leaves it, on the volume `label`, for the tests of
+/// the commands that read it: unit `photos` (uuid `uuid-other`) v3.
+#[cfg(test)]
+pub(crate) fn mark_for_test(conn: &Connection, label: &str, verdict: &str) {
+    let id: i64 = conn
+        .query_row("SELECT id FROM volumes WHERE label = ?1", [label], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    crate::db::events::log_event(
+        conn,
+        "volume",
+        id,
+        Some(label),
+        VERSION_CONFLICT_EVENT,
+        Some("uuid-other photos"),
+        Some("3"),
+        Some(verdict),
+        Some("1 path differs in size"),
+        None,
+    )
+    .unwrap();
+}
+
 /// Record `found` on its volume, or, with `None`, answer the open mark of
 /// that unit and version. Nothing is written when the newest row already
 /// says the same: a second rebuild of the tape does not double its mark.

@@ -2138,6 +2138,7 @@ pub fn cartridge_retire(
                     "barcode": barcode,
                     "status": status,
                     "affected_units": retire_impacts_json(merged),
+                    "version_conflicts": retire.conflicts.1,
                     "at_risk_units": at_risk,
                     "consent": "refused",
                     "reason": reason_text,
@@ -2168,6 +2169,7 @@ pub fn cartridge_retire(
                 "status": status,
                 "volumes_to_retire": volume_labels,
                 "affected_units": retire_impacts_json(merged),
+                "version_conflicts": retire.conflicts.1,
                 "at_risk_units": at_risk,
                 "would_ask": would_ask,
                 "dry_run": true,
@@ -2226,6 +2228,7 @@ pub fn cartridge_retire(
                     "barcode": barcode,
                     "status": status,
                     "affected_units": retire_impacts_json(merged),
+                    "version_conflicts": retire.conflicts.1,
                     "at_risk_units": at_risk,
                     "consent": "refused",
                     "reason": reason_text,
@@ -2265,6 +2268,7 @@ pub fn cartridge_retire(
             "status": "retired_permanent",
             "volumes_retired": volume_labels,
             "affected_units": retire_impacts_json(merged),
+            "version_conflicts": retire.conflicts.1,
             "at_risk_units": at_risk,
             "changed": true,
         }));
@@ -2483,6 +2487,7 @@ pub fn cartridge_mark_erased(
                     "barcode": barcode,
                     "status": status,
                     "affected_units": retire_impacts_json(merged),
+                    "version_conflicts": erase.conflicts.1,
                     "at_risk_units": at_risk,
                     "consent": "refused",
                     "reason": reason,
@@ -2513,6 +2518,7 @@ pub fn cartridge_mark_erased(
                 "status": status,
                 "volumes_to_erase": volume_labels,
                 "affected_units": retire_impacts_json(merged),
+                "version_conflicts": erase.conflicts.1,
                 "at_risk_units": at_risk,
                 "would_ask": would_ask,
             });
@@ -2548,6 +2554,7 @@ pub fn cartridge_mark_erased(
                 return Err(TapectlError::with_json(
                     serde_json::json!({
                         "barcode": barcode, "status": status,
+                        "version_conflicts": erase.conflicts.1,
                         "consent": "refused", "reason": reason,
                     }),
                     e,
@@ -2576,6 +2583,7 @@ pub fn cartridge_mark_erased(
     if json_output {
         crate::render::print_json(&serde_json::json!({
             "barcode": barcode, "status": "available", "volumes_erased": volume_labels,
+            "version_conflicts": erase.conflicts.1,
         }));
     } else {
         println!("cartridge \"{barcode}\" marked as erased (available for reuse)");

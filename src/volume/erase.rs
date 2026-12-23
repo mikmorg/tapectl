@@ -2196,6 +2196,31 @@ mod tests {
         assert!(writes(&fake).is_empty());
     }
 
+    /// r33: `cartridge erase` needs no line of its own for a version a
+    /// rebuild marked on the tape. It erases only volumes already given up,
+    /// and a live volume with an open mark is refused as any live volume is:
+    /// the mark is asked about where the volume is given up.
+    #[test]
+    fn a_live_volume_with_an_open_version_conflict_is_refused_as_today() {
+        let conn = crate::db::open_memory().unwrap();
+        let v = add_volume(&conn, "L6-0001", UUID, "sealed");
+        crate::volume::rebuild::mark_for_test(&conn, "L6-0001", "differ");
+        let fake = sealed_tape("L6-0001");
+        let err = run(
+            &conn,
+            &fake,
+            opts(EraseMode::Short, Some("L6-0001"), false),
+            &[Some(SERIAL)],
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("tapectl volume retire L6-0001"), "{msg}");
+        assert!(msg.contains("live copy"), "{msg}");
+        assert!(writes(&fake).is_empty());
+        let open = crate::volume::rebuild::version_conflicts_pending(&conn, Some(v)).unwrap();
+        assert_eq!(open.len(), 1, "the mark is still open: {open:?}");
+    }
+
     /// ... and so is one found only through the chip: a volume of a
     /// DIFFERENT uuid mounted on the cartridge the serial names. Not only
     /// copies: an `initialized` volume mid-write, or an `active` import, is

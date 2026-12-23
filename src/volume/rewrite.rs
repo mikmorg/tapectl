@@ -471,6 +471,9 @@ pub(crate) struct Plan {
     pub last_copy_versions: Vec<(String, i64)>,
     /// The Tier-2 facts (empty: nothing falls below policy).
     pub tier2_facts: Vec<String>,
+    /// The source's open marks (r33), in `tier2_facts` and in the typed
+    /// consent's facts: content the rewrite does not carry.
+    pub unattached: Vec<String>,
     pub compact_dir: PathBuf,
     /// For a version of which the source holds only part (a range): which of
     /// its slices the source alone holds, and which volumes hold the rest.
@@ -539,6 +542,7 @@ impl Plan {
              finishes it.",
             window_sentence(&self.compact_dir, destination)
         ));
+        facts.extend(self.unattached.iter().cloned());
         facts
     }
 }
@@ -859,6 +863,16 @@ pub(crate) fn plan(conn: &Connection, config: &Config, opts: &RewriteOptions<'_>
         }
     }
 
+    // r33: what the source holds that the catalog attached to no row is read
+    // by no row here, so it is not carried and goes with the source.
+    let mut unattached = Vec::new();
+    for c in crate::volume::rebuild::version_conflicts_pending(conn, Some(source_id))? {
+        let lost = "; a rewrite reads the source by the catalog's rows, so this content is \
+                    NOT carried to the new tape and is lost with the source";
+        unattached.push(c.fact() + if c.verdict == "merged" { "" } else { lost });
+    }
+    tier2_facts.extend(unattached.iter().cloned());
+
     let partly_held = partly_held_versions(conn, source_id, source, &sole)?;
 
     Ok(Plan {
@@ -876,6 +890,7 @@ pub(crate) fn plan(conn: &Connection, config: &Config, opts: &RewriteOptions<'_>
         sole,
         last_copy_versions,
         tier2_facts,
+        unattached,
         compact_dir,
         partly_held,
     })
@@ -5358,6 +5373,21 @@ mod tests {
         let said = plan.describe("SRC", "NEW").join("\n");
         assert!(said.contains("consent: none needed"), "{said}");
         assert_eq!(plan.to_json("SRC", "NEW")["consent"], "none");
+
+        // r33: a version a rebuild marked on the source is read by no row,
+        // so the rewrite does not carry it. Tier 2, and the fact says so.
+        crate::volume::rebuild::mark_for_test(&s.w.conn, "SRC", "differ");
+        let plan = super::plan(&s.w.conn, &s.w.config, &o).unwrap();
+        let json = plan.to_json("SRC", "NEW");
+        assert_eq!(json["consent"], "tier2", "{json}");
+        let fact = json["tier2_facts"][0].as_str().unwrap();
+        assert!(
+            fact.contains("volume \"SRC\" holds unit \"photos\" v3 with other content")
+                && fact.contains("NOT carried to the new tape and is lost with the source"),
+            "{fact}"
+        );
+        assert!(plan.describe("SRC", "NEW").join("\n").contains(fact));
+        assert!(plan.typed_facts("SRC", "NEW").contains(&fact.to_string()));
     }
 
     /// A rewrite a hard kill left at `staged` (the source not yet retired)
