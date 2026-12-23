@@ -1724,7 +1724,19 @@ fn insert_stage_set(
     let held: i64 = tx.query_row("SELECT COALESCE(MAX(id), 0) FROM stage_sets", [], |row| {
         row.get(0)
     })?;
-    let id = marked.max(held).max(named_on_disk) + 1;
+    // Checked: the mark is stored, so an id with nothing above it would stop
+    // every later stage, and an unchecked sum would do it by a panic.
+    let id = marked
+        .max(held)
+        .max(named_on_disk)
+        .checked_add(1)
+        .ok_or_else(|| {
+            TapectlError::Other(format!(
+                "stage create refused: this catalog has handed out stage set id {}, the last \
+                 there is, so no id is left for a new stage set. Nothing was staged.",
+                i64::MAX
+            ))
+        })?;
     tx.execute(
         "INSERT INTO stage_sets (id, snapshot_id, slice_size, compression, encrypted)
          VALUES (?1, ?2, ?3, ?4, 1)",
@@ -1762,8 +1774,9 @@ fn insert_stage_set(
 ///
 /// The directory exists ([`files::StagingDir::prepare`] made it), so a
 /// directory that cannot be read is an error: an id chosen without it could
-/// be one a file is named for. An id that is not a number, or that leaves
-/// no room above it, is another program's name and is passed over.
+/// be one a file is named for. An id that is not a number, or above
+/// [`HIGHEST_NAMED_STAGE_SET_ID`], is another program's name and is passed
+/// over.
 fn highest_stage_set_id_named_in(staging_dir: &Path) -> Result<i64> {
     let unread = |e| staging_io_error("cannot read staging directory", staging_dir, e);
     let mut highest = 0;
@@ -1776,19 +1789,36 @@ fn highest_stage_set_id_named_in(staging_dir: &Path) -> Result<i64> {
     Ok(highest)
 }
 
-/// The stage set id in a staged slice's file name, `…_s{id}.….tar.age`:
-/// the name's part before its first dot is the set's
-/// ([`archive_base_name`]), and ends in `_s` and the id.
+/// The highest id read from a file's name. The id a name carries becomes
+/// the catalog's stored mark, and ids only grow from it by one a stage: a
+/// name near the end of the range would leave no id for the stages after it,
+/// for good. No catalog reaches half the range, so a name above it is not a
+/// set's, and no set will ever be given its id and find the file by it.
+const HIGHEST_NAMED_STAGE_SET_ID: i64 = i64::MAX / 2;
+
+/// The stage set id in a staged slice's file name,
+/// `{unit}_v{version}_s{id}.….tar.age`: the name's part before its first dot
+/// is the set's ([`archive_base_name`]), and ends in `_v`, a number, `_s` and
+/// the id.
+///
+/// Not narrower than that (twelve hex digits for the unit, say): a unit's
+/// uuid is whatever its dotfile or its tape gave, [`archive_base_name`]
+/// takes it as it is, and a name the passes that remove a set's files would
+/// match must be read here.
 fn stage_set_id_in_name(name: &str) -> Option<i64> {
     let (base, rest) = name.split_once('.')?;
     if !format!(".{rest}").ends_with(files::SLICE_SUFFIX) {
         return None;
     }
-    let (_, id) = base.rsplit_once("_s")?;
-    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (unit_and_version, id) = base.rsplit_once("_s")?;
+    let (_, version) = unit_and_version.rsplit_once("_v")?;
+    if !number(version) || !number(id) {
         return None;
     }
-    id.parse::<i64>().ok().filter(|id| *id < i64::MAX)
+    id.parse::<i64>()
+        .ok()
+        .filter(|id| *id <= HIGHEST_NAMED_STAGE_SET_ID)
 }
 
 /// Record one encrypted slice: its `stage_slices` row (issue #377). The
@@ -6027,6 +6057,51 @@ mod tests {
         );
     }
 
+    /// The second delta's item 6: a catalog whose ids are used up refuses a
+    /// new stage set in words, and stores nothing; it never panics on the
+    /// sum. Reached by the stored mark, the table's own highest id, or a
+    /// name's id handed in.
+    #[test]
+    fn a_catalog_with_no_stage_set_id_left_refuses_in_words() {
+        for from in ["mark", "table", "name"] {
+            let conn = crate::db::open_memory().unwrap();
+            let snapshot_id = bare_snapshot(&conn);
+            let named = match from {
+                "mark" => {
+                    conn.execute(
+                        "INSERT INTO meta (key, value) VALUES ('stage_set_id_high_water', ?1)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        params![i64::MAX.to_string()],
+                    )
+                    .unwrap();
+                    0
+                }
+                "table" => {
+                    conn.execute(
+                        "INSERT INTO stage_sets (id, snapshot_id, status, slice_size)
+                         VALUES (?1, ?2, 'cleaned', 524288)",
+                        params![i64::MAX, snapshot_id],
+                    )
+                    .unwrap();
+                    0
+                }
+                _ => i64::MAX,
+            };
+            let sets = |conn: &Connection| -> i64 {
+                conn.query_row("SELECT COUNT(*) FROM stage_sets", [], |r| r.get(0))
+                    .unwrap()
+            };
+            let before = sets(&conn);
+            let err = insert_stage_set(&conn, snapshot_id, 1 << 20, "none", named).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("no id is left for a new stage set"),
+                "{from}: {err}"
+            );
+            assert_eq!(sets(&conn), before, "{from}: nothing is inserted");
+        }
+    }
+
     /// Review 16 CP-1: the id is also above every id a slice's name in the
     /// staging directory carries, whatever the catalog remembers.
     #[test]
@@ -6064,8 +6139,14 @@ mod tests {
             "ccccccccdddd_v12_s+77.1.tar.age",
             "ccccccccdddd_v12_s.1.tar.age",
             "notes.tar.age",
-            // No room above it, and one that is no i64 at all.
+            // No version before the id, or none that is a number.
+            "ccccccccdddd_s950.1.tar.age",
+            "ccccccccdddd_vx_s951.1.tar.age",
+            // No room left above it for the stages to come (the second
+            // delta's item 6), and one that is no i64 at all.
             "ccccccccdddd_v12_s9223372036854775807.1.tar.age",
+            "ccccccccdddd_v12_s9223372036854775806.1.tar.age",
+            "ccccccccdddd_v12_s4611686018427387904.1.tar.age",
             "ccccccccdddd_v12_s99999999999999999999999.1.tar.age",
         ] {
             fs::write(dir.path().join(name), b"x").unwrap();
