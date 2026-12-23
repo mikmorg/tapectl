@@ -4657,9 +4657,12 @@ next_wanted() { # <slice> <member>
 
 # Give tar the part of member $1 that lies in slice $2: bytes [from, to) of
 # the stream, cut from the slice's plain file by offset, as a pipeline of its
-# own. Returns 1 when tar stopped reading.
+# own. Returns non-zero when tar stopped reading. tail is stopped by head, so
+# it ends by SIGPIPE, or, where that is ignored (nohup), with an error whose
+# words are "Broken pipe" (GNU, uutils, BusyBox): any other error of it is a
+# part that tar did not get, and tar would not know.
 emit_part() { # <member> <slice>
-  local j=$1 k=$2 off from to rc=0
+  local j=$1 k=$2 off from to rc=0 said st
   off=${SL_OFF[$k]}
   from=${M_START[$j]}
   to=${M_END[$j]}
@@ -4667,9 +4670,19 @@ emit_part() { # <member> <slice>
   [ "$to" -le $((off + SL_SIZE[k])) ] || to=$((off + SL_SIZE[k]))
   SENT_K[$k]=1
   TAR_FED=1
-  { tail -c +$((from - off + 1)) "$WORK/slice.plain" || true; } | head -c $((to - from)) >&4 || rc=$?
-  [ "$rc" != 0 ] || FED_TO=$to
-  return "$rc"
+  said=$({
+    tail -c +$((from - off + 1)) "$WORK/slice.plain" | head -c $((to - from)) >&4
+    echo "@${PIPESTATUS[*]}"
+  } 2>&1) || true
+  st=${said##*@}
+  rc=${st#* }
+  if [ "$rc" = 0 ]; then
+    case "${st% *}:$said" in
+    0:* | 141:* | *": Broken pipe"*) FED_TO=$to ;;
+    *) die_io "could not read a slice back from the work directory" "${said%@*}" ;;
+    esac
+  fi
+  return "${rc:-1}"
 }
 
 mark_left() { # <member>
