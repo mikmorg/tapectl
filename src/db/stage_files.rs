@@ -39,6 +39,15 @@ fn as_i64(value: u64, what: &str) -> Result<i64> {
 /// in one `INSERT … SELECT`, which flushes the full-text index once, and the
 /// table goes into `stage_files` in one more. A million members is a
 /// million executions of one statement and three statements besides.
+///
+/// `CROSS JOIN` pins the gathered rows as the outer loop of that last
+/// statement, each path then found by `UNIQUE(unit_id, path)` (review 17
+/// IO-2). Left to the planner, the join was turned inside out for every
+/// unit but a home's first: `paths`' histogram is gathered at a command's
+/// open and has never seen a unit registered since, so it says the unit
+/// has about one path, and the plan walked the unit's paths and scanned
+/// the gathered table for each, files times files, in the transaction
+/// that holds the catalog's write lock.
 pub fn insert(
     conn: &Connection,
     stage_set_id: i64,
@@ -105,7 +114,7 @@ pub fn insert(
                                       start, \"end\", link_path_id)
              SELECT ?1, t.seq, t.kind, t.slice, p.id, t.size, t.sha256, t.start, t.\"end\", lp.id
                FROM temp.stage_files_in t
-               JOIN paths p ON p.unit_id = ?2 AND p.path = t.path
+              CROSS JOIN paths p ON p.unit_id = ?2 AND p.path = t.path
                LEFT JOIN paths lp ON lp.unit_id = ?2 AND lp.path = t.link
               ORDER BY t.seq",
             params![stage_set_id, unit_id],

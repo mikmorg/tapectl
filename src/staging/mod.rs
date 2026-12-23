@@ -8443,6 +8443,175 @@ mod tests {
         stage_create(&conn, &paths, &config, snap_id, false)
             .expect("with no post_warning_bytes nothing is checked");
     }
+
+    thread_local! {
+        /// By statement text: the virtual-machine steps counted so far, and
+        /// the statement's own counter when it was last seen.
+        static VM_STEPS: std::cell::RefCell<std::collections::BTreeMap<String, (i64, i64)>> =
+            const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    }
+
+    /// A statement's counter runs from its preparation, so one run's steps
+    /// are the count at its end less the count when it was last seen: at
+    /// its start, or, for a statement SQLite reports no start of (FTS5's
+    /// own, prepared once and kept), at the end of its run before. A
+    /// trigger's sub-program is reported as a start of its own (`-- TRIGGER
+    /// name`) and is part of the statement that fired it.
+    fn note_vm_steps(event: rusqlite::trace::TraceEvent<'_>) {
+        use rusqlite::trace::TraceEvent;
+        let steps = |s: &rusqlite::trace::StmtRef<'_>| {
+            i64::from(s.get_status(rusqlite::StatementStatus::VmStep))
+        };
+        match event {
+            TraceEvent::Stmt(stmt, text) if !text.trim_start().starts_with("--") => {
+                VM_STEPS.with(|m| {
+                    m.borrow_mut().entry(stmt.sql().into_owned()).or_default().1 = steps(&stmt);
+                });
+            }
+            TraceEvent::Profile(stmt, _) => VM_STEPS.with(|m| {
+                let mut m = m.borrow_mut();
+                let (total, seen) = m.entry(stmt.sql().into_owned()).or_default();
+                let now = steps(&stmt);
+                *total += if now >= *seen { now - *seen } else { now };
+                *seen = now;
+            }),
+            _ => {}
+        }
+    }
+
+    /// The virtual-machine steps of every statement `f` runs on `conn`, in
+    /// all, and the statement that took the most with its own.
+    fn vm_steps(conn: &mut Connection, f: impl FnOnce(&Connection)) -> (i64, String) {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        VM_STEPS.with(|m| m.borrow_mut().clear());
+        conn.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT | TraceEventCodes::SQLITE_TRACE_PROFILE,
+            Some(note_vm_steps),
+        )
+        .unwrap();
+        f(conn);
+        conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .unwrap();
+        let by_statement = VM_STEPS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+        let total = by_statement.values().map(|(steps, _)| steps).sum();
+        let worst = by_statement
+            .iter()
+            .max_by_key(|(_, (steps, _))| *steps)
+            .map(|(sql, (steps, _))| {
+                let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+                format!("{steps} steps: {sql}")
+            })
+            .unwrap_or_default();
+        (total, worst)
+    }
+
+    /// Review 17 IO-2: what the second unit of a home costs the catalog,
+    /// per file, at its `snapshot create` and its `stage create`. Each
+    /// command opens the catalog anew, as the binary does, so `paths`'
+    /// statistics are the ones `PRAGMA optimize` gathered when the first
+    /// unit's paths were all the table held: a histogram that has never
+    /// seen the second unit.
+    fn second_unit_steps_per_file(files: usize) -> ((f64, String), (f64, String)) {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, config, first) = setup_unit_with_excludes(&tmp, vec![]);
+        let fill = |dir: &Path| {
+            for f in 0..files {
+                fs::write(dir.join(format!("f{f:06}")), b"x").unwrap();
+            }
+        };
+        fill(&first);
+        let snap = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        drop(conn);
+        let conn = crate::db::open(&paths.db_file).unwrap();
+        stage_create(&conn, &paths, &config, snap, false).unwrap();
+
+        let second = tmp.path().join("second");
+        fs::create_dir_all(&second).unwrap();
+        fill(&second);
+        crate::unit::init_unit(
+            &conn,
+            &paths,
+            second.to_str().unwrap(),
+            "alice",
+            Some("unit2"),
+            &[],
+            None,
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut conn = crate::db::open(&paths.db_file).unwrap();
+        let mut snap = 0;
+        let snapshot = vm_steps(&mut conn, |conn| {
+            snap = snapshot_create(conn, "unit2", &Config::default()).unwrap();
+        });
+        drop(conn);
+
+        let mut conn = crate::db::open(&paths.db_file).unwrap();
+        // Positive control: the state the defect needs. The statistics are
+        // there, with a histogram, and they are the first unit's alone.
+        let (analysed, sampled, held): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT CAST(stat AS INTEGER) FROM sqlite_stat1
+                          WHERE tbl = 'paths' AND idx = 'sqlite_autoindex_paths_1'),
+                        (SELECT COUNT(*) FROM sqlite_stat4 WHERE tbl = 'paths'),
+                        (SELECT COUNT(*) FROM paths)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!(
+            analysed >= files as i64 && analysed < held && sampled > 0,
+            "fixture: `paths` was analysed with the first unit alone \
+             ({analysed} rows analysed, {sampled} samples, {held} rows now)"
+        );
+        let stage = vm_steps(&mut conn, |conn| {
+            let set = stage_create(conn, &paths, &config, snap, false).unwrap();
+            let rows: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM stage_files WHERE stage_set_id = ?1",
+                    params![set],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(rows > files as i64, "fixture: the table was written");
+        });
+        let per_file = |(steps, worst): (i64, String)| (steps as f64 / files as f64, worst);
+        (per_file(snapshot), per_file(stage))
+    }
+
+    /// Review 17 IO-2. `stage create`'s last step wrote the second unit's
+    /// file table by a join the planner turned inside out: the histogram
+    /// said the new unit has about one path, so it walked the unit's paths
+    /// and scanned the whole gathered table for each, files times files,
+    /// inside the transaction that holds the catalog's write lock (6,000
+    /// files: 24 s on a debug build against 0.65 s for a first unit). The
+    /// catalog's cost per file must not grow with the unit, whatever the
+    /// statistics say: eight times the files here, and the old statement
+    /// took about seven times the steps per file.
+    #[test]
+    fn a_second_unit_costs_the_catalog_the_same_per_file_at_any_size() {
+        let ((snap_small, snap_small_worst), (small, small_worst)) =
+            second_unit_steps_per_file(400);
+        let ((snap_large, snap_large_worst), (large, large_worst)) =
+            second_unit_steps_per_file(3_200);
+        eprintln!(
+            "IO-2 steps per file: stage create {small:.0} at 400 files, {large:.0} at 3200; \
+             snapshot create {snap_small:.0} at 400, {snap_large:.0} at 3200"
+        );
+        assert!(
+            large <= small * 1.25,
+            "`stage create` cost the catalog more per file for a larger second unit: \
+             {small:.0} steps a file at 400 files ({small_worst}), {large:.0} at 3200 \
+             ({large_worst})"
+        );
+        assert!(
+            snap_large <= snap_small * 1.25,
+            "`snapshot create` cost the catalog more per file for a larger second unit: \
+             {snap_small:.0} steps a file at 400 files ({snap_small_worst}), {snap_large:.0} \
+             at 3200 ({snap_large_worst})"
+        );
+    }
 }
 
 /// ADR-0012 item 356 (Q76), finding U3: a busy catalog is not "snapshot N
