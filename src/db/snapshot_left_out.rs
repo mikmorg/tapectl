@@ -79,8 +79,10 @@ pub struct UnitLeftOut {
     pub unit_id: i64,
     /// The newest snapshot's version.
     pub version: i64,
-    /// Its rows, in `seq` order; never empty.
+    /// Its rows, in `seq` order; empty only when `recorded` is false.
     pub rows: Vec<LeftOut>,
+    /// Whether the rows are all it left out ([`is_whole`]).
+    pub recorded: bool,
 }
 
 impl UnitLeftOut {
@@ -98,7 +100,8 @@ impl UnitLeftOut {
 /// For each of `unit_ids`, what its newest snapshot (the highest version,
 /// as the pending scan reads it: `content_match::latest_snapshot`) left
 /// out, in `unit_ids`' order. A unit with no snapshot, or whose newest left
-/// nothing out, has no entry. One statement for every unit, whatever their
+/// nothing out, has no entry; one whose newest does not say (`recorded`
+/// false) has one, with whatever rows there are. One statement for every unit, whatever their
 /// number: each unit's newest version by `UNIQUE(unit_id, version)`, its
 /// rows by the primary key.
 pub fn newest_for_units(conn: &Connection, unit_ids: &[i64]) -> Result<Vec<UnitLeftOut>> {
@@ -108,41 +111,84 @@ pub fn newest_for_units(conn: &Connection, unit_ids: &[i64]) -> Result<Vec<UnitL
     let ids = serde_json::to_string(unit_ids).expect("ids serialize");
     let mut stmt = conn.prepare(
         "SELECT s.unit_id, s.version, s.id,
-                l.reason, l.pattern, l.path, l.kind, l.files, l.bytes
+                l.reason, l.pattern, l.path, l.kind, l.files, l.bytes,
+                s.left_out_recorded = 1
          FROM json_each(?1) j
          JOIN snapshots s ON s.unit_id = j.value
               AND s.version = (SELECT MAX(version) FROM snapshots WHERE unit_id = j.value)
-         JOIN snapshot_left_out l ON l.snapshot_id = s.id
+         LEFT JOIN snapshot_left_out l ON l.snapshot_id = s.id
+         WHERE l.seq IS NOT NULL OR s.left_out_recorded <> 1
          ORDER BY j.key, l.seq",
     )?;
-    let raw: Vec<(i64, i64, i64, Raw)> = stmt
+    let raw: Vec<(i64, i64, i64, Option<Raw>, bool)> = stmt
         .query_map(params![ids], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                (
-                    r.get(3)?,
+            let row = match r.get::<_, Option<String>>(3)? {
+                None => None,
+                Some(reason) => Some((
+                    reason,
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
                     r.get(7)?,
                     r.get(8)?,
-                ),
-            ))
+                )),
+            };
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, row, r.get(9)?))
         })?
         .collect::<std::result::Result<_, _>>()?;
     let mut out: Vec<UnitLeftOut> = Vec::new();
-    for (unit_id, version, snapshot_id, row) in raw {
-        let row = from_raw(snapshot_id, row)?;
+    for (unit_id, version, snapshot_id, row, recorded) in raw {
+        let row = row.map(|r| from_raw(snapshot_id, r)).transpose()?;
         match out.last_mut() {
-            Some(last) if last.unit_id == unit_id => last.rows.push(row),
+            Some(last) if last.unit_id == unit_id => last.rows.extend(row),
             _ => out.push(UnitLeftOut {
                 unit_id,
                 version,
-                rows: vec![row],
+                rows: row.into_iter().collect(),
+                recorded,
             }),
         }
+    }
+    Ok(out)
+}
+
+/// What one version left out for one reason and pattern.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Group {
+    pub reason: String,
+    pub pattern: Option<String>,
+    pub files: i64,
+    pub bytes: i64,
+}
+
+/// What each of `snapshot_ids` left out, by reason and pattern, the patterns
+/// in bytewise order and the sockets last: one statement, whatever their
+/// number. A version with no row has no entry; whether that means nothing was
+/// left out is [`is_whole`]'s to say.
+pub fn groups(
+    conn: &Connection,
+    snapshot_ids: &[i64],
+) -> Result<std::collections::HashMap<i64, Vec<Group>>> {
+    let mut out: std::collections::HashMap<i64, Vec<Group>> = Default::default();
+    if snapshot_ids.is_empty() {
+        return Ok(out);
+    }
+    let ids = serde_json::to_string(snapshot_ids).expect("ids serialize");
+    let mut stmt = conn.prepare(
+        "SELECT snapshot_id, reason, pattern, SUM(files), SUM(bytes)
+         FROM snapshot_left_out
+         WHERE snapshot_id IN (SELECT value FROM json_each(?1))
+         GROUP BY snapshot_id, reason, pattern
+         ORDER BY snapshot_id, reason, pattern",
+    )?;
+    let mut rows = stmt.query(params![ids])?;
+    while let Some(r) = rows.next()? {
+        out.entry(r.get(0)?).or_default().push(Group {
+            reason: r.get(1)?,
+            pattern: r.get(2)?,
+            files: r.get(3)?,
+            bytes: r.get(4)?,
+        });
     }
     Ok(out)
 }
@@ -194,11 +240,25 @@ pub fn load(conn: &Connection, snapshot_id: i64) -> Result<Vec<LeftOut>> {
         .collect()
 }
 
+/// Whether the table holds all that `snapshot_id` left out
+/// (`snapshots.left_out_recorded`): only then does no row mean that nothing
+/// was. `snapshot create` records it, and a rebuild from a tape that states
+/// it; false is "not recorded".
+pub fn is_whole(conn: &Connection, snapshot_id: i64) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT left_out_recorded = 1 FROM snapshots WHERE id = ?1",
+        params![snapshot_id],
+        |r| r.get(0),
+    )?)
+}
+
 /// One stored row: reason, pattern, path, kind, files, bytes.
 type Raw = (String, Option<String>, String, String, i64, i64);
 
 /// A stored row as a [`LeftOut`], its path checked to be escaped as the
-/// index escapes a field.
+/// index escapes a field, and its reason and kind to be ones tapectl writes:
+/// the table's CHECKs hold them in the catalog, and a tape's copy of the
+/// table may be anyone's.
 fn from_raw(snapshot_id: i64, (reason, pattern, path, kind, files, bytes): Raw) -> Result<LeftOut> {
     crate::volume::index::unescape(&path).map_err(|e| {
         crate::error::TapectlError::Other(format!(
@@ -206,15 +266,27 @@ fn from_raw(snapshot_id: i64, (reason, pattern, path, kind, files, bytes): Raw) 
              index escapes a field: {e}"
         ))
     })?;
+    let bad = |what: &str, value: &str| {
+        crate::error::TapectlError::Other(format!(
+            "snapshot {snapshot_id}'s left-out row for {path:?} has the {what} {value:?}, which \
+             tapectl never writes"
+        ))
+    };
+    let reason = match reason.as_str() {
+        "pattern" => Reason::Pattern,
+        "socket" => Reason::Socket,
+        other => return Err(bad("reason", other)),
+    };
+    let folder = match kind.as_str() {
+        "file" => false,
+        "folder" => true,
+        other => return Err(bad("kind", other)),
+    };
     Ok(LeftOut {
-        reason: if reason == "socket" {
-            Reason::Socket
-        } else {
-            Reason::Pattern
-        },
+        reason,
         pattern,
         path,
-        folder: kind == "folder",
+        folder,
         files,
         bytes,
     })
@@ -322,7 +394,8 @@ mod tests {
 
     /// #542's third criterion: each unit's NEWEST snapshot's rows, in the
     /// order the units are given; a unit whose newest left nothing out, or
-    /// with no snapshot, has no entry.
+    /// with no snapshot, has no entry; one whose newest does not say what it
+    /// left out has one that says so.
     #[test]
     fn newest_for_units_reads_each_units_newest_version_only() {
         let conn = crate::db::open_memory().unwrap();
@@ -331,7 +404,7 @@ mod tests {
             [],
         )
         .unwrap();
-        for u in ["a", "b", "c", "d"] {
+        for u in ["a", "b", "c", "d", "e"] {
             conn.execute(
                 "INSERT INTO units (uuid, name, tenant_id, current_path, checksum_mode, encrypt, status)
                  VALUES (?1, ?1, 1, '/x', 'mtime_size', 1, 'active')",
@@ -340,7 +413,8 @@ mod tests {
             .unwrap();
         }
         // a: v1 left out old.tmp, v2 new.tmp and a folder. b: v1 left out
-        // b.tmp, v2 nothing. c: v1 left out c.tmp. d: no snapshot.
+        // b.tmp, v2 nothing. c: v1 left out c.tmp. d: no snapshot. e: v1
+        // recorded nothing, not even that it left nothing out.
         let snap = |unit: i64, version: i64| -> i64 {
             conn.execute(
                 "INSERT INTO snapshots (unit_id, version, source_path, total_size, file_count)
@@ -355,12 +429,18 @@ mod tests {
         let b1 = snap(2, 1);
         snap(2, 2);
         let c1 = snap(3, 1);
+        let e1 = snap(5, 1);
+        conn.execute(
+            "UPDATE snapshots SET left_out_recorded = 1 WHERE id <> ?1",
+            params![e1],
+        )
+        .unwrap();
         insert(&conn, a1, &[row("old.tmp", 1, 1)]).unwrap();
         insert(&conn, a2, &[row("new.tmp", 1, 7), row("cache", 3, 30)]).unwrap();
         insert(&conn, b1, &[row("b.tmp", 1, 2)]).unwrap();
         insert(&conn, c1, &[row("c.tmp", 1, 4)]).unwrap();
 
-        let got = newest_for_units(&conn, &[3, 4, 2, 1]).unwrap();
+        let got = newest_for_units(&conn, &[3, 5, 4, 2, 1]).unwrap();
         assert_eq!(
             got,
             vec![
@@ -368,15 +448,23 @@ mod tests {
                     unit_id: 3,
                     version: 1,
                     rows: vec![row("c.tmp", 1, 4)],
+                    recorded: true,
+                },
+                UnitLeftOut {
+                    unit_id: 5,
+                    version: 1,
+                    rows: vec![],
+                    recorded: false,
                 },
                 UnitLeftOut {
                     unit_id: 1,
                     version: 2,
                     rows: vec![row("new.tmp", 1, 7), row("cache", 3, 30)],
+                    recorded: true,
                 },
             ]
         );
-        assert_eq!((got[1].files(), got[1].bytes()), (4, 37));
+        assert_eq!((got[2].files(), got[2].bytes()), (4, 37));
         assert!(newest_for_units(&conn, &[]).unwrap().is_empty());
     }
 }

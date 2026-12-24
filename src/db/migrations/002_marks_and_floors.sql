@@ -197,9 +197,10 @@ ALTER TABLE encryption_keys ADD COLUMN secret_on_host INTEGER
 UPDATE encryption_keys SET secret_on_host = 0 WHERE is_escrow = 1;
 
 -- ---------------------------------------------------------------------------
--- What a tape is to say of a version and its staging. The columns alone: no
--- code fills or reads them yet, and in every row NULL (0 for
--- `left_out_recorded`) means NOT RECORDED, never a fact about the version.
+-- What a tape says of a version and its staging. `snapshot create` and `stage
+-- create` fill them, and `catalog rebuild` from a tape that states them. NULL
+-- (0 for `left_out_recorded`) means NOT RECORDED, never a fact about the
+-- version, as in every row this migration finds.
 -- ---------------------------------------------------------------------------
 
 -- When `snapshot create` took this version (UTC, YYYY-MM-DD HH:MM:SS).
@@ -213,7 +214,7 @@ ALTER TABLE stage_sets ADD COLUMN tapectl_version TEXT;
 
 -- ---------------------------------------------------------------------------
 -- The proof that a staging's slices were decrypted as they were staged. No
--- code fills or reads it yet. NULL: not recorded. A JSON array: every slice
+-- code fills it yet; a tape carries what is here. NULL: not recorded. A JSON array: every slice
 -- was, and the array lists the public keys whose key file opened them all.
 -- ---------------------------------------------------------------------------
 

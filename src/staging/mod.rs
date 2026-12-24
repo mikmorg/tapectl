@@ -255,13 +255,16 @@ pub fn snapshot_create_detailed_reading(
                 |row| row.get(0),
             )?;
             tx.execute(
-                "INSERT INTO snapshots (unit_id, version, source_path, total_size, file_count)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO snapshots (unit_id, version, source_path, total_size, file_count,
+                                        taken_at, left_out_recorded)
+                 VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'), 1)",
                 params![unit.id, next_version, source_path, total_size, file_count],
             )?;
             let snapshot_id = tx.last_insert_rowid();
 
-            // What the patterns and the socket rule left out (#542).
+            // What the patterns and the socket rule left out (#542): all of
+            // it, which `left_out_recorded = 1` above states. Nothing else
+            // sets the two facts but a rebuild from a tape that states them.
             crate::db::snapshot_left_out::insert(&tx, snapshot_id, &left_out)?;
 
             // The version's file list (`db::files`, migration 030): each
@@ -1291,7 +1294,8 @@ fn stage_create_inner(
     // #542: what the version left out is said here too, so a file on no tape
     // is never silent.
     let left_out = crate::db::snapshot_left_out::load(conn, snapshot_id)?;
-    write_left_out(notices, &unit.name, snapshot.version, &left_out);
+    let whole_list = crate::db::snapshot_left_out::is_whole(conn, snapshot_id)?;
+    write_left_out(notices, &unit.name, snapshot.version, &left_out, whole_list);
 
     // Issue #354: the staging directory is usable, and big enough or the
     // operator agreed to try, or the stage is refused here — before the
@@ -1673,13 +1677,14 @@ fn stage_create_inner(
 
         tx.execute(
             "UPDATE stage_sets SET status = 'staged', num_slices = ?1, stream_bytes = ?2,
-             total_encrypted_size = ?3, staged_at = datetime('now')
+             total_encrypted_size = ?3, staged_at = datetime('now'), tapectl_version = ?5
              WHERE id = ?4",
             params![
                 totals.slices as i64,
                 finished.stream_bytes as i64,
                 totals.encrypted,
                 stage_set_id,
+                crate::build_info::PKG_VERSION,
             ],
         )?;
 
@@ -2121,15 +2126,24 @@ const LEFT_OUT_NAMED: usize = 20;
 
 /// #542: the lines naming what the version's snapshot left out (a pattern's
 /// match, or a socket), as `snapshot create` names them; nothing when
-/// nothing was. Names are escaped as the index escapes them.
+/// nothing was, and one line saying so when `recorded` is false: the
+/// catalog does not know (a version a rebuild made, or one snapshotted
+/// before 2.5.0 with no row). Names are escaped as the index escapes them.
 fn write_left_out(
     notices: &mut dyn Write,
     unit: &str,
     version: i64,
     rows: &[crate::db::snapshot_left_out::LeftOut],
+    recorded: bool,
 ) {
     use crate::db::snapshot_left_out::Reason;
     if rows.is_empty() {
+        if !recorded {
+            let _ = writeln!(
+                notices,
+                "unit \"{unit}\" v{version}: what its snapshot left out is not recorded"
+            );
+        }
         return;
     }
     let mut out = format!(
@@ -3994,7 +4008,7 @@ mod tests {
             })
             .collect();
         let mut out = Vec::new();
-        write_left_out(&mut out, "u", 2, &rows);
+        write_left_out(&mut out, "u", 2, &rows, true);
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("and 5 more left out"), "{text}");
         assert!(!text.contains("snapshot create"), "{text}");
@@ -7372,6 +7386,100 @@ mod tests {
         for name in names {
             assert!(section.contains(name), "{name} in:\n{section}");
         }
+    }
+
+    /// (`taken_at`, `created_at`, `left_out_recorded`) of a snapshot.
+    fn recorded_facts(conn: &Connection, snapshot_id: i64) -> (Option<String>, String, i64) {
+        conn.query_row(
+            "SELECT taken_at, created_at, left_out_recorded FROM snapshots WHERE id = ?1",
+            params![snapshot_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    /// 2.5.0: `snapshot create` records when it took the version, and that
+    /// `snapshot_left_out` holds the whole list, whether or not anything was
+    /// left out (no row then means nothing was).
+    #[test]
+    fn a_snapshot_records_when_it_was_taken_and_that_its_left_out_list_is_whole() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, _paths, config, src) = setup_unit_with_excludes(&tmp, vec!["*.nfo".to_string()]);
+        fs::write(src.join("keep.txt"), b"kept").unwrap();
+        let whole = snapshot_create(&conn, "unit1", &config).unwrap();
+        fs::write(src.join("a.nfo"), b"12345").unwrap();
+        fs::write(src.join("more.txt"), b"more").unwrap();
+        let part = snapshot_create(&conn, "unit1", &config).unwrap();
+        assert_ne!(whole, part, "two versions");
+        assert_eq!(left_out_rows(&conn, whole).len(), 0);
+        assert_eq!(left_out_rows(&conn, part).len(), 1);
+        for id in [whole, part] {
+            let (taken, created, recorded) = recorded_facts(&conn, id);
+            assert_eq!(taken.as_deref(), Some(created.as_str()), "snapshot {id}");
+            assert_eq!(recorded, 1, "snapshot {id}");
+        }
+    }
+
+    /// A run that mints nothing records nothing: a version snapshotted before
+    /// 2.5.0, or one a rebuild made, stays "not recorded" when a later
+    /// `snapshot create` finds the unit unchanged. Neither its day nor what
+    /// it left out is what today's walk sees.
+    #[test]
+    fn a_snapshot_that_mints_nothing_leaves_a_version_not_recorded() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, _paths, config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        fs::write(src.join("keep.txt"), b"kept").unwrap();
+        let id = snapshot_create(&conn, "unit1", &config).unwrap();
+        conn.execute(
+            "UPDATE snapshots SET taken_at = NULL, left_out_recorded = 0",
+            [],
+        )
+        .unwrap();
+        for status in ["created", "staged", "current"] {
+            conn.execute("UPDATE snapshots SET status = ?1", [status])
+                .unwrap();
+            let again = snapshot_create_detailed(&conn, "unit1", &config).unwrap();
+            assert_eq!((again.snapshot_id, again.minted), (id, false), "{status}");
+            let (taken, _, recorded) = recorded_facts(&conn, id);
+            assert_eq!((taken, recorded), (None, 0), "{status}");
+        }
+    }
+
+    /// 2.5.0: a staging records which tapectl made it, by the release alone
+    /// (`2.5.0`, as File 0 states the writer's), beside the day it was staged;
+    /// before it is whole it states neither.
+    #[test]
+    fn a_staging_records_the_tapectl_that_made_it() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        fs::write(src.join("f.txt"), b"content").unwrap();
+        let snap_id = snapshot_create(&conn, "unit1", &config).unwrap();
+        let ss = stage_create(&conn, &paths, &config, snap_id, false).unwrap();
+        let (version, staged_at): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT tapectl_version, staged_at FROM stage_sets WHERE id = ?1",
+                params![ss],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(version.as_deref(), Some(crate::build_info::PKG_VERSION));
+        assert!(staged_at.is_some());
+    }
+
+    /// A version whose left-out list is not recorded is staged with a line
+    /// that says so; nothing recorded is never told as nothing left out.
+    #[test]
+    fn a_stage_says_when_what_was_left_out_is_not_recorded() {
+        let mut out = Vec::new();
+        write_left_out(&mut out, "u", 2, &[], false);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("unit \"u\" v2") && text.contains("not recorded"),
+            "{text}"
+        );
+        let mut out = Vec::new();
+        write_left_out(&mut out, "u", 2, &[], true);
+        assert!(out.is_empty(), "the whole list, and nothing on it");
     }
 
     /// Issue #370: tar writes nothing under the staging directory. When tar

@@ -969,6 +969,7 @@ struct StatusRow<'a> {
 /// left out, and the rows in `snapshot create --json`'s shape.
 fn left_out_status_json(left: &[collection::status::NamedLeftOut]) -> Vec<serde_json::Value> {
     left.iter()
+        .filter(|u| !u.left.rows.is_empty())
         .map(|u| {
             serde_json::json!({
                 "unit": u.unit,
@@ -983,9 +984,13 @@ fn left_out_status_json(left: &[collection::status::NamedLeftOut]) -> Vec<serde_
 
 /// `collection status`'s lines for what each unit's newest snapshot left
 /// out (#542): a count and bytes, one line a unit; none for a unit that
-/// left nothing out.
+/// left nothing out. Last, one line counting the units whose newest snapshot
+/// does not say (taken before 2.5.0, or rebuilt from a tape that does not):
+/// nothing recorded is not nothing left out.
 fn left_out_status_lines(left: &[collection::status::NamedLeftOut]) -> Vec<String> {
-    left.iter()
+    let mut lines: Vec<String> = left
+        .iter()
+        .filter(|u| !u.left.rows.is_empty())
         .map(|u| {
             format!(
                 "  LEFT OUT (not archived): unit \"{}\" v{}: {}, {} \
@@ -996,7 +1001,18 @@ fn left_out_status_lines(left: &[collection::status::NamedLeftOut]) -> Vec<Strin
                 crate::util::format_bytes_binary(u.left.bytes()),
             )
         })
-        .collect()
+        .collect();
+    let silent = left
+        .iter()
+        .filter(|u| u.left.rows.is_empty() && !u.left.recorded)
+        .count();
+    if silent > 0 {
+        lines.push(format!(
+            "  not recorded: what the newest snapshot of {} left out",
+            crate::render::plural(silent as i64, "unit", "units")
+        ));
+    }
+    lines
 }
 
 fn cmd_status(conn: &Connection, config: &Config, json_output: bool) -> Result<i32> {
@@ -2819,6 +2835,22 @@ pattern = ["*.tmp"]
                  (`collection status --json` names them)"
                     .to_string()
             ]
+        );
+
+        // beta's snapshot as a rebuild from an older tape leaves it: one
+        // more line, and the JSON as it was.
+        conn.execute(
+            "UPDATE snapshots SET left_out_recorded = 0
+              WHERE unit_id = (SELECT id FROM units WHERE name = 'testlib/beta')",
+            [],
+        )
+        .unwrap();
+        let left = collection::status::left_out_for_collection(&conn, &lib).unwrap();
+        assert_eq!(left_out_status_json(&left).len(), 1);
+        let lines = left_out_status_lines(&left);
+        assert_eq!(
+            lines[1..],
+            ["  not recorded: what the newest snapshot of 1 unit left out".to_string()]
         );
 
         let home = tempfile::tempdir().unwrap();
