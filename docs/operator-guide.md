@@ -3796,7 +3796,9 @@ error: no superseding current snapshot exists for v1 — marking it reclaimable 
 The steps are separate commands, so they run at a terminal or from a script
 alike: between the first two the source comes out of the drive and the
 destination goes in. Stopping after step 1 loses nothing: the source's live
-slices stay staged until a write puts them on a tape.
+slices stay staged until a write puts them on a tape. If the destination ended
+early, step 3 refuses and changes nothing: run step 1 again, then `volume write`
+onto another cartridge.
 
 Step 3 retires the source without asking in an ordinary compaction, because
 the destination now carries every live slice the source did. It asks only
@@ -3807,68 +3809,64 @@ when you accept it. It refuses outright, and no flag passes it, when a live
 slice on the source has no copy on any other volume, or when the source holds
 the last eligible copy of a live version.
 
-### Compacting in place: `volume rewrite`
+### Compacting in place
 
-The three steps need a second cartridge. `volume rewrite` reclaims the space
-on the cartridge a volume is already on, with one drive and one tape (ADR-0012
-item 106). It reads the volume's live slices into staging, retires the volume,
-erases its cartridge, initialises a new volume on the same cartridge, writes the
-staged slices to it with the full confirm (every file read back), and only then
-releases staging. It works when the volume holds the only copy of a unit.
+The three steps need a second cartridge. When every live version on the volume
+has another copy that counts, the space can be reclaimed by hand on the
+cartridge the volume is already on, with one drive and one tape:
 
 ```bash
-tapectl report compaction-candidates --plan          # what to compact, grouped by what fits one tape
-tapectl volume rewrite L6-0001 --label L6-0011 --dry-run
-tapectl volume rewrite L6-0001 --label L6-0011       # L6-0001 loaded
-tapectl volume rewrite L6-0001 --label L6-0011 --only-copy-on-staging L6-0001   # unattended
+tapectl volume compact-read L6-0001                  # L6-0001 loaded; it stays loaded to the end
+tapectl volume retire L6-0001
+tapectl cartridge erase --confirm-label L6-0001
+tapectl volume write L6-0011 --init --full-confirm   # a new label, on the same cartridge
 ```
 
-Before anything is read it checks that the source is sealed and trusted, that
-`--label` is free, that the cartridge carries no other live volume, that the
-drive can write its generation, that the live data fits one tape and that
-staging has room. It asks the quiet-host question once and reads the chip
-serial. After the read it re-reads every staged slice from the staging disk and
-matches its hash, checks what the write would refuse (keys, escrow, a staged set
-not whole), and builds the new volume's real layout from the staged slices (the
-envelopes with their file tables and id maps, the cross-volume index, `catalog.db`, the
-backups, block padding), holding its total, plus a margin and the end-of-tape
-reserve, to the cartridge's budget. A refusal at any of these changes nothing,
-with the figures named.
+There is no `compact-finish`: `volume retire` gave the source up. If a version
+on the volume has no other copy that counts, `volume retire` refuses, and
+nothing passes that (`cannot retire volume "L6-0001": …`, naming the version).
+Compact onto another cartridge instead, or make the other copy first.
 
-Consent depends on what else holds the data:
+**What is at stake.** From the erase until the new volume has been read back,
+each version that was on the tape has one copy fewer than before, never none:
+the other copy is on another cartridge, and its slices are on the staging disk
+as well. The other copy is the one that counts, so where it has not been read
+for long, `volume verify` it first; `volume retire` prints when it last was.
 
-- Every live slice has a copy on another sealed volume: the usual Tier-2
-  prompt, and only when a version would fall below its policy (a terminal asks,
-  `--yes` confirms in advance, no terminal and no `--yes` refuses).
-- Some live slice has no copy anywhere else: the retire family's zero floor is
-  amended for this command alone. The units and versions, the staging path and
-  the window are shown, and the source's label must be typed at a terminal, or
-  given as `--only-copy-on-staging L6-0001` for an unattended run. `--yes` does
-  not give it, and the command has no `--force`. `volume retire`,
-  `volume compact-finish`, `cartridge retire` and `cartridge mark-erased` keep
-  the absolute floor.
+`volume write` takes everything that is staged, so stage nothing else you do
+not want on this tape. Do not run `stage clean` between the read and the write:
+it releases the slices of a version whose other copies are enough.
 
-**The window.** From the erase until the new volume seals and passes a full
-readback, the staging disk holds the only copy of those units. The window is
-named in the `rewrite_window_opened` and `rewrite_window_closed` events and in
-the session log. If the command stops in it, the staged slices stay staged and
-nothing releases them (`stage clean --force`, the release after
-`volume write`/`volume resume`, and `collection run` all refuse). The error
-names `tapectl volume rewrite --resume L6-0011`, which continues from where the
-catalog says it stopped and lifts the hold once the new volume has passed the
-full readback. `--with-staged` writes whatever else is staged beside the
-rewrite's slices (without it the new volume carries the rewrite's slices and
-nothing else); `--keep-staging` releases nothing afterwards, and the `--resume` the
-error names carries it: a resume run without it releases.
+Each step is a command of its own, and stopping after any of them loses
+nothing:
 
-`report compaction-candidates --plan [--generation LTO-N]` groups the flagged
-volumes whose live data fits one destination tape (capacity times the fill
-ceiling, less the end-of-tape reserve), largest reclaim first, and names the
-command: `volume rewrite` for a group of one, or `compact-read` the others and
-then `volume rewrite HOST --with-staged` for a group of several.
+- **After `volume compact-read`** (or if it stopped): the source is untouched
+  and in service. Run it again, or carry on with either way of compacting.
+- **`volume retire` asks** when a version is left below its policy, which is
+  usual here (`unit "live" v1 would be left with 1 copy, below its policy of
+  2`). Answer it, or give `--yes`; without a terminal and without `--yes` it
+  refuses and changes nothing. It then says `Cartridge … is now
+  pending_erase`.
+- **After `volume retire`, before the erase**: `tapectl volume unretire
+  L6-0001` puts the volume back in service, or go on with `cartridge erase`.
+- **`cartridge erase` stopped, or did not record what it did**: run it again.
+  It ends with `short erase done; read back: File 0 EMPTY`, the cartridge
+  `available` and the volume `marked erased`.
+- **After the erase**: run `tapectl volume write L6-0011 --init
+  --full-confirm`. If the cartridge turns out to be unfit, load another blank
+  one and give that same command.
+- **The write stopped**: it is an ordinary write, and its exit status says what
+  is next ([Troubleshooting](troubleshooting.md#the-write-family-0-2-3-4-5-6-or-75)).
+  When it stopped after the volume was initialised and before anything was
+  written, leave out `--init`. A tape that ended early holds the first part; the
+  rest stays staged for a `volume write` onto another cartridge, unless the other
+  copies already meet the policy, when it is released.
+- **The staged slices were lost after the erase**: the other copy has them.
+  `tapectl volume read-slices UNIT --from LABEL` stages them again, or leave it
+  and write the version's next copy as you would any other.
 
-Exit status is the write family's: 4 means it stopped after the tape was
-touched and `--resume` finishes it.
+The write ends with `sealed and confirmed: …; full readback passed`, and
+releases the staging of each unit whose copies are then enough.
 
 ## Cartridge Tracking
 
