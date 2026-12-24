@@ -4050,7 +4050,7 @@ bytes = 4
 
 [[units.left_out]]
 reason = "pattern"
-pattern = "number = 9\\n[[units]]\\nuuid = \\"x\\""
+pattern = "number = 9\n[[units]]\nuuid = \"x\""
 files = 2
 bytes = 6
 
@@ -4065,7 +4065,16 @@ bytes = 0
             "file_table = \"tables/b.tsv\"\n",
             "file_table = \"tables/b.tsv\"\nleft_out_files = 0\nleft_out_bytes = 0\n",
         );
-    assert_eq!(new.matches("left_out_files").count(), 2, "{new}");
+    // It is a manifest as `manifest.rs` writes one, the pattern's newlines
+    // and quotes escaped.
+    let parsed = tapectl::volume::manifest::Manifest::from_toml(&new).expect("valid TOML");
+    let left = parsed.units[0].recorded.left_out.as_ref().unwrap();
+    assert_eq!(
+        left.by[1].pattern.as_deref(),
+        Some("number = 9\n[[units]]\nuuid = \"x\"")
+    );
+    assert_eq!(parsed.to_toml().matches("[[units.left_out]]").count(), 3);
+    assert_eq!(parsed.units[1].recorded.left_out, Some(Default::default()));
     let dir = tempfile::tempdir().unwrap();
     let mut ran = 0;
     for (name, body) in awks() {

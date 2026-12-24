@@ -7433,6 +7433,38 @@ mod tables {
         }
     }
 
+    /// The facts are each their own. A version snapshotted before 2.5.0 and
+    /// staged by a tapectl that records its release states that release, and
+    /// nothing of the day or of what was left out.
+    #[test]
+    fn an_older_version_staged_anew_states_the_tapectl_that_staged_it_alone() {
+        let h = home_leaving_out(&["*.iso", "cache/"]);
+        h.conn
+            .execute_batch(
+                "UPDATE snapshots SET taken_at = NULL, left_out_recorded = 0;
+                 UPDATE stage_sets SET tapectl_version = '9.8.7';",
+            )
+            .unwrap();
+        let (layout, mut store) = write_tape(&h.conn, "T49-A", UUID_A, false);
+        let (manifest, on_tape, tenant) = said_on_tape(&h, &layout, &store);
+        for text in [&manifest, &tenant] {
+            assert!(text.contains("staged_by_tapectl = \"9.8.7\"\n\n"), "{text}");
+            assert!(
+                !text.contains("snapshot_taken_at") && !text.contains("left_out"),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            (&on_tape.taken_at, on_tape.left_out_recorded),
+            (&None, false)
+        );
+        assert!(on_tape.left_out.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let dr = lost_home(&h, dir.path());
+        rebuild_tape(&dr, &h, &mut store, "T49-A");
+        assert_eq!(said(&dr), on_tape);
+    }
+
     /// A catalog rebuilt from a tape that says nothing learns the facts from
     /// a later tape of the same staging, the day 2.4.0's rebuild invented for
     /// `staged_at` giving way to the tape's; and what the catalog has is

@@ -898,8 +898,8 @@ Else Fails".
    `left_out_files` and `left_out_bytes` what the snapshot did not archive, with one
    `[[units.left_out]]` table for each exclusion pattern. `left_out_files = 0` means that nothing
    was left out. **A line that is not there means the tape does not say**, never that nothing was
-   left out: an older tape has none of them, and neither has a version that was archived before
-   2.5.0 and copied to a new tape since.
+   left out: an older tape has none of them, and a version that was snapshotted before 2.5.0 has no
+   day and no left-out lines on any tape.
 
    **Do two tapes hold the same version?** Two copies of one staging have the same
    `sha256_encrypted` lines in that block. Two stagings do not, even of the same files. To

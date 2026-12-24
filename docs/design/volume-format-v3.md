@@ -299,9 +299,9 @@ version was taken (`snapshots.taken_at`); every path its snapshot left out
 (`snapshot_left_out`, whole when `snapshots.left_out_recorded` is 1); when, by which tapectl
 and with which tar command its staging was made (`stage_sets.staged_at`, `tapectl_version`,
 `tar_command`); and the keys proved to open every slice of it (`decrypt_proof`). NULL, or 0 for
-`left_out_recorded`, is "not recorded", and never a fact. So a version snapshotted before 2.5.0
-or rebuilt from an older tape states none it does not have, and neither does any later copy of
-it. A writer never fills one in with the day of the write or its own release. Two rules follow
+`left_out_recorded`, is "not recorded", and never a fact. So a version snapshotted before 2.5.0,
+or rebuilt from an older tape, is not dated and its list is not given, on this tape or any later
+copy. A writer never fills one in with the day of the write or its own release. Two rules follow
 for it: rows of `snapshot_left_out` are written only for a version whose list is recorded whole;
 and `staged_at` and `tar_command` only beside a `tapectl_version`, because a rebuild before 2.5.0
 put its own day in `staged_at`.
@@ -583,7 +583,9 @@ The `#` notes above are for this document; they are not in the file.
 - **What the writing catalog recorded of the version** (2.5.0), after those and in this order.
   Each is stated **only when the writing catalog recorded it**, on its own; a line that is
   absent says nothing. A tape tapectl 2.4.0 or earlier wrote states none, and neither does a
-  version rebuilt from one, on any later copy. Such a block is byte for byte what 2.4.0 wrote.
+  staging rebuilt from one, on any later copy: such a block is byte for byte what 2.4.0 wrote.
+  The first key is a fact of the staging and the others of the snapshot, so a version
+  snapshotted before 2.5.0 and staged by 2.5.0 states the first alone.
   - `staged_by_tapectl`: the release of the tapectl that ran tar, cut, packed and encrypted
     these slices. File 0's `tapectl_version` is the tape writer's, which can be a later one.
   - `snapshot_taken_at`: when `snapshot create` took the version, by the clock of the host that
