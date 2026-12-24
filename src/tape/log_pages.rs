@@ -1405,7 +1405,7 @@ pub(crate) mod tests {
             ]
         );
 
-        let report = crate::db::maintenance::db_fsck(&conn, false, false).unwrap();
+        let report = crate::db::maintenance::db_fsck(&conn).unwrap();
         assert!(report.integrity_ok, "integrity_check on a fresh catalog");
         assert!(report.issues.is_empty(), "{:?}", report.issues);
     }

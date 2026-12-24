@@ -605,8 +605,9 @@ fn run(
     // `.foreign_key_check()`'s whole-database check abort `migrate()` the
     // instant any pending migration carrying it runs (003/012/013/017),
     // which otherwise made `db::open` fail for every command — including
-    // `db fsck --repair`, the one command that can fix it. Only that exact
-    // invocation, and only for this named, repairable condition (never a
+    // `db fsck --repair`, the one command that can fix it. Only `db fsck`,
+    // with it or without (which shows what is wrong and writes nothing),
+    // and only for this named, repairable condition (never a
     // generic migration failure — see `db::migrate`), is let in through
     // `db::open_for_repair`, a connection that never calls `migrate()`.
     let conn = match db::open(&paths.db_file) {
@@ -615,7 +616,7 @@ fn run(
             if matches!(
                 cli.command,
                 Commands::Db {
-                    command: cli::DbCommands::Fsck { repair: true }
+                    command: cli::DbCommands::Fsck { .. }
                 }
             ) =>
         {

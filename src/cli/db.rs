@@ -29,7 +29,7 @@ pub fn run(
     let Globals {
         json: json_output,
         dry_run,
-        ..
+        yes: assume_yes,
     } = globals;
     let mut exit_code = crate::error::EXIT_SUCCESS;
     match command {
@@ -209,12 +209,16 @@ pub fn run(
         }
         DbCommands::Fsck { repair } => {
             // Issue #247: `dry_run` only changes behaviour when `--repair`
-            // is also set — `db_fsck` computes the SAME violation report
-            // either way and only skips the DELETE loop, so this arm's own
-            // job is just to word "would repair" instead of "repaired" via
-            // `report.dry_run`. A plain `fsck` (no `--repair`) already never
+            // is also set: the same report, and the list of what would go
+            // instead of its deletion. A plain `fsck` (no `--repair`) never
             // mutates, matching every other `Verdict::ReadOnly` leaf.
-            let report = crate::db::maintenance::db_fsck(conn, *repair, dry_run)?;
+            let report = if *repair {
+                crate::db::maintenance::db_fsck_repair(conn, dry_run, &mut |action, facts| {
+                    crate::cli::consent::confirm(action, facts, assume_yes)
+                })?
+            } else {
+                crate::db::maintenance::db_fsck(conn)?
+            };
             // Issue #233: `conn` here may be `db::open_for_repair`'s
             // connection — opened deliberately WITHOUT running `migrate()`,
             // so a repair against it leaves the schema exactly where it
@@ -232,6 +236,12 @@ pub fn run(
             // is already covered.
             let schema_pending = !crate::db::schema_is_current(conn)?;
             if json_output {
+                // No key says these: said beside the document, on stderr.
+                if report.dry_run {
+                    for line in &report.described {
+                        crate::progress::say(&format!("would delete: {line}"));
+                    }
+                }
                 for note in &report.notes {
                     crate::progress::say(&format!("note: {note}"));
                 }
@@ -255,6 +265,12 @@ pub fn run(
                 for issue in &report.issues {
                     println!("  {issue}");
                 }
+                if !report.described.is_empty() {
+                    println!("--repair would delete, after asking:");
+                }
+                for line in &report.described {
+                    println!("  {line}");
+                }
                 for note in &report.notes {
                     println!("note: {note}");
                 }
@@ -268,6 +284,12 @@ pub fn run(
                 for issue in &report.issues {
                     println!("  {issue}");
                 }
+                if !report.described.is_empty() {
+                    println!("deleted:");
+                }
+                for line in &report.described {
+                    println!("  {line}");
+                }
                 // Issue #530: each row deleted, as the event records it.
                 for row in &report.deleted {
                     println!("  deleted {row}");
@@ -275,7 +297,12 @@ pub fn run(
                 for note in &report.notes {
                     println!("note: {note}");
                 }
-                if schema_pending {
+                if schema_pending && !*repair {
+                    println!(
+                        "note: this catalog has not finished migrating: no other command opens \
+                         it until the rows whose parent is missing are gone"
+                    );
+                } else if schema_pending {
                     println!(
                         "note: this repair ran against a database that has not finished \
                          migrating — the next tapectl command will complete the \
@@ -695,6 +722,7 @@ mod tests {
             issues: vec![],
             repaired: 0,
             deleted: vec![],
+            described: vec![],
             dry_run: false,
             notes: vec![],
         };
@@ -708,6 +736,7 @@ mod tests {
             issues: vec!["integrity_check: corrupted".to_string()],
             repaired: 0,
             deleted: vec![],
+            described: vec![],
             dry_run: false,
             notes: vec![],
         };
@@ -723,6 +752,7 @@ mod tests {
             issues: vec!["integrity_check: corrupted".to_string(), "1 orphan".into()],
             repaired: 1,
             deleted: vec![],
+            described: vec![],
             dry_run: false,
             notes: vec![],
         };
@@ -736,6 +766,7 @@ mod tests {
             issues: vec!["3 orphaned write records".to_string()],
             repaired: 1,
             deleted: vec![],
+            described: vec![],
             dry_run: false,
             notes: vec![],
         };
@@ -751,6 +782,7 @@ mod tests {
             issues: vec!["3 orphaned write records".to_string()],
             repaired: 0,
             deleted: vec![],
+            described: vec![],
             dry_run: false,
             notes: vec![],
         };

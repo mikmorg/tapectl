@@ -1708,6 +1708,12 @@ fn db_fsck_repair_dry_run_does_not_repair() {
         !text.contains("repaired=1"),
         "a dry run must not claim to have repaired anything: {text}"
     );
+    // The same words the repair asks with.
+    assert!(
+        text.contains("would delete, after asking:")
+            && text.contains("snapshots row 1, whose units row 99999 is missing"),
+        "{text}"
+    );
 
     let conn = db(home.path());
     assert_eq!(

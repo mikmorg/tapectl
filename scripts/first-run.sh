@@ -2046,7 +2046,7 @@ EOF
   fi
 fi
 explain <<'EOF'
-Two read-only checks close the step. `config check` parses config.toml the way every command will, names any key this version does not know (unknown keys are errors, never ignored), checks the drive's two device nodes exist and belong to one drive, and warns about staging space. `db fsck` runs SQLite's own integrity check (which covers every CHECK and NOT NULL constraint) plus a foreign-key check, and is the same check to run after any restore of the database from backup.
+Two read-only checks close the step. `config check` parses config.toml the way every command will, names any key this version does not know (unknown keys are errors, never ignored), checks the drive's two device nodes exist and belong to one drive, and warns about staging space. `db fsck` runs SQLite's own integrity check (which covers every CHECK and NOT NULL constraint) plus a foreign-key check, compares the file search index with the catalog, and names contradictions in the catalog's own records; it changes nothing, and is the same check to run after any restore of the database from backup.
 EOF
 run tc config check || note "config check reported something — read it; advisory, exit code above"
 run tc db fsck || true

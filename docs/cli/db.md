@@ -59,6 +59,8 @@ tapectl db backup /mnt/backup/ --keep 14
 
 Check database integrity
 
+SQLite's integrity check, the rows whose parent row is missing, the file search index against the catalog's paths, and contradictions in the catalog's own records (a negative size, a cartridge recorded in a warehouse). It deletes nothing without `--repair`.
+
 Exit status: 0 = clean; 1 = problems found, repaired or not; 2 = the database's integrity is broken (or an error); 75 = the catalog was busy, run it again.
 
 ```text
@@ -67,9 +69,9 @@ tapectl db fsck [OPTIONS]
 
 **Options**
 
-- `--repair` — Delete rows whose foreign-key parent is missing
+- `--repair` — Rebuild the search index; delete rows whose parent is missing
   
-    Closes the graph in one transaction (children first, in effect), and names each row it deleted, as its logged event does. Refused, deleting nothing, when the integrity check fails: put a backup back with `db import` instead.
+    The file search index is made again from the catalog's paths when it does not match them, which loses nothing. Rows whose foreign-key parent is missing are deleted, with what hangs from them, in one transaction: each is named first, as `--dry-run` names it, and the command asks (`--yes` answers; without it and without a terminal it refuses). `tapectl catalog rebuild` puts back what a tape holds of them. Refused, deleting nothing, when the integrity check fails: put a backup back with `db import` instead.
 
 ### tapectl db export
 

@@ -2442,7 +2442,7 @@ code, is in the [command reference](cli/README.md#exit-codes)):
 |---|---|---|---|---|
 | `audit` | clean | warnings only | violations, and only violations: an error exits 70 | — |
 | `volume verify` | every checked file matched | — | the medium is proven bad: the volume is quarantined and no longer counts as a copy | inconclusive: a drive or transport failure, or any error, including a command line that does not parse |
-| `db fsck` | clean | findings that are not corruption (orphaned rows, repaired or not) | the integrity check failed, or an error | — |
+| `db fsck` | clean | findings that are not corruption (rows whose parent is missing, a search index that does not match, contradictions in the records), repaired or not | the integrity check failed, or an error | — |
 | `unit check-integrity` | every file matches, or only changed since the snapshot (`CHANGED`) | a file is `BITROT`, `MISSING` or a `SIZE_MISMATCH` | an error | — |
 | `collection sync`, `status`, `plan`, `run` | clean, every unit ran | warnings: a unit or folder refused (its dotfile, an invalid name), something under the root that belongs to no unit, a unit marked missing; the rest ran | errors: a root that is not absolute or does not exist, an unknown tenant or archive set, permission denied, a dotfile that could not be written (`run`: the write family's codes, below). Every collection is still swept, and the exit is the worst seen | — |
 | `host check` | quiet | something tripped | an error | — |
@@ -4185,7 +4185,7 @@ tapectl key import --tenant family --reactivate ~/.tapectl/keys/family-primary.a
 
 ```bash
 tapectl db backup /backup
-tapectl db fsck --repair
+tapectl db fsck
 tapectl db stats
 tapectl db export > tapectl-catalog.json   # every table, as JSON
 tapectl db settle-import   # after a db import, once you have looked at what came back
@@ -4223,11 +4223,30 @@ units to the row but does not seal it, so nothing on it counts as a copy until
 a full `volume verify` and then `volume resume` adopt it (#360; see
 [keys-and-recovery.md](keys-and-recovery.md), runbook D).
 
-`db fsck` runs SQLite's `integrity_check` and `foreign_key_check` and reports
-every violation it finds. `--repair` deletes rows whose foreign-key parent is
-missing, closing the graph in one transaction, and logs what it deleted — if
-anything is still dangling at commit the whole repair rolls back, so a failed
-repair leaves the database exactly as it was.
+`db fsck` deletes nothing and changes nothing. It reports:
+
+- what SQLite's own integrity check finds (exit 2);
+- each row whose parent row is missing (exit 1);
+- a file search index that does not hold the catalog's paths (exit 1): `catalog
+  search` would miss files, and nothing else reads it;
+- contradictions in the catalog's own records that no command writes (exit 1): a
+  negative size or position, a copy on a volume or cartridge that is not of it,
+  a stored spelling no command knows, a volume or cartridge recorded in a
+  warehouse, and the like. Each line names the rows, at most ten for one rule.
+  No repair touches them, since which of the two records is right only you can
+  say: a `db backup` from before it, or `catalog rebuild` from the tapes, is the
+  way on.
+
+`db fsck --repair` makes the search index again from the catalog's paths, which
+loses nothing and asks nothing. The rows whose parent is missing it can only
+delete, with what hangs from them, so it names each first (its volume and its
+unit where they are known, and what is lost with it) and asks; `--yes` answers
+for a script, and without it and without a terminal it refuses. `--dry-run
+--repair` shows the same list and stops. What is deleted goes in one
+transaction, and is logged; if anything is still dangling at the end, or the
+catalog changed while you read the list, nothing is deleted. Rows a sealed tape
+holds come back with `tapectl catalog rebuild --from-volume`, and the command
+names the volumes.
 
 `db import` checks what it brings in before it replaces anything (#530): the source must
 pass SQLite's integrity check, be a catalog of tapectl's, and be no newer than this
@@ -4258,7 +4277,7 @@ runbook D, has the steps).
 It validates no foreign keys of its own, so run `db fsck` on what it brought
 in before you use it. `db fsck --repair` refuses a database that fails the integrity
 check (item 249): that one is replaced from a backup with `db import`, never repaired in
-place. A repair names each row it deletes.
+place.
 
 ### The journals are never pruned
 
@@ -4276,7 +4295,8 @@ refer to. `snapshot delete`, which deletes only a snapshot never written to tape
 (with `--force` once it is staged, and never while a write session holds its staged
 slices, live, interrupted or able to be re-confirmed, #540), takes that snapshot's own
 `verification_results` rows with the slices they point at. `db fsck --repair`
-deletes any row, in any table, whose foreign-key parent is gone.
+deletes any row, in any table, whose foreign-key parent is gone, once you have
+seen the list and agreed.
 
 The cost is small. The largest journal is `verification_results`, one row of
 about 250 bytes per slice per full verify: a full LTO-6 at the default 1 GiB

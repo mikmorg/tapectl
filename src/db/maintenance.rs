@@ -11,7 +11,7 @@ use rusqlite::{params, Connection};
 use tracing::{info, warn};
 
 use crate::config::TapectlPaths;
-use crate::db::{events, invariants, search_index};
+use crate::db::{events, invariants, orphans, search_index};
 use crate::error::{Result, TapectlError};
 pub use crate::policy::coverage::ReturnedToService;
 
@@ -1271,19 +1271,17 @@ fn copy_database_in_one_step(
 ///
 /// The file search index is compared with the paths it indexes
 /// ([`crate::db::search_index`]), which SQLite's integrity check does not do;
-/// `repair` makes it again, and since that loses nothing it is not counted in
+/// `--repair` makes it again, and since that loses nothing it is not counted in
 /// `repaired`. Then the contradictions no schema rule stops
-/// ([`crate::db::invariants`]): findings only, which `repair` leaves alone.
+/// ([`crate::db::invariants`]): findings only, which `--repair` leaves alone.
 ///
-/// `dry_run` (issue #247) only changes anything when `repair` is also true:
-/// the violation report above is computed either way (it is itself the
-/// "genuinely useful preview" issue #247 asks for), and a dry run simply
-/// stops there instead of calling `repair_foreign_key_violations` — no
-/// transaction is even opened, so there is nothing to roll back and no
-/// `db_fsck_repair` audit event is written. `report.dry_run` records which
-/// happened so `cli::db::run` can word "would repair" instead of
-/// "repaired".
-pub fn db_fsck(conn: &Connection, repair: bool, dry_run: bool) -> Result<FsckReport> {
+/// This one only reads; [`db_fsck_repair`] is `--repair`.
+pub fn db_fsck(conn: &Connection) -> Result<FsckReport> {
+    Ok(examine(conn)?.0)
+}
+
+/// [`db_fsck`]'s report, and the search index's counts when it differs.
+fn examine(conn: &Connection) -> Result<(FsckReport, Option<search_index::Counts>)> {
     let mut report = FsckReport::default();
 
     // Run integrity check — collect every row, not just the first.
@@ -1341,6 +1339,29 @@ pub fn db_fsck(conn: &Connection, repair: bool, dry_run: bool) -> Result<FsckRep
         );
     }
 
+    Ok((report, index_differs))
+}
+
+/// `db fsck --repair`: [`db_fsck`]'s report, and what can be mended.
+///
+/// The search index is made again with no question, since that loses
+/// nothing. Then the rows whose parent row is gone are deleted, and what
+/// hangs from them goes with them: each is a record of something, so the
+/// operator is shown them first in the catalog's words and asked (`consent`,
+/// ADR-0008 Tier 2, as [`db_import`] asks). What is shown is what the repair
+/// did in a transaction that was then taken back; after a yes it runs again,
+/// and is kept only when it deleted the same. A catalog with neither is not
+/// written to and asks nothing.
+///
+/// `dry_run` (issue #247) stops at the list: `report.dry_run` and
+/// `report.described` say what a repair would delete.
+pub fn db_fsck_repair(
+    conn: &Connection,
+    dry_run: bool,
+    consent: &mut dyn FnMut(&str, &[String]) -> Result<()>,
+) -> Result<FsckReport> {
+    let (mut report, index_differs) = examine(conn)?;
+
     // Issue #530 (ADR-0012 item 249): a repair deletes every row
     // `pragma_foreign_key_check` names, and on a catalog SQLite itself calls
     // damaged that check can name rows whose parent is there (a damaged
@@ -1348,7 +1369,7 @@ pub fn db_fsck(conn: &Connection, repair: bool, dry_run: bool) -> Result<FsckRep
     // Refused, dry run included, with every finding in the refusal; nothing
     // is deleted. The way back is a backup, which `db import` takes over a
     // damaged catalog.
-    if repair && !report.integrity_ok {
+    if !report.integrity_ok {
         let refusal = TapectlError::Other(format!(
             "db fsck --repair refuses: the catalog fails SQLite's integrity check, and a \
              repair that deletes rows by what a damaged catalog reports could delete the \
@@ -1357,37 +1378,94 @@ pub fn db_fsck(conn: &Connection, repair: bool, dry_run: bool) -> Result<FsckRep
              `tapectl db fsck` again. Findings: {}",
             report.issues.join("; ")
         ));
-        return Err(TapectlError::with_json(
-            serde_json::json!({
-                "integrity_ok": false,
-                "issues": report.issues,
-                "repaired": 0,
-                "refused": true,
-            }),
-            refusal,
+        return Err(refused(&report, refusal));
+    }
+
+    let shown = match orphans::violations(conn)?.is_empty() {
+        true => Orphans::default(),
+        false => shown_and_taken_back(conn, index_differs.is_some())
+            .map_err(|e| repair_failed(&e, &report.issues))?,
+    };
+    report.described = shown.lines();
+    if dry_run {
+        report.dry_run = true;
+        return Ok(report);
+    }
+
+    if let Some(counts) = index_differs {
+        rebuild_search_index(conn, counts).map_err(|e| repair_failed(&e, &report.issues))?;
+        report
+            .notes
+            .push("the file search index was rebuilt from the catalog's paths".into());
+    }
+    if shown.named.is_empty() {
+        return Ok(report);
+    }
+
+    // The index is made again already, whatever the answer.
+    let so_far = match index_differs {
+        Some(_) => {
+            "The file search index was rebuilt before this was asked, which loses nothing; no \
+             row was deleted."
+        }
+        None => "Nothing was changed.",
+    };
+    let mut facts = report.described.clone();
+    facts.push(
+        "a backup of this catalog as it is keeps them: `tapectl db backup FILE`, before you say \
+         yes"
+        .into(),
+    );
+    consent(
+        &format!(
+            "delete {} from the catalog",
+            crate::render::plural(shown.total(), "row", "rows")
+        ),
+        &facts,
+    )
+    .map_err(|e| refused(&report, TapectlError::Other(format!("{e}\n{so_far}"))))?;
+
+    let failed = |e: TapectlError| repair_failed(&e, &report.issues);
+    let before = orphans::volumes_kept(conn).map_err(failed)?;
+    // IMMEDIATE (`db::busy` rule 2; finding T6): the repair reads
+    // `pragma_foreign_key_check` and then deletes. A DEFERRED transaction
+    // would fail its first DELETE at once, without `busy_timeout`'s wait,
+    // when another process committed after that read.
+    let tx = crate::db::busy::immediate_tx(conn).map_err(failed)?;
+    let done = delete_orphans(&tx).map_err(failed)?;
+    if !done.same_rows_as(&shown) {
+        drop(tx);
+        return Err(refused(
+            &report,
+            TapectlError::Other(format!(
+                "db fsck --repair refused: the catalog changed while you read: run it again. \
+                 {so_far}"
+            )),
         ));
     }
-
-    if repair && dry_run {
-        report.dry_run = true;
-    } else if repair {
-        // First, and with no question: it loses nothing.
-        if let Some(counts) = index_differs {
-            rebuild_search_index(conn, counts).map_err(|e| repair_failed(&e, &report.issues))?;
-            report
-                .notes
-                .push("the file search index was rebuilt from the catalog's paths".into());
-        }
-        match repair_foreign_key_violations(conn) {
-            Ok((repaired, deleted)) => {
-                report.repaired = repaired;
-                report.deleted = deleted;
-            }
-            Err(e) => return Err(repair_failed(&e, &report.issues)),
-        }
-    }
-
+    done.log(&tx).map_err(failed)?;
+    tx.commit().map_err(|e| failed(e.into()))?;
+    let after = orphans::volumes_kept(conn)?;
+    report
+        .notes
+        .extend(orphans::way_back(&before, &after, &done.losing));
+    report.repaired = done.named.len();
+    report.deleted = done.named;
     Ok(report)
+}
+
+/// `refusal`, with the findings for `--json`: the keys of `db fsck`'s own
+/// document, and `refused`.
+fn refused(report: &FsckReport, refusal: TapectlError) -> TapectlError {
+    TapectlError::with_json(
+        serde_json::json!({
+            "integrity_ok": report.integrity_ok,
+            "issues": report.issues,
+            "repaired": 0,
+            "refused": true,
+        }),
+        refusal,
+    )
 }
 
 /// The error of a repair that could not be made. The pre-repair findings go
@@ -1448,27 +1526,11 @@ fn foreign_key_check_issues(conn: &Connection) -> Result<Vec<String>> {
     // `rowid` is NULL for a WITHOUT ROWID table (`file_versions`, migration
     // 030): such a row is counted, and named by its table's key columns
     // instead of a rowid it does not have.
-    let rows: Vec<(String, Option<i64>, String, i64)> = {
-        let mut stmt =
-            conn.prepare("SELECT \"table\", rowid, parent, fkid FROM pragma_foreign_key_check")?;
-        let mapped = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<i64>>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, i64>(3)?,
-                ))
-            })?
-            .collect::<std::result::Result<_, _>>()?;
-        mapped
-    };
-
     let mut groups: std::collections::BTreeMap<(String, String, i64), (Vec<i64>, usize)> =
         std::collections::BTreeMap::new();
-    for (table, rowid, parent, fkid) in rows {
-        let group = groups.entry((table, parent, fkid)).or_default();
-        match rowid {
+    for v in orphans::violations(conn)? {
+        let group = groups.entry((v.table, v.parent, v.fkid)).or_default();
+        match v.rowid {
             Some(id) => group.0.push(id),
             None => group.1 += 1,
         }
@@ -1570,89 +1632,59 @@ fn delete_keyless_orphans(
         .collect())
 }
 
-/// Delete every row `pragma_foreign_key_check` names, children first in
-/// effect (not by a hand-kept order — see `db_fsck`'s issue #177 note),
-/// inside one transaction with `PRAGMA defer_foreign_keys = ON` so
-/// deleting a row that is still referenced does not itself trip
-/// immediate FK enforcement mid-transaction. Loops: check -> delete each
-/// distinct (table, rowid) it named -> check again -> until empty, then
-/// commits. A row named for three dangling columns is one row, deleted
-/// once. Returns the total distinct rows deleted and each one named
-/// (`<table> rowid <n>`, or `<table> (<key>)=(<values>)` for a WITHOUT ROWID
-/// table); on any failure the transaction is dropped (rolled back) and the
-/// error is returned to the caller, who attaches the pre-repair findings.
-///
-/// Issue #530: the `db_fsck_repair` event names every row deleted, not
-/// per-table counts, so what a repair removed can be identified afterwards
-/// (and found in a backup taken before it).
-fn repair_foreign_key_violations(conn: &Connection) -> Result<(usize, Vec<String>)> {
-    // IMMEDIATE (`db::busy` rule 2; finding T6): the repair reads
-    // `pragma_foreign_key_check` and then deletes. A DEFERRED transaction
-    // would fail its first DELETE at once, without `busy_timeout`'s wait,
-    // when another process committed after that read.
-    let tx = crate::db::busy::immediate_tx(conn)?;
-    tx.execute_batch("PRAGMA defer_foreign_keys = ON")?;
+/// What [`delete_orphans`] deleted.
+#[derive(Debug, Default)]
+struct Orphans {
+    /// Each row deleted because its parent was gone: `<table> rowid <n>`, or
+    /// `<table> (<key>)=(<values>)` for a WITHOUT ROWID table.
+    named: Vec<String>,
+    /// The rows of the first pass, those whose parent was gone before
+    /// anything was deleted, in words ([`orphans::describe`]).
+    described: Vec<String>,
+    /// The rows deleted beyond those, by table: named in a later pass, or
+    /// deleted by a cascade.
+    beyond: std::collections::BTreeMap<String, i64>,
+    /// How many the first pass deleted.
+    first_pass: i64,
+    /// How many rows a foreign key's own action removed or changed.
+    cascaded: i64,
+    /// The volumes that lost a record of what their tape holds.
+    losing: std::collections::BTreeSet<i64>,
+}
 
-    let mut deleted: Vec<String> = Vec::new();
-    // `total_changes()` counts the rows a delete's foreign key actions
-    // removed (ON DELETE CASCADE) or changed (SET NULL) too; the delta over
-    // what the named deletes did is what the event adds (item 357, Q83).
-    let changes_before: i64 = tx.query_row("SELECT total_changes()", [], |r| r.get(0))?;
-    loop {
-        // A WITHOUT ROWID table's violations come back with a NULL rowid
-        // and are deleted by their foreign key instead (migration 030).
-        let violations: Vec<(String, Option<i64>, String, i64)> = {
-            let mut stmt = tx.prepare(
-                "SELECT DISTINCT \"table\", rowid, parent, fkid FROM pragma_foreign_key_check",
-            )?;
-            let mapped = stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, Option<i64>>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, i64>(3)?,
-                    ))
-                })?
-                .collect::<std::result::Result<_, _>>()?;
-            mapped
-        };
-        if violations.is_empty() {
-            break;
-        }
-        let mut keyless_done = std::collections::BTreeSet::new();
-        for (table, rowid, parent, fkid) in violations {
-            match rowid {
-                Some(rowid) => {
-                    let n = tx.execute(
-                        &format!("DELETE FROM \"{table}\" WHERE rowid = ?1"),
-                        params![rowid],
-                    )?;
-                    if n > 0 {
-                        deleted.push(format!("{table} rowid {rowid}"));
-                    }
-                }
-                None if keyless_done.insert((table.clone(), fkid)) => {
-                    for key in delete_keyless_orphans(&tx, &table, &parent, fkid)? {
-                        deleted.push(format!("{table} {key}"));
-                    }
-                }
-                None => {}
-            }
-        }
+impl Orphans {
+    /// For the operator, before and after.
+    fn lines(&self) -> Vec<String> {
+        let mut lines = self.described.clone();
+        lines.extend(orphans::hanging(&self.beyond));
+        lines
     }
 
-    let repaired = deleted.len();
-    if repaired > 0 {
-        let changes_after: i64 = tx.query_row("SELECT total_changes()", [], |r| r.get(0))?;
-        let cascaded = (changes_after - changes_before - repaired as i64).max(0);
-        let cascade_note = if cascaded > 0 {
-            format!("; cascades removed or changed {cascaded} more rows")
+    /// Every row deleted.
+    fn total(&self) -> i64 {
+        self.first_pass + self.beyond.values().sum::<i64>()
+    }
+
+    fn same_rows_as(&self, other: &Orphans) -> bool {
+        let sorted = |o: &Orphans| {
+            let mut named = o.named.clone();
+            named.sort_unstable();
+            named
+        };
+        sorted(self) == sorted(other) && self.beyond == other.beyond
+    }
+
+    /// Issue #530: the `db_fsck_repair` event names every row deleted, not
+    /// per-table counts, so what a repair removed can be identified
+    /// afterwards (and found in a backup taken before it).
+    fn log(&self, tx: &Connection) -> Result<()> {
+        let cascade_note = if self.cascaded > 0 {
+            format!("; cascades removed or changed {} more rows", self.cascaded)
         } else {
             String::new()
         };
         events::log_event(
-            &tx,
+            tx,
             "system",
             0,
             None,
@@ -1661,14 +1693,103 @@ fn repair_foreign_key_violations(conn: &Connection) -> Result<(usize, Vec<String
             None,
             None,
             Some(&format!(
-                "deleted {repaired}: {}{cascade_note}",
-                deleted.join("; ")
+                "deleted {}: {}{cascade_note}",
+                self.named.len(),
+                self.named.join("; ")
             )),
             None,
         )?;
+        Ok(())
     }
-    tx.commit()?;
-    Ok((repaired, deleted))
+}
+
+/// What a repair would delete: [`delete_orphans`] in a transaction that is
+/// taken back. With the search index wrong it is made again first, inside
+/// the same transaction: deleting a path from an index that never had it is
+/// an error of FTS5's.
+fn shown_and_taken_back(conn: &Connection, index_differs: bool) -> Result<Orphans> {
+    let tx = crate::db::busy::immediate_tx(conn)?;
+    if index_differs {
+        search_index::rebuild(&tx)?;
+    }
+    let shown = delete_orphans(&tx)?;
+    tx.rollback()?;
+    Ok(shown)
+}
+
+/// Delete every row `pragma_foreign_key_check` names, children first in
+/// effect (not by a hand-kept order — see `db_fsck`'s issue #177 note),
+/// inside the caller's transaction, with `PRAGMA defer_foreign_keys = ON` so
+/// deleting a row that is still referenced does not itself trip
+/// immediate FK enforcement mid-transaction. Loops: check -> delete each
+/// distinct (table, rowid) it named -> check again -> until empty. A row
+/// named for three dangling columns is one row, deleted once.
+fn delete_orphans(tx: &Connection) -> Result<Orphans> {
+    tx.execute_batch("PRAGMA defer_foreign_keys = ON")?;
+    let before = orphans::tally(tx)?;
+    let mut done = Orphans::default();
+    let mut first_pass: std::collections::BTreeMap<String, i64> = Default::default();
+    // `total_changes()` counts the rows a delete's foreign key actions
+    // removed (ON DELETE CASCADE) or changed (SET NULL) too; the delta over
+    // what the named deletes did is what the event adds (item 357, Q83).
+    let changes_before: i64 = tx.query_row("SELECT total_changes()", [], |r| r.get(0))?;
+    for pass in 0.. {
+        let violations = orphans::violations(tx)?;
+        if violations.is_empty() {
+            break;
+        }
+        if pass == 0 {
+            done.described = orphans::describe(tx, &violations)?;
+        }
+        // Before any of this pass goes: a position is of a volume through
+        // its write, which may go first.
+        for v in &violations {
+            if let Some(rowid) = v.rowid {
+                done.losing
+                    .extend(orphans::volume_losing(tx, &v.table, rowid)?);
+            }
+        }
+        let mut keyless_done = std::collections::BTreeSet::new();
+        for v in violations {
+            let mut gone = Vec::new();
+            match v.rowid {
+                Some(rowid) => {
+                    let n = tx.execute(
+                        &format!("DELETE FROM \"{}\" WHERE rowid = ?1", v.table),
+                        params![rowid],
+                    )?;
+                    if n > 0 {
+                        gone.push(format!("{} rowid {rowid}", v.table));
+                    }
+                }
+                // A WITHOUT ROWID table's violations come back with a NULL
+                // rowid and are deleted by their foreign key instead
+                // (migration 030).
+                None if keyless_done.insert((v.table.clone(), v.fkid)) => {
+                    for key in delete_keyless_orphans(tx, &v.table, &v.parent, v.fkid)? {
+                        gone.push(format!("{} {key}", v.table));
+                    }
+                }
+                None => {}
+            }
+            if pass == 0 {
+                *first_pass.entry(v.table).or_default() += gone.len() as i64;
+            }
+            done.named.extend(gone);
+        }
+    }
+    let changes_after: i64 = tx.query_row("SELECT total_changes()", [], |r| r.get(0))?;
+    done.cascaded = (changes_after - changes_before - done.named.len() as i64).max(0);
+    let after = orphans::tally(tx)?;
+    for (table, was) in before {
+        let left = after.get(&table).copied().unwrap_or(0);
+        let named = first_pass.get(&table).copied().unwrap_or(0);
+        if was - left > named {
+            done.beyond.insert(table, was - left - named);
+        }
+    }
+    done.first_pass = first_pass.values().sum();
+    Ok(done)
 }
 
 #[derive(Debug, Default)]
@@ -1682,9 +1803,11 @@ pub struct FsckReport {
     /// of a WITHOUT ROWID table's row), as the `db_fsck_repair` event
     /// records them (issue #530). Empty without `--repair`.
     pub deleted: Vec<String>,
-    /// Issue #247: `--repair --dry-run` stopped at the violation report
-    /// (`issues`, above) rather than calling `repair_foreign_key_violations`
-    /// — `repaired` stays 0 the way it does for a plain `fsck` with no
+    /// What `--repair` deleted, or with `dry_run` would delete, in words:
+    /// what the operator was asked about.
+    pub described: Vec<String>,
+    /// Issue #247: `--repair --dry-run` stopped at the list (`issues` and
+    /// `described`, above) and deleted nothing — `repaired` stays 0 the way it does for a plain `fsck` with no
     /// `--repair` at all, so this is the one field that tells `cli::db::run`
     /// which of those two zero-repair cases it is looking at.
     pub dry_run: bool,
@@ -3380,7 +3503,7 @@ mod tests {
 
         conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
 
-        let report = db_fsck(&conn, false, false).unwrap();
+        let report = db_fsck(&conn).unwrap();
         assert!(report.integrity_ok);
         assert_eq!(report.repaired, 0, "a dry run must delete nothing");
 
@@ -3415,14 +3538,14 @@ mod tests {
         );
 
         // And `--repair` removes it, by its key.
-        let repaired = db_fsck(&conn, true, false).unwrap();
+        let repaired = db_fsck_repair(&conn, false, &mut yes).unwrap();
         assert_eq!(repaired.repaired, 4, "the four orphans: {repaired:?}");
         let left: i64 = conn
             .query_row("SELECT COUNT(*) FROM file_versions", [], |r| r.get(0))
             .unwrap();
         assert_eq!(left, 0, "the orphaned file_versions row is deleted");
         assert!(
-            db_fsck(&conn, false, false).unwrap().issues.is_empty(),
+            db_fsck(&conn).unwrap().issues.is_empty(),
             "clean after the repair"
         );
         assert!(
@@ -3553,7 +3676,7 @@ mod tests {
 
         conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
 
-        let report = db_fsck(&conn, true, false).unwrap();
+        let report = db_fsck_repair(&conn, false, &mut yes).unwrap();
         assert!(report.integrity_ok);
         assert_eq!(
             report.repaired, 5,
@@ -3647,12 +3770,12 @@ mod tests {
         conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
 
         // Without --repair: reported, not touched.
-        let dry = db_fsck(&conn, false, false).unwrap();
+        let dry = db_fsck(&conn).unwrap();
         assert!(dry.integrity_ok, "in-memory db must pass integrity_check");
         assert_eq!(dry.issues.len(), 4, "issues: {:?}", dry.issues);
         assert_eq!(dry.repaired, 0, "a dry run must delete nothing");
 
-        let report = db_fsck(&conn, true, false).unwrap();
+        let report = db_fsck_repair(&conn, false, &mut yes).unwrap();
         assert!(report.integrity_ok);
         assert_eq!(
             report.repaired, 3,
@@ -3677,7 +3800,7 @@ mod tests {
         assert_eq!(events, 1, "a repair must leave exactly one audit event");
 
         // A repair that finds nothing must not log an event.
-        let noop = db_fsck(&conn, true, false).unwrap();
+        let noop = db_fsck_repair(&conn, false, &mut yes).unwrap();
         assert_eq!(noop.repaired, 0);
         let events_after: i64 = conn
             .query_row(
@@ -3698,7 +3821,7 @@ mod tests {
     #[test]
     fn fsck_integrity_ok_on_a_clean_database() {
         let conn = crate::db::open_memory().unwrap();
-        let report = db_fsck(&conn, false, false).unwrap();
+        let report = db_fsck(&conn).unwrap();
         assert!(report.integrity_ok);
         assert!(report.issues.is_empty(), "issues: {:?}", report.issues);
     }
@@ -3765,7 +3888,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let (conn, orphan) = damaged_catalog_with_an_orphan(&tmp.path().join("tapectl.db"));
 
-        let report = db_fsck(&conn, false, false).unwrap();
+        let report = db_fsck(&conn).unwrap();
         assert!(
             !report.integrity_ok,
             "the fixture must fail the integrity check"
@@ -3780,7 +3903,8 @@ mod tests {
         );
 
         for dry_run in [false, true] {
-            let err = db_fsck(&conn, true, dry_run).expect_err("a repair must be refused");
+            let err =
+                db_fsck_repair(&conn, dry_run, &mut yes).expect_err("a repair must be refused");
             let msg = err.to_string();
             assert!(
                 msg.contains("db fsck --repair refuses")
@@ -3838,7 +3962,7 @@ mod tests {
             .unwrap();
         conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
 
-        let report = db_fsck(&conn, true, false).unwrap();
+        let report = db_fsck_repair(&conn, false, &mut yes).unwrap();
         let mut deleted = report.deleted.clone();
         deleted.sort();
         assert_eq!(
@@ -3883,7 +4007,7 @@ mod tests {
         }
         conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
 
-        let report = db_fsck(&conn, true, false).unwrap();
+        let report = db_fsck_repair(&conn, false, &mut yes).unwrap();
         assert_eq!(report.deleted, vec!["stage_sets rowid 9001".to_string()]);
         let detail: String = conn
             .query_row(
@@ -3957,7 +4081,7 @@ mod tests {
         let db_file = tmp.path().join("tapectl.db");
         let conn = file_catalog_with_orphans(&db_file);
         let holder = hold_the_write_lock(&db_file, std::time::Duration::from_millis(300));
-        let report = db_fsck(&conn, true, false);
+        let report = db_fsck_repair(&conn, false, &mut yes);
         holder.join().unwrap();
         let report = report.expect("the repair waits for the lock, then runs");
         assert_eq!(report.repaired, 2, "both orphans deleted");
@@ -3982,7 +4106,7 @@ mod tests {
         let conn = file_catalog_with_orphans(&db_file);
         conn.pragma_update(None, "busy_timeout", 50).unwrap();
         let holder = hold_the_write_lock(&db_file, std::time::Duration::from_millis(1500));
-        let err = db_fsck(&conn, true, false).expect_err("the lock is held throughout");
+        let err = db_fsck_repair(&conn, false, &mut yes).expect_err("the lock is held throughout");
         holder.join().unwrap();
         let msg = err.to_string();
         assert!(
@@ -4042,10 +4166,10 @@ mod tests {
         ] {
             let dir = TempDir::new().unwrap();
             let conn = crate::db::open(&indexed_catalog(&dir)).unwrap();
-            assert!(db_fsck(&conn, false, false).unwrap().issues.is_empty());
+            assert!(db_fsck(&conn).unwrap().issues.is_empty());
             conn.execute_batch(spoil).unwrap();
 
-            let report = db_fsck(&conn, false, false).unwrap();
+            let report = db_fsck(&conn).unwrap();
             assert!(report.integrity_ok, "{spoil}: {:?}", report.issues);
             assert_eq!(
                 report.issues,
@@ -4057,20 +4181,20 @@ mod tests {
                 "{spoil}"
             );
 
-            let previewed = db_fsck(&conn, true, true).unwrap();
+            let previewed = db_fsck_repair(&conn, true, &mut yes).unwrap();
             assert_eq!(
                 previewed.issues.len(),
                 1,
                 "{spoil}: a dry run mends nothing"
             );
-            let repaired = db_fsck(&conn, true, false).unwrap();
+            let repaired = db_fsck_repair(&conn, false, &mut yes).unwrap();
             assert_eq!(
                 (repaired.repaired, repaired.deleted.len()),
                 (0, 0),
                 "{spoil}"
             );
             assert!(repaired.notes.iter().any(|n| n.contains("was rebuilt")));
-            assert!(db_fsck(&conn, false, false).unwrap().issues.is_empty());
+            assert!(db_fsck(&conn).unwrap().issues.is_empty());
             assert_eq!(found_by_search(&conn, "cat"), 1, "{spoil}");
             let events: Vec<String> = conn
                 .prepare("SELECT details FROM events WHERE action = 'db_fsck_repair'")
@@ -4110,8 +4234,11 @@ mod tests {
             .unwrap();
         assert_eq!(backup_check_failure(&copy), None);
         assert!(crate::db::check_import_source(&copy).is_ok());
-        for (repair, dry_run) in [(false, false), (true, true), (true, false)] {
-            let report = db_fsck(&conn, repair, dry_run).unwrap();
+        for report in [
+            db_fsck(&conn).unwrap(),
+            db_fsck_repair(&conn, true, &mut yes).unwrap(),
+            db_fsck_repair(&conn, false, &mut yes).unwrap(),
+        ] {
             assert!(!report.issues.is_empty());
             for line in report.issues.iter().chain(&report.notes) {
                 assert!(!line.contains("malformed"), "{line}");
@@ -4130,7 +4257,7 @@ mod tests {
         let writer = crate::db::open(&path).unwrap();
         writer.execute_batch("BEGIN IMMEDIATE").unwrap();
         let started = std::time::Instant::now();
-        let report = db_fsck(&conn, false, false).unwrap();
+        let report = db_fsck(&conn).unwrap();
         assert!(started.elapsed() < std::time::Duration::from_secs(3));
         assert!(report.issues.is_empty(), "{:?}", report.issues);
         assert_eq!(
@@ -4145,7 +4272,7 @@ mod tests {
         conn.execute_batch("INSERT INTO paths_fts(paths_fts) VALUES('delete-all')")
             .unwrap();
         writer.execute_batch("BEGIN IMMEDIATE").unwrap();
-        let report = db_fsck(&conn, false, false).unwrap();
+        let report = db_fsck(&conn).unwrap();
         assert_eq!(report.issues.len(), 1, "{:?}", report.issues);
         writer.execute_batch("ROLLBACK").unwrap();
     }
@@ -4157,8 +4284,11 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let conn = crate::db::open(&indexed_catalog(&dir)).unwrap();
         conn.execute("UPDATE units SET encrypt = 5", []).unwrap();
-        for repair in [false, true] {
-            let report = db_fsck(&conn, repair, false).unwrap();
+        // Nothing is deleted, so nothing is asked.
+        for report in [
+            db_fsck(&conn).unwrap(),
+            db_fsck_repair(&conn, false, &mut not_given).unwrap(),
+        ] {
             assert!(report.integrity_ok);
             assert_eq!(
                 report.issues,
@@ -4238,5 +4368,219 @@ mod tests {
             }
             assert!(db_import_fault_lines(&[]).is_empty());
         }
+    }
+
+    /// `photos` v1 and v2 on the sealed volume V1, one slice each at two tape
+    /// positions; then v2's staging row is gone, as a partial restore leaves
+    /// it: its write, its slice and its file table have no parent.
+    fn a_lost_staging(dir: &TempDir) -> Connection {
+        let conn = crate::db::open(&indexed_catalog(dir)).unwrap();
+        conn.execute_batch(
+            "INSERT INTO snapshots (id, unit_id, version, source_path, status)
+                 VALUES (1, 1, 1, '/p', 'current'), (2, 1, 2, '/p', 'current');
+             INSERT INTO stage_sets (id, snapshot_id, slice_size) VALUES (1, 1, 512), (2, 2, 512);
+             INSERT INTO stage_slices (id, stage_set_id, slice_number, size_bytes,
+                                       encrypted_bytes, sha256_plain, sha256_encrypted)
+                 VALUES (1, 1, 1, 10, 20, 'a', 'b'), (2, 2, 1, 10, 20, 'c', 'd');
+             INSERT INTO stage_ids (stage_set_id, kind, id) VALUES (2, 'u', 1000), (2, 'g', 1000);
+             INSERT INTO volumes (id, label, backend_type, backend_name, capacity_bytes, status)
+                 VALUES (1, 'V1', 'lto', 'l', 1000, 'sealed'), (2, 'V2', 'lto', 'l', 1000, 'sealed');
+             INSERT INTO writes (id, stage_set_id, snapshot_id, volume_id, status)
+                 VALUES (1, 1, 1, 1, 'completed'), (2, 2, 2, 1, 'completed');
+             INSERT INTO write_positions (write_id, stage_slice_id, position, status)
+                 VALUES (1, 1, '5', 'written'), (2, 2, '6', 'written');
+             PRAGMA foreign_keys = OFF;
+             DELETE FROM stage_sets WHERE id = 2;
+             PRAGMA foreign_keys = ON;",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn count(conn: &Connection, table: &str) -> i64 {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// The repair asks before it deletes, once, and a No (or nobody there to
+    /// answer) leaves every row, with the findings for `--json`. A dry run
+    /// has the same list and asks nothing.
+    #[test]
+    fn repair_asks_before_it_deletes() {
+        let dir = TempDir::new().unwrap();
+        let conn = a_lost_staging(&dir);
+        let rows = orphans::tally(&conn).unwrap();
+        let mut never = |_: &str, _: &[String]| -> Result<()> { panic!("a dry run asks nothing") };
+        let shown = db_fsck_repair(&conn, true, &mut never).unwrap();
+        assert!(shown.dry_run && shown.deleted.is_empty() && shown.repaired == 0);
+        assert_eq!(
+            orphans::tally(&conn).unwrap(),
+            rows,
+            "a dry run deletes nothing"
+        );
+
+        let mut asked = Vec::new();
+        let mut no = |action: &str, facts: &[String]| -> Result<()> {
+            asked.push((action.to_string(), facts.to_vec()));
+            not_given(action, facts)
+        };
+        let err = db_fsck_repair(&conn, false, &mut no).expect_err("not confirmed");
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].0, "delete 5 rows from the catalog");
+        assert_eq!(asked[0].1[..shown.described.len()], shown.described[..]);
+        let said = err.to_string();
+        assert!(said.contains("Nothing was changed."), "{said}");
+        let TapectlError::WithJson { payload, .. } = &err else {
+            panic!("the findings go with it: {err:?}");
+        };
+        assert_eq!(payload["refused"], true);
+        assert_eq!(payload["repaired"], 0);
+        assert!(payload["issues"].as_array().is_some_and(|i| !i.is_empty()));
+        assert_eq!(orphans::tally(&conn).unwrap(), rows, "a No deletes nothing");
+
+        let done = db_fsck_repair(&conn, false, &mut yes).unwrap();
+        assert_eq!(done.described, shown.described);
+        assert!(db_fsck(&conn).unwrap().issues.is_empty());
+    }
+
+    /// What is asked about is in the catalog's words: the volume and the
+    /// version a record was of, the rest counted by kind, and what goes with
+    /// them.
+    #[test]
+    fn repair_names_the_volume_and_the_unit() {
+        let dir = TempDir::new().unwrap();
+        let conn = a_lost_staging(&dir);
+        let mut described = db_fsck_repair(&conn, true, &mut yes).unwrap().described;
+        described.sort();
+        assert_eq!(
+            described,
+            vec![
+                "1 slice record, whose staging's row is gone",
+                "2 id-map records, whose staging's row is gone",
+                "and 1 row that hangs from these: 1 tape position",
+                "the record that volume V1 holds photos v2 (its staging's row is gone)",
+            ]
+        );
+        // With the volume's own row gone there is no label to say.
+        let dir = TempDir::new().unwrap();
+        let conn = a_lost_staging(&dir);
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF; DELETE FROM volumes WHERE id = 1; PRAGMA foreign_keys = ON",
+        )
+        .unwrap();
+        let described = db_fsck_repair(&conn, true, &mut yes).unwrap().described;
+        assert!(
+            described.contains(&"writes row 1, whose volumes row 1 is missing".to_string()),
+            "{described:?}"
+        );
+    }
+
+    /// After it, the way back for each volume that lost some of its record,
+    /// and for no other: a volume given up, or one that lost nothing.
+    #[test]
+    fn repair_names_the_rebuild() {
+        for given_up in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let conn = a_lost_staging(&dir);
+            if given_up {
+                conn.execute("UPDATE volumes SET status = 'retired' WHERE id = 1", [])
+                    .unwrap();
+            }
+            let report = db_fsck_repair(&conn, false, &mut yes).unwrap();
+            let expected: Vec<String> = match given_up {
+                true => vec![],
+                false => vec![
+                    "volume V1 lost records: `tapectl catalog rebuild --from-volume --device \
+                     <DEVICE> --key <KEY>` puts back what its tape holds"
+                        .into(),
+                ],
+            };
+            assert_eq!(report.notes, expected);
+        }
+        // A volume whose own row goes (its location is gone).
+        let dir = TempDir::new().unwrap();
+        let conn = a_lost_staging(&dir);
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF; UPDATE volumes SET location_id = 77 WHERE id = 2;
+             PRAGMA foreign_keys = ON",
+        )
+        .unwrap();
+        let report = db_fsck_repair(&conn, false, &mut yes).unwrap();
+        assert!(
+            report
+                .described
+                .contains(&"volume V2 itself (its location's row is gone)".into()),
+            "{:?}",
+            report.described
+        );
+        assert!(
+            report.notes[1].starts_with("volume V2 is no longer in the catalog: "),
+            "{:?}",
+            report.notes
+        );
+    }
+
+    /// What is deleted is what was shown: the catalog changing while the
+    /// question waits is a refusal, and nothing is deleted.
+    #[test]
+    fn repair_commits_only_the_list_it_showed() {
+        let dir = TempDir::new().unwrap();
+        let conn = a_lost_staging(&dir);
+        let other = Connection::open(dir.path().join("tapectl.db")).unwrap();
+        let mut meanwhile = |_: &str, _: &[String]| -> Result<()> {
+            other
+                .execute_batch(
+                    "PRAGMA foreign_keys = OFF;
+                     INSERT INTO volume_deposits (volume_id, location_id) VALUES (1, 88);",
+                )
+                .unwrap();
+            Ok(())
+        };
+        let writes = count(&conn, "writes");
+        let err = db_fsck_repair(&conn, false, &mut meanwhile).expect_err("another list");
+        assert!(
+            err.to_string()
+                .contains("the catalog changed while you read: run it again"),
+            "{err}"
+        );
+        assert_eq!(count(&conn, "writes"), writes);
+        assert_eq!(count(&conn, "volume_deposits"), 1);
+        assert_eq!(
+            db_fsck_repair(&conn, false, &mut yes).unwrap().repaired,
+            6,
+            "run again, it is asked about and deleted"
+        );
+    }
+
+    /// The index is mended whatever the answer, and a refusal says that it
+    /// was; the list is made although deleting a path from an index that
+    /// never had it is an error.
+    #[test]
+    fn a_refused_repair_says_that_the_index_was_rebuilt() {
+        let dir = TempDir::new().unwrap();
+        let conn = a_lost_staging(&dir);
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO paths (id, unit_id, path) VALUES (99, 55, 'nobody/s.jpg');
+             PRAGMA foreign_keys = ON;
+             INSERT INTO paths_fts(paths_fts) VALUES('delete-all');",
+        )
+        .unwrap();
+        let dry = db_fsck_repair(&conn, true, &mut yes).unwrap();
+        assert!(
+            dry.described
+                .contains(&"1 path, whose unit's row is gone".to_string()),
+            "{:?}",
+            dry.described
+        );
+        assert_eq!(db_fsck(&conn).unwrap().issues, dry.issues, "nothing mended");
+        let err = db_fsck_repair(&conn, false, &mut not_given).expect_err("not confirmed");
+        assert!(
+            err.to_string()
+                .contains("The file search index was rebuilt before this was asked"),
+            "{err}"
+        );
+        assert_eq!(found_by_search(&conn, "bird"), 1);
+        assert_eq!(count(&conn, "writes"), 2, "no row was deleted");
     }
 }

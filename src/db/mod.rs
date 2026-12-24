@@ -8,6 +8,7 @@ pub mod maintenance;
 pub mod marks;
 pub mod models;
 pub mod ontape_catalog;
+pub mod orphans;
 pub mod phase_timings;
 pub mod queries;
 pub mod search_index;
@@ -416,7 +417,7 @@ fn migrate_to(conn: &mut Connection, target: Option<usize>) -> Result<()> {
 /// disable the check and still call `migrate()`. The only way in is to
 /// skip `migrate()` entirely and repair against whatever schema is
 /// actually on disk. That is safe: `pragma_foreign_key_check` and the
-/// repair it drives (`db::maintenance::repair_foreign_key_violations`) are
+/// repair it drives (`db::maintenance::db_fsck_repair`) are
 /// schema-agnostic — both read exactly what SQLite itself reports, never a
 /// hardcoded table list — so they work identically whether the database
 /// is at the latest migration or several behind it (proven in this
@@ -1074,7 +1075,7 @@ mod tests {
     /// `open()` fails and must name this specific, repairable condition
     /// (`DatabaseNeedsRepair`) rather than the generic `Migration` variant;
     /// `open_for_repair` must still open the same file, read as behind
-    /// head, and `db::maintenance::db_fsck(..., true)` must repair it; the
+    /// head, and `db::maintenance::db_fsck_repair` must repair it; the
     /// next ordinary `open()` then migrates it to head. The migration behind
     /// is the test-only one (T3.1 step 6): with one baseline, no real one is
     /// left to be behind on.
@@ -1103,8 +1104,9 @@ mod tests {
                 !schema_is_current(&repair_conn).unwrap(),
                 "the repair connection must still read as behind head — it never migrated"
             );
-            let report = crate::db::maintenance::db_fsck(&repair_conn, true, false)
-                .expect("repair must succeed against the unmigrated schema");
+            let report =
+                crate::db::maintenance::db_fsck_repair(&repair_conn, false, &mut |_, _| Ok(()))
+                    .expect("repair must succeed against the unmigrated schema");
             assert_eq!(
                 report.repaired, 1,
                 "exactly the one planted orphan row should have been deleted"

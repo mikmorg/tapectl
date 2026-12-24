@@ -8237,3 +8237,39 @@ fn a_catalog_an_earlier_build_merged_is_reported_and_left_as_it_is() {
         1
     );
 }
+
+/// What `db fsck --repair` says after it deleted a volume's records: a
+/// rebuild from the tape puts them back, into the same volume row.
+#[test]
+fn what_a_repair_deletes_a_rebuild_puts_back() {
+    let mut vol = build_sealed_volume(true);
+    let dir = tempfile::tempdir().unwrap();
+    let conn = fresh_db(dir.path());
+    let scratch = tempfile::tempdir().unwrap();
+    let secret = vol.operator_secret.clone();
+    rebuild(&conn, &mut vol, &secret, scratch.path()).expect("first rebuild");
+    let whole = row_counts(&conn);
+    conn.execute_batch(
+        "PRAGMA foreign_keys = OFF;
+         DELETE FROM stage_sets WHERE id = (SELECT MIN(id) FROM stage_sets);
+         PRAGMA foreign_keys = ON;",
+    )
+    .unwrap();
+
+    let report = db::maintenance::db_fsck_repair(&conn, false, &mut |_, _| Ok(())).unwrap();
+    assert!(report.repaired > 0);
+    assert!(
+        report.notes.iter().any(|n| n.starts_with(&format!(
+            "volume {} lost records: `tapectl catalog rebuild --from-volume",
+            vol.label
+        ))),
+        "{:?}",
+        report.notes
+    );
+    assert_ne!(row_counts(&conn), whole, "the repair deleted something");
+
+    rebuild(&conn, &mut vol, &secret, scratch.path()).expect("the rebuild it names");
+    assert_eq!(row_counts(&conn), whole);
+    let report = db::maintenance::db_fsck(&conn).unwrap();
+    assert!(report.issues.is_empty(), "{:?}", report.issues);
+}

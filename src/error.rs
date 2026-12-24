@@ -412,8 +412,8 @@ pub enum TapectlError {
     /// it never calls `migrate()`, so it is unaffected by this check.
     #[error(
         "database has foreign-key violations that block migration: {0}\n\
-         run `tapectl db fsck --repair` to remove the orphaned rows, then retry the command \
-         that failed."
+         run `tapectl db fsck` to see them, then `tapectl db fsck --repair`, which names what \
+         it would delete and asks before it does, then retry the command that failed."
     )]
     DatabaseNeedsRepair(String),
 

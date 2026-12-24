@@ -602,7 +602,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(named, 1, "the restore's history keeps the unit's name");
-        let report = crate::db::maintenance::db_fsck(&conn, false, false).unwrap();
+        let report = crate::db::maintenance::db_fsck(&conn).unwrap();
         assert!(
             report.integrity_ok && report.issues.is_empty(),
             "{report:?}"

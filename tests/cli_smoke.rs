@@ -956,11 +956,38 @@ fn issue_233_db_fsck_repair_can_fix_a_database_ordinary_commands_refuse_to_open(
         String::from_utf8_lossy(&refused.stderr)
     );
 
+    // What the refusal says to run first opens the same catalog, names the
+    // row, and changes nothing.
+    let looked = behind(&["db", "fsck"]);
+    let said = String::from_utf8_lossy(&looked.stdout);
+    assert_eq!(looked.status.code(), Some(1), "{said}");
+    assert!(said.contains("1 row in units"), "{said}");
+    assert!(said.contains("has not finished migrating"), "{said}");
+
+    // The repair asks before it deletes: with nobody to answer and no
+    // `--yes` it refuses, names the row, and deletes nothing.
+    let asked = behind(&["db", "fsck", "--repair", "--json"]);
+    let said = String::from_utf8_lossy(&asked.stderr);
+    assert_eq!(asked.status.code(), Some(2), "{said}");
+    assert!(
+        said.contains("unit orphan-unit itself (its tenant's row is gone)"),
+        "{said}"
+    );
+    assert!(said.contains("Nothing was changed"), "{said}");
+    let doc: serde_json::Value = serde_json::from_slice(&asked.stdout).expect("one document");
+    assert_eq!(doc["refused"], true, "{doc}");
+    assert_eq!(doc["repaired"], 0, "{doc}");
+    let kept: i64 = rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM units", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kept, 1, "a refused repair deletes nothing");
+
     // THE assertion that is red before the fix: `db fsck --repair` must be
     // able to open and fix this database even though it is behind head and
     // carrying an orphan that would otherwise block every command,
     // including this one.
-    let repair_out = behind(&["db", "fsck", "--repair"]);
+    let repair_out = behind(&["db", "fsck", "--repair", "--yes"]);
     assert!(
         matches!(repair_out.status.code(), Some(0) | Some(1)),
         "db fsck --repair must not exit with the ERROR code for a database it just fixed \
