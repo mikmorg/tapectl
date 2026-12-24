@@ -927,6 +927,20 @@ the newer tapectl again; or, to stay on this one, `tapectl db import` the
 catalog backup taken before the upgrade (anything recorded since is not in it).
 `db import` refuses a newer backup in the same words.
 
+### `this catalog cannot be brought to schema 2`
+
+```text
+error: failed to open database: migration error: this catalog cannot be brought to schema 2, and nothing was changed: volume row 7 has a label no volume may have ('a/b'). It still opens with the tapectl that wrote it. `volume import` took any label before 2.5.0; a catalog edited by hand has the others. With no tapectl running, correct the rows named (a label: `sqlite3 tapectl.db "UPDATE volumes SET label = 'NEW-LABEL' WHERE id = ROW"`, in the home), or put a backup without them in its place with `tapectl db import FILE`.
+```
+
+From 2.5.0 the catalog itself holds four rules: one operator tenant, one escrow key, one open
+mount a cartridge, and a volume label that is one name. The first command after the upgrade
+migrates the catalog, and one that breaks a rule is refused with every row at fault. Up to
+2.4.0 `volume import` recorded an empty label or one with a `/`; no command made the other
+three. Take a copy of `tapectl.db`, run the statement with the row's number and a new label
+(letters, digits, `.`, `_` and `-`), and run the command again. `db import` refuses a backup
+with such a row in the same words, before it replaces anything.
+
 ### `is an X25519 recipient`
 
 ```text

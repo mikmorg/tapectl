@@ -26,9 +26,11 @@ BEGIN SELECT RAISE(ABORT, NEW.message); END;
 INSERT INTO m002_refusal (message)
 SELECT 'this catalog cannot be brought to schema 2, and nothing was changed: '
        || group_concat(finding, '; ')
-       || '. No tapectl command makes these states: the catalog was edited by hand. It still '
-       || 'opens with the tapectl that wrote it. Put a backup in its place with `tapectl db '
-       || 'import FILE`, or correct the rows named.'
+       || '. It still opens with the tapectl that wrote it. `volume import` took any label '
+       || 'before 2.5.0; a catalog edited by hand has the others. With no tapectl running, '
+       || 'correct the rows named (a label: `sqlite3 tapectl.db "UPDATE volumes SET label = '
+       || '''NEW-LABEL'' WHERE id = ROW"`, in the home), or put a backup without them in its '
+       || 'place with `tapectl db import FILE`.'
 FROM (
 -- GUARD BEGIN
     SELECT 'more than one operator tenant (' || group_concat('"' || name || '"', ', ') || ')'

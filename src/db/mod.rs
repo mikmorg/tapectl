@@ -608,9 +608,10 @@ fn check_import_conn(
         let findings = constraint_findings(conn)?;
         if !findings.is_empty() {
             return Err(refuse(format!(
-                "this tapectl could not open it: {}. No tapectl command makes these states: \
-                 that catalog was edited by hand. Import another backup, or correct the rows \
-                 named in a copy of this one",
+                "this tapectl could not open it: {}. `volume import` took any label before \
+                 2.5.0; a catalog edited by hand has the others. Import another backup, or \
+                 correct the rows named in a copy of this one (a label: `sqlite3 COPY \"UPDATE \
+                 volumes SET label = 'NEW-LABEL' WHERE id = ROW\"`)",
                 findings.join("; ")
             )));
         }
@@ -1785,6 +1786,44 @@ mod tests {
         })
         .expect("a sound backup goes in its place");
         assert_eq!(user_version(&open(&paths.db_file).unwrap()), 2);
+    }
+
+    /// The one state of the four that a released tapectl could make: 2.4.0's
+    /// `volume import` took any label. Its refusal's own statement, run as
+    /// written, is the way out, for the home and for a backup alike.
+    #[test]
+    fn a_label_volume_import_took_before_2_5_0_is_corrected_as_the_refusal_says() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("tapectl.db");
+        let conn = v1_catalog(&path, V1_ROWS);
+        conn.execute("UPDATE volumes SET label = '../evil' WHERE id = 1", [])
+            .unwrap();
+        drop(conn);
+        let copy = tmp.path().join("copy.db");
+        std::fs::copy(&path, &copy).unwrap();
+        type Asked<'a> = (&'a Path, &'a dyn Fn(&Path) -> Result<()>);
+        let ways: [Asked<'_>; 2] = [
+            (&path, &|p| open(p).map(drop)),
+            (&copy, &|p| check_import_source(p).map(drop)),
+        ];
+        for (file, asked) in ways {
+            let text = asked(file).expect_err("refused").to_string();
+            assert!(
+                text.contains("volume row 1 has a label no volume may have ('../evil')")
+                    && text.contains("`volume import` took any label before 2.5.0"),
+                "{text}"
+            );
+            let from = text.find("UPDATE volumes").expect("the statement");
+            let sql = text[from..].split('"').next().unwrap();
+            let conn = Connection::open(file).unwrap();
+            assert_eq!(
+                conn.execute(&sql.replace("ROW", "1"), []).unwrap(),
+                1,
+                "{sql}"
+            );
+            drop(conn);
+            asked(file).expect("corrected");
+        }
     }
 
     /// The rules hold in the schema, whoever writes the row, and let every
