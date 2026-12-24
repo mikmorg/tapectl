@@ -546,6 +546,16 @@ stream_bytes = 40960
 file_table = "tables/11111111_v7_s42.tsv"
 id_map = "tables/11111111_v7_s42.ids.tsv"
 tar_version = "tar (GNU tar) 1.35"
+staged_by_tapectl = "2.5.0"
+snapshot_taken_at = "2026-11-20T09:15:02Z"
+left_out_files = 1
+left_out_bytes = 4
+
+[[units.left_out]]
+reason = "pattern"
+pattern = "*.iso"
+files = 1
+bytes = 4
 
 [[units.slices]]
 number = 1
