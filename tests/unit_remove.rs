@@ -193,3 +193,44 @@ fn held_rows(home: &std::path::Path) -> Vec<i64> {
     let conn = db(home);
     COUNTS.iter().map(|sql| count(&conn, sql)).collect()
 }
+
+/// v1 staged and unwritten, v2 snapshotted, the folder gone: v1's slices are
+/// all there is of its data. `audit` names their write and not the removal, as
+/// `status` does, and the removal says so under `--yes` too, and does it.
+#[test]
+fn an_older_versions_staged_slices_are_the_only_copy() {
+    let home = init_home(&["--operator", "op"]);
+    let home = home.path();
+    let dir = home.join("solo");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("f.txt"), "x").unwrap();
+    let path = dir.to_str().unwrap();
+    ok(
+        home,
+        &["unit", "init", path, "--tenant", "op", "--name", "solo"],
+    );
+    ok(home, &["snapshot", "create", "solo"]);
+    ok(home, &["stage", "create", "solo"]);
+    std::fs::write(dir.join("g.txt"), "y").unwrap();
+    ok(home, &["snapshot", "create", "solo"]);
+    const ONLY: &str = "THE STAGED FILES MAY BE THE ONLY COPY of its data (v1)";
+    let out = ok(home, &["--dry-run", "unit", "remove", "solo"]);
+    assert!(!stdout(&out).contains(ONLY), "control: {}", shown(&out));
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let write = "tapectl volume write <NEW-LABEL> --init --full-confirm --move-to <";
+    let plan = stdout(&run(home, &["audit", "--action-plan", "--unit", "solo"]));
+    assert!(
+        plan.contains(write) && !plan.contains("unit remove"),
+        "{plan}"
+    );
+    let status = stdout(&run(home, &["status"]));
+    assert!(status.contains(write), "{status}");
+
+    let out = run(home, &["unit", "remove", "solo"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains(ONLY), "{}", shown(&out));
+    let out = ok(home, &["--yes", "unit", "remove", "solo"]);
+    assert!(stderr(&out).contains(ONLY), "{}", shown(&out));
+    assert_eq!(held(home), (vec![0; 6], 0));
+}

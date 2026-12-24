@@ -2036,15 +2036,34 @@ fn source_gone(unit: &Unit) -> bool {
 /// folder. The one place it is worded. For a unit no tape holds or ever held,
 /// `unit remove` ends the state when the folder is gone for good; it is
 /// named only where it takes the unit ([`crate::destructive::remove::holders`]),
-/// and never while the unit is staged: the staged slices are then all there is
-/// of its data, and writing them is the way on.
+/// and never while a version of it, the newest or not, is staged with no copy
+/// in service: those slices are then all there is of its data, and writing
+/// them is the way on, which is named instead. (With the newest one staged,
+/// [`first_copy_action`] names the write itself.)
 fn put_source_back(conn: &Connection, unit: &Unit) -> Result<String> {
     let folder = match unit.current_path.as_deref() {
         Some(p) => format!("the folder {p}"),
         None => "its folder".to_string(),
     };
-    let staged = matches!(Unwritten::of(conn, unit)?, Some(Unwritten::Staged { .. }));
-    let for_good = if !staged && crate::destructive::remove::holders(conn, unit.id)?.is_empty() {
+    let staged = crate::destructive::remove::staged_unwritten(conn, unit.id)?;
+    if !staged.is_empty() {
+        let write = if matches!(Unwritten::of(conn, unit)?, Some(Unwritten::Staged { .. })) {
+            String::new()
+        } else {
+            format!(
+                "; {} of it {} staged and on no tape in service, and that may be all there is of \
+                 its data: write it with {}",
+                crate::cli::unit::version_list(&staged),
+                if staged.len() == 1 { "is" } else { "are" },
+                Dest::ANYWHERE.write_new_once()
+            )
+        };
+        return Ok(format!(
+            "put {folder} back (or mount its disk) and run tapectl collection sync if it is a \
+             collection's{write}"
+        ));
+    }
+    let for_good = if crate::destructive::remove::holders(conn, unit.id)?.is_empty() {
         format!(
             "; if it is gone for good, tapectl unit remove {} takes the unit out of the catalog",
             unit.name
@@ -5780,6 +5799,52 @@ mod tests {
                     .action
                     .ends_with("tapectl unit mark-tape-only media/showA"),
             "{gone:?}"
+        );
+    }
+
+    /// An older version staged and on no tape is the unit's data too, whatever
+    /// became of the newest: no removal is named while its slices are live,
+    /// the write `status` names is, and once they are released the removal is.
+    #[test]
+    fn an_older_staged_version_of_a_gone_folder_is_written_not_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let (conn, config) = a_collection_of(root.path(), &["showA"]);
+        crate::staging::snapshot_create(&conn, "media/showA", &config).unwrap();
+        conn.execute_batch(
+            "UPDATE snapshots SET status = 'staged';
+             INSERT INTO stage_sets (snapshot_id, status, slice_size)
+             SELECT id, 'staged', 524288 FROM snapshots;",
+        )
+        .unwrap();
+        std::fs::write(root.path().join("showA/new.txt"), "new").unwrap();
+        crate::staging::snapshot_create(&conn, "media/showA", &config).unwrap();
+        std::fs::remove_dir_all(root.path().join("showA")).unwrap();
+
+        let fixes = plan(&conn, &config);
+        assert_eq!(fixes.len(), 1, "{fixes:?}");
+        let write = "tapectl volume write <NEW-LABEL> --init --full-confirm --move-to <";
+        assert!(
+            fixes[0].starts_with("put the folder ")
+                && fixes[0].contains("; v1 of it is staged and on no tape in service")
+                && fixes[0].contains(write)
+                && !fixes[0].contains("unit remove"),
+            "{fixes:?}"
+        );
+        let screen = crate::cli::status::gather(&conn, &config).unwrap();
+        assert!(
+            screen.next_commands().iter().any(|c| c.starts_with(write)),
+            "{:?}",
+            screen.next_commands()
+        );
+
+        conn.execute("UPDATE stage_sets SET status = 'cleaned'", [])
+            .unwrap();
+        let fixes = plan(&conn, &config);
+        assert!(
+            fixes.len() == 1
+                && fixes[0].contains("tapectl unit remove media/showA")
+                && !fixes[0].contains("volume write"),
+            "{fixes:?}"
         );
     }
 

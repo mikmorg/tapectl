@@ -1188,6 +1188,10 @@ fn unit_remove(conn: &Connection, config: &Config, name: &str, globals: Globals)
         }
         return Ok(());
     }
+    // `--yes` shows no facts; this one is said all the same.
+    if let Some(only_copy) = unit_remove_only_copy(&remove).filter(|_| assume_yes) {
+        eprintln!("warning: {only_copy}");
+    }
     crate::cli::consent::confirm(&remove.action(), &facts, assume_yes)?;
     let removed = match crate::destructive::remove::apply_remove(conn, config, &remove)? {
         Commit::Done(removed) => removed,
@@ -1253,14 +1257,30 @@ fn unit_remove_facts(
         "no tape holds this unit or ever held it".to_string(),
         unit_remove_folder_fact(config, &remove.unit),
     ];
-    if !remove.staged.is_empty() && !folder_is_there(&remove.unit) {
-        facts.push(
-            "its folder is not there, so THE STAGED FILES MAY BE THE ONLY COPY of its data: \
-             `tapectl volume write` puts them on a tape instead"
-                .to_string(),
-        );
-    }
+    facts.extend(unit_remove_only_copy(remove));
     facts
+}
+
+/// That the staged slices may be the unit's only copy: a version of it is
+/// staged, no copy of that version is in service, and its folder is gone.
+fn unit_remove_only_copy(remove: &crate::destructive::remove::UnitRemove) -> Option<String> {
+    if remove.unwritten.is_empty() || folder_is_there(&remove.unit) {
+        return None;
+    }
+    Some(format!(
+        "its folder is not there, so THE STAGED FILES MAY BE THE ONLY COPY of its data ({}): \
+         `tapectl volume write` puts them on a tape instead",
+        version_list(&remove.unwritten)
+    ))
+}
+
+/// `v1, v3`.
+pub(crate) fn version_list(versions: &[i64]) -> String {
+    versions
+        .iter()
+        .map(|v| format!("v{v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn folder_is_there(unit: &crate::db::models::Unit) -> bool {
