@@ -1062,6 +1062,45 @@ tapectl key rotate --tenant <tenant>
 tapectl stage create <unit>
 ```
 
+### `the key file … is not the key the catalog records`
+
+```text
+error: encryption error: the key file keys/photos-primary.age.key is not the key the catalog records as
+"photos-primary": the slices would be sealed to the recorded key, and this file would not open them. Nothing was
+staged. To go on, keep the file that is there under another name, and put photos-primary.age.key back into <home>/keys
+from a backup made with --include-keys; if no copy of it is left, `tapectl key rotate --tenant photos`
+(docs/keys-and-recovery.md, runbook C, step 9)
+```
+
+From 2.5.0 `stage create` proves each secret key file of the unit's tenant and of the
+operator on every slice, and refuses before it reads the source when a file holds
+another key than the catalog records under that name. A file of the operator's stops
+every tenant's stage. Never delete the file that is there: it may be the only copy of an
+older key. Move it to another name and put the right file back, or rotate, which seals
+new tapes to a new pair; either way, stage again afterwards.
+
+A file that is missing, or cannot be read, stops nothing:
+
+```text
+NOTE: photos v3: no key file on this host opened the slices for: photos-backup. Every slice was decrypted and checked against its source; that these keys open it was not.
+```
+
+That is expected where a key's private half is kept elsewhere. Otherwise `tapectl audit`
+says which file is missing and the way on.
+
+### A staged slice does not read back
+
+```text
+error: staged slice <file>: read back through its own encryption, it gives <n> bytes of sha256 <a>, and its cut was <m> bytes of sha256 <b>. A slice that does not read back as its cut is never kept; nothing was staged. Run the stage again. If it fails again, do not write tapes from this machine or this build until the cause is known.
+```
+
+Every slice is decrypted in memory as it is staged and compared with what went in
+(2.5.0). This one was sealed wrong, or changed in memory on the way; the text after the
+file's name says how (`its ciphertext does not decrypt`, `its zstd frame does not
+decode`, and so on). Nothing was read back from the staging disk, so the disk is not the
+cause: suspect the machine's memory first, then the build. Tapes already written are
+not touched by it.
+
 ### tar is missing, or below the writer's floor
 
 ```text

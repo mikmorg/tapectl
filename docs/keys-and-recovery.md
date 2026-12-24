@@ -1168,7 +1168,9 @@ is the same procedure for a service-user host.
    A file that is another key than the row's is a violation, and a private half
    this home wrote and no longer has is a warning. It cannot name a missing file
    for a key registered before 2.5.0: the catalog did not record then whether the
-   private half was here. `stage create` encrypts to the key either way.
+   private half was here. `stage create` refuses while a file of the unit's tenant or
+   of the operator is another key; with one missing it stages, sealed to that key all
+   the same, and a NOTE names it.
 
    **If step 5 put key files back** and the catalog has keys from before 2.5.0,
    compare each tenant's rows with its files yourself as well, the operator
