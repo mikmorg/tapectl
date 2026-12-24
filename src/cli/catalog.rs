@@ -2014,6 +2014,13 @@ fn range_lines(report: &RebuildReport) -> Vec<String> {
             report.versions_promoted.join(", ")
         ));
     }
+    if !report.facts_filled.is_empty() {
+        lines.push(format!(
+            "  filled in: {} — what this tape records of each and the catalog did not (when it \
+             was taken or staged, what it left out)",
+            report.facts_filled.join(", ")
+        ));
+    }
     lines
 }
 

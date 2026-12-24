@@ -18,6 +18,7 @@
 //! | per-file index, `source_path`, sizes | operator envelope's `catalog.db` (#83), via `db::ontape_catalog` | no manifest carries files |
 //! | each staging's file table and id map | operator envelope's `catalog.db` (`stage_files`, `stage_ids`; `volume-format-v3.md` §1.4), and nowhere else | a tenant envelope's text is for the heir and for a restore given a tenant's key; a second source would give two answers (T4.9, ADR-0012 items 265, 276) |
 //! | a staging's stream length, compression and writer's tar | the same `catalog.db`'s `stage_sets` (item 295), the manifest block as the fallback | a copy's file table and MANIFEST state them |
+//! | when a version was taken, what it left out, when and by which tapectl its staging was made | the same `catalog.db` (2.5.0), the manifest block as the fallback for the first and the last | a tape that states none leaves them NULL, "not recorded", never the day of the rebuild |
 //!
 //! The `catalog.db` is read in the one shape this tapectl writes; a file of
 //! any other shape (those written before 1.1.0 among them) is refused,
@@ -353,6 +354,12 @@ pub struct RebuildReport {
     /// `sealed_current` status-change event, as confirm's promotion does
     /// (ADR-0012 item 144).
     pub versions_promoted: Vec<String>,
+    /// `<unit> v<N>`, or `the staging of <unit> v<N>`, of each row this run
+    /// FOUND, made by an earlier rebuild, and filled in from this tape: when
+    /// the version was taken, what it left out, when and by which tapectl its
+    /// staging was made (2.5.0). Empty for a row the run inserts, and for a
+    /// tape that states nothing the catalog does not have.
+    pub facts_filled: Vec<String>,
     /// The spannable versions on this tape that some slice of is still on
     /// no tape this catalog records, after this run: the to-do list's span
     /// half (item 130, `volume-format-v3.md` §1.5). Each names the missing
@@ -879,6 +886,7 @@ impl RebuildReport {
             && !self.serial_learned
             && !self.ended_after_recorded
             && self.versions_promoted.is_empty()
+            && self.facts_filled.is_empty()
             && self.displaced.is_empty()
     }
 }
@@ -2091,6 +2099,10 @@ struct SnapshotFacts {
     snapshot_type: String,
     total_size: Option<i64>,
     file_count: Option<i64>,
+    /// `catalog.db`'s id of the version, for its left-out rows.
+    ontape_id: i64,
+    taken_at: Option<String>,
+    left_out_recorded: bool,
 }
 
 impl Supplement {
@@ -2138,6 +2150,9 @@ impl Supplement {
                     snapshot_type,
                     total_size: s.total_size,
                     file_count: s.file_count,
+                    ontape_id: s.id,
+                    taken_at: s.taken_at.clone(),
+                    left_out_recorded: s.left_out_recorded,
                 },
             );
         }
@@ -2883,7 +2898,9 @@ fn insert_all(
         // r33: a version the catalog already holds is this tape's only when
         // its content is. Otherwise nothing of it is recorded, as for a
         // refused unit, and the rest of the tape rebuilds.
-        if !version_is_the_catalogs(tx, unit, unit_id, volume_id, label, supplement, report)? {
+        let version =
+            version_is_the_catalogs(tx, unit, unit_id, volume_id, label, supplement, report)?;
+        if version == TapesVersion::Refused {
             continue;
         }
         // Every block splits three ways, by its positions and the seal
@@ -2914,6 +2931,9 @@ fn insert_all(
 
         let (snapshot_id, snapshot_inserted) =
             ensure_snapshot(tx, unit, unit_id, supplement, report)?;
+        if version == TapesVersion::Same {
+            ensure_version_facts(tx, unit, snapshot_id, snapshot_inserted, supplement, report)?;
+        }
         let stage_set_id = ensure_stage_set(tx, unit, snapshot_id, volume_id, supplement, report)?;
 
         let mut slice_ids = Vec::with_capacity(unit.slices.len());
@@ -2990,7 +3010,8 @@ fn insert_all(
 /// tape's staging of it ([`matching_stage_set`]). Otherwise it is marked
 /// ([`mark_version`]) and reported, and `false` says to record nothing of
 /// it. A staging an earlier build already attached whose content differs is
-/// marked and reported `merged`, and stays as it is: `true`, no repair.
+/// marked and reported `merged`, and stays as it is: [`Recorded::Merged`], no
+/// repair.
 fn version_is_the_catalogs(
     tx: &Connection,
     unit: &envelope::ManifestUnit,
@@ -2999,7 +3020,7 @@ fn version_is_the_catalogs(
     label: &str,
     supplement: &Supplement,
     report: &mut RebuildReport,
-) -> Result<bool> {
+) -> Result<TapesVersion> {
     let found = existing_id(
         tx,
         "SELECT id FROM snapshots WHERE unit_id = ?1 AND version = ?2",
@@ -3020,9 +3041,9 @@ fn version_is_the_catalogs(
                     .version_conflicts_settled
                     .push(format!("{} v{}", unit.name, unit.snapshot_version));
             }
-            return Ok(true);
+            return Ok(TapesVersion::Same);
         }
-        (Verdict::Unknown(_), true) => return Ok(true),
+        (Verdict::Unknown(_), true) => return Ok(TapesVersion::NotKnown),
         (Verdict::Differ(what), true) => ("merged", what),
         (Verdict::Differ(what), false) => ("differ", what),
         (Verdict::Unknown(why), false) => ("unknown", why),
@@ -3052,7 +3073,25 @@ fn version_is_the_catalogs(
         verdict: word.to_string(),
         details,
     });
-    Ok(word == "merged")
+    Ok(if word == "merged" {
+        TapesVersion::NotKnown
+    } else {
+        TapesVersion::Refused
+    })
+}
+
+/// What [`version_is_the_catalogs`] settled of a tape's version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TapesVersion {
+    /// New to the catalog, or the catalog's own by its content: the tape may
+    /// also give what the catalog does not have of the version itself.
+    Same,
+    /// The catalog holds this tape's staging of it, but its content is not
+    /// known to be the version's, or is known not to be: the tape's rows are
+    /// recorded, and nothing it says of the version is.
+    NotKnown,
+    /// Another version: nothing of it is recorded.
+    Refused,
 }
 
 /// What [`insert_all`] settled: the volume's row and, for each manifest unit,
@@ -3245,6 +3284,179 @@ fn ensure_snapshot(
     Ok((tx.last_insert_rowid(), true))
 }
 
+/// What the tape says of the version itself (2.5.0): when it was taken, and
+/// all that its snapshot left out. Recorded on a row this run inserted, and
+/// filled in on a row an earlier rebuild made from a tape that did not say.
+/// A tape that says nothing leaves the row "not recorded", never dated by the
+/// rebuild; a value the catalog has is never changed; and a version this
+/// catalog snapshotted itself is dated by its own row
+/// ([`crate::db::version_dates::taken_at_sql`]), so another catalog's tape
+/// adds nothing to it. The caller asks only for a version whose content is
+/// the tape's.
+fn ensure_version_facts(
+    tx: &Connection,
+    unit: &envelope::ManifestUnit,
+    snapshot_id: i64,
+    inserted: bool,
+    supplement: &Supplement,
+    report: &mut RebuildReport,
+) -> Result<()> {
+    let facts = supplement
+        .snapshots
+        .get(&(unit.uuid.clone(), unit.snapshot_version));
+    let on_tape = facts.and_then(|f| f.taken_at.clone()).or_else(|| {
+        unit.recorded
+            .snapshot_taken_at
+            .as_deref()
+            .and_then(format::catalog_timestamp)
+    });
+    let (dated, whole, has_rows): (Option<String>, bool, bool) = tx.query_row(
+        &format!(
+            "SELECT {}, s.left_out_recorded = 1,
+                    EXISTS (SELECT 1 FROM snapshot_left_out l WHERE l.snapshot_id = s.id)
+               FROM snapshots s WHERE s.id = ?1",
+            crate::db::version_dates::taken_at_sql("s")
+        ),
+        params![snapshot_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    // A row just inserted has no stage set yet and would read as this
+    // catalog's own snapshot.
+    let dated = if inserted { None } else { dated };
+    let mut filled = false;
+    if let (None, Some(taken_at)) = (&dated, &on_tape) {
+        tx.execute(
+            "UPDATE snapshots SET taken_at = ?2 WHERE id = ?1 AND taken_at IS NULL",
+            params![snapshot_id, taken_at],
+        )?;
+        filled = true;
+    }
+    // The list goes with the day: the tape's is this version's only when
+    // both are of one snapshot. A row that already has some rows (a snapshot
+    // of before 2.5.0) keeps them.
+    let one_snapshot = dated.is_none() || dated == on_tape;
+    if let (Some((db, _)), Some(f)) = (supplement.db.as_ref(), facts) {
+        if f.left_out_recorded && one_snapshot && !whole && !has_rows {
+            let rows = ontape_catalog::left_out(db, f.ontape_id)?;
+            crate::db::snapshot_left_out::insert(tx, snapshot_id, &rows)?;
+            tx.execute(
+                "UPDATE snapshots SET left_out_recorded = 1 WHERE id = ?1",
+                params![snapshot_id],
+            )?;
+            filled = true;
+        }
+    }
+    if filled && !inserted {
+        report
+            .facts_filled
+            .push(format!("{} v{}", unit.name, unit.snapshot_version));
+    }
+    Ok(())
+}
+
+/// What the tape says of a staging the catalog already holds as a rebuild
+/// made it (2.5.0): when, by which tapectl and how it was made, and the keys
+/// proved to open it. Each only where the catalog has none, but for one
+/// value that is none: a `staged_at` with no `tapectl_version` beside it is
+/// the day a tapectl before 2.5.0 rebuilt the row
+/// ([`crate::db::version_dates::staged_at_sql`]), and the tape's own takes
+/// its place. The staging is the tape's by its ciphertext, whatever the
+/// version's content is judged.
+fn fill_staging_facts(
+    tx: &Connection,
+    unit: &envelope::ManifestUnit,
+    stage_set_id: i64,
+    supplement: &Supplement,
+    report: &mut RebuildReport,
+) -> Result<()> {
+    let tape = StagingFacts::of(unit, supplement);
+    if tape == StagingFacts::default() {
+        return Ok(());
+    }
+    let now: Option<(StagingFacts, String)> = tx
+        .query_row(
+            &format!(
+                "SELECT {}, tapectl_version, tar_command, decrypt_proof, origin
+                   FROM stage_sets ss WHERE id = ?1",
+                crate::db::version_dates::staged_at_sql("ss")
+            ),
+            params![stage_set_id],
+            |r| {
+                Ok((
+                    StagingFacts {
+                        staged_at: r.get(0)?,
+                        tapectl_version: r.get(1)?,
+                        tar_command: r.get(2)?,
+                        decrypt_proof: r.get(3)?,
+                    },
+                    r.get(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((now, origin)) = now else {
+        return Ok(());
+    };
+    // A staging this catalog made is its own record.
+    if origin != "rebuilt" {
+        return Ok(());
+    }
+    let whole = StagingFacts {
+        staged_at: now.staged_at.clone().or(tape.staged_at),
+        tapectl_version: now.tapectl_version.clone().or(tape.tapectl_version),
+        tar_command: now.tar_command.clone().or(tape.tar_command),
+        decrypt_proof: now.decrypt_proof.clone().or(tape.decrypt_proof),
+    };
+    if whole == now {
+        return Ok(());
+    }
+    tx.execute(
+        "UPDATE stage_sets SET staged_at = ?2, tapectl_version = ?3, tar_command = ?4,
+                               decrypt_proof = ?5
+          WHERE id = ?1",
+        params![
+            stage_set_id,
+            whole.staged_at,
+            whole.tapectl_version,
+            whole.tar_command,
+            whole.decrypt_proof,
+        ],
+    )?;
+    report.facts_filled.push(format!(
+        "the staging of {} v{}",
+        unit.name, unit.snapshot_version
+    ));
+    Ok(())
+}
+
+/// What a tape says of how one of its stagings was made (2.5.0); each `None`
+/// is "this tape does not say".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct StagingFacts {
+    staged_at: Option<String>,
+    tapectl_version: Option<String>,
+    tar_command: Option<String>,
+    decrypt_proof: Option<String>,
+}
+
+impl StagingFacts {
+    /// From the staging's row in `catalog.db`; the manifest block states the
+    /// tapectl alone, and gives it where that row does not.
+    fn of(unit: &envelope::ManifestUnit, supplement: &Supplement) -> Self {
+        let row = supplement
+            .staging
+            .get(&(unit.uuid.clone(), unit.stage_set_id));
+        StagingFacts {
+            staged_at: row.and_then(|r| r.staged_at.clone()),
+            tapectl_version: row
+                .and_then(|r| r.tapectl_version.clone())
+                .or_else(|| unit.recorded.staged_by_tapectl.clone()),
+            tar_command: row.and_then(|r| r.tar_command.clone()),
+            decrypt_proof: row.and_then(|r| r.decrypt_proof.clone()),
+        }
+    }
+}
+
 /// Item 128's promotion, for a rebuild (`layout-session.md` "Promotion and
 /// the retire floor"; ADR-0012 item 130, X24): a spanning version becomes
 /// `current` once every slice of one of its stage sets is on a sealed
@@ -3402,6 +3614,7 @@ fn ensure_stage_set(
     report: &mut RebuildReport,
 ) -> Result<i64> {
     if let Some(id) = matching_stage_set(tx, unit, snapshot_id, volume_id)? {
+        fill_staging_facts(tx, unit, id, supplement, report)?;
         return Ok(id);
     }
     // The block's own staging (#527, B14): its unit's uuid and the
@@ -3435,13 +3648,17 @@ fn ensure_stage_set(
     let tar_version = facts
         .and_then(|f| f.tar_version.clone())
         .or_else(|| unit.tar_version.clone());
+    // When and how it was made, as the tape says; NULL where it does not,
+    // never the day of the rebuild (`created_at` has that).
+    let made = StagingFacts::of(unit, supplement);
     tx.execute(
         "INSERT INTO stage_sets (snapshot_id, status, origin, slice_size,
-                                 num_slices, total_encrypted_size, staged_at, notes,
+                                 num_slices, total_encrypted_size, notes,
                                  key_fingerprints, stream_bytes, compression, compression_level,
-                                 tar_version)
-         VALUES (?1, 'cleaned', 'rebuilt', ?2, ?3, ?4, datetime('now'), ?5, ?6,
-                 ?7, ?8, ?9, ?10)",
+                                 tar_version, staged_at, tapectl_version, tar_command,
+                                 decrypt_proof)
+         VALUES (?1, 'cleaned', 'rebuilt', ?2, ?3, ?4, ?5, ?6,
+                 ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             snapshot_id,
             slice_size,
@@ -3453,6 +3670,10 @@ fn ensure_stage_set(
             compression,
             facts.and_then(|f| f.compression_level),
             tar_version,
+            made.staged_at,
+            made.tapectl_version,
+            made.tar_command,
+            made.decrypt_proof,
         ],
     )?;
     report.stage_sets += 1;
@@ -4025,6 +4246,12 @@ fn event_detail(report: &RebuildReport, device: &str) -> String {
         span_clause.push_str(&format!(
             "; made current, every slice now on a sealed volume (ADR-0012 item 144): {}",
             report.versions_promoted.join(", ")
+        ));
+    }
+    if !report.facts_filled.is_empty() {
+        span_clause.push_str(&format!(
+            "; filled in what this tape records and the catalog did not: {}",
+            report.facts_filled.join(", ")
         ));
     }
     if !report.spans_in_progress.is_empty() {

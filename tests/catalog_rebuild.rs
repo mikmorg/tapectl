@@ -6701,6 +6701,12 @@ mod tables {
     }
 
     fn home() -> Home {
+        home_leaving_out(&[])
+    }
+
+    /// [`home`], the unit's snapshot leaving out what matches `excludes`:
+    /// two `.iso` files and a folder `cache` of one.
+    fn home_leaving_out(excludes: &[&str]) -> Home {
         let tmp = tempfile::tempdir().unwrap();
         let paths = TapectlPaths::new(tmp.path().join("home"));
         paths.ensure_dirs().unwrap();
@@ -6709,7 +6715,8 @@ mod tables {
         let sources = tmp.path().join("sources");
         fs::create_dir_all(&staging).unwrap();
         fs::create_dir_all(sources.join(UNIT).join("inner")).unwrap();
-        let config = config(&staging);
+        let mut config = config(&staging);
+        config.defaults.global_excludes = excludes.iter().map(|e| e.to_string()).collect();
         tapectl::tenant::add_tenant(&conn, &paths, OPERATOR, None, true).unwrap();
         tapectl::tenant::add_tenant(&conn, &paths, TENANT, None, false).unwrap();
         tapectl::cli::key::create_escrow_recipient(&conn, &paths, None).unwrap();
@@ -6721,6 +6728,12 @@ mod tables {
         fs::write(dir.join("large.bin"), noise(150_000, 3)).unwrap();
         fs::write(dir.join("small.txt"), noise(3_000, 4)).unwrap();
         fs::write(dir.join("inner/deep.dat"), noise(20_000, 5)).unwrap();
+        if !excludes.is_empty() {
+            fs::create_dir(dir.join("cache")).unwrap();
+            fs::write(dir.join("cache/c"), noise(700, 6)).unwrap();
+            fs::write(dir.join("one.iso"), noise(30, 7)).unwrap();
+            fs::write(dir.join("inner/two.iso"), noise(4, 8)).unwrap();
+        }
         std::os::unix::fs::symlink("small.txt", dir.join("a-symlink")).unwrap();
         fs::hard_link(dir.join("small.txt"), dir.join("hardlink.txt")).unwrap();
         let acl = std::process::Command::new("setfacl")
@@ -6773,6 +6786,22 @@ mod tables {
         uuid: &str,
         strip_tables: bool,
     ) -> (Layout, MemStore) {
+        let sql = if strip_tables {
+            "DELETE FROM stage_files; DELETE FROM stage_ids;"
+        } else {
+            ""
+        };
+        write_tape_editing(conn, label, uuid, sql)
+    }
+
+    /// [`write_tape`], `sql` run on the on-tape `catalog.db` before it is
+    /// packed.
+    fn write_tape_editing(
+        conn: &Connection,
+        label: &str,
+        uuid: &str,
+        sql: &str,
+    ) -> (Layout, MemStore) {
         let units = write::staged_build_units(conn, cfg()).expect("the staged selection");
         let ids: Vec<i64> = units.iter().map(|u| u.stage_set_id).collect();
         let work = tempfile::tempdir().unwrap();
@@ -6791,11 +6820,10 @@ mod tables {
         let tables = write::generate_tables(conn, &units, &work.path().join("tables")).unwrap();
         let catalog_db = work.path().join("catalog.db");
         db::ontape_catalog::write(conn, &ids, &catalog_db).unwrap();
-        if strip_tables {
-            let c = Connection::open(&catalog_db).unwrap();
-            c.execute_batch("DELETE FROM stage_files; DELETE FROM stage_ids;")
-                .unwrap();
-        }
+        Connection::open(&catalog_db)
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
         let tenant_ids: Vec<i64> = vec![units[0].tenant_id];
         conn.execute(
             "INSERT INTO volumes (label, backend_type, backend_name, media_type, capacity_bytes,
@@ -7195,6 +7223,345 @@ mod tables {
         assert!(
             refusal.contains(UNIT) && refusal.contains("file table"),
             "{refusal}"
+        );
+    }
+
+    // ── 2.5.0: when a version was taken, what it left out, which tapectl
+    // staged it. The rule of all of it: a tape states one of these only when
+    // its writer's catalog recorded it. ──
+
+    /// What a catalog says of its one version and staging, the left-out rows
+    /// last: the facts [`GIVEN`] sets.
+    #[derive(Debug, PartialEq, Default)]
+    struct Said {
+        taken_at: Option<String>,
+        left_out_recorded: bool,
+        staged_at: Option<String>,
+        tapectl_version: Option<String>,
+        tar_command: Option<String>,
+        decrypt_proof: Option<String>,
+        left_out: Vec<db::snapshot_left_out::LeftOut>,
+    }
+
+    /// [`Said`] of a catalog, or of a `catalog.db` off a tape: the columns
+    /// have the same names in both.
+    fn said(conn: &Connection) -> Said {
+        let mut said = conn
+            .query_row(
+                "SELECT s.taken_at, s.left_out_recorded, ss.staged_at, ss.tapectl_version,
+                        ss.tar_command, ss.decrypt_proof
+                   FROM snapshots s JOIN stage_sets ss ON ss.snapshot_id = s.id",
+                [],
+                |r| {
+                    Ok(Said {
+                        taken_at: r.get(0)?,
+                        left_out_recorded: r.get(1)?,
+                        staged_at: r.get(2)?,
+                        tapectl_version: r.get(3)?,
+                        tar_command: r.get(4)?,
+                        decrypt_proof: r.get(5)?,
+                        left_out: Vec::new(),
+                    })
+                },
+            )
+            .unwrap();
+        let id: i64 = conn
+            .query_row("SELECT id FROM snapshots", [], |r| r.get(0))
+            .unwrap();
+        said.left_out = db::snapshot_left_out::load(conn, id).unwrap();
+        said
+    }
+
+    /// Dates and a release no test run has: a value of the day, or of this
+    /// build, is seen for what it is.
+    const GIVEN: &str = "UPDATE snapshots SET taken_at = '2021-02-03 04:05:06';
+         UPDATE stage_sets SET staged_at = '2021-02-04 05:06:07', tapectl_version = '9.8.7',
+                               decrypt_proof = '[\"age1pq1given\"]';";
+
+    /// What a tapectl before 2.5.0 leaves of the same work: the rows as they
+    /// are, none of the new facts. Its `staged_at` and its left-out rows stay,
+    /// as they do in a catalog 2.5.0 finds.
+    const AS_2_4_0: &str = "UPDATE snapshots SET taken_at = NULL, left_out_recorded = 0;
+         UPDATE stage_sets SET tapectl_version = NULL, decrypt_proof = NULL;";
+
+    /// The operator envelope's MANIFEST text and `catalog.db`, and the tenant
+    /// envelope's MANIFEST, of `store`'s tape.
+    fn said_on_tape(from: &Home, layout: &Layout, store: &MemStore) -> (String, Said, String) {
+        let ids = |tenant: &str| {
+            tapectl::crypto::keys::load_tenant_identities(&from.conn, &from.paths.keys_dir, tenant)
+                .unwrap()
+                .identities
+        };
+        let member = |members: &Members, name: &str| {
+            members.iter().find(|(n, _)| n == name).unwrap().1.clone()
+        };
+        let operator = envelopes(layout, store, &ids(OPERATOR));
+        let (_, _, operator) = operator
+            .iter()
+            .find(|(_, label, _)| label == "operator_envelope")
+            .expect("an operator envelope");
+        let tenant = envelopes(layout, store, &ids(TENANT));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.db");
+        fs::write(&path, member(operator, "catalog.db")).unwrap();
+        (
+            String::from_utf8(member(operator, "MANIFEST.toml")).unwrap(),
+            said(&Connection::open(&path).unwrap()),
+            String::from_utf8(member(&tenant[0].2, "MANIFEST.toml")).unwrap(),
+        )
+    }
+
+    /// The keys 2.5.0 adds to a unit's block of MANIFEST.toml.
+    const NEW_KEYS: [&str; 3] = ["staged_by_tapectl", "snapshot_taken_at", "left_out"];
+
+    /// Every fact the writing catalog recorded is on the tape, in the
+    /// MANIFEST of both envelopes and the operator's `catalog.db`; a rebuild
+    /// gives them back exactly; and a copy written from the rebuilt catalog
+    /// states the very same, not the day or the build of the copy.
+    #[test]
+    fn a_rebuild_brings_back_every_fact_the_writing_catalog_recorded() {
+        let h = home_leaving_out(&["*.iso", "cache/"]);
+        // As the commands themselves leave it, before the dates are set.
+        let own = said(&h.conn);
+        assert!(own.taken_at.is_some() && own.staged_at.is_some() && own.left_out_recorded);
+        assert_eq!(
+            own.tapectl_version.as_deref(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+        assert!(own.tar_command.is_some());
+        h.conn.execute_batch(GIVEN).unwrap();
+        let writers = said(&h.conn);
+        assert_eq!(writers.left_out.len(), 3);
+
+        let (layout_a, mut store_a) = write_tape(&h.conn, "T49-A", UUID_A, false);
+        let (manifest, on_tape, tenant) = said_on_tape(&h, &layout_a, &store_a);
+        assert_eq!(on_tape, writers);
+        let block = "staged_by_tapectl = \"9.8.7\"\n\
+             snapshot_taken_at = \"2021-02-03T04:05:06Z\"\n\
+             left_out_files = 3\n\
+             left_out_bytes = 734\n\
+             \n\
+             [[units.left_out]]\n\
+             reason = \"pattern\"\n\
+             pattern = \"*.iso\"\n\
+             files = 2\n\
+             bytes = 34\n\
+             \n\
+             [[units.left_out]]\n\
+             reason = \"pattern\"\n\
+             pattern = \"cache/\"\n\
+             files = 1\n\
+             bytes = 700\n\
+             \n\
+             [[units.slices]]\n";
+        for text in [&manifest, &tenant] {
+            assert!(text.contains(block), "{text}");
+            assert!(!text.contains("one.iso"), "no path is in it: {text}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let dr = lost_home(&h, dir.path());
+        let report = rebuild_tape(&dr, &h, &mut store_a, "T49-A");
+        assert!(report.facts_filled.is_empty(), "inserted: {report:?}");
+        assert_eq!(said(&dr), writers);
+        assert!(rebuild_tape(&dr, &h, &mut store_a, "T49-A").is_noop());
+
+        let staging = tempfile::tempdir().unwrap();
+        stage_again(&dr, &mut store_a, "T49-A", staging.path());
+        let (layout_b, store_b) = write_tape(&dr, "T49-B", UUID_B, false);
+        let (manifest, on_tape, tenant) = said_on_tape(&h, &layout_b, &store_b);
+        assert_eq!(on_tape, writers);
+        for text in [&manifest, &tenant] {
+            assert!(text.contains(block), "{text}");
+        }
+    }
+
+    /// The rule, in its three cases. A version snapshotted before 2.5.0
+    /// states none of the facts, though its rows hold a `staged_at` and a
+    /// left-out list nobody said was whole; one rebuilt from that tape
+    /// records none, not even today's date where it once wrote it; and a copy
+    /// written from the rebuilt catalog states none either.
+    #[test]
+    fn a_fact_no_catalog_recorded_is_on_no_tape_and_in_no_rebuild() {
+        let nothing = |said: &Said, what: &str| {
+            assert_eq!(said, &Said::default(), "{what}");
+        };
+        let no_key = |text: &str, what: &str| {
+            for key in NEW_KEYS {
+                assert!(!text.contains(key), "{what}: {key} in {text}");
+            }
+        };
+        let h = home_leaving_out(&["*.iso", "cache/"]);
+        h.conn.execute_batch(AS_2_4_0).unwrap();
+        let held = said(&h.conn);
+        assert!(
+            held.staged_at.is_some() && held.tar_command.is_some() && held.left_out.len() == 3,
+            "positive control: the catalog has what the tape must not state"
+        );
+
+        // Case 1: the version snapshotted before 2.5.0.
+        let (layout_a, mut store_a) = write_tape(&h.conn, "T49-A", UUID_A, false);
+        let (manifest, on_tape, tenant) = said_on_tape(&h, &layout_a, &store_a);
+        nothing(&on_tape, "case 1, catalog.db");
+        no_key(&manifest, "case 1, the operator's MANIFEST");
+        no_key(&tenant, "case 1, the tenant's MANIFEST");
+
+        // Case 2: rebuilt from that tape.
+        let dir = tempfile::tempdir().unwrap();
+        let dr = lost_home(&h, dir.path());
+        rebuild_tape(&dr, &h, &mut store_a, "T49-A");
+        nothing(&said(&dr), "case 2, the rebuilt catalog");
+
+        // Case 3: a copy written from it, and one from it as 2.4.0 rebuilt
+        // it, with the rebuild's own day in `staged_at`.
+        let staging = tempfile::tempdir().unwrap();
+        stage_again(&dr, &mut store_a, "T49-A", staging.path());
+        for (label, uuid, sql) in [
+            ("T49-B", UUID_B, ""),
+            (
+                "T49-C",
+                "a4900000-0000-4000-8000-0000000000c3",
+                "UPDATE stage_sets SET staged_at = datetime('now')",
+            ),
+        ] {
+            dr.execute_batch(sql).unwrap();
+            let (layout, store) = write_tape(&dr, label, uuid, false);
+            let (manifest, on_tape, tenant) = said_on_tape(&h, &layout, &store);
+            nothing(&on_tape, label);
+            no_key(&manifest, label);
+            no_key(&tenant, label);
+        }
+    }
+
+    /// A catalog rebuilt from a tape that says nothing learns the facts from
+    /// a later tape of the same staging, the day 2.4.0's rebuild invented for
+    /// `staged_at` giving way to the tape's; and what the catalog has is
+    /// never changed by any tape.
+    #[test]
+    fn a_later_tape_fills_in_what_an_earlier_one_did_not_say_and_overwrites_nothing() {
+        let h = home_leaving_out(&["*.iso", "cache/"]);
+        h.conn.execute_batch(GIVEN).unwrap();
+        let writers = said(&h.conn);
+        let (_, mut full) = write_tape(&h.conn, "T49-B", UUID_B, false);
+        h.conn.execute_batch(AS_2_4_0).unwrap();
+        let (_, mut silent) = write_tape(&h.conn, "T49-A", UUID_A, false);
+
+        let dir = tempfile::tempdir().unwrap();
+        let dr = lost_home(&h, dir.path());
+        rebuild_tape(&dr, &h, &mut silent, "T49-A");
+        assert_eq!(said(&dr), Said::default());
+        dr.execute(
+            "UPDATE stage_sets SET staged_at = '2024-04-04 04:04:04'",
+            [],
+        )
+        .unwrap();
+        let report = rebuild_tape(&dr, &h, &mut full, "T49-B");
+        assert_eq!(
+            report.facts_filled,
+            [format!("{UNIT} v1"), format!("the staging of {UNIT} v1")]
+        );
+        assert!(!report.is_noop());
+        assert_eq!(said(&dr), writers);
+
+        // Nothing is overwritten, by a tape that says otherwise or by one
+        // that says nothing.
+        let mine = "UPDATE snapshots SET taken_at = '2020-01-01 00:00:00';
+             DELETE FROM snapshot_left_out;
+             UPDATE stage_sets SET staged_at = '2020-01-02 00:00:00', tapectl_version = '1.1.1',
+                    tar_command = 'mine', decrypt_proof = '[]';";
+        dr.execute_batch(mine).unwrap();
+        let before = said(&dr);
+        for (store, label) in [(&mut full, "T49-B"), (&mut silent, "T49-A")] {
+            let report = rebuild_tape(&dr, &h, store, label);
+            assert!(report.facts_filled.is_empty(), "{label}: {report:?}");
+            assert_eq!(said(&dr), before, "{label}");
+        }
+    }
+
+    /// A version this catalog snapshotted itself before 2.5.0 is dated by
+    /// its own row and keeps the left-out rows it has: a tape adds nothing.
+    /// And a rebuilt version that has some left-out rows, not known to be all
+    /// of them, keeps those too.
+    #[test]
+    fn a_tape_adds_nothing_to_the_catalogs_own_snapshot() {
+        let h = home_leaving_out(&["*.iso", "cache/"]);
+        h.conn.execute_batch(GIVEN).unwrap();
+        let (_, mut full) = write_tape(&h.conn, "T49-A", UUID_A, false);
+        h.conn.execute_batch(AS_2_4_0).unwrap();
+        let before = said(&h.conn);
+        let report = rebuild_tape(&h.conn, &h, &mut full, "T49-A");
+        assert!(report.facts_filled.is_empty(), "{report:?}");
+        assert_eq!(said(&h.conn), before);
+
+        let dir = tempfile::tempdir().unwrap();
+        let dr = lost_home(&h, dir.path());
+        rebuild_tape(&dr, &h, &mut full, "T49-A");
+        dr.execute_batch(
+            "UPDATE snapshots SET taken_at = NULL, left_out_recorded = 0;
+             DELETE FROM snapshot_left_out WHERE seq > 0;",
+        )
+        .unwrap();
+        rebuild_tape(&dr, &h, &mut full, "T49-A");
+        let after = said(&dr);
+        assert_eq!(after.taken_at.as_deref(), Some("2021-02-03 04:05:06"));
+        assert_eq!((after.left_out_recorded, after.left_out.len()), (false, 1));
+    }
+
+    /// The tape's facts are of the tape's content. A version whose content is
+    /// not the tape's, though a stage set of it is (an earlier build merged
+    /// the two), is not dated by the tape; the staging, which is the tape's by
+    /// its ciphertext, is.
+    #[test]
+    fn a_version_with_other_content_is_not_dated_by_the_tape() {
+        let h = home_leaving_out(&["*.iso", "cache/"]);
+        h.conn.execute_batch(GIVEN).unwrap();
+        let (_, mut full) = write_tape(&h.conn, "T49-B", UUID_B, false);
+        h.conn.execute_batch(AS_2_4_0).unwrap();
+        let (_, mut silent) = write_tape(&h.conn, "T49-A", UUID_A, false);
+        let dir = tempfile::tempdir().unwrap();
+        let dr = lost_home(&h, dir.path());
+        rebuild_tape(&dr, &h, &mut silent, "T49-A");
+        let changed = dr
+            .execute(
+                "UPDATE file_versions SET sha256 = zeroblob(32), size_bytes = size_bytes + 1
+                  WHERE sha256 IS NOT NULL",
+                [],
+            )
+            .unwrap();
+        assert!(changed > 0, "the content must differ");
+        let report = rebuild_tape(&dr, &h, &mut full, "T49-B");
+        let after = said(&dr);
+        assert_eq!(
+            (after.taken_at, after.left_out_recorded, after.left_out),
+            (None, false, vec![]),
+            "{report:?}"
+        );
+        assert_eq!(after.tapectl_version.as_deref(), Some("9.8.7"));
+        assert_eq!(report.facts_filled, [format!("the staging of {UNIT} v1")]);
+    }
+
+    /// The MANIFEST is the fallback where `catalog.db` does not say: it gives
+    /// the day and the tapectl. It has no paths, so it never makes a
+    /// left-out list, and the list stays not recorded.
+    #[test]
+    fn the_manifest_alone_gives_the_day_and_the_tapectl_and_no_list() {
+        let h = home_leaving_out(&["*.iso", "cache/"]);
+        h.conn.execute_batch(GIVEN).unwrap();
+        let silent_db = "UPDATE snapshots SET taken_at = NULL, left_out_recorded = 0;
+             DELETE FROM snapshot_left_out;
+             UPDATE stage_sets SET staged_at = NULL, tapectl_version = NULL, tar_command = NULL,
+                                   decrypt_proof = NULL;";
+        let (_, mut store) = write_tape_editing(&h.conn, "T49-A", UUID_A, silent_db);
+        let dir = tempfile::tempdir().unwrap();
+        let dr = lost_home(&h, dir.path());
+        rebuild_tape(&dr, &h, &mut store, "T49-A");
+        assert_eq!(
+            said(&dr),
+            Said {
+                taken_at: Some("2021-02-03 04:05:06".into()),
+                tapectl_version: Some("9.8.7".into()),
+                ..Said::default()
+            }
         );
     }
 }

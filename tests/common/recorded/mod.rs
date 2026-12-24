@@ -430,6 +430,31 @@ pub fn catalog_rebuild_from_the_recorded_tape_matches_expected(f: &Fixture) {
                 |r| r.get(0),
             )
             .unwrap_or_else(|e| panic!("{ctx}: unit {}'s stage set not rebuilt: {e}", u.name));
+        // This tape was written before 2.5.0: it does not say when the
+        // version was taken, what it left out, or when and by which tapectl
+        // it was staged, so none of it is recorded; above all, not the day
+        // of this rebuild. (That it reads at all, its `catalog.db` having
+        // none of those columns, is the rebuild above.)
+        let said: String = home
+            .conn
+            .query_row(
+                "SELECT quote(s.taken_at) || quote(s.left_out_recorded) || quote(ss.staged_at)
+                        || quote(ss.tapectl_version) || quote(ss.tar_command)
+                        || quote(ss.decrypt_proof)
+                        || (SELECT COUNT(*) FROM snapshot_left_out)
+                   FROM stage_sets ss
+                   JOIN snapshots s ON s.id = ss.snapshot_id
+                   JOIN units u ON u.id = s.unit_id
+                  WHERE u.name = ?1 AND s.version = ?2",
+                rusqlite::params![&u.name, u.version],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            said, "NULL0NULLNULLNULLNULL0",
+            "{ctx}: unit {}: a fact its tape does not state",
+            u.name
+        );
         let rows = file_rows(&home.conn, &u.name, u.version);
         let want_rows: BTreeMap<String, (String, u64, Option<String>)> = u
             .path
