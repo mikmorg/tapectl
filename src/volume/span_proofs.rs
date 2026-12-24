@@ -718,10 +718,15 @@ const T94: [&str; 3] = ["SPN94-T1", "SPN94-T2", "SPN94-T3"];
 /// measured, the files before slice 1 grew from 708,608 to 724,992 bytes and
 /// slice 16 now ends at 2,809,856, so the figure moved by the same 16,384
 /// bytes: three blocks into slice 17 at nominal and 3.9 blocks before slice 16
-/// ends at 1% sooner, as before. 2,609,152 bytes is the rest of the figure: a
-/// change to any other file before `S`'s slice 1 still moves it by hand, as
-/// above.
-const CAP94: u64 = 2_609_152 + RESTORE_SH_BLOCKS * BS as u64;
+/// ends at 1% sooner, as before. From 2.5.0 the MANIFEST and the operator's
+/// `catalog.db` carry when each version was taken, what it left out and how it
+/// was staged: measured, the files before slice 1 are 860,160 bytes and slice
+/// 16 ends at 2,945,024 (RESTORE.sh 77 blocks), so the figure moved by 32,768
+/// bytes (8 blocks): three blocks into slice 17 at nominal and 4.2 blocks
+/// before slice 16 ends at 1% sooner. 2,641,920 bytes is the rest of the
+/// figure: a change to any other file before `S`'s slice 1 still moves it by
+/// hand, as above.
+const CAP94: u64 = 2_641_920 + RESTORE_SH_BLOCKS * BS as u64;
 /// File 2's size in blocks: RESTORE.sh, padded to the block.
 const RESTORE_SH_BLOCKS: u64 = (crate::volume::heir::RESTORE_SH.len() as u64).div_ceil(BS as u64);
 
