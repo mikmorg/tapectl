@@ -892,8 +892,8 @@ Else Fails".
    says which name the writing host gave each id; a restore shows it and never acts on it.
 
    **How old is it, and is it the whole folder?** The envelope's `MANIFEST.toml` says, on a
-   tape written by 2.5.0 or later (it is the file `--find-envelope` reads; File 1 on the tape
-   shows how to open an envelope by hand). In the unit's block, `snapshot_taken_at` is when the
+   tape written by 2.5.0 or later. RESTORE.sh does not print it: open the envelope by hand, as
+   File 1 on the tape shows, into a folder `env`. In the unit's block, `snapshot_taken_at` is when the
    version was taken (UTC), `staged_by_tapectl` the tapectl that made its slices, and
    `left_out_files` and `left_out_bytes` what the snapshot did not archive, with one
    `[[units.left_out]]` table for each exclusion pattern. `left_out_files = 0` means that nothing

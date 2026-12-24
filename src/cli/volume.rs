@@ -4567,6 +4567,21 @@ fn render_verification_history(verifications: &[VerificationRow]) -> String {
     out
 }
 
+/// The end of `volume info`'s "Units carried" line: the oldest and newest day
+/// a version here was taken, or, when any of them has none, how many units
+/// that is.
+fn units_taken(first: Option<&str>, last: Option<&str>, undated: usize) -> String {
+    use crate::render::{table_time, NOT_RECORDED};
+    match (first, last) {
+        (Some(a), Some(b)) if a != b => format!(", {} .. {}", table_time(a), table_time(b)),
+        (Some(a), _) => format!(", {}", table_time(a)),
+        _ => format!(
+            ", when {undated} of them {} taken is {NOT_RECORDED}",
+            if undated == 1 { "was" } else { "were" }
+        ),
+    }
+}
+
 fn print_volume_info(info: &VolumeInfo) {
     println!("Volume: {}", info.label);
     println!("{}", info.status_line());
@@ -4639,22 +4654,11 @@ fn print_volume_info(info: &VolumeInfo) {
             info.unit_count,
             crate::util::format_bytes_binary(info.unit_total_bytes),
             crate::render::plural(info.tenants.len() as i64, "tenant", "tenants"),
-            match (&info.units_first_seen, &info.units_last_seen) {
-                (Some(a), Some(b)) if a != b => format!(
-                    ", {} .. {}",
-                    crate::render::table_time(a),
-                    crate::render::table_time(b)
-                ),
-                (Some(a), _) => format!(", {}", crate::render::table_time(a)),
-                _ => format!(
-                    ", when {} of them taken is {}",
-                    match info.units_undated {
-                        1 => "1 was".to_string(),
-                        n => format!("{n} were"),
-                    },
-                    crate::render::NOT_RECORDED
-                ),
-            },
+            units_taken(
+                info.units_first_seen.as_deref(),
+                info.units_last_seen.as_deref(),
+                info.units_undated,
+            ),
         );
         let shown = info.units.as_deref().unwrap_or(&info.largest_units);
         for u in shown {
@@ -5170,6 +5174,26 @@ fn abort_json(label: &str, seal: &write::AbortSeal) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `volume info`'s days are the versions' own; one undated version and
+    /// neither end is known, which the line says.
+    #[test]
+    fn the_units_carried_line_says_when_a_day_is_not_recorded() {
+        let (a, b) = ("2021-01-01 00:00:00", "2022-02-02 02:02:02");
+        assert_eq!(
+            units_taken(Some(a), Some(b), 0),
+            ", 2021-01-01 00:00 UTC .. 2022-02-02 02:02 UTC"
+        );
+        assert_eq!(units_taken(Some(a), Some(a), 0), ", 2021-01-01 00:00 UTC");
+        assert_eq!(
+            units_taken(None, None, 1),
+            ", when 1 of them was taken is not recorded"
+        );
+        assert_eq!(
+            units_taken(None, None, 3),
+            ", when 3 of them were taken is not recorded"
+        );
+    }
 
     /// review10 A8 (item 360 Q99): `writable: false` only on the one outcome
     /// whose volume cannot be written again; the others keep their four keys.
