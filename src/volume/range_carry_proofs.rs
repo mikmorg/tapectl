@@ -1831,3 +1831,483 @@ fn the_sets_a_rewrite_adds_follow_every_carried_set_owed_first() {
     expected.push((ADDED9.to_string(), 1));
     assert_eq!(laid_on(&h, "ABC-T2R"), expected);
 }
+
+// ── the steps of a compaction, where a rewrite had the same rule ──
+
+/// A compaction carries a run whose neighbour is held by a volume no full
+/// readback covers (a quick confirm): a copy is what counts, and slice 3 was
+/// never this compaction's.
+#[test]
+fn another_holder_without_a_full_readback_does_not_stop_a_compaction() {
+    let mut h = Home::new(None, 1, "64K");
+    h.unit(
+        TENANT_ONE,
+        B1,
+        files("bravo-reel", &[50_000, 50_000, 50_000], 2),
+    );
+    h.stage(B1);
+    for label in [R1[0], R1[1], "RNG-C"] {
+        h.volume(label);
+    }
+    write_full(&mut h, R1[0], Warn::InSlice(B1, 2));
+    h.write(R1[1], Warn::Never); // a quick confirm: write_verified = 0
+    compact_read_from(&h, R1[0]).unwrap_or_else(|e| panic!("{e}"));
+    write_full(&mut h, "RNG-C", Warn::Never);
+    assert_eq!(
+        recorded::recorded_ranges(&h.conn, "RNG-C").unwrap(),
+        [range(B1, 1, 2)]
+    );
+    compact_finish(&h, R1[0]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(slice_copies(&h.conn, B1), [1, 1, 1]);
+}
+
+/// A compaction whose destination ends early: `compact-finish` refuses while
+/// the source alone holds a slice. The release after the write counts the
+/// source's own copy, so it can take slices the next destination needs: the
+/// way on is `compact-read` again, then a `volume write` onto another
+/// cartridge. Then the source is retired and the unit restores from the two.
+#[test]
+fn a_compaction_whose_destination_ends_early_finishes_onto_another_cartridge() {
+    for floor in [2, 1] {
+        a_short_destination_is_followed_by_another(floor);
+    }
+}
+
+fn a_short_destination_is_followed_by_another(floor: u32) {
+    let mut h = Home::new(None, 1, "64K");
+    h.unit(
+        TENANT_ONE,
+        B1,
+        files("bravo-reel", &[50_000, 50_000, 50_000], 2),
+    );
+    h.stage(B1);
+    for label in ["WHL-T1", "WHL-C1", "WHL-C2"] {
+        h.volume(label);
+    }
+    write_full(&mut h, "WHL-T1", Warn::Never);
+    h.config.defaults.min_copies = floor as _;
+    compact_read_from(&h, "WHL-T1").unwrap_or_else(|e| panic!("{e}"));
+    write_full(&mut h, "WHL-C1", Warn::InSlice(B1, 2));
+    assert_eq!(
+        recorded::recorded_ranges(&h.conn, "WHL-C1").unwrap(),
+        [range(B1, 1, 2)]
+    );
+    let err = compact_finish(&h, "WHL-T1")
+        .expect_err("slice 3 is on the source alone")
+        .to_string();
+    assert!(
+        err.contains("1 live slice(s) have no copy on another volume"),
+        "{err}"
+    );
+    assert_eq!(volume_status(&h.conn, "WHL-T1"), "sealed");
+    compact_read_from(&h, "WHL-T1").unwrap_or_else(|e| panic!("{e}"));
+    write_full(&mut h, "WHL-C2", Warn::Never);
+    let laid = laid_on(&h, "WHL-C2");
+    assert_eq!(laid.last(), Some(&(B1.to_string(), 3)), "{laid:?}");
+    compact_finish(&h, "WHL-T1").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(volume_status(&h.conn, "WHL-T1"), "retired");
+    let mut b = bay(&h, "WHL-C1", &[Reply::Load("WHL-C2")]);
+    let (r, dest) = restore(
+        &h,
+        B1,
+        What::Unit,
+        Some("WHL-C1"),
+        &RestoreOptions::default(),
+        &mut b,
+    );
+    r.unwrap_or_else(|e| panic!("restore: {e}"));
+    assert_restored(&h, B1, dest.path());
+}
+
+/// The other holder is quarantined: slice 3 has no live holder and its staged
+/// file was released, so the compaction's write owes a slice nothing can
+/// write. It is refused before the tape is touched, and the source stays.
+#[test]
+fn a_quarantined_other_holder_refuses_a_compactions_write() {
+    let mut h = range_only_home();
+    h.conn
+        .execute(
+            "UPDATE volumes SET observed_condition = 'quarantined' WHERE label = ?1",
+            params![R1[1]],
+        )
+        .unwrap();
+    h.volume("RNG-C");
+    let on_tape = h.tapes["RNG-C"].files.len();
+    compact_read_from(&h, R1[0]).unwrap_or_else(|e| panic!("{e}"));
+    let err = try_write_full(&mut h, "RNG-C", Warn::Never)
+        .expect_err("slice 3 is owed and nothing can write it")
+        .to_string();
+    assert!(err.contains("slice 3"), "{err}");
+    assert_nothing_written(&h, "RNG-C", on_tape);
+    compact_finish(&h, R1[0]).expect_err("the source alone holds 1-2");
+    assert_eq!(volume_status(&h.conn, R1[0]), "sealed");
+}
+
+/// Slices already staged that the write would not plan (their copies meet
+/// the floor and no source carries them) cannot make the run a compaction
+/// writes break, so they do not refuse its read (8-C2). Tape 1's slices 1-2
+/// are staged by `read-slices`, then tape 3 (5-6) is compacted: the write
+/// lays only 5-6.
+#[test]
+fn staged_slices_the_write_would_not_plan_do_not_refuse_a_compaction() {
+    let mut h = three_tape_span_home();
+    let mut store = copy_of(&h.tapes[S8_TAPES[0]]);
+    recovery::read_slices(
+        &h.conn,
+        &h.config,
+        S8_TAPES[0],
+        S8,
+        None,
+        &mut store,
+        ContactSite::new(
+            &h.config,
+            Operation::VolumeReadSlices,
+            DEVICE,
+            Medium::NoBackend,
+        ),
+    )
+    .unwrap();
+    let read = compact_read_from(&h, S8_TAPES[2]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(read.slices_read, 2, "the two slices the source held");
+    h.volume("SPL-C");
+    write_full(&mut h, "SPL-C", Warn::Never);
+    assert_eq!(
+        recorded::recorded_ranges(&h.conn, "SPL-C").unwrap(),
+        [range(S8, 5, 6)],
+        "the run the source held, and only it"
+    );
+}
+
+/// 8-3: a compaction lays the stagings in the order the source held them
+/// (`volume-format-v3.md` §5.4), owed runs both, and not in unit-name order.
+#[test]
+fn a_compaction_lays_the_carried_stagings_in_the_order_the_source_held_them() {
+    let mut h = Home::new(None, 1, "64K");
+    h.unit(TENANT_ONE, TAIL8, files("tail-reel", &[50_000; 3], 21));
+    h.stage(TAIL8);
+    for label in ORDER_TAPES {
+        h.volume(label);
+    }
+    write_full(&mut h, ORDER_TAPES[0], Warn::InSlice(TAIL8, 2));
+    h.unit(TENANT_TWO, HEAD8, files("head-reel", &[50_000; 3], 22));
+    h.stage(HEAD8);
+    write_full(&mut h, ORDER_TAPES[1], Warn::InSlice(HEAD8, 2));
+    write_full(&mut h, ORDER_TAPES[2], Warn::Never);
+    let source = [
+        (TAIL8.to_string(), 3),
+        (HEAD8.to_string(), 1),
+        (HEAD8.to_string(), 2),
+    ];
+    assert_eq!(laid_on(&h, ORDER_TAPES[1]), source, "the tail first");
+    h.volume("ORD-C");
+    compact_read_from(&h, ORDER_TAPES[1]).unwrap_or_else(|e| panic!("{e}"));
+    write_full(&mut h, "ORD-C", Warn::Never);
+    assert_eq!(laid_on(&h, "ORD-C"), source, "the source's order");
+}
+
+/// Item 305: whatever else is staged goes onto a compaction's tape after
+/// every carried set, owed first (item 289's order among them): a set with
+/// its tail owed (`OWED9`, a range on another tape) before a set queued
+/// (`ADDED9`, first by name).
+#[test]
+fn the_sets_staged_beside_a_compaction_follow_every_carried_set_owed_first() {
+    let mut h = tail_whole_head_home();
+    h.volume("ABC-T4");
+    h.unit(TENANT_ONE, OWED9, files("owed-nine", &[50_000; 3], 34));
+    h.stage(OWED9);
+    write_full(&mut h, "ABC-T4", Warn::InSlice(OWED9, 2));
+    h.unit(TENANT_TWO, ADDED9, files("added-nine", &[20_000], 35));
+    h.stage(ADDED9);
+    h.volume("ABC-C");
+    compact_read_from(&h, ABC_TAPES[1]).unwrap_or_else(|e| panic!("{e}"));
+    write_full(&mut h, "ABC-C", Warn::Never);
+    let mut expected = a_c_b();
+    expected.push((OWED9.to_string(), 3));
+    expected.push((ADDED9.to_string(), 1));
+    assert_eq!(laid_on(&h, "ABC-C"), expected);
+}
+
+// ── the by-hand way onto the source's own cartridge ──
+
+/// `volume retire`, `--yes`.
+fn retire(h: &Home, label: &str) -> Result<()> {
+    crate::cli::volume::volume_retire(
+        &h.conn,
+        &h.config,
+        label,
+        crate::cli::Globals {
+            yes: true,
+            ..crate::cli::Globals::default()
+        },
+    )
+}
+
+/// What `cartridge erase` of `label`'s cartridge leaves: the cartridge
+/// blank, the volume erased, the cartridge available (the real erase needs a
+/// drive).
+fn erase_cartridge_of(h: &mut Home, label: &str) {
+    let c = &h.conn;
+    let volume = volume_id(c, label);
+    assert!(
+        crate::policy::coverage::is_given_up(c, volume).unwrap(),
+        "`cartridge erase` refuses a volume still in service"
+    );
+    let barcode = format!("{label}-STK");
+    let (cartridge, was): (i64, String) = c
+        .query_row(
+            "SELECT id, status FROM cartridges WHERE barcode = ?1",
+            params![barcode],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let tx = c.unchecked_transaction().unwrap();
+    crate::destructive::record_cartridge_erased(
+        &tx,
+        crate::destructive::ErasedBy::TheErase,
+        (cartridge, &barcode, &was),
+        &[(volume, "retired")],
+        "available",
+        None,
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    h.tapes.insert(label.to_string(), MemStore::new(BS));
+}
+
+/// `volume init LABEL` on `source`'s erased cartridge.
+fn init_on_cartridge_of(h: &mut Home, source: &str, label: &str) {
+    let mut medium = h.tapes.remove(source).expect("the cartridge's medium");
+    write::volume_init(
+        &h.conn,
+        &h.config,
+        write::InitRequest {
+            label,
+            flags: write::WriteFlags::default(),
+            generation: None,
+            cartridge: write::CartridgeNaming {
+                cartridge: Some(&format!("{source}-STK")),
+                barcode: None,
+            },
+        },
+        write::WriteDrive::over(DEVICE, BS, &mut medium),
+    )
+    .unwrap_or_else(|e| panic!("volume init {label}: {e}"));
+    h.tapes.insert(label.to_string(), medium);
+}
+
+/// The operator guide's "Compacting in place": `compact-read`, `volume
+/// retire`, `cartridge erase`, then a write onto the same cartridge, of a
+/// source whose every slice another volume holds. The source holds a unit
+/// whole or a range of it, and the copies left after the retirement are below
+/// the floor or meet it: the new volume holds what the source held, and the
+/// unit restores from it. Proven on virtual tape too (2026-12-23), with the
+/// real `cartridge erase`.
+#[test]
+fn a_volume_with_another_copy_is_compacted_onto_its_own_cartridge_by_hand() {
+    for (span, floor_after) in [(false, 2), (false, 1), (true, 2), (true, 1)] {
+        let what = format!("span {span}, floor {floor_after}");
+        let mut h = Home::new(None, 2, "64K");
+        h.unit(TENANT_ONE, B1, files("bravo-reel", &[50_000; 3], 2));
+        h.stage(B1);
+        let tapes: &[&str] = if span {
+            &["HND-A", "HND-B", "HND-A2"]
+        } else {
+            &["HND-A", "HND-B"]
+        };
+        for (i, label) in tapes.iter().enumerate() {
+            h.volume(label);
+            let warn = if span && i == 0 {
+                Warn::InSlice(B1, 2)
+            } else {
+                Warn::Never
+            };
+            write_full(&mut h, label, warn);
+        }
+        assert_eq!(slice_copies(&h.conn, B1), [2, 2, 2], "{what}");
+        assert_eq!(slices_in_staging(&h), 0, "{what}: released");
+        h.config.defaults.min_copies = floor_after;
+
+        compact_read_from(&h, "HND-A").unwrap_or_else(|e| panic!("{what}: {e}"));
+        retire(&h, "HND-A").unwrap_or_else(|e| panic!("{what}: {e}"));
+        erase_cartridge_of(&mut h, "HND-A");
+        init_on_cartridge_of(&mut h, "HND-A", "HND-N");
+        write_full(&mut h, "HND-N", Warn::Never);
+        let held: Vec<_> = (1..=if span { 2 } else { 3 })
+            .map(|n| (B1.to_string(), n))
+            .collect();
+        assert_eq!(laid_on(&h, "HND-N"), held, "{what}: what the source held");
+        assert_eq!(slice_copies(&h.conn, B1), [2, 2, 2], "{what}");
+        assert_eq!(volume_status(&h.conn, "HND-A"), "erased", "{what}");
+        // The new volume alone, or with the span's other tape.
+        h.conn
+            .execute(
+                "UPDATE volumes SET observed_condition = 'quarantined' WHERE label = 'HND-B'",
+                [],
+            )
+            .unwrap();
+        let after: &[Reply] = if span { &[Reply::Load("HND-A2")] } else { &[] };
+        let mut b = bay(&h, "HND-N", after);
+        let (r, dest) = restore(
+            &h,
+            B1,
+            What::Unit,
+            Some("HND-N"),
+            &RestoreOptions::default(),
+            &mut b,
+        );
+        r.unwrap_or_else(|e| panic!("{what}: restore: {e}"));
+        assert_restored(&h, B1, dest.path());
+    }
+}
+
+/// Where the source alone holds a slice there is no way onto its own
+/// cartridge: `volume retire` refuses, `--yes` or not, before anything is
+/// lost, and the staged slices go onto another cartridge.
+#[test]
+fn a_volume_holding_the_only_copy_is_not_compacted_in_place() {
+    let mut h = range_only_home();
+    compact_read_from(&h, R1[0]).unwrap_or_else(|e| panic!("{e}"));
+    let err = retire(&h, R1[0]).expect_err("the only copy").to_string();
+    assert!(err.contains("LAST eligible copy"), "{err}");
+    assert_eq!(volume_status(&h.conn, R1[0]), "sealed");
+    h.volume("RNG-C");
+    write_full(&mut h, "RNG-C", Warn::Never);
+    retire(&h, R1[0]).unwrap_or_else(|e| panic!("another copy exists now: {e}"));
+}
+
+// ── a `volume rewrite` an earlier tapectl left unfinished ──
+
+/// Where `volume rewrite` (until 2.4.0) could stop once its source was
+/// retired, as the catalog shows it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Stop {
+    /// The erase failed or never ran.
+    Retired,
+    /// The cartridge erased, no new volume yet.
+    Erased,
+    /// The new volume initialised, its write failed or never ran.
+    Initialized,
+    /// The new volume sealed short of the slices.
+    Short,
+}
+
+/// Compare by hand with what the command itself left (it ran, before its
+/// removal, over the same home): the source retired by an event that names
+/// it, the slices staged under `compact-<SOURCE>`, and its two rows.
+fn left_by_a_rewrite(stop: Stop) -> Home {
+    let mut h = range_only_home();
+    compact_read_from(&h, R1[0]).unwrap_or_else(|e| panic!("{e}"));
+    let source = volume_id(&h.conn, R1[0]);
+    let state = match stop {
+        Stop::Retired => "retired",
+        Stop::Erased => "erased",
+        Stop::Initialized | Stop::Short => "initialized",
+    };
+    h.conn
+        .execute(
+            "UPDATE volumes SET status = 'retired' WHERE id = ?1",
+            params![source],
+        )
+        .unwrap();
+    h.conn
+        .execute(
+            "INSERT INTO events (entity_type, entity_id, entity_label, action, field,
+                                 old_value, new_value, details)
+             VALUES ('volume', ?1, ?2, 'retired', 'status', 'sealed', 'retired', ?3)",
+            params![
+                source,
+                R1[0],
+                r#"{"by":"volume rewrite","consent":"typed_flag","destination":"RNG-N"}"#
+            ],
+        )
+        .unwrap();
+    h.conn
+        .execute(
+            "UPDATE cartridges SET status = 'pending_erase' WHERE barcode = 'RNG-T1-STK'",
+            [],
+        )
+        .unwrap();
+    h.conn
+        .execute(
+            "INSERT INTO pending_rewrites (source_volume_id, destination_label, consent, state,
+                                           window_opened_at)
+             VALUES (?1, 'RNG-N', 'typed_flag', ?2, datetime('now'))",
+            params![source, state],
+        )
+        .unwrap();
+    h.conn
+        .execute(
+            "INSERT INTO pending_rewrite_sets (rewrite_id, stage_set_id) VALUES (?1, ?2)",
+            params![h.conn.last_insert_rowid(), stage_set_of(&h.conn, B1)],
+        )
+        .unwrap();
+    if stop != Stop::Retired {
+        erase_cartridge_of(&mut h, R1[0]);
+    }
+    if matches!(stop, Stop::Initialized | Stop::Short) {
+        init_on_cartridge_of(&mut h, R1[0], "RNG-N");
+    }
+    if stop == Stop::Short {
+        try_write_full(&mut h, "RNG-N", Warn::InSlice(B1, 1)).unwrap();
+    }
+    h
+}
+
+/// A catalog that holds an unfinished rewrite has a way on with the ordinary
+/// commands, from every step it could stop at, whatever the volume held
+/// alone: the staged slices are a `volume write`'s to take. The two tables
+/// that recorded it are read by nothing.
+#[test]
+fn a_rewrite_left_unfinished_is_finished_by_an_ordinary_write() {
+    for stop in [Stop::Retired, Stop::Erased, Stop::Initialized, Stop::Short] {
+        let mut h = left_by_a_rewrite(stop);
+        // The new volume of the rewrite where it stands ready, else another.
+        let dest = match stop {
+            Stop::Erased => {
+                init_on_cartridge_of(&mut h, R1[0], "RNG-N");
+                "RNG-N"
+            }
+            Stop::Initialized => "RNG-N",
+            Stop::Retired | Stop::Short => {
+                h.volume("RNG-X");
+                "RNG-X"
+            }
+        };
+        write_full(&mut h, dest, Warn::Never);
+        assert_eq!(
+            laid_on(&h, dest),
+            [(B1.to_string(), 1), (B1.to_string(), 2)],
+            "{stop:?}: the slices the source held alone"
+        );
+        assert_eq!(slices_in_staging(&h), 0, "{stop:?}: staging is released");
+        assert_eq!(snapshot_status(&h.conn, B1), "current", "{stop:?}");
+        let mut b = bay(&h, dest, &[Reply::Load(R1[1])]);
+        let (r, to) = restore(
+            &h,
+            B1,
+            What::Unit,
+            Some(dest),
+            &RestoreOptions::default(),
+            &mut b,
+        );
+        r.unwrap_or_else(|e| panic!("{stop:?}: restore: {e}"));
+        assert_restored(&h, B1, to.path());
+    }
+}
+
+/// The staging lost as well, while the retired source's tape is not yet
+/// erased: a retired volume still reads, so `volume compact-read` stages its
+/// slices again.
+#[test]
+fn a_rewrite_that_stopped_before_its_erase_is_read_again_from_its_source() {
+    let mut h = left_by_a_rewrite(Stop::Retired);
+    let staged =
+        std::path::Path::new(&h.config.staging.directory).join(format!("compact-{}", R1[0]));
+    assert!(staged.is_dir(), "{staged:?}");
+    std::fs::remove_dir_all(&staged).unwrap();
+    assert_eq!(slices_in_staging(&h), 0);
+    h.volume("RNG-X");
+    compact_read_from(&h, R1[0]).unwrap_or_else(|e| panic!("{e}"));
+    write_full(&mut h, "RNG-X", Warn::Never);
+    assert_eq!(slice_copies(&h.conn, B1), [1, 1, 1]);
+}
