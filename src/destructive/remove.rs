@@ -68,7 +68,12 @@ pub(crate) struct Removed {
 /// `pending` (bytes reached the tape). A row still `planned` counts: its
 /// session can be taken up. A range of a version across tapes is a `writes`
 /// row too, and so is what a deposited volume holds. Beside them, a stage
-/// running now.
+/// running now, and a volume a `catalog rebuild` marked as holding a version
+/// of the unit that is not the catalog's
+/// ([`crate::volume::rebuild::version_conflicts_pending`]): it wrote no
+/// `writes` row for it. That mark ends when a rebuild of the tape finds the
+/// version the same, whose `writes` row then holds the unit, or when the
+/// volume is given up.
 pub(crate) fn holders(conn: &Connection, unit_id: i64) -> Result<Vec<String>> {
     let writes: Vec<(i64, String, String, bool)> = conn
         .prepare(
@@ -101,6 +106,22 @@ pub(crate) fn holders(conn: &Connection, unit_id: i64) -> Result<Vec<String>> {
             format!("v{version}: {what} \"{label}\"")
         })
         .collect();
+
+    let uuid: String = conn.query_row("SELECT uuid FROM units WHERE id = ?1", [unit_id], |r| {
+        r.get(0)
+    })?;
+    held.extend(
+        crate::volume::rebuild::version_conflicts_pending(conn, None)?
+            .into_iter()
+            .filter(|c| c.unit_uuid == uuid)
+            .map(|c| {
+                format!(
+                    "v{}: volume \"{}\" holds a version of that number that is not the \
+                     catalog's; `tapectl audit` says how to read it and how that ends",
+                    c.version, c.volume
+                )
+            }),
+    );
 
     let sets: Vec<(i64, i64, String)> = conn
         .prepare(
@@ -562,6 +583,45 @@ mod tests {
             plan_remove(&conn, &config, "nobody"),
             Err(TapectlError::UnitNotFound(_))
         ));
+    }
+
+    /// A volume a rebuild marked as holding other content under the unit's
+    /// version holds the unit, though no `writes` row says so. The mark has
+    /// two ends, so the refusal is no dead end: the volume given up (`volume
+    /// retire`), after which the unit is taken; or a rebuild of the tape that
+    /// finds the version the same, which records the tape's write, and that
+    /// then holds the unit by itself.
+    #[test]
+    fn a_volume_marked_with_another_version_of_the_unit_holds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (conn, config) = (catalog(), config(dir.path()));
+        seed(&conn, dir.path(), 1);
+        conn.execute_batch(
+            "INSERT INTO volumes (label, backend_type, backend_name, capacity_bytes, status)
+                  VALUES ('L-9', 'lto', 'lto0', 1000, 'sealed');",
+        )
+        .unwrap();
+        crate::volume::rebuild::mark_for_test(&conn, "L-9", "differ");
+        assert!(
+            plan_remove(&conn, &config, "unit1").is_ok(),
+            "control: the mark is another unit's"
+        );
+        conn.execute(
+            "UPDATE units SET uuid = 'uuid-other' WHERE name = 'unit1'",
+            [],
+        )
+        .unwrap();
+        let said = refusal(&conn, &config, "unit1");
+        assert!(
+            said.contains("v3: volume \"L-9\" holds a version") && said.contains("tapectl audit"),
+            "{said}"
+        );
+        conn.execute(
+            "UPDATE volumes SET status = 'retired' WHERE label = 'L-9'",
+            [],
+        )
+        .unwrap();
+        plan_remove(&conn, &config, "unit1").unwrap();
     }
 
     /// A write, or another snapshot, made while the question waited: refused
