@@ -1005,7 +1005,8 @@ given up or never begun, with none of the unit's slices on tape, is refused too,
 refusal names the commands that end it (`volume abort`, `snapshot delete`, then `unit
 remove` again). It never touches the unit's folder or the `.tapectl-unit.toml` in
 it, so a folder that is still there under a collection's root is registered again by the
-next `collection sync`.
+next `collection sync`. Outside one, remove the dotfile first: `unit init` refuses a
+folder that has one (under a watch root, `unit discover` reads it instead).
 
 **Leaving files out.** Exclude patterns come from `[defaults] global_excludes`
 in config.toml (`init` writes an empty list: nothing is left out by default, ADR-0012 item 252)

@@ -1312,15 +1312,34 @@ fn unit_remove_folder_fact(config: &Config, unit: &crate::db::models::Unit) -> S
     if !folder_is_there(unit) {
         return format!("its folder {path} is not there now");
     }
+    let has_dotfile = std::path::Path::new(path).join(dotfile).exists();
+    // `unit discover` reads dotfiles, and `unit init` refuses a folder that
+    // has one: each is named only where it registers this folder.
+    let watched = has_dotfile
+        && config.discovery.watch_roots.iter().any(|root| {
+            std::fs::canonicalize(root)
+                .is_ok_and(|root| std::path::Path::new(path).starts_with(root))
+        });
     let again = match crate::collection::Roots::of(config).collection_of(Some(path)) {
         Some(collection) => format!(
             "`tapectl collection sync` registers it again as a new unit while it lies under \
              collection \"{collection}\""
         ),
-        None => "`tapectl unit init` (or `unit discover`, under a watch root) registers it again"
-            .to_string(),
+        None if watched => {
+            "`tapectl unit discover` registers it again while it lies under a watch root"
+                .to_string()
+        }
+        None if has_dotfile => format!(
+            "to register it again, remove that {dotfile} first, then run `tapectl unit init`, \
+             which refuses a folder that has one"
+        ),
+        None => "`tapectl unit init` registers it again".to_string(),
     };
-    format!("its folder {path} and the {dotfile} in it are not touched: {again}")
+    if has_dotfile {
+        format!("its folder {path} and the {dotfile} in it are not touched: {again}")
+    } else {
+        format!("its folder {path} is not touched: {again}")
+    }
 }
 
 /// Mark a unit as tape-only with enforcement.

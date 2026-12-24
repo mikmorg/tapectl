@@ -243,3 +243,51 @@ fn an_older_versions_staged_slices_are_the_only_copy() {
     assert!(stderr(&out).contains(ONLY), "{}", shown(&out));
     assert_eq!(held(home), (vec![0; 6], 0));
 }
+
+/// What the removal says registers a folder again does: outside a collection
+/// and a watch root the dotfile goes first, for `unit init` refuses a folder
+/// that has one; under a watch root, `unit discover`; with no dotfile,
+/// `unit init` alone.
+#[test]
+fn what_is_said_to_register_the_folder_again_does() {
+    let home = init_home(&["--operator", "op"]);
+    let home = home.path();
+    let dir = home.join("roots/solo");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("f.txt"), "x").unwrap();
+    let path = dir.to_str().unwrap();
+    let init = ["unit", "init", path, "--tenant", "op", "--name", "solo"];
+    let units = || count(&db(home), "SELECT COUNT(*) FROM units");
+    let remove = || stdout(&ok(home, &["--yes", "unit", "remove", "solo"]));
+    ok(home, &init);
+
+    let said = remove();
+    assert!(
+        said.contains("remove that .tapectl-unit.toml first, then run `tapectl unit init`"),
+        "{said}"
+    );
+    assert_eq!(run(home, &init).status.code(), Some(2), "it is refused");
+    std::fs::remove_file(dir.join(".tapectl-unit.toml")).unwrap();
+    ok(home, &init);
+    assert_eq!(units(), 1);
+
+    let roots = home.join("roots");
+    let set = format!("[\"{}\"]", roots.display());
+    ok(home, &["config", "set", "discovery.watch_roots", &set]);
+    let said = remove();
+    assert!(
+        said.contains("`tapectl unit discover` registers it"),
+        "{said}"
+    );
+    ok(home, &["unit", "discover"]);
+    assert_eq!(units(), 1);
+
+    std::fs::remove_file(dir.join(".tapectl-unit.toml")).unwrap();
+    let said = remove();
+    assert!(
+        said.contains("is not touched: `tapectl unit init` registers it again"),
+        "{said}"
+    );
+    ok(home, &init);
+    assert_eq!(units(), 1);
+}
