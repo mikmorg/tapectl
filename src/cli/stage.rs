@@ -1,5 +1,5 @@
 use clap::Subcommand;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
 use crate::cli::Globals;
@@ -242,6 +242,67 @@ fn stage_table(rows: &[StageSetRow], width: Option<usize>) -> String {
             .collect(),
         width,
     )
+}
+
+/// What a staging's reread proved (`stage_sets.decrypt_proof`).
+struct Reread {
+    /// The public keys whose files opened every slice; `None` when nothing
+    /// records that the slices were read back.
+    opened_by: Option<Vec<String>>,
+    /// Of the keys the slices are sealed to, the aliases of the others: the
+    /// escrow key among them always, and said to be it.
+    not_by: Vec<String>,
+}
+
+impl Reread {
+    fn of(conn: &Connection, stage_set_id: i64) -> Result<Self> {
+        let (proof, sealed_to): (Option<String>, Option<String>) = conn.query_row(
+            "SELECT decrypt_proof, key_fingerprints FROM stage_sets WHERE id = ?1",
+            params![stage_set_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let list =
+            |json: Option<String>| json.and_then(|j| serde_json::from_str::<Vec<String>>(&j).ok());
+        let opened_by = list(proof);
+        let mut not_by = Vec::new();
+        if let Some(opened) = &opened_by {
+            for key in list(sealed_to).unwrap_or_default() {
+                if opened.contains(&key) {
+                    continue;
+                }
+                let row: Option<(String, bool)> = conn
+                    .query_row(
+                        "SELECT alias, is_escrow FROM encryption_keys WHERE public_key = ?1",
+                        params![key],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                not_by.push(match row {
+                    Some((alias, true)) => {
+                        format!("{alias} (the escrow key: its secret is on paper)")
+                    }
+                    Some((alias, false)) => alias,
+                    None => crate::crypto::recipient::shorten(&key),
+                });
+            }
+        }
+        Ok(Reread { opened_by, not_by })
+    }
+
+    fn line(&self) -> String {
+        let Some(opened) = &self.opened_by else {
+            return "  Reread:    not recorded".to_string();
+        };
+        let of = opened.len() + self.not_by.len();
+        let mut line = format!(
+            "  Reread:    every slice decrypted and checked; opened with {} of its {of} keys",
+            opened.len()
+        );
+        if !self.not_by.is_empty() {
+            line.push_str(&format!("; not proved: {}", self.not_by.join(", ")));
+        }
+        line
+    }
 }
 
 /// `stage info`'s line for when the set was staged: none for one that never
@@ -604,6 +665,7 @@ pub fn run(
                 params![ss_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
+            let reread = Reread::of(conn, ss_id)?;
 
             // Get slices
             let mut stmt = conn.prepare(
@@ -641,6 +703,7 @@ pub fn run(
                     "num_slices": num_slices, "stream_bytes": stream_size,
                     "total_encrypted_size": enc_size, "slices": slice_json,
                     "stage_set_count": stage_set_count,
+                    "decrypt_proof": reread.opened_by,
                 }));
             } else {
                 println!("Stage set for {name} v{version} (id={ss_id})");
@@ -672,6 +735,9 @@ pub fn run(
                 );
                 if let Some(line) = staged_at_line(staged_at.as_deref(), rebuilt) {
                     println!("{line}");
+                }
+                if num_slices.is_some() {
+                    println!("{}", reread.line());
                 }
                 if !slices.is_empty() {
                     println!("  Slices:");
@@ -2415,6 +2481,51 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    /// `stage info` says what the reread proved and what it did not: the
+    /// escrow key is named as not proved, on a host that holds every other
+    /// key; and a staging nothing records a reread of says that, never a
+    /// proof.
+    #[test]
+    fn info_says_which_keys_the_reread_proved() {
+        let (conn, paths, config, _tmp) = setup();
+        let snap = crate::staging::snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        let set = crate::staging::stage_create(&conn, &paths, &config, snap, false).unwrap();
+        let reread = Reread::of(&conn, set).unwrap();
+        let recorded: String = conn
+            .query_row(
+                "SELECT key_fingerprints FROM stage_sets WHERE id = ?1",
+                params![set],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let sealed_to: Vec<String> = serde_json::from_str(&recorded).unwrap();
+        let (escrow, escrow_alias): (String, String) = conn
+            .query_row(
+                "SELECT public_key, alias FROM encryption_keys WHERE is_escrow = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let opened = reread.opened_by.clone().expect("recorded");
+        assert!(!opened.contains(&escrow), "never proved on a host");
+        assert_eq!(opened.len() + 1, sealed_to.len());
+        assert_eq!(
+            reread.line(),
+            format!(
+                "  Reread:    every slice decrypted and checked; opened with {} of its {} keys; \
+                 not proved: {escrow_alias} (the escrow key: its secret is on paper)",
+                opened.len(),
+                sealed_to.len()
+            )
+        );
+
+        conn.execute("UPDATE stage_sets SET decrypt_proof = NULL", [])
+            .unwrap();
+        let reread = Reread::of(&conn, set).unwrap();
+        assert_eq!(reread.opened_by, None, "null in the JSON");
+        assert_eq!(reread.line(), "  Reread:    not recorded");
     }
 
     /// Issue #354 (b): a staging directory that may be too small is ASKED
