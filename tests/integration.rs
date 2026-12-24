@@ -3081,7 +3081,7 @@ fn test_unit_mark_tape_only_shows_coverage_evidence() {
     let conn2 = tapectl_test_db(&db_path);
     conn2
         .execute(
-            "INSERT INTO tenants (name, is_operator, status) VALUES ('op2', 1, 'active')",
+            "INSERT INTO tenants (name, is_operator, status) VALUES ('second', 0, 'active')",
             [],
         )
         .unwrap();
@@ -3404,12 +3404,18 @@ fn test_compact_finish_shows_coverage_evidence() {
     // Review of r33, N3: an open mark on the source (a version it holds that
     // no row counts, as `catalog rebuild` records it) is in this command's
     // `--json` as in `volume retire`'s, refused or done.
-    conn.execute(
-        "INSERT INTO events (entity_type, entity_id, entity_label, action, field, old_value,
-                             new_value, details)
-         VALUES ('volume', ?1, 'L6-SRC', 'version_conflict', 'uuid-other photos', '3', 'differ',
-                 '1 path differs in size')",
-        [vol_src],
+    tapectl::db::marks::raise(
+        &conn,
+        &tapectl::db::marks::Raise {
+            kind: tapectl::db::marks::Kind::VersionConflict,
+            volume_id: Some(vol_src),
+            subject: "uuid-other",
+            subject_name: "photos",
+            version: Some(3),
+            verdict: "differ",
+            detail: "1 path differs in size",
+            by: "catalog rebuild",
+        },
     )
     .unwrap();
 

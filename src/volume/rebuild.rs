@@ -2319,7 +2319,7 @@ fn mark_version(
 ) -> Result<bool> {
     use crate::db::marks;
     const BY: &str = "catalog rebuild";
-    let version = i64::from(unit.snapshot_version);
+    let version = unit.snapshot_version;
     let (written, action, verdict, details) = match found {
         Some((verdict, detail)) => (
             marks::raise(
