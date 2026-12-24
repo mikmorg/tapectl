@@ -55,6 +55,7 @@ SCENARIO_NAMES=(
     tape-only-and-reclaim compaction retire-and-reuse db-loss
     escrow-ordering restore-file-and-catalog collection permute
     stale-catalog-sealed-tape cartridge-displacement collection-second-copy
+    in-place-compaction
 )
 SCENARIO_DESCS=(
     "Baseline multi-tenant archive: escrow BEFORE staging, 3 units, 1 volume, full restore matrix"
@@ -72,6 +73,7 @@ SCENARIO_DESCS=(
     "issue #208: a sealed tape refuses a write the CATALOG still thinks is allowed"
     "issue #226: ADR-0010 re-init displaces a bound volume and names who lost their last copy"
     "issue #226/#229: the per-copy flow -- one collection run, staging retained, a second volume write"
+    "Compact a volume onto its own cartridge by hand: compact-read, retire, erase, write"
 )
 
 usage() {
@@ -2447,6 +2449,97 @@ scenario_compaction() {
 
     restore_matrix VOL-G docs bob   "$SRC/docs" cp-docs-volg alice
     restore_matrix VOL-G big  alice "$SRC/big"  cp-big-volg  bob
+}
+# ============================================================
+# Scenario: in-place-compaction (mhvtl-only)
+# ============================================================
+# The way an operator with no spare cartridge compacts a tape onto itself, in
+# commands that each keep their own rule: another copy that counts, then
+# `volume compact-read`, `volume retire`, `cartridge erase` and an ordinary
+# `volume write NEW --init`. Between the erase and the write, the other copy
+# and staging are all there is, so `volume retire` refusing the last copy is
+# the rule that makes it safe, and is asked first.
+#
+# Two cartridges (VOL-IP-B is the other copy), so it SKIPs under
+# --single-cartridge, as `compaction` does.
+ip_skip_single_cartridge() {
+    skip "ip.scenario" "in-place compaction needs another copy on a second cartridge — impossible under --single-cartridge"
+    return $?
+}
+
+# The barcode of the cartridge bound to volume $1, from the catalog.
+ip_barcode_of() { # ip_barcode_of <label>
+    local f="$RUN/log-ip.cartridges.$1.json"
+    TCTL cartridge list --json >"$f" 2>"$f.err" || { cat "$f.err" >&2; return 1; }
+    json_field "$f" "next((r['barcode'] for r in d if r['volume'] == '$1'), '')"
+}
+
+ip_retire_refused_last_copy() {
+    [ "$DRY_RUN" = 1 ] && { echo "PLAN: tapectl volume retire VOL-IP-A --yes (no other copy -> Tier-3 refusal naming the LAST eligible copy); the catalog read before and after (lc_refusal_state) is the same"; return 0; }
+    local out rc b="$RUN/state-ip.retire.before.json" a="$RUN/state-ip.retire.after.json"
+    lc_refusal_state "$b" && lc_state_names "$b" volumes VOL-IP-A || return 1
+    out="$(TCTL volume retire VOL-IP-A --yes 2>&1)"; rc=$?
+    [ "$rc" -ne 0 ] || { echo "volume retire VOL-IP-A SUCCEEDED with no other copy of what it holds: $out"; return 1; }
+    echo "$out" | grep -i "LAST eligible copy" >/dev/null || { echo "refused, but not for the last copy: $out"; return 1; }
+    lc_refusal_state "$a" && lc_state_unchanged "$b" "$a"
+}
+
+ip_second_copy() {
+    next_tape VOL-IP-B || return 1
+    vinit VOL-IP-B && TCTL volume write VOL-IP-B --device "$TAPE_DEV" --yes --keep-staging --full-confirm \
+        && TCTL volume move VOL-IP-B --to offsite
+}
+
+# Something to compact away: a version of `big` given up. Then nothing is left
+# in staging, so what VOL-IP-C is written from is what came off the tape.
+ip_supersede_big() {
+    mutate_source "$SRC/big" "$SEED" modify || return 1
+    TCTL snapshot create big \
+        && TCTL snapshot mark-reclaimable --version 1 big --force \
+        && TCTL stage clean --force
+}
+
+ip_compact_read() {
+    load_volume_tape VOL-IP-A || return 1
+    if [ "$DRY_RUN" != 1 ]; then
+        IP_BARCODE="$(ip_barcode_of VOL-IP-A)"
+        [ -n "$IP_BARCODE" ] || { echo "no cartridge is bound to VOL-IP-A"; return 1; }
+    fi
+    TCTL volume compact-read VOL-IP-A --device "$TAPE_DEV"
+}
+
+ip_retire() { TCTL volume retire VOL-IP-A --yes; }
+ip_erase()  { TCTL cartridge erase --device "$TAPE_DEV" --confirm-label VOL-IP-A; }
+
+ip_write_new() {
+    TCTL volume write VOL-IP-C --init --full-confirm --device "$TAPE_DEV" --yes || return 1
+    [ "$DRY_RUN" = 1 ] && { echo "PLAN: tapectl cartridge list --json (VOL-IP-C is on the cartridge VOL-IP-A was on)"; return 0; }
+    local now; now="$(ip_barcode_of VOL-IP-C)"
+    [ -n "$now" ] && [ "$now" = "$IP_BARCODE" ] || { echo "VOL-IP-C is on cartridge \"$now\", VOL-IP-A was on \"$IP_BARCODE\""; return 1; }
+}
+
+ip_verify() { TCTL volume verify VOL-IP-C --full --device "$TAPE_DEV"; }
+ip_fsck()   { TCTL db fsck; }
+
+scenario_in_place_compaction() {
+    if [ "$SINGLE_CARTRIDGE" = 1 ]; then
+        check ip.scenario ip_skip_single_cartridge
+        return 0
+    fi
+
+    check ip.setup                     bootstrap_archive_v1 VOL-IP-A
+    check ip.retire_refused_last_copy  ip_retire_refused_last_copy
+    check ip.second_copy               ip_second_copy
+    check ip.supersede_big             ip_supersede_big
+    check ip.compact_read              ip_compact_read
+    check ip.retire                    ip_retire
+    check ip.erase                     ip_erase
+    check ip.write_new                 ip_write_new
+    check ip.verify_new                ip_verify
+
+    restore_matrix VOL-IP-C photos alice "$SRC/photos" ip-photos bob
+    restore_matrix VOL-IP-C docs   bob   "$SRC/docs"   ip-docs   alice
+    check ip.fsck                      ip_fsck
 }
 # ============================================================
 # Scenario: retire-and-reuse
