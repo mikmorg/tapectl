@@ -1160,21 +1160,44 @@ mod tests {
     /// Comments between statements are not stored, so they are free.
     #[test]
     fn the_baseline_schema_is_frozen_at_version_one() {
+        assert_eq!(
+            schema_sha256_at(1),
+            "33008d294c89dd4b777684ad849a15e3d82fd1340d3b64762584f3fd91fd1753",
+            "the baseline's schema (sqlite_master at user_version 1) changed: 001 is frozen, \
+             so a change is a new numbered migration, and this pin moves only with one"
+        );
+    }
+
+    /// Migration 002's result, pinned as the baseline is. Until `v2.5.0` is
+    /// tagged, 002 may still be edited and this pin moved with it, in a
+    /// commit of its own; from the tag on it is frozen, and a change is a
+    /// migration 003 with a pin of its own.
+    #[test]
+    fn the_schema_is_frozen_at_version_two() {
+        assert_eq!(
+            schema_sha256_at(2),
+            "7d5553d2746184cb32399384590c2b815f0ae1155c2addd6fc0201d9f608c538",
+            "the schema 002 makes (sqlite_master at user_version 2) changed: once 2.5.0 is \
+             tagged 002 is frozen, and a change is a new numbered migration"
+        );
+    }
+
+    /// The sha256 of `sqlite_master` of a new catalog brought to `version`,
+    /// which is tapectl's by its `application_id`.
+    fn schema_sha256_at(version: usize) -> String {
         let mut conn = Connection::open_in_memory().unwrap();
-        migrate_to(&mut conn, Some(1)).unwrap();
-        assert_eq!(user_version(&conn), 1);
+        migrate_to(&mut conn, Some(version)).unwrap();
+        assert_eq!(user_version(&conn), version as i64);
         let application_id: i64 = conn
             .query_row("PRAGMA application_id", [], |r| r.get(0))
             .unwrap();
         assert_eq!(application_id, APPLICATION_ID);
-        let mut stmt = conn
+        let text: String = conn
             .prepare(
                 "SELECT type, name, tbl_name, COALESCE(sql, '') FROM sqlite_master \
                  ORDER BY type, name",
             )
-            .unwrap();
-        let mut text = String::new();
-        let rows = stmt
+            .unwrap()
             .query_map([], |r| {
                 Ok(format!(
                     "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1e}",
@@ -1184,18 +1207,12 @@ mod tests {
                     r.get::<_, String>(3)?
                 ))
             })
-            .unwrap();
-        for row in rows {
-            text.push_str(&row.unwrap());
-        }
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
         use sha2::Digest;
         let digest = sha2::Sha256::digest(text.as_bytes());
-        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(
-            hex, "33008d294c89dd4b777684ad849a15e3d82fd1340d3b64762584f3fd91fd1753",
-            "the baseline's schema (sqlite_master at user_version 1) changed: 001 is frozen, \
-             so a change is a new numbered migration, and this pin moves only with one"
-        );
+        digest.iter().map(|b| format!("{b:02x}")).collect()
     }
 
     /// The seam is per thread and off by default: an ordinary open has the
