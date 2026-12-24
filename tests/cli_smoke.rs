@@ -13,6 +13,9 @@
 //! visible from here — this is a separate integration-test binary, so
 //! process-level tests are the only way to reach `main`'s dispatch.
 
+#[path = "common/stub.rs"]
+mod stub;
+
 use clap::{CommandFactory, Parser};
 use rusqlite::params;
 use std::process::Command;
@@ -2729,16 +2732,10 @@ fn quiet_silences_progress_and_volume_info_json_keeps_its_shape() {
 /// still applies); everything else (`--version`, the probe's archive of one
 /// file) is the real tar.
 fn slow_tar(dir: &std::path::Path) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let script = dir.join("slow-tar");
-    std::fs::write(
-        &script,
-        "#!/bin/sh\n\
+    stub::executable(&script, "#!/bin/sh\n\
          if [ \"$1\" = --create ] && [ ! -e acl-probe ]; then echo $$ > \"$0.pid.tmp\"; mv \"$0.pid.tmp\" \"$0.pid\"; exec sleep 60; fi\n\
-         exec tar \"$@\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+         exec tar \"$@\"\n");
     script
 }
 

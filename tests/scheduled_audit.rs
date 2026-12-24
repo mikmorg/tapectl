@@ -9,7 +9,9 @@
 //! with the code under test, and a `curl` stub on `PATH` that records each
 //! healthcheck ping. Ungated: no device, no catalog.
 
-use std::os::unix::fs::PermissionsExt;
+#[path = "common/stub.rs"]
+mod stub;
+
 use std::path::Path;
 use std::process::Command;
 
@@ -25,8 +27,7 @@ struct Run {
 
 fn stub(dir: &Path, name: &str, body: &str) {
     let p = dir.join(name);
-    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    stub::executable(&p, &format!("#!/bin/sh\n{body}\n"));
 }
 
 /// Run the wrapper over a `tapectl` whose `audit` exits `audit_rc`.

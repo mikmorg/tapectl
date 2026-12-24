@@ -10,7 +10,9 @@
 //! - Step 2 requires `age` and `age-keygen` 1.3.0 or newer, names what it
 //!   found, and installs the pinned release when they are older (item 336).
 
-use std::os::unix::fs::PermissionsExt;
+#[path = "common/stub.rs"]
+mod stub;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -55,8 +57,7 @@ impl Rig {
     }
     fn stub(&self, rel: &str, body: &str) -> PathBuf {
         let path = self.p(rel);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        stub::executable(&path, &format!("#!/bin/sh\n{body}\n"));
         path
     }
     fn calls(&self) -> String {

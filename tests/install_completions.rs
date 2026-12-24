@@ -5,6 +5,9 @@
 //! changes the host: the installer runs `--render-dir` or `--dry-run`, with a
 //! `sudo` first on `PATH` that records being called and fails.
 
+#[path = "common/stub.rs"]
+mod stub;
+
 use std::path::Path;
 use std::process::Command;
 
@@ -16,16 +19,13 @@ fn installer(dir: &Path, args: &[&str]) -> (i32, String) {
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let sudo = bin.join("sudo");
-    std::fs::write(
+    stub::executable(
         &sudo,
-        format!(
+        &format!(
             "#!/bin/sh\necho \"sudo $*\" >> {}/calls\nexit 97\n",
             dir.display()
         ),
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let out = Command::new("bash")
         .arg("scripts/install-systemd.sh")
         .args(args)

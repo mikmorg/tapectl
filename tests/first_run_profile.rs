@@ -14,6 +14,9 @@
 //! Step 12 also refuses a test cartridge its catalog knows (ADR-0012 item
 //! 192): those runs are given a home with cartridges registered in it.
 
+#[path = "common/stub.rs"]
+mod stub;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -553,8 +556,7 @@ fn step_8_without_post_warning_bytes_says_once_what_is_lost() {
 
 fn stub(dir: &Path, name: &str, body: &str) {
     let p = dir.join(name);
-    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    stub::executable(&p, &format!("#!/bin/sh\n{body}\n"));
 }
 
 /// Step 12 alone (`--from 12 --to 12 --auto`) with `/dev/null` as the drive and

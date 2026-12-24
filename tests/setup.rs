@@ -5,6 +5,9 @@
 //! `TAPECTL_TEST_SETUP_GROUPS` and the drive listing through
 //! `TAPECTL_TEST_SETUP_BY_ID_DIR`, so nothing depends on the test machine.
 
+#[path = "common/stub.rs"]
+mod stub;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -1181,12 +1184,10 @@ fn first_run_step_12s_eject_hint_names_the_home_through_op_cmd() {
 
 /// A directory holding an executable `tar` that is a shell script.
 fn stand_in_tar(w: &World, name: &str, body: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let dir = w.p(name);
     std::fs::create_dir_all(&dir).unwrap();
     let tar = dir.join("tar");
-    std::fs::write(&tar, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&tar, std::fs::Permissions::from_mode(0o755)).unwrap();
+    stub::executable(&tar, &format!("#!/bin/sh\n{body}\n"));
     tar
 }
 

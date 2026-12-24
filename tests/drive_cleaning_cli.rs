@@ -9,6 +9,9 @@
 //! otherwise byte-for-byte what it was), and that a cleaning that cannot be
 //! recorded records nothing.
 
+#[path = "common/stub.rs"]
+mod stub;
+
 use std::path::Path;
 use std::process::Output;
 
@@ -347,7 +350,6 @@ fn a_cleaning_that_cannot_be_recorded_records_nothing() {
 /// never opens the tape node, so only a drive with neither node is off.
 #[test]
 fn a_cleaning_is_recorded_of_a_drive_whose_sg_node_answers_without_its_tape_node() {
-    use std::os::unix::fs::PermissionsExt;
     let home = configured_home();
     // The sg node: a file that is there, and an INQUIRY that answers for it.
     let sg = home.path().join("sg7");
@@ -359,8 +361,7 @@ fn a_cleaning_is_recorded_of_a_drive_whose_sg_node_answers_without_its_tape_node
         ("sg_read_attr", "exit 5"),
     ] {
         let p = bin.join(tool);
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        stub::executable(&p, &format!("#!/bin/sh\n{body}\n"));
     }
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
     const OTHER: &str = "/nonexistent/tapectl-drive-cleaning-test/nst8";

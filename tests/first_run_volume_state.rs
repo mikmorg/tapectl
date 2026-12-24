@@ -9,6 +9,9 @@
 //! JSON through the real binary for the fresh case, so the keys it reads
 //! are the keys tapectl writes. Ungated: no device, no tape, no mhvtl.
 
+#[path = "common/stub.rs"]
+mod stub;
+
 use std::path::Path;
 use std::process::Command;
 
@@ -553,9 +556,7 @@ impl Step13 {
         self.tmp.path().join(rel)
     }
     fn exe(&self, rel: &str, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(self.p(rel), body).unwrap();
-        std::fs::set_permissions(self.p(rel), std::fs::Permissions::from_mode(0o755)).unwrap();
+        stub::executable(&self.p(rel), body);
     }
     /// A scenario file the stub reads.
     fn scen(&self, name: &str, body: &str) -> &Self {

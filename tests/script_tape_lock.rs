@@ -12,6 +12,9 @@
 //!
 //! On a tape the scripts are the coordinator's to prove (the mhvtl chain).
 
+#[path = "common/stub.rs"]
+mod stub;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -300,15 +303,13 @@ fn sudo_stub(tmp: &TempDir) -> (PathBuf, PathBuf) {
     std::fs::create_dir(&bin).unwrap();
     let calls = tmp.path().join("sudo-calls");
     let p = bin.join("sudo");
-    std::fs::write(
+    stub::executable(
         &p,
-        format!(
+        &format!(
             "#!/bin/sh\necho \"$*\" >> {}\n[ \"$1\" = -n ] && shift\nexec \"$@\"\n",
             calls.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     (bin, calls)
 }
 
@@ -397,16 +398,14 @@ fn install_tape_lock_dir_renders_the_operator_into_the_tmpfiles_file() {
     let (bin, _calls) = sudo_stub(&tmp);
     let fake_run = tmp.path().join("run-tapectl");
     let tmpfiles = tmp.path().join("bin/systemd-tmpfiles");
-    std::fs::write(
+    stub::executable(
         &tmpfiles,
-        format!(
+        &format!(
             "#!/bin/sh\necho \"systemd-tmpfiles $*\" >> {c}\nmkdir -p -m 0700 {d}\n",
             c = tmp.path().join("tmpfiles-calls").display(),
             d = fake_run.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&tmpfiles, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let etc = tmp.path().join("etc-tmpfiles.d");
     let run = |home_dir: &str, seam: bool| {
         let prog = format!(
