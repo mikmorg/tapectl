@@ -220,14 +220,6 @@ pub(crate) fn apply_remove(
     let unit = &now.unit;
     let session_dirs =
         session_dirs_of(&tx, "SELECT id FROM snapshots WHERE unit_id = ?1", unit.id)?;
-    // A finished rewrite's list of the staged sets it took (`holders` refused
-    // an unfinished one's).
-    tx.execute(
-        "DELETE FROM pending_rewrite_sets WHERE stage_set_id IN
-         (SELECT ss.id FROM stage_sets ss JOIN snapshots s ON s.id = ss.snapshot_id
-           WHERE s.unit_id = ?1)",
-        params![unit.id],
-    )?;
     // Newest first: a snapshot's base is an older one.
     for id in now.snapshot_ids.iter().rev() {
         delete_version_rows(&tx, *id)?;
