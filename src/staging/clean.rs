@@ -1196,7 +1196,7 @@ fn find_prefix_orphans(
 pub fn staging_status(conn: &Connection) -> Result<Vec<StagingInfo>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT ss.id, u.name, s.version, ss.status, ss.num_slices,
-                ss.total_encrypted_size, ss.staged_at,
+                ss.total_encrypted_size, {staged_at},
                 COUNT(w.id) as write_count
          FROM stage_sets ss
          JOIN snapshots s ON s.id = ss.snapshot_id
@@ -1206,6 +1206,7 @@ pub fn staging_status(conn: &Connection) -> Result<Vec<StagingInfo>> {
          WHERE ss.status IN ('staged', 'staging')
          GROUP BY ss.id
          ORDER BY ss.staged_at DESC",
+        staged_at = crate::db::version_dates::staged_at_sql("ss"),
         holds_w = crate::policy::coverage::holds_slices("w")
     ))?;
 

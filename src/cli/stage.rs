@@ -209,7 +209,8 @@ fn json_time_opt<S: serde::Serializer>(
 
 /// `stage list`'s table (ADR-0012 item 212): borderless, one header case,
 /// the size human (binary: a data size), the time in UTC. `-` is a figure
-/// not recorded yet (a set still being made).
+/// not recorded: yet (a set still being made), or at all (when a rebuilt
+/// set was staged, if its tape does not say).
 fn stage_table(rows: &[StageSetRow], width: Option<usize>) -> String {
     crate::render::table_with(
         &[
@@ -243,6 +244,20 @@ fn stage_table(rows: &[StageSetRow], width: Option<usize>) -> String {
     )
 }
 
+/// `stage info`'s line for when the set was staged: none for one that never
+/// finished, and "not recorded" for one a rebuild made from a tape that does
+/// not say.
+fn staged_at_line(staged_at: Option<&str>, rebuilt: bool) -> Option<String> {
+    match staged_at {
+        Some(t) => Some(format!("  Staged at: {}", crate::render::table_time(t))),
+        None if rebuilt => Some(format!(
+            "  Staged at: {} (rebuilt from a tape that does not say)",
+            crate::render::NOT_RECORDED
+        )),
+        None => None,
+    }
+}
+
 /// Which stage sets [`stage_set_rows`] selects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Shown<'a> {
@@ -273,9 +288,10 @@ pub(crate) fn stage_set_rows(
         Shown::Status(_) => "WHERE ss.status = ?1",
         Shown::All => "",
     };
+    let staged_at = crate::db::version_dates::staged_at_sql("ss");
     let sql = format!(
         "SELECT ss.id, u.name, s.version, ss.status, ss.num_slices,
-                ss.total_encrypted_size, ss.staged_at, {copies}
+                ss.total_encrypted_size, {staged_at}, {copies}
          FROM stage_sets ss
          JOIN snapshots s ON s.id = ss.snapshot_id
          JOIN units u ON u.id = s.unit_id
@@ -525,15 +541,30 @@ pub fn run(
                 Option<i64>,
                 Option<i64>,
                 Option<String>,
+                bool,
             );
-            let (ss_id, status, tar_ver, tar_cmd, num_slices, stream_size, enc_size, staged_at): Row =
-                conn.query_row(
-                    "SELECT ss.id, ss.status, ss.tar_version, ss.tar_command,
-                            ss.num_slices, ss.stream_bytes, ss.total_encrypted_size, ss.staged_at
+            let (
+                ss_id,
+                status,
+                tar_ver,
+                tar_cmd,
+                num_slices,
+                stream_size,
+                enc_size,
+                staged_at,
+                rebuilt,
+            ): Row = conn
+                .query_row(
+                    &format!(
+                        "SELECT ss.id, ss.status, ss.tar_version, ss.tar_command,
+                            ss.num_slices, ss.stream_bytes, ss.total_encrypted_size, {},
+                            ss.origin = 'rebuilt'
                      FROM stage_sets ss
                      JOIN snapshots s ON s.id = ss.snapshot_id
                      WHERE s.unit_id = ?1 AND s.version = ?2
                      ORDER BY ss.created_at DESC, ss.id DESC LIMIT 1",
+                        crate::db::version_dates::staged_at_sql("ss")
+                    ),
                     params![unit.id, version],
                     |row| {
                         Ok((
@@ -545,6 +576,7 @@ pub fn run(
                             row.get(5)?,
                             row.get(6)?,
                             row.get(7)?,
+                            row.get(8)?,
                         ))
                     },
                 )
@@ -638,8 +670,8 @@ pub fn run(
                     "  encrypted: {}",
                     crate::util::format_bytes_binary(enc_size.unwrap_or(0))
                 );
-                if let Some(sa) = &staged_at {
-                    println!("  Staged at: {}", crate::render::table_time(sa));
+                if let Some(line) = staged_at_line(staged_at.as_deref(), rebuilt) {
+                    println!("{line}");
                 }
                 if !slices.is_empty() {
                     println!("  Slices:");
@@ -1116,6 +1148,38 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    /// A set 2.4.0 rebuilt carries the day of that rebuild in `staged_at`:
+    /// it is shown as not recorded, in the list, its JSON and `stage info`.
+    #[test]
+    fn a_rebuilt_set_is_not_dated_by_its_rebuild() {
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO tenants (name) VALUES ('t');
+             INSERT INTO units (id, uuid, name, tenant_id) VALUES (1, 'a', 'a', 1);
+             INSERT INTO snapshots (id, unit_id, version, status, source_path)
+             VALUES (1, 1, 1, 'current', '/a');
+             INSERT INTO stage_sets (snapshot_id, status, origin, slice_size, staged_at,
+                                     tapectl_version)
+             VALUES (1, 'cleaned', 'rebuilt', 1, '2024-01-01 00:00:00', NULL),
+                    (1, 'cleaned', 'rebuilt', 1, '2021-01-01 00:00:00', '2.5.0'),
+                    (1, 'cleaned', 'staged', 1, '2022-01-01 00:00:00', NULL);",
+        )
+        .unwrap();
+        let rows = stage_set_rows(&conn, &Config::default(), Shown::All).unwrap();
+        let dates: Vec<Option<&str>> = rows.iter().map(|r| r.staged_at.as_deref()).collect();
+        assert_eq!(
+            dates,
+            [
+                None,
+                Some("2021-01-01 00:00:00"),
+                Some("2022-01-01 00:00:00")
+            ]
+        );
+        assert!(serde_json::to_value(&rows[0]).unwrap()["staged_at"].is_null());
+        assert_eq!(staged_at_line(None, false), None);
+        assert!(staged_at_line(None, true).unwrap().contains("not recorded"));
+    }
 
     /// Issue #171 / ADR-0012: `stage list --status` must be a usage error
     /// naming the accepted set for anything outside `stage_sets.status`'s

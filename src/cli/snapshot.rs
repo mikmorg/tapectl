@@ -143,16 +143,18 @@ struct SnapshotRow {
     #[serde(rename = "total_size")]
     size: Option<i64>,
     /// Table-only until CTO decision 2026-09-11 (architecture review C2
-    /// follow-up, C2b). `created_at` is NOT NULL, so this stays a plain
-    /// `String` (not `Option`) -- renamed to match the DB column name.
-    /// RFC 3339 with `Z` in the JSON (ADR-0012 item 212; the stored value
-    /// is unchanged).
-    #[serde(rename = "created_at", serialize_with = "json_time")]
-    created: String,
-}
-
-fn json_time<S: serde::Serializer>(t: &str, s: S) -> std::result::Result<S::Ok, S::Error> {
-    s.serialize_str(&crate::render::json_time(t))
+    /// follow-up, C2b); RFC 3339 with `Z` in the JSON (ADR-0012 item 212).
+    /// When the version was taken (`db::version_dates`): null for a version
+    /// a rebuild made from a tape that does not say, never the rebuild's day.
+    #[serde(
+        rename = "created_at",
+        serialize_with = "crate::render::json_time_opt_ser"
+    )]
+    created: Option<String>,
+    /// `snapshots.created_at`, which for a rebuilt version is the day of the
+    /// rebuild: what the table says beside "not recorded".
+    #[serde(skip)]
+    in_catalog: String,
 }
 
 /// `snapshot list --json` shape. `files`/`size`/`created` were table-only
@@ -179,7 +181,7 @@ fn snapshot_table(rows: &[SnapshotRow], width: Option<usize>) -> String {
                     r.size
                         .map(crate::util::format_bytes_binary)
                         .unwrap_or_default(),
-                    crate::render::table_time(&r.created),
+                    crate::render::taken_time(r.created.as_deref(), &r.in_catalog),
                 ]
             })
             .collect(),
@@ -657,10 +659,11 @@ pub fn run(
                     return Err(TapectlError::UnitNotFound(name.clone()));
                 }
             }
-            let mut sql = String::from(
+            let mut sql = format!(
                 "SELECT s.id, u.name, s.version, s.status, s.file_count,
-                        s.total_size, s.created_at
+                        s.total_size, {}, s.created_at
                  FROM snapshots s JOIN units u ON u.id = s.unit_id WHERE 1=1",
+                crate::db::version_dates::taken_at_sql("s")
             );
             let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
 
@@ -688,6 +691,7 @@ pub fn run(
                         files: row.get::<_, Option<i64>>(4)?,
                         size,
                         created: row.get(6)?,
+                        in_catalog: row.get(7)?,
                     })
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1181,7 +1185,8 @@ mod tests {
                 size: Some(125_829_121),
                 // As SQLite's datetime('now') stores it; the JSON says it in
                 // RFC 3339 with `Z` (ADR-0012 item 212).
-                created: "2026-07-01 00:00:00".to_string(),
+                created: Some("2026-07-01 00:00:00".to_string()),
+                in_catalog: "2026-07-01 00:00:00".to_string(),
             },
             SnapshotRow {
                 id: 11,
@@ -1190,13 +1195,15 @@ mod tests {
                 status: "reclaimable".to_string(),
                 files: None,
                 size: None,
-                created: String::new(),
+                // A rebuilt version no tape dates.
+                created: None,
+                in_catalog: "2026-07-02 00:00:00".to_string(),
             },
         ];
         let value = snapshot_rows_to_json(&rows);
         assert_eq!(
             serde_json::to_string(&value).unwrap(),
-            r#"[{"created_at":"2026-07-01T00:00:00Z","file_count":42,"id":10,"status":"current","total_size":125829121,"unit":"backups","version":3},{"created_at":"","file_count":null,"id":11,"status":"reclaimable","total_size":null,"unit":"photos","version":1}]"#
+            r#"[{"created_at":"2026-07-01T00:00:00Z","file_count":42,"id":10,"status":"current","total_size":125829121,"unit":"backups","version":3},{"created_at":null,"file_count":null,"id":11,"status":"reclaimable","total_size":null,"unit":"photos","version":1}]"#
         );
 
         // The table (ADR-0012 item 212): borderless, one header case, the
@@ -1210,6 +1217,10 @@ mod tests {
         );
         assert!(
             lines[1].contains("120.0 MiB") && lines[1].contains("2026-07-01 00:00 UTC"),
+            "{table}"
+        );
+        assert!(
+            lines[2].contains("not recorded (rebuilt 2026-07-02 00:00 UTC)"),
             "{table}"
         );
         assert!(!table.contains('|') && !table.contains('+'), "{table}");

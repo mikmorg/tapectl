@@ -2975,17 +2975,29 @@ fn report_capacity(conn: &Connection, per_volume: bool, json_output: bool) -> Re
     Ok(())
 }
 
+/// One `report age` row: a current snapshot and when it was taken.
+struct AgeRow {
+    unit: String,
+    version: i64,
+    status: String,
+    /// `db::version_dates`: `None` for a version a rebuild made from a tape
+    /// that does not say.
+    taken_at: Option<String>,
+    /// `snapshots.created_at`: the day of the rebuild, for such a version.
+    in_catalog: String,
+}
+
 /// `report age`'s table (ADR-0012 item 212): each current snapshot and when
 /// it was made, in UTC.
-fn age_table(rows: &[(String, i64, String, String)], width: Option<usize>) -> String {
+fn age_table(rows: &[AgeRow], width: Option<usize>) -> String {
     crate::render::table_with(
         &["unit", "version", "created"],
         rows.iter()
-            .map(|(name, ver, _status, created)| {
+            .map(|r| {
                 vec![
-                    name.clone(),
-                    format!("v{ver}"),
-                    crate::render::table_time(created),
+                    r.unit.clone(),
+                    format!("v{}", r.version),
+                    crate::render::taken_time(r.taken_at.as_deref(), &r.in_catalog),
                 ]
             })
             .collect(),
@@ -2995,37 +3007,9 @@ fn age_table(rows: &[(String, i64, String, String)], width: Option<usize>) -> St
 
 fn report_age(conn: &Connection, unit_filter: Option<&str>, json_output: bool) -> Result<()> {
     require_known_unit(conn, unit_filter)?;
-    let mut sql = String::from(
-        "SELECT u.name, s.version, s.status, s.created_at
-         FROM snapshots s
-         JOIN units u ON u.id = s.unit_id
-         WHERE s.status = 'current'",
-    );
-    let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-    if let Some(name) = unit_filter {
-        sql.push_str(" AND u.name = ?");
-        param_values.push(Box::new(name.to_string()));
-    }
-    sql.push_str(" ORDER BY s.created_at ASC");
-
-    let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-        param_values.iter().map(|p| p.as_ref()).collect();
-    let mut stmt = conn.prepare(&sql)?;
-    let rows: Vec<(String, i64, String, String)> = stmt
-        .query_map(params_ref.as_slice(), |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-
+    let rows = age_rows(conn, unit_filter)?;
     if json_output {
-        let json: Vec<serde_json::Value> = rows
-            .iter()
-            .map(|(name, ver, status, created)| {
-                serde_json::json!({"unit": name, "version": ver, "status": status,
-                               "created_at": crate::render::json_time(created)})
-            })
-            .collect();
-        crate::render::print_json(&serde_json::Value::Array(json));
+        crate::render::print_json(&age_json(&rows));
     } else if rows.is_empty() {
         println!("no current snapshots");
     } else {
@@ -3033,6 +3017,53 @@ fn report_age(conn: &Connection, unit_filter: Option<&str>, json_output: bool) -
         println!("{}", age_table(&rows, crate::render::terminal_width()));
     }
     Ok(())
+}
+
+/// `report age --json`: `created_at` is null for a version whose day is not
+/// recorded.
+fn age_json(rows: &[AgeRow]) -> serde_json::Value {
+    rows.iter()
+        .map(|r| {
+            serde_json::json!({
+                "unit": r.unit, "version": r.version, "status": r.status,
+                "created_at": r.taken_at.as_deref().map(crate::render::json_time),
+            })
+        })
+        .collect()
+}
+
+/// The current snapshots, oldest first; one whose day is not recorded is
+/// neither old nor new, and comes after them all.
+fn age_rows(conn: &Connection, unit_filter: Option<&str>) -> Result<Vec<AgeRow>> {
+    let mut sql = format!(
+        "SELECT u.name, s.version, s.status, {} AS taken, s.created_at
+         FROM snapshots s
+         JOIN units u ON u.id = s.unit_id
+         WHERE s.status = 'current'",
+        crate::db::version_dates::taken_at_sql("s")
+    );
+    let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+    if let Some(name) = unit_filter {
+        sql.push_str(" AND u.name = ?");
+        param_values.push(Box::new(name.to_string()));
+    }
+    sql.push_str(" ORDER BY taken IS NULL, taken, u.name");
+
+    let params_ref: Vec<&dyn rusqlite::types::ToSql> =
+        param_values.iter().map(|p| p.as_ref()).collect();
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_ref.as_slice(), |row| {
+            Ok(AgeRow {
+                unit: row.get(0)?,
+                version: row.get(1)?,
+                status: row.get(2)?,
+                taken_at: row.get(3)?,
+                in_catalog: row.get(4)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 /// One `report events` line, as a pure string so the whole rendering can be
@@ -4737,12 +4768,13 @@ mod tests {
             "{t}"
         );
         let t = age_table(
-            &[(
-                "photos".to_string(),
-                3,
-                "current".to_string(),
-                "2026-11-04 10:30:59".to_string(),
-            )],
+            &[AgeRow {
+                unit: "photos".to_string(),
+                version: 3,
+                status: "current".to_string(),
+                taken_at: Some("2026-11-04 10:30:59".to_string()),
+                in_catalog: "2026-11-05 00:00:00".to_string(),
+            }],
             None,
         );
         assert!(t.lines().next().unwrap().starts_with("Unit"), "{t}");
@@ -4751,6 +4783,47 @@ mod tests {
             "{t}"
         );
         assert!(!t.contains('|') && !t.contains('+'), "{t}");
+    }
+
+    /// A version a rebuild made from a tape that does not date it is not as
+    /// old as the rebuild: it comes after the dated ones, null in the JSON,
+    /// and the table says the day beside "not recorded" is the rebuild's.
+    #[test]
+    fn report_age_does_not_date_a_version_by_its_rebuild() {
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO tenants (name) VALUES ('t');
+             INSERT INTO units (id, uuid, name, tenant_id)
+             VALUES (1, 'a', 'a', 1), (2, 'b', 'b', 1), (3, 'c', 'c', 1);
+             INSERT INTO snapshots (id, unit_id, version, status, source_path, created_at,
+                                    taken_at)
+             VALUES (1, 1, 1, 'current', '/a', '2024-01-01 00:00:00', NULL),
+                    (2, 2, 1, 'current', '/b', '2026-06-06 06:06:06', NULL),
+                    (3, 3, 1, 'current', '/c', '2024-01-01 00:00:00', '2021-01-01 00:00:00');
+             INSERT INTO stage_sets (snapshot_id, status, origin, slice_size)
+             VALUES (1, 'cleaned', 'rebuilt', 1), (3, 'cleaned', 'rebuilt', 1);",
+        )
+        .unwrap();
+        let rows = age_rows(&conn, None).unwrap();
+        assert_eq!(
+            age_json(&rows),
+            serde_json::json!([
+                {"unit": "c", "version": 1, "status": "current",
+                 "created_at": "2021-01-01T00:00:00Z"},
+                {"unit": "b", "version": 1, "status": "current",
+                 "created_at": "2026-06-06T06:06:06Z"},
+                {"unit": "a", "version": 1, "status": "current", "created_at": null},
+            ])
+        );
+        let table = age_table(&rows, None);
+        assert!(
+            table
+                .lines()
+                .nth(3)
+                .unwrap()
+                .contains("not recorded (rebuilt 2024-01-01 00:00 UTC)"),
+            "{table}"
+        );
     }
 
     #[test]

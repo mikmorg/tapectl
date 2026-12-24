@@ -4016,10 +4016,16 @@ struct VolumeInfo {
     unit_count: i64,
     unit_total_bytes: i64,
     tenants: Vec<String>,
+    /// The oldest and newest day a version carried here was taken
+    /// (`db::version_dates`). Null when no unit is carried, and when any
+    /// version's day is not recorded: the oldest or newest may be that one.
     #[serde(serialize_with = "crate::render::json_time_opt_ser")]
     units_first_seen: Option<String>,
     #[serde(serialize_with = "crate::render::json_time_opt_ser")]
     units_last_seen: Option<String>,
+    /// How many of the units have a version here whose day is not recorded.
+    #[serde(skip)]
+    units_undated: usize,
     /// The largest few units by bytes carried (top 5), shown regardless of
     /// `--units` so the summary is never empty just because the full list
     /// was not requested.
@@ -4166,10 +4172,11 @@ fn volume_info(conn: &Connection, label: &str, include_units: bool) -> Result<Vo
     // Units carried: one row per unit, aggregated across every completed
     // write of it that landed on THIS volume. Sorted largest-first so the
     // summary's "top few" is just this list's head.
-    let mut units_stmt = conn.prepare(
+    let taken_at = crate::db::version_dates::taken_at_sql("s");
+    let mut units_stmt = conn.prepare(&format!(
         "SELECT u.name, t.name, MAX(s.version),
                 COALESCE(SUM(ss.total_encrypted_size), 0),
-                MIN(s.created_at), MAX(s.created_at)
+                MIN({taken_at}), MAX({taken_at}), MAX({taken_at} IS NULL)
          FROM writes w
          JOIN stage_sets ss ON ss.id = w.stage_set_id
          JOIN snapshots s ON s.id = ss.snapshot_id
@@ -4178,9 +4185,17 @@ fn volume_info(conn: &Connection, label: &str, include_units: bool) -> Result<Vo
          WHERE w.volume_id = ?1 AND w.status = 'completed'
          GROUP BY u.id
          ORDER BY 4 DESC, u.name",
-    )?;
+    ))?;
     #[allow(clippy::type_complexity)]
-    let unit_rows: Vec<(String, String, i64, i64, Option<String>, Option<String>)> = units_stmt
+    let unit_rows: Vec<(
+        String,
+        String,
+        i64,
+        i64,
+        Option<String>,
+        Option<String>,
+        bool,
+    )> = units_stmt
         .query_map(rusqlite::params![vol_id], |row| {
             Ok((
                 row.get(0)?,
@@ -4189,12 +4204,17 @@ fn volume_info(conn: &Connection, label: &str, include_units: bool) -> Result<Vo
                 row.get(3)?,
                 row.get(4)?,
                 row.get(5)?,
+                row.get(6)?,
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
     let unit_count = unit_rows.len() as i64;
-    let unit_total_bytes = unit_rows.iter().map(|(_, _, _, bytes, _, _)| bytes).sum();
+    let unit_total_bytes = unit_rows
+        .iter()
+        .map(|(_, _, _, bytes, _, _, _)| bytes)
+        .sum();
+    let units_undated = unit_rows.iter().filter(|r| r.6).count();
     let mut tenants: Vec<String> = unit_rows
         .iter()
         .map(|(_, tenant, ..)| tenant.clone())
@@ -4203,15 +4223,17 @@ fn volume_info(conn: &Connection, label: &str, include_units: bool) -> Result<Vo
     tenants.dedup();
     let units_first_seen = unit_rows
         .iter()
-        .filter_map(|(_, _, _, _, first, _)| first.clone())
-        .min();
+        .filter_map(|(_, _, _, _, first, _, _)| first.clone())
+        .min()
+        .filter(|_| units_undated == 0);
     let units_last_seen = unit_rows
         .iter()
-        .filter_map(|(_, _, _, _, _, last)| last.clone())
-        .max();
+        .filter_map(|(_, _, _, _, _, last, _)| last.clone())
+        .max()
+        .filter(|_| units_undated == 0);
     let all_units: Vec<UnitOnVolume> = unit_rows
         .into_iter()
-        .map(|(unit, tenant, version, bytes, _, _)| UnitOnVolume {
+        .map(|(unit, tenant, version, bytes, _, _, _)| UnitOnVolume {
             unit,
             tenant,
             version,
@@ -4325,6 +4347,7 @@ fn volume_info(conn: &Connection, label: &str, include_units: bool) -> Result<Vo
         tenants,
         units_first_seen,
         units_last_seen,
+        units_undated,
         largest_units,
         units,
         writes,
@@ -4623,7 +4646,14 @@ fn print_volume_info(info: &VolumeInfo) {
                     crate::render::table_time(b)
                 ),
                 (Some(a), _) => format!(", {}", crate::render::table_time(a)),
-                _ => String::new(),
+                _ => format!(
+                    ", when {} of them taken is {}",
+                    match info.units_undated {
+                        1 => "1 was".to_string(),
+                        n => format!("{n} were"),
+                    },
+                    crate::render::NOT_RECORDED
+                ),
             },
         );
         let shown = info.units.as_deref().unwrap_or(&info.largest_units);
