@@ -996,7 +996,9 @@ tapectl unit remove tv/breaking-bad/s01
 It drops the unit, its snapshots and its staged slices, says so, and asks first
 (`--dry-run` only says; without a terminal it needs `--yes`). It refuses a unit any
 write put on a tape, whatever became of the tape since: the catalog is the record of
-what that tape holds. It never touches the unit's folder or the `.tapectl-unit.toml` in
+what that tape holds. It also refuses while a staged slice of the unit is not where the
+catalog has it, naming the file: mount the staging disk, or, if the slices are gone for
+good, `tapectl stage clean --unit <unit> --version <n> --force` first. It never touches the unit's folder or the `.tapectl-unit.toml` in
 it, so a folder that is still there under a collection's root is registered again by the
 next `collection sync`.
 

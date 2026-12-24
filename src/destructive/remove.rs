@@ -135,21 +135,7 @@ pub(crate) fn plan_remove(
         .prepare("SELECT id, version, status FROM snapshots WHERE unit_id = ?1 ORDER BY version")?
         .query_map(params![unit.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<std::result::Result<_, _>>()?;
-    let sets: Vec<i64> = conn
-        .prepare(
-            "SELECT ss.id FROM stage_sets ss JOIN snapshots s ON s.id = ss.snapshot_id
-              WHERE s.unit_id = ?1 ORDER BY ss.id",
-        )?
-        .query_map(params![unit.id], |r| r.get(0))?
-        .collect::<std::result::Result<_, _>>()?;
-    let mut staged: Vec<(PathBuf, u64)> = Vec::new();
-    for set in sets {
-        for path in crate::staging::clean::files_of_set(conn, config, set)? {
-            if let Ok(meta) = std::fs::metadata(&path) {
-                staged.push((path, meta.len()));
-            }
-        }
-    }
+    let staged = staged_files(conn, config, &unit)?;
     let (mut snapshot_ids, mut versions) = (Vec::new(), Vec::new());
     for (id, version, status) in snapshots {
         snapshot_ids.push(id);
@@ -161,6 +147,70 @@ pub(crate) fn plan_remove(
         staged,
         snapshot_ids,
     })
+}
+
+/// The unit's staged files, each with its size. A file of a set the catalog
+/// holds `staged` that is not there, and one of any set that cannot be looked
+/// at, is a refusal: its disk may only be unmounted, the slice may be the only
+/// copy of the unit's data, and the removal drops the row that names it.
+fn staged_files(conn: &Connection, config: &Config, unit: &Unit) -> Result<Vec<(PathBuf, u64)>> {
+    let sets: Vec<(i64, i64, String)> = conn
+        .prepare(
+            "SELECT ss.id, s.version, ss.status FROM stage_sets ss
+               JOIN snapshots s ON s.id = ss.snapshot_id
+              WHERE s.unit_id = ?1 ORDER BY s.version, ss.id",
+        )?
+        .query_map(params![unit.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    let mut staged: Vec<(PathBuf, u64)> = Vec::new();
+    let mut missing: Vec<(i64, PathBuf)> = Vec::new();
+    for (set, version, status) in sets {
+        for path in crate::staging::clean::files_of_set(conn, config, set)? {
+            match std::fs::metadata(&path) {
+                Ok(meta) => staged.push((path, meta.len())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if status == "staged" {
+                        missing.push((version, path));
+                    }
+                }
+                Err(e) => {
+                    return Err(TapectlError::Other(format!(
+                        "cannot remove unit \"{}\": v{version}'s staged file {} cannot be \
+                         looked at ({e}), and it may be the only copy of its data. Nothing was \
+                         changed: make it readable, then run this again",
+                        unit.name,
+                        path.display()
+                    )))
+                }
+            }
+        }
+    }
+    let Some((version, first)) = missing.first() else {
+        return Ok(staged);
+    };
+    let name = crate::unit::shell_word(&unit.name);
+    let mut versions: Vec<i64> = missing.iter().map(|(v, _)| *v).collect();
+    versions.dedup();
+    let clean: Vec<String> = versions
+        .iter()
+        .map(|v| format!("\n  tapectl stage clean --unit {name} --version {v} --force"))
+        .collect();
+    Err(TapectlError::Other(format!(
+        "cannot remove unit \"{}\": {} the catalog holds for it {} not there: {} (v{version}){}. \
+         They may be the only copy of its data, and nothing was changed. If the staging disk is \
+         not mounted, mount it and run this again. If the files are gone for good, give them up, \
+         then run `tapectl unit remove {name}` again:{}",
+        unit.name,
+        crate::render::plural(missing.len() as i64, "staged file", "staged files"),
+        if missing.len() == 1 { "is" } else { "are" },
+        first.display(),
+        if missing.len() == 1 {
+            ""
+        } else {
+            ", the first of them"
+        },
+        clean.concat()
+    )))
 }
 
 /// Commit `unit remove`: every row that names the unit, and its audit row,
@@ -534,6 +584,55 @@ mod tests {
                 .unwrap();
             assert_eq!(units, 1);
         }
+    }
+
+    /// A staged file that is not there, or cannot be looked at, may be on a
+    /// disk that is not mounted: refused by name, with both ways on. A set the
+    /// catalog holds as cleaned claims no file.
+    #[test]
+    fn a_staged_file_that_is_not_there_is_refused_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let away = dir.path().join("away");
+        std::fs::create_dir(&staging).unwrap();
+        let (conn, config) = (catalog(), config(&staging));
+        let file = seed(&conn, &staging, 1);
+        assert_eq!(
+            plan_remove(&conn, &config, "unit1").unwrap().staged.len(),
+            1,
+            "control: the file is there"
+        );
+
+        std::fs::rename(&staging, &away).unwrap();
+        let said = refusal(&conn, &config, "unit1");
+        for part in [
+            &format!(
+                "1 staged file the catalog holds for it is not there: {}",
+                file.display()
+            ),
+            "mount it",
+            "tapectl stage clean --unit unit1 --version 2 --force",
+            "`tapectl unit remove unit1`",
+        ] {
+            assert!(said.contains(part), "{part:?} in: {said}");
+        }
+        // Not a missing file: the look itself failed.
+        std::fs::write(&staging, "a file where the directory was").unwrap();
+        let said = refusal(&conn, &config, "unit1");
+        assert!(
+            said.contains("cannot be looked at (") && said.contains(&*file.to_string_lossy()),
+            "{said}"
+        );
+        std::fs::remove_file(&staging).unwrap();
+
+        conn.execute_batch(
+            "UPDATE stage_sets SET status = 'cleaned'; UPDATE stage_slices SET staging_path = NULL;",
+        )
+        .unwrap();
+        assert!(plan_remove(&conn, &config, "unit1")
+            .unwrap()
+            .staged
+            .is_empty());
     }
 
     /// A `stage create` of the unit running now, in another process, holds it.

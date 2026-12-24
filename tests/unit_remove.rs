@@ -17,7 +17,6 @@ const COUNTS: [&str; 6] = [
 
 /// `(rows of each table, staged files)`.
 fn held(home: &std::path::Path) -> (Vec<i64>, usize) {
-    let conn = db(home);
     let files = std::fs::read_dir(home.join(".tapectl/staging"))
         .unwrap()
         .filter(|e| {
@@ -28,7 +27,7 @@ fn held(home: &std::path::Path) -> (Vec<i64>, usize) {
                 .ends_with(".age")
         })
         .count();
-    (COUNTS.iter().map(|sql| count(&conn, sql)).collect(), files)
+    (held_rows(home), files)
 }
 
 #[test]
@@ -135,4 +134,62 @@ fn the_command_audit_names_ends_a_never_archived_unit_whose_folder_is_gone() {
     );
     let plan = stdout(&run(home, &["audit", "--action-plan"]));
     assert!(!plan.contains("solo"), "{plan}");
+}
+
+/// The staging disk is not there: the unit's staged slices are not "no staged
+/// files". Refused, and both ways on it names are followed: the disk back, and
+/// the slices given up.
+#[test]
+fn a_unit_whose_staging_disk_is_away_is_not_removed() {
+    let home = init_home(&["--operator", "op"]);
+    let home = home.path();
+    let dir = home.join("solo");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("f.txt"), "x").unwrap();
+    let path = dir.to_str().unwrap();
+    ok(
+        home,
+        &["unit", "init", path, "--tenant", "op", "--name", "solo"],
+    );
+    ok(home, &["snapshot", "create", "solo"]);
+    ok(home, &["stage", "create", "solo"]);
+    let staging = home.join(".tapectl/staging");
+    let away = home.join("away");
+    std::fs::rename(&staging, &away).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    for args in [
+        &["unit", "remove", "solo"][..],
+        &["--dry-run", "unit", "remove", "solo"],
+        &["--yes", "unit", "remove", "solo"],
+    ] {
+        let out = run(home, args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", shown(&out));
+        assert!(
+            stderr(&out).contains("1 staged file the catalog holds for it is not there: "),
+            "{args:?}: {}",
+            shown(&out)
+        );
+    }
+    assert_eq!(count(&db(home), "SELECT COUNT(*) FROM stage_slices"), 1);
+
+    // The disk is back: it is asked again, with the file named.
+    std::fs::rename(&away, &staging).unwrap();
+    let out = ok(home, &["--dry-run", "unit", "remove", "solo"]);
+    assert!(stdout(&out).contains("1 staged file ("), "{}", shown(&out));
+
+    // Gone for good: the command the refusal names, then the removal.
+    std::fs::remove_dir_all(&staging).unwrap();
+    let said = stderr(&run(home, &["unit", "remove", "solo"]));
+    let named = "tapectl stage clean --unit solo --version 1 --force";
+    assert!(said.contains(named), "{said}");
+    let args: Vec<&str> = named.split(' ').skip(1).collect();
+    ok(home, &args);
+    ok(home, &["--yes", "unit", "remove", "solo"]);
+    assert_eq!(held_rows(home), [0, 0, 0, 0, 0, 0]);
+}
+
+fn held_rows(home: &std::path::Path) -> Vec<i64> {
+    let conn = db(home);
+    COUNTS.iter().map(|sql| count(&conn, sql)).collect()
 }

@@ -155,7 +155,9 @@ pub enum UnitCommands {
     /// staging directory, and says so before it asks (--yes confirms in
     /// advance; without a terminal and without it, it refuses). A unit that
     /// any write put on a tape is refused, naming the volume, whatever the
-    /// flags and whatever became of that tape since.
+    /// flags and whatever became of that tape since. So is one whose staged
+    /// files are not where the catalog has them: their disk may only be
+    /// unmounted.
     ///
     /// The unit's folder and the .tapectl-unit.toml in it are never touched.
     /// A folder that is still there under a collection's root is registered
