@@ -45,19 +45,20 @@ pub const MAX_JOBS: usize = 16;
 /// MiB of plaintext between the reader and the encryption and 16 MiB of
 /// ciphertext between the encryption and the slice files' writers, the hash
 /// queues' blocks among them), with room to spare: 192 MiB in all. Each
-/// stage also keeps about four cores busy (the reader, the encryption, the
-/// two hashes, the files' hash) where it kept about two before #601, and
-/// holds at most 21 threads, whatever the slice size: the reader, tar's
-/// standard-error reader (`tar::drain`), the member hasher, the encryption
-/// and the open slice's plaintext hash, and for each of the at most `staging::archive::SLICES_IN_FLIGHT`
-/// (8) slices begun and not yet recorded, its file's writer and that
-/// writer's hash; beside them, tar itself, and the session's one progress
-/// ticker that every stage shares. Packing holds no slice whole
-/// (`staging::pack` writes each frame as the cut comes), but a compressed
-/// staging adds its encoder's and
-/// decoder's memory, which its level decides (#570): [`job_memory`] adds
-/// `Packing::memory`, xz's own table giving 674 MiB (+65 MiB to decode) at
-/// level 9.
+/// stage also keeps about five cores busy (the reader, the encryption, the
+/// two hashes, the files' hash, the reread) where it kept about two before
+/// #601, and holds at most 23 threads, whatever the slice size: the reader,
+/// tar's standard-error reader (`tar::drain`), the member hasher, the
+/// encryption and the open slice's plaintext hash, the reread and its own hash
+/// (`staging::reread`, one slice at a time, at most about 3 MiB of plaintext
+/// between the two), and for each of the at most
+/// `staging::archive::SLICES_IN_FLIGHT` (8) slices begun and not yet recorded,
+/// its file's writer and that writer's hash; beside them, tar itself, and the
+/// session's one progress ticker that every stage shares. Packing holds no
+/// slice whole (`staging::pack` writes each frame as the cut comes), but a
+/// compressed staging adds its encoder's and decoder's memory, which its level
+/// decides (#570): [`job_memory`] adds `Packing::memory`, xz's own table
+/// giving 674 MiB (+65 MiB to decode) at level 9.
 pub const MEMORY_PER_JOB: u64 = 192 << 20;
 
 /// One unit to stage: its name, for the operator, and the snapshot to stage.

@@ -18,8 +18,9 @@
 //!   byte, before the write. The positive control: a write with
 //!   `--prewrite-hash` (1.0.3's default) is over the default write's budget.
 //! - **`stage create`** hashes the source once (beside tar, issue #364), and
-//!   tar's output once as plaintext and once as ciphertext. Nothing is read
-//!   back from staging.
+//!   tar's output once as plaintext, once as ciphertext, and once more as it
+//!   comes back out of the ciphertext (the reread, 2.5.0). Nothing is read
+//!   back from staging: the reread takes the bytes on their way there.
 //!
 //! The counts are test-only (ADR-0012, 2026-10-12 item 45): nothing records
 //! them. They are process-wide, so this file is its own test binary and
@@ -385,12 +386,14 @@ fn a_prewrite_hash_is_one_more_pass_and_over_the_default_budget() {
 }
 
 /// `stage create`: the source hashed once, beside tar (#364), and tar's
-/// output hashed once as plaintext and once as ciphertext; staging is
-/// written, never read back. A source written in the last two seconds costs
+/// output hashed once as plaintext, once as ciphertext and once as the reread
+/// decrypts it again in memory (`staging::reread`); staging is written, never
+/// read back. A compressed staging spends the same four: its reread hashes
+/// what the frame decodes to. A source written in the last two seconds costs
 /// one more pass of the files that recent (`archive::recheck`); this one
 /// is older.
 #[test]
-fn stage_create_hashes_source_plaintext_and_ciphertext_once_each() {
+fn stage_create_hashes_source_plaintext_ciphertext_and_the_reread_once_each() {
     let probe = pass_count::probe();
     let root = TempDir::new().unwrap();
     let home = root.path().join("home");
@@ -466,7 +469,7 @@ fn stage_create_hashes_source_plaintext_and_ciphertext_once_each() {
         plain as u64 > source,
         "positive control: tar's output holds the source ({plain} vs {source})"
     );
-    let layers = source + plain as u64 + cipher as u64;
+    let layers = source + 2 * plain as u64 + cipher as u64;
     eprintln!("stage create: {spent:?}, source {source}, plain {plain}, cipher {cipher}");
     // The unit's own dotfile is hashed with the source; it is a few hundred
     // bytes, so the ceiling allows 0.1%.

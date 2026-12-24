@@ -1560,8 +1560,8 @@ mod parallel_tests {
                 std::io::Write::write_all(&mut packer, &rest[..k]).unwrap();
                 rest = &rest[k..];
             }
-            let (frame, decoded) = packer.finish().unwrap();
-            assert_eq!(decoded.len, cut.len() as u64);
+            let (frame, packed) = packer.finish().unwrap();
+            assert_eq!(packed, frame.len() as u64);
             assert!(
                 frame == slice.payload,
                 "slice {n}: the staged frame ({} bytes) is not the packer's ({} bytes) fed \
@@ -2131,6 +2131,46 @@ mod parallel_tests {
     fn a_frame_that_does_not_decode_fails_the_stage_the_same_on_threads() {
         let f = fails_the_same("zstd", |_| files::pack_hook::arm());
         assert!(f.error.contains("decodes to"), "{f:?}");
+    }
+
+    /// Slice 3 sealed wrong, each way (`files`' own test holds the control):
+    /// the stage fails with slice 3's refusal, serially and on threads.
+    #[test]
+    fn a_slice_that_does_not_read_back_fails_the_stage_the_same_on_threads() {
+        for compression in ["none", "zstd"] {
+            let f = fails_the_same(compression, |_| {
+                faults::set(Faults {
+                    bend_cut_at: Some(3),
+                    ..Faults::default()
+                })
+            });
+            assert!(
+                f.error
+                    .contains(".3.tar.age: read back through its own encryption"),
+                "{f:?}"
+            );
+            for arm in [
+                (|_: &Path| {
+                    faults::set(Faults {
+                        lose_end_at: Some(3),
+                        ..Faults::default()
+                    })
+                }) as fn(&Path),
+                |_| {
+                    faults::set(Faults {
+                        bend_cipher_at: Some(3),
+                        ..Faults::default()
+                    })
+                },
+            ] {
+                let f = fails_the_same(compression, arm);
+                assert!(
+                    f.error
+                        .contains(".3.tar.age: its ciphertext does not decrypt"),
+                    "{f:?}"
+                );
+            }
+        }
     }
 
     #[test]

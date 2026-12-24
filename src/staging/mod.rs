@@ -12,6 +12,7 @@ pub(crate) use files::{slice_file_name, SLICE_SUFFIX};
 #[cfg(test)]
 mod plaintext_audit;
 pub mod release;
+mod reread;
 pub mod tar_report;
 #[cfg(test)]
 mod tar_stage_tests;
@@ -2906,6 +2907,34 @@ pub(crate) fn staging_free_bytes(dir: &Path) -> std::result::Result<u64, nix::Er
 /// same parse earlier, over its whole recipient set, through
 /// `crypto::recipient::check_write_recipients`.
 pub(crate) fn build_encryptor(pubkey_strings: &[String]) -> Result<age::Encryptor> {
+    let recipients = write_recipients(pubkey_strings)?;
+    encryptor_over(recipients.iter().map(|r| r as &dyn age::Recipient))
+}
+
+/// [`build_encryptor`] for a staged slice, with the file key age drew for
+/// it, which reads the slice back (`staging::reread`). The header is the one
+/// `build_encryptor` makes.
+pub(crate) fn build_noting_encryptor(
+    pubkey_strings: &[String],
+) -> Result<(age::Encryptor, crate::crypto::sealing::NotedKey)> {
+    let recipients = write_recipients(pubkey_strings)?;
+    let Some((first, rest)) = recipients.split_first() else {
+        return Err(TapectlError::Encryption(
+            "failed to create encryptor: no recipients".into(),
+        ));
+    };
+    let noting = crate::crypto::sealing::Noting::new(first);
+    let encryptor = encryptor_over(
+        std::iter::once(&noting as &dyn age::Recipient)
+            .chain(rest.iter().map(|r| r as &dyn age::Recipient)),
+    )?;
+    let key = noting.into_key().ok_or_else(|| {
+        TapectlError::Encryption("failed to create encryptor: no file key was drawn".into())
+    })?;
+    Ok((encryptor, key))
+}
+
+fn write_recipients(pubkey_strings: &[String]) -> Result<Vec<age::pq::Recipient>> {
     let recipients: Vec<age::pq::Recipient> = pubkey_strings
         .iter()
         .map(|k| crate::crypto::recipient::parse_home_recipient(k, "a key of this home"))
@@ -2917,18 +2946,14 @@ pub(crate) fn build_encryptor(pubkey_strings: &[String]) -> Result<age::Encrypto
             limit: crate::crypto::recipient::MAX_RECIPIENTS,
         });
     }
+    Ok(recipients)
+}
 
-    let recipient_refs: Vec<Box<dyn age::Recipient + Send>> = recipients
-        .into_iter()
-        .map(|r| Box::new(r) as Box<dyn age::Recipient + Send>)
-        .collect();
-
-    age::Encryptor::with_recipients(
-        recipient_refs
-            .iter()
-            .map(|r| r.as_ref() as &dyn age::Recipient),
-    )
-    .map_err(|e| TapectlError::Encryption(format!("failed to create encryptor: {e}")))
+fn encryptor_over<'a>(
+    recipients: impl Iterator<Item = &'a dyn age::Recipient>,
+) -> Result<age::Encryptor> {
+    age::Encryptor::with_recipients(recipients)
+        .map_err(|e| TapectlError::Encryption(format!("failed to create encryptor: {e}")))
 }
 
 /// Whole-buffer age encryption: holds the full plaintext AND full ciphertext

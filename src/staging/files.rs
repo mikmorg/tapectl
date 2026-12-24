@@ -48,7 +48,9 @@ use crate::pass_count::Sha256;
 use sha2::Digest;
 
 use super::pack::{self, Packer, Packing};
-use super::{build_encryptor, make_durable, staging_io_error, EncryptedSliceInfo};
+use super::reread::{self, Rereader, ToReread};
+use super::{build_noting_encryptor, make_durable, staging_io_error, EncryptedSliceInfo};
+use crate::crypto::sealing::{HeaderFault, HeldKey, NotedKey};
 use crate::error::{Result, TapectlError};
 
 /// The staging directory, as `stage create` writes into it.
@@ -58,6 +60,8 @@ pub(crate) struct StagingDir {
     /// Set when each slice's ciphertext is written and synced on a thread
     /// of its own (#601): the bytes that thread may hold.
     threads: Option<Budget>,
+    /// Reads every slice back before it is kept (`staging::reread`).
+    reread: Arc<Rereader>,
 }
 
 impl StagingDir {
@@ -79,7 +83,19 @@ impl StagingDir {
         Ok(Self {
             root: root.to_path_buf(),
             threads: None,
+            reread: Arc::new(Rereader::new(Vec::new())),
         })
+    }
+
+    /// The same directory, every slice's header also proved to open with
+    /// each of `held`: the secret files this host has of the keys the slices
+    /// are sealed to.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn opened_by(self, held: Vec<HeldKey>) -> StagingDir {
+        StagingDir {
+            reread: Arc::new(Rereader::new(held)),
+            ..self
+        }
     }
 
     /// Create slice `n` of the staging `base` (`staging::archive_base_name`)
@@ -101,15 +117,31 @@ impl StagingDir {
         let path = self.root.join(slice_file_name(base, n));
         // The recipients are parsed before the file exists, so a bad key
         // leaves nothing behind.
-        let encryptor = build_encryptor(recipients)?;
+        let (encryptor, key) = build_noting_encryptor(recipients)?;
+        #[cfg(test)]
+        let (encryptor, key) = if faults::doubles_a_stanza_at() == Some(n) {
+            let twice: Vec<String> = recipients[..1].iter().chain(recipients).cloned().collect();
+            build_noting_encryptor(&twice)?
+        } else {
+            (encryptor, key)
+        };
         let file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&path)
             .map_err(|e| staging_io_error("cannot create staged slice", &path, e))?;
+        let slice = Slice {
+            path,
+            n,
+            encryptor,
+            key,
+            recipients: recipients.len(),
+            packing,
+            reread: self.reread.clone(),
+        };
         match &self.threads {
-            None => SliceWriter::over(path, file, encryptor, packing, n),
-            Some(budget) => SliceWriter::over_threaded(path, file, encryptor, packing, n, budget),
+            None => SliceWriter::over(slice, file),
+            Some(budget) => SliceWriter::over_threaded(slice, file, budget),
         }
     }
 
@@ -119,6 +151,7 @@ impl StagingDir {
         StagingDir {
             root: self.root.clone(),
             threads: Some(budget),
+            reread: self.reread.clone(),
         }
     }
 }
@@ -253,8 +286,13 @@ impl Block {
     /// `bytes` copied into a block of their own, outside any budget (a
     /// borrowed write).
     fn copy_of(bytes: &[u8]) -> Shared {
+        Self::unbudgeted(bytes.to_vec())
+    }
+
+    /// `bytes` as a block outside any budget.
+    pub(super) fn unbudgeted(bytes: Vec<u8>) -> Shared {
         Arc::new(Block {
-            bytes: bytes.to_vec(),
+            bytes,
             _credit: None,
         })
     }
@@ -264,7 +302,7 @@ impl Block {
 /// plaintext and the ciphertext runs beside encryption instead of after it
 /// (issue #364: one core used to do read, hash, encrypt and hash in turn).
 /// The channel is bounded, so at most `HASH_QUEUE` blocks wait.
-struct HashThread {
+pub(super) struct HashThread {
     tx: Option<SyncSender<Shared>>,
     handle: Option<JoinHandle<String>>,
 }
@@ -272,7 +310,7 @@ struct HashThread {
 const HASH_QUEUE: usize = 8;
 
 impl HashThread {
-    fn spawn() -> Self {
+    pub(super) fn spawn() -> Self {
         let (tx, rx) = sync_channel::<Shared>(HASH_QUEUE);
         let handle = std::thread::spawn(move || {
             let mut h = Sha256::new();
@@ -287,14 +325,14 @@ impl HashThread {
         }
     }
 
-    fn feed(&mut self, block: Shared) {
+    pub(super) fn feed(&mut self, block: Shared) {
         if let Some(tx) = &self.tx {
             // The receiver only goes away with this struct.
             let _ = tx.send(block);
         }
     }
 
-    fn finish(mut self) -> String {
+    pub(super) fn finish(mut self) -> String {
         drop(self.tx.take());
         self.handle
             .take()
@@ -409,6 +447,8 @@ struct CipherSink {
     n: u64,
     block: Option<Block>,
     budget: Option<Budget>,
+    /// The slice's reread, sent the blocks its file is written from.
+    reread: Option<SyncSender<ToReread>>,
     out: CipherOut,
 }
 
@@ -421,7 +461,14 @@ impl CipherSink {
         if block.bytes.is_empty() {
             return Ok(());
         }
+        #[cfg(test)]
+        let block = faults::bend_cipher(self.n, block);
         let block = Arc::new(block);
+        if let Some(reread) = &self.reread {
+            // A reread that has already failed takes no more; the slice is
+            // refused when it is waited for.
+            let _ = reread.send(ToReread::Data(block.clone()));
+        }
         match &mut self.out {
             CipherOut::Inline { file, hasher, len } => {
                 #[cfg(test)]
@@ -457,6 +504,9 @@ impl CipherSink {
     /// the file — synced here when written inline, or by its writer thread.
     fn seal(mut self, path: &Path) -> Result<SealEnd> {
         self.send_block().map_err(|e| slice_io_error(path, e))?;
+        if let Some(reread) = self.reread.take() {
+            let _ = reread.send(ToReread::End);
+        }
         let out = std::mem::replace(
             &mut self.out,
             CipherOut::Thread {
@@ -494,6 +544,10 @@ impl CipherSink {
 impl Write for CipherSink {
     fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
         let n = buf.len();
+        #[cfg(test)]
+        if faults::losing_the_end() {
+            return Ok(n);
+        }
         while !buf.is_empty() {
             if self.block.is_none() {
                 self.block = Some(Block::new(self.budget.as_ref()));
@@ -516,8 +570,10 @@ impl Write for CipherSink {
 
 impl Drop for CipherSink {
     fn drop(&mut self) {
-        // Unsealed: the writer is told nothing more, so it abandons the
-        // slice, and is waited for before the caller removes the file.
+        // Unsealed: the reread and the writer are told nothing more, so they
+        // abandon the slice, and the writer is waited for before the caller
+        // removes the file.
+        drop(self.reread.take());
         if let CipherOut::Thread { tx, handle } = &mut self.out {
             drop(tx.take());
             if let Some(h) = handle.take() {
@@ -541,7 +597,7 @@ type AgeStream = age::stream::StreamWriter<CipherSink>;
 /// frame goes into it (`staging::pack`).
 enum Body {
     Plain(AgeStream),
-    Packed(Box<Packer<AgeStream>>, Packing),
+    Packed(Box<Packer<AgeStream>>),
 }
 
 /// How a slice's file ends.
@@ -551,8 +607,9 @@ enum SealEnd {
 }
 
 /// A slice whose cut is all encrypted ([`SliceWriter::finish_encrypting`]),
-/// its file being finished and synced. [`Sealing::wait`] gives its sizes and
-/// hashes and the synced file. Dropped without waiting — a stage that
+/// its file being finished and synced and its ciphertext read back.
+/// [`Sealing::wait`] gives its sizes and hashes and the synced file, once
+/// what was read back is its cut. Dropped without waiting — a stage that
 /// failed — it waits for its writer and removes the file, so a stage that
 /// fails leaves no slice it did not record.
 pub(crate) struct Sealing {
@@ -560,8 +617,24 @@ pub(crate) struct Sealing {
     plain_size: i64,
     sha256_plain: String,
     packed_size: Option<u64>,
+    packing: Option<Packing>,
     end: Option<SealEnd>,
+    reread: std::cell::RefCell<Rereading>,
+    /// Held so that the reread's thread outlives what it is asked.
+    _reader: Arc<Rereader>,
 }
+
+/// A slice's reread: going on, or ended and not yet judged.
+enum Rereading {
+    On(mpsc::Receiver<reread::End>),
+    Ended(reread::End),
+}
+
+/// What every refusal of a slice that was read back ends with.
+const NEVER_KEPT: &str =
+    "A slice that does not read back as its cut is never kept; nothing was staged. Run the stage \
+     again. If it fails again, do not write tapes from this machine or this build until the cause \
+     is known.";
 
 impl Sealing {
     pub(crate) fn path(&self) -> &Path {
@@ -570,31 +643,119 @@ impl Sealing {
 
     /// Whether [`Sealing::wait`] would return at once.
     pub(crate) fn is_ready(&self) -> bool {
-        match &self.end {
+        let written = match &self.end {
             Some(SealEnd::Pending(h)) => h.is_finished(),
             _ => true,
+        };
+        if !written {
+            return false;
         }
+        let mut reread = self.reread.borrow_mut();
+        if let Rereading::On(rx) = &*reread {
+            match rx.try_recv() {
+                Ok(end) => *reread = Rereading::Ended(end),
+                Err(mpsc::TryRecvError::Empty) => return false,
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        true
     }
 
-    /// Wait for the slice's file to be written and synced: its sizes and
-    /// hashes, and the file. A slice whose file could not be finished is
-    /// removed.
+    /// The slice's reread, waited for and judged: what came back out of its
+    /// own ciphertext is its cut, to the byte count and the sha256. A panic
+    /// of the reread is the caller's, the slice removed.
+    fn judge_reread(&mut self) -> Result<()> {
+        let on = Rereading::On(mpsc::channel().1);
+        let end = match self.reread.replace(on) {
+            Rereading::Ended(end) => Ok(end),
+            Rereading::On(rx) => rx.recv(),
+        };
+        let path = self.path.display();
+        let Ok(end) = end else {
+            return Err(TapectlError::Other(format!(
+                "staged slice {path}: its reread stopped before the slice was read back. \
+                 {NEVER_KEPT}"
+            )));
+        };
+        let end = end.unwrap_or_else(|panic| {
+            let _ = fs::remove_file(&self.path);
+            std::panic::resume_unwind(panic)
+        });
+        #[cfg(test)]
+        if faults::reread_off() {
+            return Ok(());
+        }
+        let why = match end {
+            Ok(got) => {
+                let opened = self.packed_size.unwrap_or(self.plain_size as u64);
+                if got.len as i64 == self.plain_size
+                    && got.sha256 == self.sha256_plain
+                    && got.opened == opened
+                {
+                    return Ok(());
+                }
+                let gives = match self.packing {
+                    None => "it gives".to_string(),
+                    Some(p) => format!(
+                        "its {} frame (level {}, {} bytes, {opened} when it was packed) decodes to",
+                        p.algorithm.name(),
+                        p.level,
+                        got.opened
+                    ),
+                };
+                format!(
+                    "read back through its own encryption, {gives} {} bytes of sha256 {}, and its \
+                     cut was {} bytes of sha256 {}.",
+                    got.len, got.sha256, self.plain_size, self.sha256_plain
+                )
+            }
+            Err(reread::Stop::Frame(e)) => {
+                let p = self.packing.map_or("packed", |p| p.algorithm.name());
+                format!("read back through its own encryption, its {p} frame does not decode: {e}.")
+            }
+            Err(reread::Stop::Age(e)) => format!("its ciphertext does not decrypt: {e}."),
+            Err(reread::Stop::Header(HeaderFault::Stanzas { found, recipients })) => {
+                format!("its header holds {found} recipient stanzas for {recipients} recipients.")
+            }
+            Err(reread::Stop::Header(HeaderFault::NotOpenedBy { alias, file })) => format!(
+                "the key file {file} holds the secret of \"{alias}\", and does not open what was \
+                 sealed to it."
+            ),
+            Err(reread::Stop::Abandoned) => {
+                "its reread stopped before the slice was whole.".to_string()
+            }
+        };
+        Err(TapectlError::Other(format!(
+            "staged slice {path}: {why} {NEVER_KEPT}"
+        )))
+    }
+
+    /// Wait for the slice's file to be written and synced, and for the slice
+    /// to be read back: its sizes and hashes, and the file. A slice whose
+    /// file could not be finished, or that does not read back as its cut, is
+    /// removed; the file's own failure is the one named.
     pub(crate) fn wait(mut self) -> Result<(EncryptedSliceInfo, fs::File)> {
         let end = match self.end.take().expect("a slice is waited for once") {
             SealEnd::Ready(end) => end,
             SealEnd::Pending(h) => join_file(h),
         };
         match end {
-            Ok(Sealed { file, len, sha256 }) => Ok((
-                EncryptedSliceInfo {
-                    plain_size: self.plain_size,
-                    sha256_plain: std::mem::take(&mut self.sha256_plain),
-                    encrypted_size: len as i64,
-                    sha256_encrypted: sha256,
-                    packed_size: self.packed_size,
-                },
-                file,
-            )),
+            Ok(Sealed { file, len, sha256 }) => {
+                if let Err(e) = self.judge_reread() {
+                    let _ = fs::remove_file(&self.path);
+                    return Err(e);
+                }
+                Ok((
+                    EncryptedSliceInfo {
+                        plain_size: self.plain_size,
+                        sha256_plain: std::mem::take(&mut self.sha256_plain),
+                        encrypted_size: len as i64,
+                        sha256_encrypted: sha256,
+                        packed_size: self.packed_size,
+                    },
+                    file,
+                ))
+            }
             Err(stop) => {
                 let _ = fs::remove_file(&self.path);
                 Err(match stop {
@@ -624,51 +785,59 @@ impl Drop for Sealing {
 /// One staged slice being written: its cut in, age ciphertext to the file.
 /// [`SliceWriter::finish`] completes the frame (when packed) and the age
 /// stream, syncs the file and its directory entry (issue #409), and returns
-/// the slice's sizes and hashes. A packed slice is decoded again as it is
-/// packed, and a slice whose frame does not decode to its cut is refused
-/// (D15). A writer dropped without finishing, or whose finish fails,
+/// the slice's sizes and hashes. Its ciphertext is read back as it is
+/// written, and a slice that does not come back as its cut is refused
+/// (`staging::reread`; a packed one's frame decoded, D15). A writer dropped
+/// without finishing, or whose finish fails,
 /// removes its file, so a stage that fails partway leaves no half-written
 /// `.age` behind.
 pub(crate) struct SliceWriter {
     path: PathBuf,
+    /// The slice's number (a test's faults are set by it).
+    #[cfg_attr(not(test), allow(dead_code))]
+    n: u64,
     body: Option<Body>,
+    packing: Option<Packing>,
     plain: Option<HashThread>,
     plain_len: u64,
+    reread: Option<mpsc::Receiver<reread::End>>,
+    reader: Arc<Rereader>,
+}
+
+/// A slice about to be written: its name and number, what it is sealed and
+/// packed with, and who reads it back.
+struct Slice {
+    path: PathBuf,
+    n: u64,
+    encryptor: age::Encryptor,
+    key: NotedKey,
+    recipients: usize,
+    packing: Option<Packing>,
+    reread: Arc<Rereader>,
 }
 
 impl SliceWriter {
-    /// A slice named `path` whose ciphertext goes to `file`, already open,
-    /// written on the calling thread.
-    fn over(
-        path: PathBuf,
-        file: fs::File,
-        encryptor: age::Encryptor,
-        packing: Option<Packing>,
-        n: u64,
-    ) -> Result<Self> {
+    /// A slice whose ciphertext goes to `file`, already open, written on the
+    /// calling thread.
+    fn over(slice: Slice, file: fs::File) -> Result<Self> {
         let sink = CipherSink {
-            n,
+            n: slice.n,
             block: None,
             budget: None,
+            reread: None,
             out: CipherOut::Inline {
                 file,
                 hasher: HashThread::spawn(),
                 len: 0,
             },
         };
-        Self::around(path, sink, encryptor, packing)
+        Self::around(slice, sink)
     }
 
     /// As [`SliceWriter::over`], the ciphertext written and synced on a
     /// thread of its own, holding at most `budget`'s bytes (#601).
-    fn over_threaded(
-        path: PathBuf,
-        file: fs::File,
-        encryptor: age::Encryptor,
-        packing: Option<Packing>,
-        n: u64,
-        budget: &Budget,
-    ) -> Result<Self> {
+    fn over_threaded(slice: Slice, file: fs::File, budget: &Budget) -> Result<Self> {
+        let (path, n) = (slice.path.clone(), slice.n);
         let (tx, rx) = mpsc::channel();
         let hooks = super::Carried::capture();
         let thread_path = path.clone();
@@ -686,20 +855,36 @@ impl SliceWriter {
             n,
             block: None,
             budget: Some(budget.clone()),
+            reread: None,
             out: CipherOut::Thread {
                 tx: Some(tx),
                 handle: Some(handle),
             },
         };
-        Self::around(path, sink, encryptor, packing)
+        Self::around(slice, sink)
     }
 
-    fn around(
-        path: PathBuf,
-        sink: CipherSink,
-        encryptor: age::Encryptor,
-        packing: Option<Packing>,
-    ) -> Result<Self> {
+    fn around(slice: Slice, mut sink: CipherSink) -> Result<Self> {
+        let Slice {
+            path,
+            n,
+            encryptor,
+            key,
+            recipients,
+            packing,
+            reread: reader,
+        } = slice;
+        let reread = match reader.begin(key, recipients, packing, n) {
+            Ok((tx, end)) => {
+                sink.reread = Some(tx);
+                end
+            }
+            Err(e) => {
+                drop(sink);
+                let _ = fs::remove_file(&path);
+                return Err(slice_io_error(&path, e));
+            }
+        };
         let stream = match encryptor.wrap_output(sink) {
             Ok(stream) => stream,
             Err(e) => {
@@ -710,7 +895,7 @@ impl SliceWriter {
         let body = match packing {
             None => Body::Plain(stream),
             Some(p) => match Packer::new(p, stream) {
-                Ok(packer) => Body::Packed(Box::new(packer), p),
+                Ok(packer) => Body::Packed(Box::new(packer)),
                 Err(e) => {
                     let _ = fs::remove_file(&path);
                     return Err(slice_io_error(&path, e));
@@ -719,9 +904,13 @@ impl SliceWriter {
         };
         Ok(SliceWriter {
             path,
+            n,
             body: Some(body),
+            packing,
             plain: Some(HashThread::spawn()),
             plain_len: 0,
+            reread: Some(reread),
+            reader,
         })
     }
 
@@ -740,8 +929,10 @@ impl SliceWriter {
         // Past the 1 MiB block the disk filling up surfaces here, mid-slice
         // (issue #465): name the slice, as `finish` does.
         match body {
-            Body::Plain(stream) => stream.write_all(&block.bytes),
-            Body::Packed(packer, _) => packer.write_all(&packer_bytes(&block.bytes)),
+            Body::Plain(stream) => stream.write_all(&sealed_bytes(self.n, &block.bytes)),
+            Body::Packed(packer) => {
+                packer.write_all(&packer_bytes(&sealed_bytes(self.n, &block.bytes)))
+            }
         }
         .map_err(|e| slice_write_error(&self.path, e))?;
         self.plain_len += block.bytes.len() as u64;
@@ -768,47 +959,41 @@ impl SliceWriter {
         Ok(info)
     }
 
-    /// Finish the slice's frame and age stream, and check the frame (D15);
-    /// the file is finished and synced by the time [`Sealing::wait`]
-    /// returns — here, or on the file's writer thread (#601).
+    /// Finish the slice's frame and age stream; the file is finished and
+    /// synced and the slice read back by the time [`Sealing::wait`] returns:
+    /// here, or on their own threads when the file has a writer (#601).
     pub(crate) fn finish_encrypting(mut self) -> Result<Sealing> {
         let body = self.body.take().expect("a SliceWriter finishes once");
         let plain = self.plain.take().expect("a SliceWriter finishes once");
+        let reread = self.reread.take().expect("a SliceWriter finishes once");
         let finished = (|| {
-            let (stream, decoded) = match body {
+            let (stream, packed_size) = match body {
                 Body::Plain(stream) => (stream, None),
-                Body::Packed(packer, p) => {
-                    let (stream, decoded) =
+                Body::Packed(packer) => {
+                    let (stream, packed) =
                         packer.finish().map_err(|e| slice_io_error(&self.path, e))?;
-                    (stream, Some((decoded, p)))
+                    (stream, Some(packed))
                 }
             };
-            let sha256_plain = plain.finish();
-            let mut packed_bytes = None;
-            if let Some((decoded, p)) = decoded {
-                // D15: what was hashed is what goes to tape.
-                if decoded.len != self.plain_len || decoded.sha256 != sha256_plain {
-                    return Err(TapectlError::Other(format!(
-                        "staged slice {}: packed with {} at level {}, it decodes to {} bytes of sha256 {}, and its cut was {} bytes of sha256 {}. A slice whose packed bytes are not its cut is never kept; nothing was staged.",
-                        self.path.display(),
-                        p.algorithm.name(),
-                        p.level,
-                        decoded.len,
-                        decoded.sha256,
-                        self.plain_len,
-                        sha256_plain
-                    )));
-                }
-                packed_bytes = Some(decoded.packed_len);
-            }
+            #[cfg(test)]
+            let _lost = faults::lose_the_end(self.n);
             let sink = stream.finish().map_err(|e| slice_io_error(&self.path, e))?;
             let end = sink.seal(&self.path)?;
+            let mut reread = Rereading::On(reread);
+            if let (SealEnd::Ready(_), Rereading::On(rx)) = (&end, &reread) {
+                if let Ok(ended) = rx.recv() {
+                    reread = Rereading::Ended(ended);
+                }
+            }
             Ok(Sealing {
                 path: self.path.clone(),
                 plain_size: self.plain_len as i64,
-                sha256_plain,
-                packed_size: packed_bytes,
+                sha256_plain: plain.finish(),
+                packed_size,
+                packing: self.packing,
                 end: Some(end),
+                reread: std::cell::RefCell::new(reread),
+                _reader: self.reader.clone(),
             })
         })();
         if finished.is_err() {
@@ -816,6 +1001,19 @@ impl SliceWriter {
         }
         finished
     }
+}
+
+/// The bytes a slice is packed and sealed from: the cut's own, or in a test
+/// the bent copy `faults` asks for (never the cut's own hash).
+fn sealed_bytes(n: u64, bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    #[cfg(test)]
+    if faults::bends_the_cut_at() == Some(n) && !bytes.is_empty() {
+        let mut bent = bytes.to_vec();
+        bent[0] ^= 1;
+        return std::borrow::Cow::Owned(bent);
+    }
+    let _ = n;
+    std::borrow::Cow::Borrowed(bytes)
 }
 
 /// The bytes a packer is given: the cut's own, or in a test the bent copy
@@ -837,7 +1035,7 @@ impl Write for SliceWriter {
     fn flush(&mut self) -> io::Result<()> {
         match self.body.as_mut() {
             Some(Body::Plain(s)) => s.flush().map_err(|e| slice_write_error(&self.path, e)),
-            Some(Body::Packed(p, _)) => p.flush().map_err(|e| slice_write_error(&self.path, e)),
+            Some(Body::Packed(p)) => p.flush().map_err(|e| slice_write_error(&self.path, e)),
             None => Ok(()),
         }
     }
@@ -956,6 +1154,22 @@ pub(crate) mod faults {
         /// recorded until the hasher waits there, or `limit` at most
         /// (#638: a hasher starved of CPU had taken no range yet).
         pub(crate) hash_hold: Option<Hold>,
+        /// The slice whose cut has a bit changed after it is hashed and
+        /// before it is packed or sealed.
+        pub(crate) bend_cut_at: Option<u64>,
+        /// The slice whose ciphertext has a bit changed before it is
+        /// written, hashed or read back.
+        pub(crate) bend_cipher_at: Option<u64>,
+        /// The slice whose age stream loses its end, as if it were never
+        /// finished.
+        pub(crate) lose_end_at: Option<u64>,
+        /// The slice whose header holds its first recipient's stanza twice.
+        pub(crate) double_stanza_at: Option<u64>,
+        /// The slice whose reread panics.
+        pub(crate) reread_panic_at: Option<u64>,
+        /// Every slice is kept, whatever its reread says: the positive
+        /// control of the faults above.
+        pub(crate) reread_off: bool,
         /// One bit of the `n`th file's digest flipped (0-based): the parity
         /// tests' positive control.
         pub(crate) bend_digest: Option<usize>,
@@ -1005,6 +1219,57 @@ pub(crate) mod faults {
 
     fn get() -> Faults {
         FAULTS.with(|f| f.borrow().lock().unwrap().clone())
+    }
+
+    pub(crate) fn bends_the_cut_at() -> Option<u64> {
+        get().bend_cut_at
+    }
+
+    pub(crate) fn doubles_a_stanza_at() -> Option<u64> {
+        get().double_stanza_at
+    }
+
+    pub(crate) fn reread_panics_at() -> Option<u64> {
+        get().reread_panic_at
+    }
+
+    pub(crate) fn reread_off() -> bool {
+        get().reread_off
+    }
+
+    /// Slice `n`'s next ciphertext, its last bit changed when
+    /// [`Faults::bend_cipher_at`] names it.
+    pub(super) fn bend_cipher(n: u64, mut block: super::Block) -> super::Block {
+        if get().bend_cipher_at == Some(n) {
+            if let Some(last) = block.bytes.last_mut() {
+                *last ^= 1;
+            }
+        }
+        block
+    }
+
+    thread_local! {
+        static LOSING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// While it lives, what this thread's slices seal reaches nothing.
+    pub(super) struct Lost;
+
+    impl Drop for Lost {
+        fn drop(&mut self) {
+            LOSING.with(|l| l.set(false));
+        }
+    }
+
+    /// The end of slice `n`'s age stream, lost when
+    /// [`Faults::lose_end_at`] names it.
+    pub(super) fn lose_the_end(n: u64) -> Lost {
+        LOSING.with(|l| l.set(get().lose_end_at == Some(n)));
+        Lost
+    }
+
+    pub(super) fn losing_the_end() -> bool {
+        LOSING.with(|l| l.get())
     }
 
     pub(crate) fn fail_write_at() -> Option<u64> {
@@ -1157,6 +1422,20 @@ mod tests {
         (id, vec![pk])
     }
 
+    /// Slice 1 at `path`, its file not yet made.
+    fn slice_at(path: &Path, recipients: &[String]) -> Slice {
+        let (encryptor, key) = build_noting_encryptor(recipients).unwrap();
+        Slice {
+            path: path.to_path_buf(),
+            n: 1,
+            encryptor,
+            key,
+            recipients: recipients.len(),
+            packing: None,
+            reread: Arc::new(Rereader::new(Vec::new())),
+        }
+    }
+
     #[test]
     fn a_slice_file_holds_ciphertext_that_decrypts_to_what_was_written() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1249,14 +1528,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("abc_v1_s1.1.tar.age");
         let (_, recipients) = recipient();
-        let mut w = SliceWriter::over(
-            path.clone(),
-            full,
-            build_encryptor(&recipients).unwrap(),
-            None,
-            1,
-        )
-        .unwrap();
+        let mut w = SliceWriter::over(slice_at(&path, &recipients), full).unwrap();
         w.write_all(&[7u8; 200_000]).unwrap();
         let err = w.finish().err().expect("every write to /dev/full fails");
         let msg = err.to_string();
@@ -1286,14 +1558,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("abc_v1_s1.1.tar.age");
         let (_, recipients) = recipient();
-        let mut w = SliceWriter::over(
-            path.clone(),
-            full,
-            build_encryptor(&recipients).unwrap(),
-            None,
-            1,
-        )
-        .unwrap();
+        let mut w = SliceWriter::over(slice_at(&path, &recipients), full).unwrap();
         // Random-looking bytes: age does not compress, so 4 MiB in is more
         // than the buffer holds whatever the framing adds.
         let chunk: Vec<u8> = (0..65_536u32)
@@ -1507,6 +1772,263 @@ mod tests {
         assert_eq!(info.packed_size, Some(frame.len() as u64));
         assert!(frame.len() < cut.len() / 10);
         assert_eq!(zstd::decode_all(&frame[..]).unwrap(), cut);
+    }
+
+    use super::faults::Faults;
+
+    const PACKINGS: [Option<pack::Algorithm>; 4] = [
+        None,
+        Some(pack::Algorithm::Gzip),
+        Some(pack::Algorithm::Xz),
+        Some(pack::Algorithm::Zstd),
+    ];
+
+    /// Bytes that no algorithm shrinks to nothing.
+    fn cut_of(len: usize) -> Vec<u8> {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    }
+
+    /// `cut` staged as slice 1 under `faults`, its file written on the
+    /// calling thread or on its own: how it ended, and what is left. The
+    /// budget is whole after it, however it ended.
+    fn stage_one(
+        cut: &[u8],
+        algorithm: Option<pack::Algorithm>,
+        threaded: bool,
+        held: Vec<HeldKey>,
+        recipients: &[String],
+        faults: Faults,
+    ) -> (Result<EncryptedSliceInfo>, Option<Vec<u8>>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut dir = StagingDir::prepare(tmp.path()).unwrap().opened_by(held);
+        let budget = Budget::new(CIPHER_BUDGET);
+        if threaded {
+            dir = dir.threaded(budget.clone());
+        }
+        let packing = algorithm.map(|algorithm| Packing {
+            algorithm,
+            level: algorithm.default_level(),
+        });
+        super::faults::set(faults);
+        let ended = (|| {
+            let mut w = dir.create_slice("abc_v1_s1", 1, recipients, packing)?;
+            for piece in cut.chunks(BLOCK_BYTES) {
+                w.write_all(piece)?;
+            }
+            w.finish()
+        })();
+        super::faults::set(Faults::default());
+        drop(dir);
+        assert!(budget.is_whole(CIPHER_BUDGET), "no credit outlives a slice");
+        (ended, fs::read(tmp.path().join("abc_v1_s1.1.tar.age")).ok())
+    }
+
+    /// The slice as age reads it, nothing of tapectl's in between, and the
+    /// cut its frame decodes to.
+    fn stock_read(
+        cipher: &[u8],
+        id: &age::pq::Identity,
+        algorithm: Option<pack::Algorithm>,
+    ) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        age::Decryptor::new(cipher)
+            .map_err(io::Error::other)?
+            .decrypt(std::iter::once(id as &dyn age::Identity))
+            .map_err(io::Error::other)?
+            .read_to_end(&mut out)?;
+        match algorithm {
+            None => Ok(out),
+            Some(a) => {
+                let mut check = pack::Check::new(a, Vec::new())?;
+                check.write_all(&out)?;
+                check.finish()
+            }
+        }
+    }
+
+    /// A slice that would not read back as its cut is refused, whichever way
+    /// it was sealed wrong: a bit of the cut changed between its hash and the
+    /// cipher, the age stream's end lost, a bit of the ciphertext changed
+    /// before it was written. Nothing is left of it.
+    ///
+    /// The positive control, on the same faults: with the reread told to
+    /// keep everything, each stages well, and the slice it leaves, read by
+    /// age alone, is an error or is not its cut.
+    #[test]
+    fn a_slice_sealed_wrong_is_never_kept() {
+        let (id, recipients) = recipient();
+        let cut = cut_of(300_000);
+        type Arm = fn(&mut Faults);
+        let faults: [(&str, Arm); 3] = [
+            ("its cut was 300000 bytes", |f| f.bend_cut_at = Some(1)),
+            ("does not decrypt", |f| f.lose_end_at = Some(1)),
+            ("does not decrypt", |f| f.bend_cipher_at = Some(1)),
+        ];
+        for algorithm in PACKINGS {
+            for threaded in [false, true] {
+                // Sound, it is kept, and reads as its cut.
+                let (ended, left) = stage_one(
+                    &cut,
+                    algorithm,
+                    threaded,
+                    Vec::new(),
+                    &recipients,
+                    Faults::default(),
+                );
+                let info = ended.unwrap();
+                assert_eq!(info.plain_size, cut.len() as i64);
+                assert_eq!(stock_read(&left.unwrap(), &id, algorithm).unwrap(), cut);
+
+                for (i, (says, arm)) in faults.iter().enumerate() {
+                    let at = format!("fault {i}, {algorithm:?}, threaded {threaded}");
+                    let mut f = Faults::default();
+                    arm(&mut f);
+                    let (ended, left) = stage_one(
+                        &cut,
+                        algorithm,
+                        threaded,
+                        Vec::new(),
+                        &recipients,
+                        f.clone(),
+                    );
+                    let e = ended.err().expect(&at).to_string();
+                    assert!(
+                        e.starts_with("staged slice ")
+                            && e.contains("abc_v1_s1.1.tar.age")
+                            && e.contains(says)
+                            && e.contains("nothing was staged")
+                            && !e.contains("  "),
+                        "{at}: {e}"
+                    );
+                    assert!(left.is_none(), "{at}: the slice is removed");
+
+                    f.reread_off = true;
+                    let (ended, left) =
+                        stage_one(&cut, algorithm, threaded, Vec::new(), &recipients, f);
+                    ended.unwrap_or_else(|e| panic!("{at}: the control stages: {e}"));
+                    let left = left.expect("the control's slice is there");
+                    if let Ok(read) = stock_read(&left, &id, algorithm) {
+                        assert_ne!(read, cut, "{at}: the fault reached the slice");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A slice far past the ciphertext budget whose first block is already
+    /// wrong ends, on threads too: the failed reread gives its blocks back
+    /// and takes no more.
+    #[test]
+    fn a_reread_that_fails_early_never_holds_the_stage() {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (_, recipients) = recipient();
+            let cut = cut_of(3 * CIPHER_BUDGET as usize);
+            for threaded in [false, true] {
+                let (ended, left) = stage_one(
+                    &cut,
+                    None,
+                    threaded,
+                    Vec::new(),
+                    &recipients,
+                    Faults {
+                        bend_cipher_at: Some(1),
+                        ..Faults::default()
+                    },
+                );
+                let _ = tx.send((ended.map(|_| ()).map_err(|e| e.to_string()), left));
+            }
+        });
+        for _ in 0..2 {
+            let (ended, left) = rx
+                .recv_timeout(std::time::Duration::from_secs(120))
+                .expect("the slice ended");
+            assert!(ended.unwrap_err().contains("does not decrypt"));
+            assert!(left.is_none());
+        }
+    }
+
+    /// A panic of the reread is the stage's, with its own payload, and
+    /// leaves no slice.
+    #[test]
+    fn a_reread_that_panics_is_the_stages_panic() {
+        let (_, recipients) = recipient();
+        for threaded in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut dir = StagingDir::prepare(tmp.path()).unwrap();
+            if threaded {
+                dir = dir.threaded(Budget::new(CIPHER_BUDGET));
+            }
+            super::faults::set(Faults {
+                reread_panic_at: Some(1),
+                ..Faults::default()
+            });
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut w = dir.create_slice("abc_v1_s1", 1, &recipients, None).unwrap();
+                w.write_all(b"a cut").unwrap();
+                w.finish().map(|_| ())
+            }));
+            super::faults::set(Faults::default());
+            let payload = ran.expect_err("the panic is the caller's");
+            assert_eq!(
+                payload.downcast_ref::<&str>(),
+                Some(&"injected panic as a slice is read back")
+            );
+            assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+        }
+    }
+
+    /// The header is proved too: a stanza too many, and a secret of this
+    /// host that does not open it, are refused by name; the secrets that do
+    /// open it change nothing of the slice.
+    #[test]
+    fn a_header_that_is_not_the_recipients_is_refused() {
+        let held = |alias: &str, id: &age::pq::Identity| HeldKey {
+            alias: alias.into(),
+            file: format!("keys/{alias}.age.key"),
+            public_key: id.to_public().to_string(),
+            identity: id.clone().into(),
+        };
+        let (a, mut recipients) = recipient();
+        let (b, more) = recipient();
+        recipients.extend(more);
+        let (stranger, _) = recipient();
+        for threaded in [false, true] {
+            let run = |held: Vec<HeldKey>, faults: Faults| {
+                stage_one(b"a cut", None, threaded, held, &recipients, faults)
+            };
+            let both = vec![held("a-key", &a), held("b-key", &b)];
+            let (ended, left) = run(both.clone(), Faults::default());
+            ended.unwrap();
+            assert_eq!(stock_read(&left.unwrap(), &b, None).unwrap(), b"a cut");
+
+            let doubled = Faults {
+                double_stanza_at: Some(1),
+                ..Faults::default()
+            };
+            let (ended, left) = run(both, doubled);
+            let e = ended.err().unwrap().to_string();
+            assert!(
+                e.contains("3 recipient stanzas for 2 recipients") && left.is_none(),
+                "{e}"
+            );
+
+            let wrong = vec![held("a-key", &a), held("b-key", &stranger)];
+            let (ended, left) = run(wrong, Faults::default());
+            let e = ended.err().unwrap().to_string();
+            assert!(
+                e.contains("keys/b-key.age.key") && !e.contains("a-key") && left.is_none(),
+                "{e}"
+            );
+        }
     }
 
     #[test]

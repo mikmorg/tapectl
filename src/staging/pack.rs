@@ -11,21 +11,18 @@
 //! - zstd: one frame with its content checksum on, written as the bytes
 //!   come, so the content size is not stated (`zstd`, bundled C).
 //!
-//! One thread for each slice. Every packed byte is also decoded again as it
-//! passes ([`Packer`]), and the decoded bytes' sha256 and length are given
-//! back, so the caller can compare them with the cut's before the slice is
-//! kept (D15: what was hashed is what goes to tape). Neither the cut nor the
-//! decoded slice is held whole for that check, and no algorithm holds a
+//! One thread for each slice. Every frame is also decoded again ([`Check`]),
+//! as it comes back out of the slice's encryption (`staging::reread`), and
+//! must be the cut before the slice is kept (D15: what was hashed is what
+//! goes to tape). Neither the cut nor the decoded slice is held whole for
+//! that check, and no algorithm holds a
 //! slice whole to pack it: each frame is written as the cut comes. A zstd
 //! frame therefore does not state its content size (its header is written
 //! before the slice's length is known); `zstd -dc` reads it all the same.
 
 use std::io::{self, Write};
 
-use sha2::Digest;
-
 use crate::error::{Result, TapectlError};
-use crate::pass_count::Sha256;
 
 /// An algorithm Layout 3 carries (item 285).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,56 +203,25 @@ pub(crate) fn worst_growth(slice_size: u64) -> u64 {
     slice_size.div_ceil(1000) + 64 * 1024
 }
 
-/// What the check decoded: the length and the sha256 (hex) of the bytes the
-/// packed slice decodes to, and the packed length.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Decoded {
-    pub(crate) len: u64,
-    pub(crate) sha256: String,
-    pub(crate) packed_len: u64,
+/// The decoder of the check (D15): a frame written in, what it decodes to
+/// written to `W`. `staging::reread` runs it over the frame as it comes back
+/// out of the slice's own encryption.
+pub(super) enum Check<W: Write> {
+    Gzip(flate2::write::GzDecoder<W>),
+    Xz(liblzma::write::XzDecoder<W>),
+    Zstd(zstd::stream::write::Decoder<'static, W>),
 }
 
-/// The decoded bytes, hashed and counted, never held.
-struct Counted {
-    hasher: Sha256,
-    len: u64,
-}
-
-impl Write for Counted {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.hasher.update(buf);
-        self.len += buf.len() as u64;
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-fn counted() -> Counted {
-    Counted {
-        hasher: Sha256::new(),
-        len: 0,
-    }
-}
-
-/// The decoder of the check.
-enum Check {
-    Gzip(flate2::write::GzDecoder<Counted>),
-    Xz(liblzma::write::XzDecoder<Counted>),
-    Zstd(zstd::stream::write::Decoder<'static, Counted>),
-}
-
-impl Check {
-    fn new(algorithm: Algorithm) -> io::Result<Self> {
+impl<W: Write> Check<W> {
+    pub(super) fn new(algorithm: Algorithm, out: W) -> io::Result<Self> {
         Ok(match algorithm {
-            Algorithm::Gzip => Check::Gzip(flate2::write::GzDecoder::new(counted())),
-            Algorithm::Xz => Check::Xz(liblzma::write::XzDecoder::new(counted())),
-            Algorithm::Zstd => Check::Zstd(zstd::stream::write::Decoder::new(counted())?),
+            Algorithm::Gzip => Check::Gzip(flate2::write::GzDecoder::new(out)),
+            Algorithm::Xz => Check::Xz(liblzma::write::XzDecoder::new(out)),
+            Algorithm::Zstd => Check::Zstd(zstd::stream::write::Decoder::new(out)?),
         })
     }
 
-    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+    pub(super) fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
         match self {
             Check::Gzip(d) => d.write_all(buf),
             Check::Xz(d) => d.write_all(buf),
@@ -263,7 +229,7 @@ impl Check {
         }
     }
 
-    fn finish(self) -> io::Result<Counted> {
+    pub(super) fn finish(self) -> io::Result<W> {
         match self {
             Check::Gzip(d) => d.finish(),
             Check::Xz(d) => d.finish(),
@@ -272,19 +238,15 @@ impl Check {
     }
 }
 
-/// The packed bytes: on to `out`, and through the check's decoder.
-struct Tee<W> {
+/// The packed bytes on to `out`, counted.
+struct Counting<W> {
     out: W,
-    check: Check,
     packed: u64,
 }
 
-impl<W: Write> Write for Tee<W> {
+impl<W: Write> Write for Counting<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let n = self.out.write(buf)?;
-        self.check
-            .write_all(&buf[..n])
-            .map_err(|e| io::Error::other(format!("the packed slice does not decode: {e}")))?;
         self.packed += n as u64;
         Ok(n)
     }
@@ -294,33 +256,29 @@ impl<W: Write> Write for Tee<W> {
 }
 
 enum Inner<W: Write> {
-    Gzip(flate2::write::GzEncoder<Tee<W>>),
-    Xz(liblzma::write::XzEncoder<Tee<W>>),
-    Zstd(zstd::stream::write::Encoder<'static, Tee<W>>),
+    Gzip(flate2::write::GzEncoder<Counting<W>>),
+    Xz(liblzma::write::XzEncoder<Counting<W>>),
+    Zstd(zstd::stream::write::Encoder<'static, Counting<W>>),
 }
 
 /// One slice being packed: its cut written in, the packed frame written to
-/// `out`, and decoded again as it goes.
+/// `out`.
 pub(crate) struct Packer<W: Write> {
     inner: Inner<W>,
 }
 
 impl<W: Write> Packer<W> {
     pub(crate) fn new(packing: Packing, out: W) -> io::Result<Self> {
-        let tee = Tee {
-            out,
-            check: Check::new(packing.algorithm)?,
-            packed: 0,
-        };
+        let out = Counting { out, packed: 0 };
         let inner = match packing.algorithm {
             Algorithm::Gzip => Inner::Gzip(
                 flate2::GzBuilder::new()
                     .mtime(0)
-                    .write(tee, flate2::Compression::new(packing.level)),
+                    .write(out, flate2::Compression::new(packing.level)),
             ),
-            Algorithm::Xz => Inner::Xz(liblzma::write::XzEncoder::new(tee, packing.level)),
+            Algorithm::Xz => Inner::Xz(liblzma::write::XzEncoder::new(out, packing.level)),
             Algorithm::Zstd => {
-                let mut e = zstd::stream::write::Encoder::new(tee, packing.level as i32)?;
+                let mut e = zstd::stream::write::Encoder::new(out, packing.level as i32)?;
                 e.include_checksum(true)?;
                 e.include_contentsize(false)?;
                 Inner::Zstd(e)
@@ -329,25 +287,14 @@ impl<W: Write> Packer<W> {
         Ok(Self { inner })
     }
 
-    /// Finish the frame: returns `out` and what the check decoded.
-    pub(crate) fn finish(self) -> io::Result<(W, Decoded)> {
-        let tee = match self.inner {
+    /// Finish the frame: returns `out` and the frame's length.
+    pub(crate) fn finish(self) -> io::Result<(W, u64)> {
+        let Counting { out, packed } = match self.inner {
             Inner::Gzip(e) => e.finish()?,
             Inner::Xz(e) => e.finish()?,
             Inner::Zstd(e) => e.finish()?,
         };
-        let Tee { out, check, packed } = tee;
-        let decoded = check
-            .finish()
-            .map_err(|e| io::Error::other(format!("the packed slice does not decode: {e}")))?;
-        Ok((
-            out,
-            Decoded {
-                len: decoded.len,
-                sha256: format!("{:x}", decoded.hasher.finalize()),
-                packed_len: packed,
-            },
-        ))
+        Ok((out, packed))
     }
 }
 
@@ -371,18 +318,39 @@ impl<W: Write> Write for Packer<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::Digest;
     use std::process::{Command, Stdio};
 
     fn sha(b: &[u8]) -> String {
         format!("{:x}", <sha2::Sha256 as Digest>::digest(b))
     }
 
+    /// What the check decodes a frame to.
+    #[derive(Debug)]
+    struct Decoded {
+        len: u64,
+        sha256: String,
+        packed_len: u64,
+    }
+
+    /// `cut`'s frame, and what the check decodes it to.
     fn pack(p: Packing, cut: &[u8]) -> (Vec<u8>, Decoded) {
         let mut packer = Packer::new(p, Vec::new()).unwrap();
         for chunk in cut.chunks(7777) {
             packer.write_all(chunk).unwrap();
         }
-        packer.finish().unwrap()
+        let (frame, packed_len) = packer.finish().unwrap();
+        let mut check = Check::new(p.algorithm, Vec::new()).unwrap();
+        for chunk in frame.chunks(7777) {
+            check.write_all(chunk).unwrap();
+        }
+        let out = check.finish().unwrap();
+        let decoded = Decoded {
+            len: out.len() as u64,
+            sha256: sha(&out),
+            packed_len,
+        };
+        (frame, decoded)
     }
 
     /// The host's own tool, given the frame on its standard input.
@@ -573,8 +541,8 @@ mod tests {
                 algorithm.name(),
                 seen.get()
             );
-            let (_, decoded) = packer.finish().unwrap();
-            assert_eq!(decoded.len, noise.len() as u64);
+            let (_, packed) = packer.finish().unwrap();
+            assert_eq!(packed, seen.get());
         }
     }
 
