@@ -11863,6 +11863,7 @@ fn fatal_leg(
     );
 }
 
+const COUNT_WORDS: &str = "FATAL: could not count the paths the damaged-file list names: ";
 const NAMES_WORDS: &str =
     "FATAL: could not write the list of the paths the damaged-file list names: ";
 const REMOVAL_WORDS: &str = "FATAL: could not remove a list the unit before left: ";
@@ -11933,13 +11934,14 @@ fn a_merged_damaged_file_list_is_never_the_unit_befores() {
 /// writes one, the run ends with the work directory's FATAL naming that list,
 /// and the later unit's damaged-file list is left as it was: `rm` cannot
 /// remove each of the three; `sed` ends 4 and grep ends 2 on the later unit's
-/// list (no status of grep's but 1 is let through); `cat` ends 1 on
+/// list (no status of grep's but 1 is let through), as it is read before tar
+/// runs and as what is left on it is counted; `cat` ends 1 on
 /// `list.old` and `sort` ends 2 (each under `--no-file-check`); the awk that
 /// keeps the paths ends 2 (with the check). The list that keeps the paths is
 /// written once and counted once for each unit (write_held), so the later
 /// unit's write is the third call of `cat` or of that awk; so is each list of
-/// the damaged-file list's paths (the later unit's merge read is the third
-/// `sed` on its list, and the seventh grep of the run). A list that names no
+/// the damaged-file list's paths (the later unit's is the first `sed` on its
+/// list, and the fourth grep of the run). A list that names no
 /// path (grep's 1, the one status let through) is the truth.
 #[test]
 fn a_merged_list_that_cannot_be_made_anew_ends_the_run() {
@@ -11982,6 +11984,20 @@ fn a_merged_list_that_cannot_be_made_anew_ends_the_run() {
             faults::nth_call(site::LATER_MERGE_GREP, "    cat >/dev/null\n    exit 2"),
             NAMES_WORDS,
             "/list.old",
+        ),
+        (
+            "sed ends 4 as what is left on the list is counted",
+            true,
+            faults::nth_call(site::LATER_LEFT_SED, "    exit 4"),
+            COUNT_WORDS,
+            "status 4",
+        ),
+        (
+            "grep ends 2 as what is left on the list is counted",
+            true,
+            faults::nth_call(site::LATER_LEFT_GREP, "    cat >/dev/null\n    exit 2"),
+            COUNT_WORDS,
+            "status 1",
         ),
         (
             "cat ends 1 on list.old",
@@ -13485,6 +13501,7 @@ fn others_missing_over_named_rows_lists_fifos_and_devices_too() {
         "unesc",
         "fresh_list",
         "write_held",
+        "rows_read",
         "others_missing",
     ]);
     let dir = tempfile::tempdir().unwrap();
@@ -16282,6 +16299,7 @@ fn others_missing_run(dir: &Path, dest: &Path, rows: &[(&str, String)]) -> (Vec<
             "unesc",
             "fresh_list",
             "write_held",
+            "rows_read",
             "others_missing",
         ],
         &format!(
@@ -16488,6 +16506,414 @@ fn a_units_own_damaged_file_list_is_restored_by_the_run_that_finishes_this_ones(
             o.all()
         );
         assert_restored(t, UNIT_B, &to);
+    }
+}
+
+/// A read of the damaged-file list, or of the named paths, that fails is never
+/// "nothing is left": a repair of a unit that holds a file of the list's name
+/// itself, and a run with `--no-file-check` whose list names no path of the
+/// unit, end with the work directory's FATAL and no verdict, the list as it was.
+/// The same command again, the fault gone, ends as it should.
+#[test]
+fn a_list_that_cannot_be_read_is_never_an_empty_one() {
+    use faults::{Nth, Site};
+    let sed = |n| Nth {
+        site: site::UNIT_LIST_PATHS,
+        n,
+    };
+    let grep = |args| Nth {
+        site: Site { tool: "grep", args },
+        n: 1,
+    };
+    let named = "'-xF .tapectl-damaged-files.txt '*/want.paths";
+    let rest = "'-vxF .tapectl-damaged-files.txt '*/want.paths";
+    for (what, at, status, words) in [
+        (
+            "the count",
+            sed(3),
+            4,
+            "could not count the paths the damaged-file list names",
+        ),
+        (
+            "the own name",
+            grep(named),
+            2,
+            "could not read the list of the named paths",
+        ),
+        (
+            "the rest",
+            grep(rest),
+            2,
+            "could not write the list of the named paths",
+        ),
+    ] {
+        let t = with_an_archived_list(false);
+        let h = walker(t);
+        let kb = key(&h, Who::TenantB);
+        let rows = list_rows(&h, &kb, UNIT_B);
+        let bad = if row(&rows, heir::LIST_MEMBER.0).1 == 2 {
+            3
+        } else {
+            2
+        };
+        h.flip(slice_pos(t, UNIT_B, bad), 300);
+        let to = h.dest("own");
+        let o = walk(&h, &["--restore", "--key", &kb, "--to", dest_str(&to)]);
+        assert_eq!(o.code, 1, "{what}: {}", o.all());
+        let before = damaged_list(&to);
+        assert_eq!(before.len(), 2, "{what}, control: {before:?}");
+        mend(t, &h);
+        let list = to.join(heir::LIST_MEMBER.0);
+        let args = [
+            "--restore",
+            "--key",
+            &kb,
+            "--paths-from",
+            list.to_str().unwrap(),
+            "--to",
+            dest_str(&to),
+        ];
+        h.inject(&faults::nth_call(at, &format!("    exit {status}")));
+        let o = walk(&h, &args);
+        assert!(
+            !state_mark(&h, "acted").is_empty(),
+            "{what}: no fault acted"
+        );
+        assert_eq!(o.code, 1, "{what}: {}", o.all());
+        assert!(o.stderr.contains(words), "{what}: {}", o.all());
+        assert!(!o.stdout.contains("RESTORE "), "{what}: {}", o.all());
+        assert_eq!(damaged_list(&to), before, "{what}");
+        // The stand-in acts once: its count goes on.
+        let o = walk(&h, &args);
+        assert_eq!(o.code, 0, "{what}: {}", o.all());
+        assert_restored(t, UNIT_B, &to);
+    }
+
+    let t = two();
+    let h = walker(t);
+    let kb = key(&h, Who::TenantB);
+    let to = h.dest("none");
+    let args = ["--restore", "--key", &kb, "--to", dest_str(&to)];
+    let o = walk(&h, &args);
+    assert_eq!(o.code, 0, "{}", o.all());
+    let list = to.join(heir::LIST_MEMBER.0);
+    let uuid = &t.unit_uuids[UNIT_B];
+    let text =
+        format!("#tapectl-damaged-files\t1\tunit={UNIT_B}\tuuid={uuid}\tversion=1\nno/such/path\n");
+    std::fs::write(&list, &text).unwrap();
+    let args = [&args[..], &["--no-file-check"]].concat();
+    h.inject(&faults::nth_call(sed(1), "    exit 4"));
+    let o = walk(&h, &args);
+    assert!(
+        !state_mark(&h, "acted").is_empty(),
+        "no fault acted: {}",
+        o.all()
+    );
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        o.stderr.contains("could not count the paths"),
+        "{}",
+        o.all()
+    );
+    assert!(!o.stdout.contains("RESTORE "), "{}", o.all());
+    assert_eq!(std::fs::read_to_string(&list).unwrap(), text);
+    let o = walk(&h, &args);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        o.stdout.contains("RESTORE INCOMPLETE: 1 path"),
+        "{}",
+        o.all()
+    );
+}
+
+/// bash's `read` ends a loop on a read error as it does at the end of the file.
+/// So every loop a verdict rests on is held to the lines of its list, and a
+/// loop that read fewer ends the run: no COMPLETE and no "whole". A stand-in
+/// cannot fail bash's own read, so here the count that follows the loop is one
+/// more than the list has. (`--verify` has the same guard and is not here: on
+/// a good read its loop stops at the seal's line, before any count.)
+#[test]
+fn a_list_read_short_is_never_one_that_ended() {
+    let t = two();
+    let more = |h: &Heir, list: &str, n: usize| {
+        let real = heir::host_tool("wc").unwrap();
+        h.put_tool(
+            "wc",
+            &format!(
+                r#"#!/bin/bash
+case "$("{link}" /proc/self/fd/0)" in
+*/{list})
+  echo x >>"$FAKE_TAPE/wc.count"
+  if [ "$("{real}" -l <"$FAKE_TAPE/wc.count")" -eq {n} ]; then
+    echo wc >>"$FAKE_TAPE/acted"
+    echo $(($("{real}" -l) + 1))
+    exit 0
+  fi ;;
+esac
+exec "{real}" "$@"
+"#,
+                real = real.display(),
+                link = heir::host_tool("readlink").unwrap().display()
+            ),
+        );
+    };
+    let link = format!("{UNIT_A}-small.txt");
+    let whole = ["--all"];
+    let nfc = ["--all", "--no-file-check"];
+    let path = ["--unit", UNIT_A, "--path", &link];
+    let path_nfc = ["--unit", UNIT_A, "--path", &link, "--no-file-check"];
+    let mut bad = Vec::new();
+    // `there`: 1 the unit is there with a list of one path, 2 with none.
+    for (list, n, there, args, words) in [
+        ("chosen.txt", 1, 0, &["--list"][..], "the units chosen"),
+        ("chosen.txt", 1, 0, &whole[..], "the units chosen"),
+        ("chosen.txt", 2, 2, &whole[..], "the units chosen"),
+        ("lost.sorted", 2, 0, &whole[..], "the lost units"),
+        (
+            "other.rows",
+            2,
+            1,
+            &whole[..],
+            "the folders, links and special files",
+        ),
+        ("want.sorted", 2, 0, &path[..], "the named paths"),
+        ("brought.rows", 2, 0, &path[..], "the first names brought"),
+        ("wanted.rows", 2, 0, &path[..], "the rows to feed"),
+        ("wanted.rows", 3, 0, &path_nfc[..], "the rows fed"),
+        ("wanted.rows", 2, 1, &nfc[..], "the rows to feed"),
+    ] {
+        let what = format!("{list} {n} {args:?}");
+        let h = walker(t);
+        let to = h.dest("out");
+        let k = key(
+            &h,
+            if there == 2 {
+                Who::Operator
+            } else {
+                Who::TenantA
+            },
+        );
+        let unit = if there == 2 {
+            to.join(UNIT_A)
+        } else {
+            to.clone()
+        };
+        if there > 0 {
+            let ka = key(&h, Who::TenantA);
+            restore_unit_into(&h, &ka, UNIT_A, &unit);
+        }
+        // Beside a unit with no list, another stopped short.
+        if there > 0 {
+            let u = if there == 1 { UNIT_A } else { UNIT_B };
+            let dir = if there == 1 { to.clone() } else { to.join(u) };
+            let uuid = &t.unit_uuids[u];
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(heir::LIST_MEMBER.0),
+                format!(
+                    "#tapectl-damaged-files\t1\tunit={u}\tuuid={uuid}\tversion=1\n{u}-small.txt\n"
+                ),
+            )
+            .unwrap();
+        }
+        more(&h, list, n);
+        let mut all = match args {
+            ["--list"] => vec!["--key", &k],
+            _ => vec!["--restore", "--key", &k, "--to", dest_str(&to)],
+        };
+        all.extend(args);
+        let o = walk(&h, &all);
+        let said = format!("FATAL: could not read the list of {words} to its end");
+        leg(
+            &mut bad,
+            !state_mark(&h, "acted").is_empty(),
+            &what,
+            "no fault acted",
+        );
+        leg(
+            &mut bad,
+            o.code == 1 && o.stderr.contains(&said),
+            &what,
+            &o.all(),
+        );
+        leg(
+            &mut bad,
+            !o.stdout.contains("RESTORE "),
+            &what,
+            &format!("a verdict: {}", o.all()),
+        );
+    }
+    assert!(
+        bad.is_empty(),
+        "{} failure(s):\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
+
+/// This unit's list, where `head` cannot read it, is never "another
+/// restore's": the run ends, and the list stays as it was.
+#[test]
+fn a_damaged_file_list_that_cannot_be_read_is_not_anothers() {
+    let t = two();
+    let h = walker(t);
+    let kb = key(&h, Who::TenantB);
+    let to = h.dest("out");
+    let args = [
+        "--restore",
+        "--key",
+        &kb,
+        "--to",
+        dest_str(&to),
+        "--no-file-check",
+    ];
+    let o = walk(&h, &args);
+    assert_eq!(o.code, 0, "{}", o.all());
+    let list = to.join(heir::LIST_MEMBER.0);
+    let uuid = &t.unit_uuids[UNIT_B];
+    let text = format!(
+        "#tapectl-damaged-files\t1\tunit={UNIT_B}\tuuid={uuid}\tversion=1\n{UNIT_B}-large.bin\n"
+    );
+    std::fs::write(&list, &text).unwrap();
+    let head = faults::Nth {
+        site: faults::Site {
+            tool: "head",
+            args: "'-n 1 '*/.tapectl-damaged-files.txt",
+        },
+        n: 2,
+    };
+    h.inject(&faults::nth_call(head, "    exit 1"));
+    let o = walk(&h, &args);
+    assert!(
+        !state_mark(&h, "acted").is_empty(),
+        "no fault acted: {}",
+        o.all()
+    );
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        o.stderr
+            .contains("FATAL: could not read the damaged-file list"),
+        "{}",
+        o.all()
+    );
+    assert!(!o.stdout.contains("RESTORE "), "{}", o.all());
+    assert_eq!(std::fs::read_to_string(&list).unwrap(), text);
+}
+
+/// A part of a slice `tail` could not read back is a file tar never gets and
+/// never misses: the run ends. `head` stops `tail` early all the time, and
+/// that is no failure, also where SIGPIPE is ignored (nohup) and `tail` ends by
+/// an error whose words are "Broken pipe": GNU's, uutils' and BusyBox's.
+#[test]
+fn a_part_that_could_not_be_read_back_ends_the_run() {
+    let t = two();
+    let small = format!("{UNIT_A}-small.txt");
+    let real = heir::host_tool("tail").unwrap();
+    for (said, ok) in [
+        ("tail: read error: Input/output error", false),
+        ("", false),
+        ("tail: error writing 'standard output': Broken pipe", true),
+        ("tail: Broken pipe", true),
+        ("tail: short write: Broken pipe", true),
+    ] {
+        let h = walker(t);
+        let give = if ok { real.to_str().unwrap() } else { ":" };
+        h.put_tool(
+            "tail",
+            &format!(
+                "#!/bin/bash\necho tail >>\"$FAKE_TAPE/acted\"\n{give} \"$@\"\n[ -z \"{said}\" ] || echo \"{said}\" >&2\nexit 1\n"
+            ),
+        );
+        let ka = key(&h, Who::TenantA);
+        let to = h.dest("out");
+        let args = [
+            "--restore",
+            "--key",
+            &ka,
+            "--to",
+            dest_str(&to),
+            "--unit",
+            UNIT_A,
+            "--path",
+            &small,
+            "--no-file-check",
+        ];
+        let o = walk(&h, &args);
+        assert!(
+            !state_mark(&h, "acted").is_empty(),
+            "{said}: no fault acted"
+        );
+        if ok {
+            assert_eq!(o.code, 0, "{said}: {}", o.all());
+            assert_eq!(std::fs::read(to.join(&small)).unwrap(), truth(t, &small));
+            continue;
+        }
+        assert_eq!(o.code, 1, "{said}: {}", o.all());
+        assert!(
+            o.stderr
+                .contains("FATAL: could not read a slice back from the work directory"),
+            "{said}: {}",
+            o.all()
+        );
+        assert!(
+            !o.stdout.contains("RESTORE COMPLETE"),
+            "{said}: {}",
+            o.all()
+        );
+    }
+}
+
+/// The same of a whole slice. At the last one tar may have stopped reading
+/// before the end of it, and that is no failure; a `cat` that could not read
+/// the slice looked the same, and the run said COMPLETE without its files.
+#[test]
+fn a_slice_that_could_not_be_read_back_ends_the_run() {
+    let t = two();
+    let mut n = 1;
+    loop {
+        let h = walker(t);
+        let kb = key(&h, Who::TenantB);
+        let to = h.dest("out");
+        let cat = faults::Nth {
+            site: faults::Site {
+                tool: "cat",
+                args: "*/slice.plain",
+            },
+            n,
+        };
+        h.inject(&faults::nth_call(
+            cat,
+            "    echo 'cat: read error: Input/output error' >&2\n    exit 1",
+        ));
+        let o = walk(
+            &h,
+            &[
+                "--restore",
+                "--key",
+                &kb,
+                "--to",
+                dest_str(&to),
+                "--no-file-check",
+            ],
+        );
+        if state_mark(&h, "acted").is_empty() {
+            assert!(n > 2, "a unit of several slices");
+            assert_eq!(o.code, 0, "control: {}", o.all());
+            return;
+        }
+        assert_eq!(o.code, 1, "slice {n}: {}", o.all());
+        assert!(
+            o.stderr
+                .contains("FATAL: could not read a slice back from the work directory"),
+            "slice {n}: {}",
+            o.all()
+        );
+        assert!(
+            !o.stdout.contains("RESTORE COMPLETE"),
+            "slice {n}: {}",
+            o.all()
+        );
+        n += 1;
     }
 }
 
