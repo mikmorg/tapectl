@@ -996,7 +996,9 @@ tapectl unit remove tv/breaking-bad/s01
 It drops the unit, its snapshots and its staged slices, says so, and asks first
 (`--dry-run` only says; without a terminal it needs `--yes`). It refuses a unit any
 write put on a tape, whatever became of the tape since: the catalog is the record of
-what that tape holds. It also refuses while a staged slice of the unit is not where the
+what that tape holds. It can only answer for the tapes it knows, so on a catalog put back
+from a backup or a Heir Kit, `catalog rebuild --from-volume` of each tape written since
+comes first. It also refuses while a staged slice of the unit is not where the
 catalog has it, naming the file: mount the staging disk, or, if the slices are gone for
 good, `tapectl stage clean --unit <unit> --version <n> --force` first. It never touches the unit's folder or the `.tapectl-unit.toml` in
 it, so a folder that is still there under a collection's root is registered again by the
@@ -4240,7 +4242,7 @@ behind its own tape: a `snapshot create` made before that tape is rebuilt reuses
 number the tape already holds for other content. So rebuild from every tape written since
 the backup, and give up again every volume given up since (`volume retire`, a full `volume
 verify` for a quarantined one), **before** any `snapshot create`, `stage create`,
-`collection run`, `volume retire` or `cartridge erase`
+`collection run`, `unit remove`, `volume retire` or `cartridge erase`
 ([keys-and-recovery.md](keys-and-recovery.md#d-restore-the-catalog-from-a-db-backup-copy),
 runbook D, has the steps).
 
@@ -4526,7 +4528,7 @@ Those are the tapes the imported catalog does not list. Until each is rebuilt,
 and each volume you retired, erased or quarantined since the kit was made has
 been given up again (`tapectl volume retire <label>`; a full `tapectl volume
 verify <label>` for one that had been quarantined), run no `snapshot create`,
-`stage create`, `collection run`, `volume retire` or `cartridge erase`. The
+`stage create`, `collection run`, `unit remove`, `volume retire` or `cartridge erase`. The
 kit's catalog counts a tape given up since as a live copy again, so a retire
 of another tape of the same units can pass its copy floor wrongly; and a
 snapshot made before a newer tape is rebuilt can take a version number that

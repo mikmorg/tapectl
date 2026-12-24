@@ -779,7 +779,7 @@ A volume retired, erased or quarantined since the backup counts as a live copy
 again, and a tape written since is unknown to the catalog, so a snapshot made
 before that tape is rebuilt can take a version number the tape already holds for
 other content. Before any `snapshot create`, `stage create`, `collection run`,
-`volume retire` or `cartridge erase` (hold any scheduled `collection run`
+`unit remove`, `volume retire` or `cartridge erase` (hold any scheduled `collection run`
 until it is done): rebuild from every tape written
 or changed since the backup (`catalog rebuild --from-volume`), and give up
 again every volume given up since (`volume retire <label>`; a full `volume

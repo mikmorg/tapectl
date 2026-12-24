@@ -2033,7 +2033,7 @@ fn source_gone(unit: &Unit) -> bool {
 
 /// The remedy for a unit whose folder is gone and that no tape can give
 /// back: `source_missing`'s, and every copy fix that would have to read the
-/// folder. The one place it is worded. For a unit no tape holds or ever held,
+/// folder. The one place it is worded. For a unit the catalog has no tape of,
 /// `unit remove` ends the state when the folder is gone for good; it is
 /// named only where it takes the unit ([`crate::destructive::remove::holders`]),
 /// and never while a version of it, the newest or not, is staged with no copy
@@ -2065,7 +2065,9 @@ fn put_source_back(conn: &Connection, unit: &Unit) -> Result<String> {
     }
     let for_good = if crate::destructive::remove::holders(conn, unit.id)?.is_empty() {
         format!(
-            "; if it is gone for good, tapectl unit remove {} takes the unit out of the catalog",
+            "; if it is gone for good, tapectl unit remove {} takes the unit out of the catalog \
+             (first, if this catalog came from a backup or a Heir Kit, rebuild it from each tape \
+             written since)",
             unit.name
         )
     } else {

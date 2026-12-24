@@ -148,9 +148,12 @@ pub enum UnitCommands {
         force: bool,
     },
 
-    /// Remove a unit no tape holds or ever held from the catalog
+    /// Remove a unit the catalog has no record of on any tape
     ///
-    /// For a unit that was registered and never reached a tape. It drops the
+    /// For a unit that was registered and never reached a tape. The catalog
+    /// can only answer for the tapes it knows: if it came from a backup or a
+    /// Heir Kit, run `catalog rebuild --from-volume` for each tape written
+    /// since before this. It drops the
     /// unit, its snapshots and its staged slices, with their files in the
     /// staging directory, and says so before it asks (--yes confirms in
     /// advance; without a terminal and without it, it refuses). A unit that
@@ -1215,9 +1218,20 @@ fn unit_remove(conn: &Connection, config: &Config, name: &str, globals: Globals)
             crate::render::plural(removed.files_removed as i64, "staged file", "staged files"),
         );
         println!("{}", unit_remove_folder_fact(config, &remove.unit));
+        println!(
+            "this catalog had no record of a tape that holds or held it; if one written since a \
+             backup this catalog came from does, `tapectl catalog rebuild --from-volume` of that \
+             tape puts the unit back"
+        );
     }
     Ok(())
 }
+
+/// What the catalog can vouch for of a unit it has no write of: it knows
+/// nothing of a tape written after the backup it was put back from.
+const NO_TAPE_ON_RECORD: &str = "this catalog has no record of a tape that holds or held this \
+     unit; if the catalog came from a backup or a Heir Kit, rebuild it first from each tape \
+     written since";
 
 /// What `unit remove` drops and leaves, one line each.
 fn unit_remove_facts(
@@ -1254,7 +1268,7 @@ fn unit_remove_facts(
             remove.unit.name, remove.unit.status
         ),
         format!("removes from disk: {staged}"),
-        "no tape holds this unit or ever held it".to_string(),
+        format!("{NO_TAPE_ON_RECORD} (`tapectl catalog rebuild --from-volume`)"),
         unit_remove_folder_fact(config, &remove.unit),
     ];
     facts.extend(unit_remove_only_copy(remove));

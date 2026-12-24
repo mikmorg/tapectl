@@ -71,7 +71,7 @@ definitions it parses. For what to *do* with them, start at the
 | &nbsp;&nbsp;[`unit discover`](unit.md#tapectl-unit-discover) | Register the units whose .tapectl-unit.toml is under a watch root |
 | &nbsp;&nbsp;[`unit check-integrity`](unit.md#tapectl-unit-check-integrity) | Check a unit's files against the newest staged version's checksums |
 | &nbsp;&nbsp;[`unit mark-tape-only`](unit.md#tapectl-unit-mark-tape-only) | Mark a unit tape-only: its tapes are all there is, its source may go |
-| &nbsp;&nbsp;[`unit remove`](unit.md#tapectl-unit-remove) | Remove a unit no tape holds or ever held from the catalog |
+| &nbsp;&nbsp;[`unit remove`](unit.md#tapectl-unit-remove) | Remove a unit the catalog has no record of on any tape |
 | [`snapshot`](snapshot.md) | Manage snapshots |
 | &nbsp;&nbsp;[`snapshot create`](snapshot.md#tapectl-snapshot-create) | Record what each unit holds now: a new version when its content changed |
 | &nbsp;&nbsp;[`snapshot list`](snapshot.md#tapectl-snapshot-list) | List the snapshots, newest version first |

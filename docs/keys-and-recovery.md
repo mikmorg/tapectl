@@ -1006,9 +1006,10 @@ is the same procedure for a service-user host.
    The kit's catalog is as old as the kit. Until step 7 is done for every tape
    written since, and every volume retired, erased or quarantined since has
    been given up again, run no `snapshot create`, `stage create`, `collection
-   run`, `volume retire` or `cartridge erase`: a tape given up since the kit
-   counts as a live copy again, and a new snapshot can take a version number a
-   newer tape already holds
+   run`, `unit remove`, `volume retire` or `cartridge erase`: a tape given up since the kit
+   counts as a live copy again, a new snapshot can take a version number a
+   newer tape already holds, and a unit on such a tape alone looks like one no
+   tape holds
    ([runbook D](#d-restore-the-catalog-from-a-db-backup-copy), "An older backup
    forgets").
 
@@ -1284,7 +1285,7 @@ tapectl audit
   The backup carries the key rows, so `restore` knows whose each file is.
 - **An older backup forgets what happened after it, in both directions. Put that
   back before anything else: before any `snapshot create`, `stage create`,
-  `collection run`, `volume retire`, `cartridge retire`, `cartridge erase` or
+  `collection run`, `unit remove`, `volume retire`, `cartridge retire`, `cartridge erase` or
   `cartridge mark-erased`.** `db import` asks about none of this, and neither
   `audit` nor `status` can show it, because the imported catalog does not know it.
   1. *Tapes written since the backup are missing from it.* Rebuild each one
@@ -1295,6 +1296,10 @@ tapectl audit
      source holds now the same number, and the later rebuild then counts the
      tape as a copy of a version whose content it does not hold. Rebuilt first,
      the tape's version is known and the next snapshot gets the next number.
+     And `unit remove`, which refuses a unit the catalog has a tape of, takes
+     one whose only tapes the backup does not know: `audit` can name it for a
+     unit whose folder is gone. The rebuild of such a tape puts the unit back,
+     without its tags and archive set, which no tape holds.
   2. *What you gave up since the backup is back.* A volume retired, erased or
      quarantined after the backup was taken reads `sealed` and `ok` again and
      counts as a live copy: `report copies` and `audit` count it, and a `volume

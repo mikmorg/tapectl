@@ -800,8 +800,8 @@ Examples:
     /// done (`returned_to_service` under `--json`). And a version made
     /// before the newer tapes are rebuilt can take a number a tape already
     /// holds. So rebuild from every tape written or changed since the backup
-    /// BEFORE any `snapshot create`, `stage create`, `volume retire` or
-    /// `cartridge erase`.
+    /// BEFORE any `snapshot create`, `stage create`, `unit remove`,
+    /// `volume retire` or `cartridge erase`.
     Import {
         /// The backup file to put in the catalog's place
         path: String,

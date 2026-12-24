@@ -1,5 +1,5 @@
-//! `unit remove`: a unit no tape holds or ever held leaves the catalog, with
-//! its snapshots, its staged slices and their files. A `plan` that reads what
+//! `unit remove`: a unit the catalog has no tape of, in service or not, leaves
+//! it, with its snapshots, its staged slices and their files. A `plan` that reads what
 //! it drops and refuses, writing nothing (the dry run is the plan alone), and
 //! an `apply` that reads it all again inside the IMMEDIATE transaction that
 //! deletes, commits, and unlinks after the commit. The CLI (`cli::unit`)
@@ -8,7 +8,10 @@
 //! The refusal is absolute (ADR-0008 Tier 3): it takes no `force`. A unit a
 //! tape holds has a history the catalog is there to keep, whatever became of
 //! the tape since, so it asks the `writes` rows, never whether the volume
-//! still counts as a copy (`policy::coverage`).
+//! still counts as a copy (`policy::coverage`). What it cannot ask is a tape
+//! this catalog never heard of: one put back from a backup or a Heir Kit knows
+//! nothing of a tape written since. So no message here says that no tape holds
+//! the unit, only that this catalog has no record of one.
 //!
 //! The source folder and its `.tapectl-unit.toml` are never touched.
 
@@ -148,8 +151,8 @@ pub(crate) fn plan_remove(
     let held = holders(conn, unit.id)?;
     if !held.is_empty() {
         return Err(TapectlError::Other(format!(
-            "cannot remove unit \"{unit_name}\": this is only for a unit no tape holds or ever \
-             held, and the catalog is the record of what a tape does. No flag overrides it, \
+            "cannot remove unit \"{unit_name}\": this is only for a unit the catalog has no \
+             record of on any tape, and the catalog is the record of what a tape holds. No flag overrides it, \
              and nothing was changed. What holds it:\n  {}",
             held.join("\n  ")
         )));

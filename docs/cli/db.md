@@ -86,7 +86,7 @@ Runs when the live catalog is missing, empty, or damaged, as well as when it ope
 
 Refused, with nothing changed, while a tapectl command is running against the catalog (a write, a verify, a stage, anything in contact with a drive): it takes the locks every such session holds before it asks, and holds them until the new catalog is in place, so nothing goes on recording into the catalog it replaces. A tape written after the backup was made is not in it: `catalog rebuild --from-volume` puts each back from the tape.
 
-An older backup undoes what the catalog has learned since. A volume retired, erased or quarantined after the backup was made is sealed in it, and counts as a copy again: before it asks, the import lists each volume it would return to service, and lists them again when it is done (`returned_to_service` under `--json`). And a version made before the newer tapes are rebuilt can take a number a tape already holds. So rebuild from every tape written or changed since the backup BEFORE any `snapshot create`, `stage create`, `volume retire` or `cartridge erase`.
+An older backup undoes what the catalog has learned since. A volume retired, erased or quarantined after the backup was made is sealed in it, and counts as a copy again: before it asks, the import lists each volume it would return to service, and lists them again when it is done (`returned_to_service` under `--json`). And a version made before the newer tapes are rebuilt can take a number a tape already holds. So rebuild from every tape written or changed since the backup BEFORE any `snapshot create`, `stage create`, `unit remove`, `volume retire` or `cartridge erase`.
 
 ```text
 tapectl db import [OPTIONS] <PATH>

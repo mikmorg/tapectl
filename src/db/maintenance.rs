@@ -907,7 +907,7 @@ pub fn db_import_closing_lines(
         "this catalog is as old as the backup: a volume retired, erased or quarantined since \
          then counts as a copy again, and a version made now can take a number a later tape \
          already holds. Rebuild from every tape written or changed since the backup BEFORE any \
-         `snapshot create`, `stage create`, `volume retire` or `cartridge erase`"
+         `snapshot create`, `stage create`, `unit remove`, `volume retire` or `cartridge erase`"
             .to_string(),
     );
     // What is said again from the operator's own record when nothing lists
@@ -1659,7 +1659,9 @@ mod tests {
             }
             let text = lines.join("\n");
             assert!(
-                text.contains("BEFORE any `snapshot create`, `stage create`, `volume retire`"),
+                text.contains(
+                    "BEFORE any `snapshot create`, `stage create`, `unit remove`, `volume retire`"
+                ),
                 "the order of work is said: {text}"
             );
         }

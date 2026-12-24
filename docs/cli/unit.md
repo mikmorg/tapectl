@@ -21,7 +21,7 @@ tapectl unit [OPTIONS] <COMMAND>
 - [`discover`](#tapectl-unit-discover) — Register the units whose .tapectl-unit.toml is under a watch root
 - [`check-integrity`](#tapectl-unit-check-integrity) — Check a unit's files against the newest staged version's checksums
 - [`mark-tape-only`](#tapectl-unit-mark-tape-only) — Mark a unit tape-only: its tapes are all there is, its source may go
-- [`remove`](#tapectl-unit-remove) — Remove a unit no tape holds or ever held from the catalog
+- [`remove`](#tapectl-unit-remove) — Remove a unit the catalog has no record of on any tape
 
 ### tapectl unit init
 
@@ -176,9 +176,9 @@ tapectl unit mark-tape-only [OPTIONS] <NAME>
 
 ### tapectl unit remove
 
-Remove a unit no tape holds or ever held from the catalog
+Remove a unit the catalog has no record of on any tape
 
-For a unit that was registered and never reached a tape. It drops the unit, its snapshots and its staged slices, with their files in the staging directory, and says so before it asks (--yes confirms in advance; without a terminal and without it, it refuses). A unit that any write put on a tape is refused, naming the volume, whatever the flags and whatever became of that tape since. So is one whose staged files are not where the catalog has them: their disk may only be unmounted.
+For a unit that was registered and never reached a tape. The catalog can only answer for the tapes it knows: if it came from a backup or a Heir Kit, run `catalog rebuild --from-volume` for each tape written since before this. It drops the unit, its snapshots and its staged slices, with their files in the staging directory, and says so before it asks (--yes confirms in advance; without a terminal and without it, it refuses). A unit that any write put on a tape is refused, naming the volume, whatever the flags and whatever became of that tape since. So is one whose staged files are not where the catalog has them: their disk may only be unmounted.
 
 The unit's folder and the .tapectl-unit.toml in it are never touched. A folder that is still there under a collection's root is registered again by the next `collection sync`.
 

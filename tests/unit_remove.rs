@@ -63,7 +63,8 @@ fn a_staged_never_written_unit_leaves_the_catalog_and_its_folder_stays() {
         "re-run with --yes",
         "unit \"photos/a\" (active), 1 snapshot (v1 staged)",
         "1 staged file (",
-        "no tape holds this unit or ever held it",
+        "this catalog has no record of a tape that holds or held this unit; if the catalog came \
+         from a backup or a Heir Kit, rebuild it first from each tape written since",
         ".tapectl-unit.toml in it are not touched",
         "`tapectl collection sync` registers it again",
     ] {
@@ -86,6 +87,10 @@ fn a_staged_never_written_unit_leaves_the_catalog_and_its_folder_stays() {
     let said = stdout(&out);
     assert!(
         said.contains("removed from the catalog, with 1 snapshot and 1 staged file"),
+        "{said}"
+    );
+    assert!(
+        said.contains("this catalog had no record of a tape that holds or held it"),
         "{said}"
     );
     assert_eq!(held(home), (vec![1, 0, 0, 0, 0, 0], 0));
@@ -124,6 +129,10 @@ fn the_command_audit_names_ends_a_never_archived_unit_whose_folder_is_gone() {
     let named = "if it is gone for good, tapectl unit remove solo ";
     assert!(plan.contains(named), "{plan}");
     assert!(plan.contains("put the folder "), "{plan}");
+    assert!(
+        plan.contains("if this catalog came from a backup or a Heir Kit, rebuild it"),
+        "{plan}"
+    );
 
     let out = ok(home, &["--yes", "--json", "unit", "remove", "solo"]);
     let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
