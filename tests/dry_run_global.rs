@@ -66,6 +66,10 @@ fn home_with_a_bound_cartridge() -> TempDir {
     );
 
     let conn = db(home.path());
+    // Two open mounts of one cartridge: the schema refuses the second since
+    // version 2, and what a move does with more than one is still held here.
+    conn.execute_batch("DROP INDEX idx_cartridge_volumes_one_open")
+        .unwrap();
     for label in ["L6-0001", "L6-0002"] {
         conn.execute(
             "INSERT INTO volumes (label, backend_type, backend_name, media_type,
@@ -1780,7 +1784,7 @@ fn db_fsck_repair_dry_run_is_reachable_on_a_database_ordinary_open_refuses() {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
     assert_eq!(
-        version, 1,
+        version, 2,
         "the dry run left the catalog one migration behind"
     );
 }

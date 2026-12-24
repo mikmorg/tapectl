@@ -2529,6 +2529,7 @@ mod tests {
     #[test]
     fn live_volumes_on_serial_names_only_live_open_mounted_volumes() {
         let conn = db::open_memory().unwrap();
+        db::allow_two_open_mounts(&conn);
         register(&conn, "C1", "LTO-6", Some("SER-1"), "in_use");
         let cid: i64 = conn
             .query_row("SELECT id FROM cartridges WHERE barcode = 'C1'", [], |r| {

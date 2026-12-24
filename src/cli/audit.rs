@@ -8569,6 +8569,7 @@ mod tests {
         )
         .unwrap();
         let cartridge = conn.last_insert_rowid();
+        crate::db::allow_two_open_mounts(&conn);
         for label in ["T5-A", "T5-B"] {
             conn.execute(
                 "INSERT INTO volumes (label, backend_type, backend_name, media_type, \

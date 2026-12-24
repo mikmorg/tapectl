@@ -530,7 +530,6 @@ mod tests {
              INSERT INTO verification_results (session_id, write_position_id, stage_slice_id,
                                                result)
                   VALUES (1, {n}, {n}, 'skipped');
-             INSERT INTO pending_rewrite_sets (rewrite_id, stage_set_id) VALUES (1, {n});
              INSERT INTO restores (unit_id, unit_name, kind, destination, started_at, finished_at,
                                    outcome, tapectl_version)
                   VALUES ({n}, 'unit{n}', 'unit', '/d', '2026-01-01', '2026-01-01', 'failed', '2');",
@@ -547,10 +546,7 @@ mod tests {
              INSERT INTO tags (id, name) VALUES (1, 'tag');
              INSERT INTO volumes (id, label, backend_type, backend_name, capacity_bytes, status)
                   VALUES (1, 'L-1', 'lto', 'lto0', 1000, 'retired');
-             INSERT INTO verification_sessions (id, volume_id) VALUES (1, 1);
-             INSERT INTO pending_rewrites (id, source_volume_id, destination_label, consent,
-                                           finished_at, outcome)
-                  VALUES (1, 1, 'L-2', 'copies_elsewhere', '2026-01-01', 'abandoned');",
+             INSERT INTO verification_sessions (id, volume_id) VALUES (1, 1);",
         )
         .unwrap();
         conn
@@ -774,10 +770,7 @@ mod tests {
                  INSERT INTO volumes (id, label, backend_type, backend_name, capacity_bytes,
                                       status)
                       VALUES (1, 'L-1', 'lto', 'lto0', 1000, 'sealed');
-                 INSERT INTO verification_sessions (id, volume_id) VALUES (1, 1);
-                 INSERT INTO pending_rewrites (id, source_volume_id, destination_label, consent,
-                                               finished_at, outcome)
-                      VALUES (1, 1, 'L-2', 'copies_elsewhere', '2026-01-01', 'abandoned');",
+                 INSERT INTO verification_sessions (id, volume_id) VALUES (1, 1);",
             )
             .unwrap();
             let config = config(dir.path());

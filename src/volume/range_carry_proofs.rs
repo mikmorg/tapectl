@@ -1089,16 +1089,12 @@ enum Stop {
 
 /// Compare by hand with what the command itself left (it ran, before its
 /// removal, over the same home): the source retired by an event that names
-/// it, the slices staged under `compact-<SOURCE>`, and its two rows.
+/// it, and the slices staged under `compact-<SOURCE>`. Its own two rows went
+/// with migration 002.
 fn left_by_a_rewrite(stop: Stop) -> Home {
     let mut h = range_only_home();
     compact_read_from(&h, R1[0]).unwrap_or_else(|e| panic!("{e}"));
     let source = volume_id(&h.conn, R1[0]);
-    let state = match stop {
-        Stop::Retired => "retired",
-        Stop::Erased => "erased",
-        Stop::Initialized | Stop::Short => "initialized",
-    };
     h.conn
         .execute(
             "UPDATE volumes SET status = 'retired' WHERE id = ?1",
@@ -1123,20 +1119,6 @@ fn left_by_a_rewrite(stop: Stop) -> Home {
             [],
         )
         .unwrap();
-    h.conn
-        .execute(
-            "INSERT INTO pending_rewrites (source_volume_id, destination_label, consent, state,
-                                           window_opened_at)
-             VALUES (?1, 'RNG-N', 'typed_flag', ?2, datetime('now'))",
-            params![source, state],
-        )
-        .unwrap();
-    h.conn
-        .execute(
-            "INSERT INTO pending_rewrite_sets (rewrite_id, stage_set_id) VALUES (?1, ?2)",
-            params![h.conn.last_insert_rowid(), stage_set_of(&h.conn, B1)],
-        )
-        .unwrap();
     if stop != Stop::Retired {
         erase_cartridge_of(&mut h, R1[0]);
     }
@@ -1151,8 +1133,7 @@ fn left_by_a_rewrite(stop: Stop) -> Home {
 
 /// A catalog that holds an unfinished rewrite has a way on with the ordinary
 /// commands, from every step it could stop at, whatever the volume held
-/// alone: the staged slices are a `volume write`'s to take. The two tables
-/// that recorded it are read by nothing.
+/// alone: the staged slices are a `volume write`'s to take.
 #[test]
 fn a_rewrite_left_unfinished_is_finished_by_an_ordinary_write() {
     for stop in [Stop::Retired, Stop::Erased, Stop::Initialized, Stop::Short] {

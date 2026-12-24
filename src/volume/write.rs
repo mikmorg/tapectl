@@ -9509,6 +9509,7 @@ mod tests {
     #[test]
     fn volume_write_refuses_a_second_copy_on_the_copys_own_cartridge() {
         let conn = crate::db::open_memory().unwrap();
+        crate::db::allow_two_open_mounts(&conn);
         conn.execute_batch(
             "INSERT INTO tenants (id, name, is_operator, status) VALUES (1, 't1', 0, 'active');
              INSERT INTO units (id, uuid, name, tenant_id, checksum_mode, encrypt, status)

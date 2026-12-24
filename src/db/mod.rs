@@ -39,7 +39,11 @@ pub fn open(path: &Path) -> Result<Connection> {
     refuse_another_catalog(&conn, path)?;
     refuse_a_newer_catalog(&conn, path)?;
     configure(&conn)?;
+    let before = schema_version(&conn)?;
     migrate(&mut conn)?;
+    for line in left_by_the_migration(&conn, before)? {
+        crate::progress::say(&format!("NOTE: {line}"));
+    }
     recover_orphaned_sessions(&conn, path)?;
     optimize(&conn);
     crate::config::secure_path(path, 0o600);
@@ -71,7 +75,7 @@ fn newer_than_this(schema_version: i64, latest: i64) -> String {
 /// words ("a migration number that is too high"). Read as a plain pragma, so
 /// an open still never needs the write lock (issue #377).
 fn refuse_a_newer_catalog(conn: &Connection, path: &Path) -> Result<()> {
-    let schema_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let schema_version = schema_version(conn)?;
     let latest = latest_schema_version()?;
     if schema_version <= latest {
         return Ok(());
@@ -117,6 +121,31 @@ fn refuse_another_catalog(conn: &Connection, path: &Path) -> Result<()> {
     }))
 }
 
+/// The catalog's `PRAGMA user_version`: how many migrations it has had.
+fn schema_version(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
+}
+
+/// What the migrations just run on a catalog of schema `before` found that
+/// the operator has to know, one line each, for [`open`] to say once: the
+/// next open starts at the schema this one reached. Migration 002 drops the
+/// tables of the removed `volume rewrite`; an unfinished one it found there
+/// is the only record that its staged slices may be an only copy, and stands
+/// in `events` from then on. A new catalog (`before` 0) has none.
+fn left_by_the_migration(conn: &Connection, before: i64) -> Result<Vec<String>> {
+    if before != 1 || schema_version(conn)? < 2 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT COALESCE(details, '') FROM events
+          WHERE action = 'rewrite_left_unfinished' ORDER BY id",
+    )?;
+    let lines = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(lines)
+}
+
 /// Whether the database holds any table of its own (SQLite's `sqlite_*`
 /// tables aside).
 fn has_tables(conn: &Connection) -> Result<bool> {
@@ -143,6 +172,15 @@ pub fn open_memory() -> Result<Connection> {
     configure(&conn)?;
     migrate(&mut conn)?;
     Ok(conn)
+}
+
+/// Let one cartridge hold two open mounts, which the schema refuses since
+/// migration 002: for a test of a guard that stands behind that rule, and
+/// must judge such a catalog rightly whoever made it.
+#[cfg(test)]
+pub fn allow_two_open_mounts(conn: &Connection) {
+    conn.execute_batch("DROP INDEX idx_cartridge_volumes_one_open")
+        .unwrap();
 }
 
 /// The values `table.status`'s CHECK admits in the LIVE schema (every
@@ -218,6 +256,24 @@ fn configure(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// What stops this catalog, of schema 1, from being brought to schema 2: one
+/// phrase for each rule of 002's it already breaks, each naming its rows. The
+/// SELECT is 002's own guard, read out of the migration's text, so `db
+/// import` ([`check_import_source`]) refuses exactly the backup the next
+/// command could not have opened.
+fn constraint_findings(conn: &Connection) -> Result<Vec<String>> {
+    let guard = include_str!("migrations/002_marks_and_floors.sql")
+        .split("-- GUARD BEGIN\n")
+        .nth(1)
+        .and_then(|rest| rest.split("-- GUARD END").next())
+        .expect("002 marks its guard with GUARD BEGIN and GUARD END");
+    let mut stmt = conn.prepare(guard)?;
+    let findings = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(findings)
+}
+
 fn migrations() -> Migrations<'static> {
     let mut ms = vec![
         // The baseline schema of tapectl 2.x (ADR-0012 item 258(b), the
@@ -226,6 +282,9 @@ fn migrations() -> Migrations<'static> {
         // edited in place; after the tag a change is a numbered migration
         // again, registered after it.
         M::up(include_str!("migrations/001_baseline.sql")),
+        // Additive, and no table rebuilt, so no `.foreign_key_check()`: it
+        // makes no orphan, and one already there is `db fsck`'s to name.
+        M::up(include_str!("migrations/002_marks_and_floors.sql")),
     ];
     ms.extend(pending_test_migration());
     Migrations::new(ms)
@@ -284,9 +343,27 @@ fn migrate_to(conn: &mut Connection, target: Option<usize>) -> Result<()> {
     // `.foreign_key_check()` on such a migration.
     conn.pragma_update(None, "foreign_keys", "OFF")?;
     let ms = migrations();
+    // The write lock first, and a wait for it: a deferred transaction that
+    // reads before it writes is refused at once when another process wrote
+    // in between, and two commands (a timer's among them) can be the first to
+    // open a catalog after an upgrade.
+    conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
     let run = match target {
         None => ms.to_latest(conn),
         Some(v) => ms.to_version(conn, v),
+    };
+    conn.set_transaction_behavior(rusqlite::TransactionBehavior::Deferred);
+    // The runner reads the version before its transaction, so the second of
+    // two such commands runs the migration again on the catalog the first one
+    // brought forward. It fails on what is already there and rolls back; what
+    // it was to do is done.
+    let there = |conn: &Connection| -> Result<bool> {
+        let wanted = target.map_or_else(latest_schema_version, |v| Ok(v as i64))?;
+        Ok(schema_version(conn)? == wanted)
+    };
+    let run = match run {
+        Err(_) if there(conn).unwrap_or(false) => Ok(()),
+        other => other,
     };
     let result = run.map_err(|e| {
         // Issue #233: the message is computed before matching on `e` by
@@ -310,6 +387,11 @@ fn migrate_to(conn: &mut Connection, target: Option<usize>) -> Result<()> {
                 ..
             } if failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER => {
                 TapectlError::Migration(raised)
+            }
+            // Another process holds the write lock: a busy catalog, as for
+            // any other command, not a schema that will not migrate.
+            MigrationError::RusqliteError { err, .. } if busy::is_busy(&err) => {
+                TapectlError::Database(err)
             }
             _ => TapectlError::Migration(msg),
         }
@@ -347,7 +429,7 @@ pub fn open_for_repair(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
     refuse_another_catalog(&conn, path)?;
     conn.pragma_update(None, "foreign_keys", "OFF")?;
-    conn.pragma_update(None, "busy_timeout", 5000)?;
+    conn.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)?;
     Ok(conn)
 }
 
@@ -514,6 +596,19 @@ fn check_import_conn(
             "{}. Import it with that tapectl (`tapectl --version` names this one)",
             newer_than_this(schema_version, latest)
         )));
+    }
+    // The import does not migrate, so what 002 would refuse is refused here:
+    // otherwise the next command could not open the catalog just put in place.
+    if schema_version < 2 {
+        let findings = constraint_findings(conn)?;
+        if !findings.is_empty() {
+            return Err(refuse(format!(
+                "this tapectl could not open it: {}. No tapectl command makes these states: \
+                 that catalog was edited by hand. Import another backup, or correct the rows \
+                 named in a copy of this one",
+                findings.join("; ")
+            )));
+        }
     }
     Ok(ImportSource {
         schema_version,
@@ -931,13 +1026,13 @@ mod tests {
         f()
     }
 
-    /// A file-backed catalog at the baseline carrying one orphan row
+    /// A file-backed catalog at this build's schema carrying one orphan row
     /// (`units.tenant_id` naming no tenant), planted the way #104's fsck
     /// tests do: FK enforcement OFF for the insert, back ON afterward
     /// (re-enabling the pragma does not validate rows already there).
     /// File-backed because these tests reopen it as a fresh connection, the
     /// way a real process invocation does.
-    fn write_orphaned_baseline_db(db_path: &std::path::Path) {
+    fn write_orphaned_db(db_path: &std::path::Path) {
         let conn = open(db_path).unwrap();
         conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
         conn.execute(
@@ -963,7 +1058,7 @@ mod tests {
     fn issue_233_repair_can_open_and_fix_a_database_ordinary_open_refuses() {
         let tmp = tempfile::TempDir::new().unwrap();
         let db_path = tmp.path().join("orphaned.db");
-        write_orphaned_baseline_db(&db_path);
+        write_orphaned_db(&db_path);
 
         with_pending_test_migration(|| {
             let open_err = open(&db_path).expect_err(
@@ -995,7 +1090,7 @@ mod tests {
             let conn = open(&db_path)
                 .expect("after repair, ordinary open must migrate the now-clean database to head");
             assert!(schema_is_current(&conn).unwrap());
-            assert_eq!(user_version(&conn), 2, "the pending migration ran");
+            assert_eq!(user_version(&conn), 3, "the pending migration ran");
         });
     }
 
@@ -1104,18 +1199,644 @@ mod tests {
     }
 
     /// The seam is per thread and off by default: an ordinary open has the
-    /// one baseline, and nothing pending.
+    /// real migrations, and nothing pending.
     #[test]
     fn the_pending_test_migration_is_off_unless_asked_for() {
         let conn = open_memory().unwrap();
-        assert_eq!(user_version(&conn), 1);
+        assert_eq!(user_version(&conn), 2);
         assert!(schema_is_current(&conn).unwrap());
-        assert_eq!(latest_schema_version().unwrap(), 1);
+        assert_eq!(latest_schema_version().unwrap(), 2);
         with_pending_test_migration(|| {
             assert!(!schema_is_current(&conn).unwrap());
-            assert_eq!(latest_schema_version().unwrap(), 2);
+            assert_eq!(latest_schema_version().unwrap(), 3);
         });
         assert!(schema_is_current(&conn).unwrap());
+    }
+
+    // --- Migration 002, the first of 2.x ---
+
+    /// A row in every table a schema 1 catalog has, a finished rewrite's two
+    /// included.
+    const V1_ROWS: &str = "
+        INSERT INTO meta VALUES ('stage_set_id_high_water', '9');
+        INSERT INTO tenants (id, name, description, is_operator, created_at, notes) VALUES
+            (1, 'op', 'the operator', 1, '2026-01-02 03:04:05', NULL),
+            (2, 'family', NULL, 0, '2026-01-02 03:04:06', 'a ''quoted'' note');
+        INSERT INTO encryption_keys (id, tenant_id, alias, fingerprint, public_key, key_type,
+                                     is_active, description, is_escrow) VALUES
+            (1, 1, 'op-primary', 'fp1', 'age1pq1', 'primary', 1, 'd', 0),
+            (2, 1, 'escrow', 'fp2', 'age1pq2', 'backup', 1, NULL, 1),
+            (3, 2, 'family-old', 'fp3', 'age1pq3', 'primary', 0, NULL, 0);
+        INSERT INTO locations (id, name, kind) VALUES (1, 'home', 'shelf'), (2, 'glacier', 'warehouse');
+        INSERT INTO archive_sets (id, name, min_copies, compression_level) VALUES (1, 'photos', 2, 19);
+        INSERT INTO units (id, uuid, name, tenant_id, archive_set_id, current_path) VALUES
+            (1, 'uuid-1', 'photos/2019', 2, 1, '/src/photos/2019'),
+            (2, 'uuid-2', 'music', 1, NULL, NULL);
+        INSERT INTO tags VALUES (1, 'raw');
+        INSERT INTO unit_tags VALUES (1, 1);
+        INSERT INTO unit_path_history (unit_id, path) VALUES (1, '/old/photos');
+        INSERT INTO snapshots (id, unit_id, version, status, source_path, total_size, file_count,
+                               created_at, notes) VALUES
+            (1, 1, 1, 'reclaimable', '/src/photos/2019', 10, 1, '2026-02-01 00:00:00', 'n'),
+            (2, 1, 2, 'current', '/src/photos/2019', 11, 2, '2026-03-01 00:00:00', NULL);
+        INSERT INTO paths VALUES (1, 1, 'a.jpg'), (2, 1, 'dir');
+        INSERT INTO file_versions VALUES
+            (1, 1, 1, 10, 1700000000000000000, NULL, NULL),
+            (2, 1, 1, 11, NULL, zeroblob(32), NULL),
+            (2, 2, 2, 0, 5, NULL, 'a.jpg');
+        INSERT INTO stage_sets (id, snapshot_id, status, tar_version, slice_size, compression,
+                                num_slices, staged_at, origin) VALUES
+            (4, 1, 'cleaned', 'tar (GNU tar) 1.35', 524288, 'zstd', 1, '2026-02-01 01:00:00', 'staged'),
+            (9, 2, 'staged', NULL, 524288, NULL, 2, NULL, 'rebuilt');
+        INSERT INTO stage_slices (id, stage_set_id, slice_number, size_bytes, encrypted_bytes,
+                                  sha256_plain, sha256_encrypted, staging_path, continues) VALUES
+            (1, 4, 1, 100, 120, 'p1', 'e1', NULL, 0),
+            (2, 9, 1, 100, 120, 'p2', 'e2', '/staging/2', 0),
+            (3, 9, 2, 50, 70, 'p3', 'e3', '/staging/3', 1);
+        INSERT INTO tar_create_reports (stage_set_id, outcome, tar_command, tar_stderr, tapectl_version)
+            VALUES (4, 'ok', 'tar -c', x'00ff', '2.4.0');
+        INSERT INTO stage_files VALUES (4, 0, 'f', 1, 1, 10, zeroblob(32), 0, 1024, NULL);
+        INSERT INTO stage_ids VALUES (4, 'u', 1000, 'mike');
+        INSERT INTO snapshot_left_out VALUES (2, 0, 'pattern', '*.iso', 'big.iso', 'file', 1, 4);
+        INSERT INTO cartridges (id, barcode, media_type, serial_number, nominal_capacity, status, location_id)
+            VALUES (1, 'C1', 'LTO-6', 'SER1', 2500000000000, 'in_use', 1),
+                   (2, 'C2', 'LTO-6', NULL, 2500000000000, 'in_use', NULL);
+        INSERT INTO volumes (id, label, backend_type, backend_name, media_type, capacity_bytes,
+                             status, observed_condition, uuid, sealed_at, location_id) VALUES
+            (1, 'L6-0001', 'lto', 'lto0', 'LTO-6', 2500000000000, 'erased', 'ok', 'v-1', NULL, NULL),
+            (2, 'L6-0002', 'lto', 'lto0', 'LTO-6', 2500000000000, 'sealed', 'ok', 'v-2', '2026-03-02 00:00:00', 1),
+            (3, 'L6-0003', 'lto', 'lto0', 'LTO-6', 2500000000000, 'sealed', 'quarantined', NULL, '2026-03-03 00:00:00', NULL);
+        INSERT INTO cartridge_volumes (cartridge_id, volume_id, mounted_at, unmounted_at, identity_source) VALUES
+            (1, 1, '2026-01-01 00:00:00', '2026-03-01 00:00:00', 'mam'),
+            (1, 2, '2026-03-01 00:00:00', NULL, 'mam'),
+            (2, 3, '2026-03-03 00:00:00', NULL, 'operator');
+        INSERT INTO volume_movements (volume_id, to_location) VALUES (2, 1);
+        INSERT INTO volume_deposits (volume_id, location_id, receipt) VALUES (2, 2, 'r');
+        INSERT INTO cleaning_cartridges (serial, rated_uses) VALUES ('CLN', 50);
+        INSERT INTO writes (id, stage_set_id, snapshot_id, volume_id, status, write_verified) VALUES
+            (1, 4, 1, 2, 'completed', 1), (2, 9, 2, 3, 'range', 0);
+        INSERT INTO write_positions (id, write_id, stage_slice_id, position, status) VALUES
+            (1, 1, 1, '4', 'written'), (2, 2, 2, '4', 'written');
+        INSERT INTO verification_sessions (id, volume_id, outcome) VALUES (1, 2, 'passed');
+        INSERT INTO verification_results (session_id, write_position_id, stage_slice_id, result)
+            VALUES (1, 1, 1, 'passed');
+        INSERT INTO readback_checkpoints (session_id, position, sha256, front_index_sha256)
+            VALUES (1, 4, 'aa', 'bb');
+        INSERT INTO pending_rewrites (id, source_volume_id, destination_label, consent, state,
+                                      started_at, finished_at, outcome)
+            VALUES (1, 1, 'L6-0002', 'copies_elsewhere', 'written', '2026-03-01 00:00:00',
+                    '2026-03-02 00:00:00', 'completed');
+        INSERT INTO pending_rewrite_sets VALUES (1, 4);
+        INSERT INTO drives (id, serial) VALUES (1, 'DRV');
+        INSERT INTO cartridge_contacts (id, cartridge_id, volume_id, drive_id, operation, device)
+            VALUES (1, 1, 2, 1, 'volume write', '/dev/nst0');
+        INSERT INTO health_logs (volume_id, contact_id, operation, tape_alerts) VALUES (2, 1, 'write', 0);
+        INSERT INTO mam_journal (contact_id, device_sg, trigger, hook, ok, tool_argv, tapectl_version)
+            VALUES (1, '/dev/sg1', 'volume write', 'h', 1, '[]', '2.4.0');
+        INSERT INTO log_page_journal (contact_id, device_sg, trigger, page_code, ok, tool_argv, raw, tapectl_version)
+            VALUES (1, '/dev/sg1', 'volume write', 46, 1, '[]', x'2e00', '2.4.0');
+        INSERT INTO st_stats_journal (contact_id, point, trigger, device, sysfs_dir, stats_json, tapectl_version)
+            VALUES (1, 'open', 'volume write', '/dev/nst0', '/sys', '{}', '2.4.0');
+        INSERT INTO mtget_journal (captured_at, contact_id, point, trigger, device, ok, tapectl_version)
+            VALUES ('2026-03-01 00:00:00', 1, 'open', 'volume write', '/dev/nst0', 1, '2.4.0');
+        INSERT INTO restores (contact_id, volume_id, unit_id, unit_name, version, kind, destination,
+                              started_at, finished_at, outcome, tapectl_version)
+            VALUES (1, 2, 1, 'photos/2019', 1, 'unit', '/r', 'a', 'b', 'ok', '2.4.0');
+        INSERT INTO phase_timings (session, operation, volume_id, stage_set_id, seq, phase,
+                                   started_at, duration_ms, outcome)
+            VALUES ('s', 'volume write', 2, 4, 1, 'plan', 'a', 5, 'ok');
+        INSERT INTO events (entity_type, entity_id, entity_label, action, details, tenant_id)
+            VALUES ('volume', 2, 'L6-0002', 'sealed_current', '{\"a\":1}', 1);
+        INSERT INTO drills (volume_id, script_sha256) VALUES (2, 'abc');";
+
+    /// A schema 1 catalog on disk, as 2.0.0 to 2.4.0 left one, holding `rows`.
+    fn v1_catalog(path: &Path, rows: &str) -> Connection {
+        let mut conn = Connection::open(path).unwrap();
+        configure(&conn).unwrap();
+        migrate_to(&mut conn, Some(1)).unwrap();
+        conn.execute_batch(rows).unwrap();
+        assert_eq!(user_version(&conn), 1);
+        conn
+    }
+
+    /// Every table of its own a catalog has, with its columns: SQLite's and
+    /// the search index's (kept by triggers) aside.
+    fn tables(conn: &Connection) -> std::collections::BTreeMap<String, Vec<String>> {
+        let names: Vec<String> = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table'
+                    AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE 'paths\\_fts%' ESCAPE '\\'",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        names
+            .into_iter()
+            .map(|t| {
+                let columns = conn
+                    .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
+                    .unwrap()
+                    .query_map([&t], |r| r.get(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap();
+                (t, columns)
+            })
+            .collect()
+    }
+
+    /// Every row of `tables`, each as its columns' SQL literals (`quote`, so
+    /// NULL, a number, a text and a blob are told apart), in order.
+    fn rows_of(
+        conn: &Connection,
+        tables: &std::collections::BTreeMap<String, Vec<String>>,
+    ) -> std::collections::BTreeMap<String, Vec<String>> {
+        tables
+            .iter()
+            .map(|(t, columns)| {
+                let quoted: Vec<String> =
+                    columns.iter().map(|c| format!("quote(\"{c}\")")).collect();
+                let mut rows: Vec<String> = conn
+                    .prepare(&format!(
+                        "SELECT {} FROM \"{t}\"",
+                        quoted.join(" || '|' || ")
+                    ))
+                    .unwrap()
+                    .query_map([], |r| r.get(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap();
+                rows.sort();
+                (t.clone(), rows)
+            })
+            .collect()
+    }
+
+    /// The tables 002 drops.
+    const DROPPED: [&str; 2] = ["pending_rewrite_sets", "pending_rewrites"];
+
+    /// The migration's first duty: every row of every table it keeps is
+    /// there afterwards, value for value, and no other. Every table of
+    /// schema 1 holds a row here (the control), so none is unwatched.
+    #[test]
+    fn a_version_1_catalog_with_data_reaches_2_unchanged() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut conn = v1_catalog(&tmp.path().join("v1.db"), V1_ROWS);
+        let mut kept = tables(&conn);
+        let before = rows_of(&conn, &kept);
+        let empty: Vec<&String> = before
+            .iter()
+            .filter(|(_, r)| r.is_empty())
+            .map(|(t, _)| t)
+            .collect();
+        assert!(empty.is_empty(), "no row to watch in {empty:?}");
+        for gone in DROPPED {
+            assert!(kept.remove(gone).is_some(), "schema 1 has {gone}");
+        }
+
+        migrate_to(&mut conn, Some(2)).unwrap();
+
+        assert_eq!(user_version(&conn), 2);
+        let after = rows_of(&conn, &kept);
+        for (table, rows) in &after {
+            assert_eq!(rows, &before[table], "{table}");
+        }
+        let now: Vec<String> = tables(&conn).into_keys().collect();
+        let mut expected: Vec<String> = kept.into_keys().collect();
+        expected.push("pending_marks".into());
+        expected.sort();
+        assert_eq!(now, expected);
+        let one = |sql: &str| -> String { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(one("PRAGMA integrity_check"), "ok");
+        let orphans: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(orphans, 0);
+        // The search index still answers.
+        assert_eq!(
+            one("SELECT path FROM paths_fts WHERE paths_fts MATCH 'jpg'"),
+            "a.jpg"
+        );
+        // A new column says NOT RECORDED in every row it found, and nothing
+        // else: a row from before knows nothing of it.
+        for (sql, expected) in [
+            (
+                "SELECT group_concat(DISTINCT quote(taken_at)) FROM snapshots",
+                "NULL",
+            ),
+            (
+                "SELECT group_concat(DISTINCT quote(left_out_recorded)) FROM snapshots",
+                "0",
+            ),
+            (
+                "SELECT group_concat(DISTINCT quote(tapectl_version)) FROM stage_sets",
+                "NULL",
+            ),
+            (
+                "SELECT group_concat(DISTINCT quote(decrypt_proof)) FROM stage_sets",
+                "NULL",
+            ),
+            (
+                "SELECT group_concat(alias || '=' || quote(secret_on_host), ' ')
+                   FROM (SELECT * FROM encryption_keys ORDER BY id)",
+                "op-primary=NULL escrow=0 family-old=NULL",
+            ),
+        ] {
+            assert_eq!(one(sql), expected, "{sql}");
+        }
+    }
+
+    /// Kill the process inside the migration, wherever it has got to, and
+    /// the catalog is the schema 1 it was, whole, and the next open migrates
+    /// it. The child is this test binary run again on the catalog
+    /// ([`the_child_that_is_killed_in_the_migration`]).
+    #[test]
+    fn a_migration_killed_part_way_leaves_the_catalog_as_it_was() {
+        use std::os::unix::process::ExitStatusExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pristine = tmp.path().join("v1.db");
+        let conn = v1_catalog(&pristine, V1_ROWS);
+        conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        let (v1, before) = {
+            let t = tables(&conn);
+            let r = rows_of(&conn, &t);
+            (t, r)
+        };
+        drop(conn);
+        let (mut killed, mut finished) = (0, 0);
+        for step in [
+            1,
+            20,
+            60,
+            150,
+            300,
+            500,
+            800,
+            1200,
+            1800,
+            2500,
+            1_000_000_000,
+        ] {
+            let db = tmp.path().join(format!("k{step}.db"));
+            std::fs::copy(&pristine, &db).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "db::tests::the_child_that_is_killed_in_the_migration",
+                ])
+                .env(KILL_AT, step.to_string())
+                .env(KILL_DB, &db)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            if status.signal() == Some(9) {
+                killed += 1;
+                let raw = Connection::open(&db).unwrap();
+                assert_eq!(user_version(&raw), 1, "step {step}");
+                assert_eq!(rows_of(&raw, &v1), before, "step {step}");
+            } else {
+                assert!(status.success(), "step {step}: {status}");
+                finished += 1;
+            }
+            let conn = open(&db).unwrap_or_else(|e| panic!("step {step}: {e}"));
+            assert_eq!(user_version(&conn), 2, "step {step}");
+            let check: String = conn
+                .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(check, "ok", "step {step}");
+        }
+        // Controls: some were killed inside it, and an unkilled child ran it.
+        assert!(
+            killed >= 5,
+            "only {killed} children were killed inside the migration"
+        );
+        assert!(finished >= 1);
+    }
+
+    const KILL_AT: &str = "TAPECTL_UNIT_KILL_MIGRATION_AT";
+    const KILL_DB: &str = "TAPECTL_UNIT_KILL_MIGRATION_DB";
+
+    /// Not a test of its own: the child of the one above, which kills itself
+    /// after a number of SQLite's steps of the migration. Alone, it returns.
+    #[test]
+    fn the_child_that_is_killed_in_the_migration() {
+        let (Some(at), Some(db)) = (std::env::var_os(KILL_AT), std::env::var_os(KILL_DB)) else {
+            return;
+        };
+        let at: u64 = at.to_str().unwrap().parse().unwrap();
+        let mut conn = Connection::open(&db).unwrap();
+        configure(&conn).unwrap();
+        let mut steps = 0u64;
+        conn.progress_handler(
+            1,
+            Some(move || {
+                steps += 1;
+                if steps >= at {
+                    // SAFETY: a signal to this very process.
+                    unsafe { nix::libc::raise(nix::libc::SIGKILL) };
+                }
+                false
+            }),
+        )
+        .unwrap();
+        migrate_to(&mut conn, Some(2)).unwrap();
+    }
+
+    /// Two commands can be the first to open a catalog after an upgrade: the
+    /// second waits for the first and opens what it left.
+    #[test]
+    fn two_first_opens_at_once_both_succeed_and_migrate_once() {
+        for round in 0..8 {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let db = tmp.path().join("v1.db");
+            let conn = v1_catalog(&db, V1_ROWS);
+            conn.execute_batch(UNFINISHED_REWRITE).unwrap();
+            conn.pragma_update(None, "wal_checkpoint", "TRUNCATE")
+                .unwrap();
+            drop(conn);
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|s| {
+                let runs: Vec<_> = (0..4)
+                    .map(|_| {
+                        s.spawn(|| {
+                            start.wait();
+                            open(&db).map(|c| user_version(&c))
+                        })
+                    })
+                    .collect();
+                for run in runs {
+                    assert_eq!(run.join().unwrap().unwrap(), 2, "round {round}");
+                }
+            });
+            let conn = open(&db).unwrap();
+            let told: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM events WHERE action = 'rewrite_left_unfinished'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(told, 1, "round {round}: the migration ran once");
+        }
+    }
+
+    /// An unfinished `volume rewrite` of [`V1_ROWS`]' L6-0003, whose slices
+    /// are staged.
+    const UNFINISHED_REWRITE: &str = "
+        INSERT INTO pending_rewrites (id, source_volume_id, destination_label, consent, state, started_at)
+            VALUES (2, 3, 'L6-0009', 'typed_label', 'erased', '2026-04-01 00:00:00');
+        INSERT INTO pending_rewrite_sets VALUES (2, 9);";
+
+    /// 002 drops the removed `volume rewrite`'s tables. A finished rewrite
+    /// left nothing to tell; an unfinished one's row was the only record
+    /// that its slices may be an only copy, so it becomes an event, said on
+    /// the screen by the open that found it and by no later one.
+    #[test]
+    fn an_unfinished_rewrite_is_told_once_before_its_tables_go() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = tmp.path().join("v1.db");
+        let conn = v1_catalog(&db, V1_ROWS);
+        conn.execute_batch(UNFINISHED_REWRITE).unwrap();
+        drop(conn);
+
+        let (conn, said) = crate::progress::heard::during(|| open(&db).unwrap());
+        let events: Vec<(i64, String, String, String, String)> = conn
+            .prepare(
+                "SELECT entity_id, entity_label, old_value, new_value, details FROM events
+                  WHERE action = 'rewrite_left_unfinished'",
+            )
+            .unwrap()
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(events.len(), 1, "the finished one says nothing: {events:?}");
+        let (id, label, state, to, details) = &events[0];
+        assert_eq!(
+            (*id, label.as_str(), state.as_str(), to.as_str()),
+            (3, "L6-0003", "erased", "L6-0009")
+        );
+        for needle in [
+            "a `volume rewrite` of volume \"L6-0003\" to \"L6-0009\"",
+            "it had reached: erased",
+            "unit \"photos/2019\" v2 (stage set 9)",
+            "may be the only copy",
+            "do not run `stage clean`",
+        ] {
+            assert!(details.contains(needle), "{needle:?} not in: {details}");
+        }
+        assert_eq!(said.stderr, [format!("NOTE: {details}")]);
+        drop(conn);
+        let (_, said) = crate::progress::heard::during(|| open(&db).unwrap());
+        assert!(said.stderr.is_empty(), "said once: {:?}", said.stderr);
+    }
+
+    /// A schema 1 backup imported by this tapectl carries its record in
+    /// `events` alone: the open that migrates it raises the marks, for the
+    /// volumes still there. A row of that action nobody here wrote is no
+    /// reason to refuse the catalog.
+    #[test]
+    fn an_import_recorded_at_schema_1_is_marked_by_the_migration() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut conn = v1_catalog(&tmp.path().join("v1.db"), V1_ROWS);
+        let record = |stamp: &str, details: &str| {
+            conn.execute(
+                "INSERT INTO events (entity_type, entity_id, action, field, new_value, details)
+                 VALUES ('catalog', 0, 'db_import', ?1, '/b/one.db', ?2)",
+                [stamp, details],
+            )
+            .unwrap();
+        };
+        record(
+            "S1",
+            r#"{"compared":true,"detail":"kept at /k","returned":[
+                {"volume_id":2,"label":"L6-0002","was":"retired"},
+                {"volume_id":99,"label":"GONE","was":"erased"}]}"#,
+        );
+        record("S2", r#"{"compared":false,"detail":"","returned":[]}"#);
+        record(
+            "S3",
+            r#"{"compared":true,"returned":["odd",{"volume_id":3}]}"#,
+        );
+        record("S4", "not json");
+        migrate_to(&mut conn, Some(2)).unwrap();
+        let marks: Vec<String> = conn
+            .prepare(
+                "SELECT kind || ' ' || subject || ' ' || COALESCE(volume_id, '-') || ' ' || verdict
+                        || ' ' || detail || ' ' || subject_name || ' ' || (settled_at IS NULL)
+                   FROM pending_marks ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            marks,
+            [
+                "import S1 - compared kept at /k /b/one.db 1",
+                "import S2 - not_compared  /b/one.db 1",
+                "import S3 - compared  /b/one.db 1",
+                "import_returned S1 2 retired  /b/one.db 1",
+                "import_returned S3 3 given up  /b/one.db 1",
+            ]
+        );
+    }
+
+    /// Each rule 002 cannot bring an old catalog under is named with its
+    /// rows, in one refusal; the file is left at schema 1 as it was; `db
+    /// import` refuses the same file as a source, in the same words, and
+    /// puts a sound backup in its place.
+    #[test]
+    fn migration_002_refuses_two_operators_by_name() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let paths = crate::config::TapectlPaths::new(home);
+        paths.ensure_dirs().unwrap();
+        let conn = v1_catalog(&paths.db_file, V1_ROWS);
+        let backup = tmp.path().join("sound.db");
+        conn.execute("VACUUM INTO ?1", [backup.to_str().unwrap()])
+            .unwrap();
+        conn.execute_batch(
+            "UPDATE tenants SET is_operator = 1;
+             UPDATE encryption_keys SET is_escrow = 1 WHERE id = 3;
+             UPDATE cartridge_volumes SET unmounted_at = NULL;
+             UPDATE volumes SET label = 'a/b' WHERE id = 1;",
+        )
+        .unwrap();
+        let v1 = tables(&conn);
+        let before = rows_of(&conn, &v1);
+        drop(conn);
+
+        let findings = [
+            "more than one operator tenant (\"op\", \"family\")",
+            "more than one escrow key (\"escrow\", \"family-old\")",
+            "cartridge \"C1\" has more than one open mount (volumes \"a/b\", \"L6-0002\")",
+            "volume row 1 has a label no volume may have ('a/b')",
+        ];
+        let err = open(&paths.db_file).expect_err("the guard refuses");
+        assert!(matches!(err, TapectlError::Migration(_)), "{err:?}");
+        let text = err.to_string();
+        for needle in findings
+            .iter()
+            .chain(&["nothing was changed", "tapectl db import FILE"])
+        {
+            assert!(text.contains(needle), "{needle:?} not in: {text}");
+        }
+        assert!(!text.contains("CREATE"), "the script is not shown: {text}");
+        let conn = Connection::open(&paths.db_file).unwrap();
+        assert_eq!(user_version(&conn), 1);
+        assert_eq!(rows_of(&conn, &v1), before);
+        assert_eq!(tables(&conn), v1);
+        drop(conn);
+
+        let bad = tmp.path().join("bad.db");
+        std::fs::copy(&paths.db_file, &bad).unwrap();
+        let text = check_import_source(&bad)
+            .expect_err("nor imported")
+            .to_string();
+        for needle in findings.iter().chain(&["nothing was replaced"]) {
+            assert!(text.contains(needle), "{needle:?} not in: {text}");
+        }
+
+        // The way out the refusal names.
+        crate::db::maintenance::db_import(&paths, backup.to_str().unwrap(), false, &mut |_, _| {
+            Ok(())
+        })
+        .expect("a sound backup goes in its place");
+        assert_eq!(user_version(&open(&paths.db_file).unwrap()), 2);
+    }
+
+    /// The rules hold in the schema, whoever writes the row, and let every
+    /// row a command makes through.
+    #[test]
+    fn a_second_operator_and_a_second_escrow_key_are_the_schemas_to_refuse() {
+        let conn = open_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO tenants (id, name, is_operator) VALUES (1, 'op', 1), (2, 'a', 0), (3, 'b', 0);
+             INSERT INTO encryption_keys (tenant_id, alias, fingerprint, public_key, is_escrow)
+                 VALUES (1, 'k1', 'f1', 'p1', 0), (1, 'k2', 'f2', 'p2', 0), (1, 'e', 'f3', 'p3', 1);",
+        )
+        .unwrap();
+        for sql in [
+            "INSERT INTO tenants (name, is_operator) VALUES ('op2', 1)",
+            "UPDATE tenants SET is_operator = 1 WHERE id = 2",
+            "INSERT INTO encryption_keys (tenant_id, alias, fingerprint, public_key, is_escrow)
+                 VALUES (1, 'e2', 'f4', 'p4', 1)",
+        ] {
+            assert!(conn.execute(sql, []).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_second_open_mount_is_the_schemas_to_refuse() {
+        let conn = open_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO cartridges (id, barcode, media_type, nominal_capacity) VALUES (1, 'C1', 'LTO-6', 1);
+             INSERT INTO volumes (id, label, backend_type, backend_name, capacity_bytes, status)
+                 VALUES (1, 'V1', 'lto', 'l', 1, 'sealed'), (2, 'V2', 'lto', 'l', 1, 'initialized');
+             INSERT INTO cartridge_volumes (cartridge_id, volume_id) VALUES (1, 1);",
+        )
+        .unwrap();
+        let second = "INSERT INTO cartridge_volumes (cartridge_id, volume_id) VALUES (1, 2)";
+        assert!(conn.execute(second, []).is_err());
+        conn.execute("UPDATE cartridge_volumes SET unmounted_at = 'x'", [])
+            .unwrap();
+        conn.execute(second, [])
+            .expect("the first mount closed, the second opens");
+    }
+
+    #[test]
+    fn a_label_with_a_slash_is_refused_whoever_inserts_it() {
+        let conn = open_memory().unwrap();
+        let insert = |label: &str| {
+            conn.execute(
+                "INSERT INTO volumes (label, backend_type, backend_name, capacity_bytes, status)
+                 VALUES (?1, 'lto', 'l', 1, 'initialized')",
+                [label],
+            )
+        };
+        insert("ok.label_1-x").unwrap();
+        for bad in ["", "a/b", "/", ".", ".."] {
+            let err = insert(bad).expect_err(bad).to_string();
+            assert!(err.contains("a volume label is one name"), "{bad:?}: {err}");
+            conn.execute("UPDATE volumes SET label = ?1", [bad])
+                .expect_err(bad);
+        }
+    }
+
+    /// One mark of a thing is open at a time; settling one says who did, and
+    /// lets the same thing be raised again.
+    #[test]
+    fn a_pending_mark_is_open_once() {
+        let conn = open_memory().unwrap();
+        let raise = || {
+            conn.execute(
+                "INSERT INTO pending_marks (kind, subject, verdict, raised_by)
+                 VALUES ('import', 's', 'compared', 'db import')",
+                [],
+            )
+        };
+        raise().unwrap();
+        assert!(raise().is_err(), "open already");
+        assert!(
+            conn.execute("UPDATE pending_marks SET settled_at = 'now'", [])
+                .is_err(),
+            "settled by whom"
+        );
+        conn.execute(
+            "UPDATE pending_marks SET settled_at = 'now', settled_by = 'operator'",
+            [],
+        )
+        .unwrap();
+        raise().expect("settled, so it can be raised again");
     }
 
     // --- A 1.x catalog is refused by name (ADR-0012 item 258, the plan's D9) ---

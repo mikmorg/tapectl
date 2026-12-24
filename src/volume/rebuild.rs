@@ -2773,6 +2773,15 @@ fn insert_all(
             // #420: a short seal's `ended_after` is recorded with the seal
             // (migration 038), and `num_data_files` counts only the slices
             // at or before it ([`tape_dates`]).
+            //
+            // The label is the tape's word: the rule every other way in asks
+            // of one is asked here too, before the schema's own floor.
+            crate::naming::validate_volume_label(label).map_err(|e| {
+                TapectlError::Other(format!(
+                    "the tape's File 0 gives a label this catalog cannot record: {e}. Nothing \
+                     was recorded"
+                ))
+            })?;
             tx.execute(
                 "INSERT INTO volumes (label, uuid, backend_type, backend_name, media_type,
                                       capacity_bytes, mam_capacity_bytes, has_manifest, status,

@@ -2025,6 +2025,7 @@ pub(crate) mod tests {
         #[test]
         fn another_live_volume_on_the_cartridge_leaves_it_in_use() {
             let (conn, cart_id, _) = setup();
+            crate::db::allow_two_open_mounts(&conn);
             add_volume_on(&conn, cart_id, "L6-OTHER", "sealed");
             volume_retire(&conn, &Config::default(), "L6-CART", Globals::default()).unwrap();
             assert_eq!(cartridge_status(&conn, cart_id), "in_use");
@@ -2036,6 +2037,7 @@ pub(crate) mod tests {
         #[test]
         fn an_already_retired_neighbour_does_not_hold_the_cartridge() {
             let (conn, cart_id, _) = setup();
+            crate::db::allow_two_open_mounts(&conn);
             add_volume_on(&conn, cart_id, "L6-DEAD", "retired");
             volume_retire(&conn, &Config::default(), "L6-CART", Globals::default()).unwrap();
             assert_eq!(cartridge_status(&conn, cart_id), "pending_erase");

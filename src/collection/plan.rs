@@ -1701,6 +1701,7 @@ mod tests {
     /// the state between a batch's first and second copy.
     fn retained_copy_fixture(dest_cart: &str, dest_location: &str) -> Connection {
         let conn = db::open_memory().unwrap();
+        db::allow_two_open_mounts(&conn);
         conn.execute_batch(
             "INSERT INTO tenants (id, name, is_operator, status) VALUES (1, 'media', 0, 'active');
              INSERT INTO units (id, uuid, name, tenant_id, checksum_mode, encrypt, status)

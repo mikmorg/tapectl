@@ -7786,6 +7786,32 @@ fn a_damaged_file_0_that_states_an_unknown_feature_or_names_nothing_records_noth
     }
 }
 
+/// The label is the tape's word: one no volume may have is refused in the
+/// words every other command uses, before the schema's own floor, and
+/// nothing is recorded.
+#[test]
+fn a_tape_whose_label_is_no_label_is_refused_in_the_validators_words() {
+    let mut vol = build_sealed_volume(true);
+    damage_file0(
+        &mut vol,
+        &format!("label = \"{LABEL}\""),
+        "label = \"REB/ILD01\"",
+    );
+    vol.label = "REB/ILD01".into();
+    let dir = tempfile::tempdir().unwrap();
+    let conn = fresh_db(dir.path());
+    let scratch = tempfile::tempdir().unwrap();
+    let secret = vol.operator_secret.clone();
+    let err = rebuild(&conn, &mut vol, &secret, scratch.path())
+        .expect_err("refused")
+        .to_string();
+    assert!(err.contains("invalid volume label \"REB/ILD01\""), "{err}");
+    assert!(!err.contains("database error"), "{err}");
+    for (table, n) in row_counts(&conn) {
+        assert_eq!(n, 0, "nothing was written, but {table} has {n} row(s)");
+    }
+}
+
 // ── r33 (the CTO's ruling of 2026-12-22): a version the catalog already
 // holds is the tape's only when its content is ───────────────────────────
 

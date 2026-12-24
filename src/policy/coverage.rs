@@ -3951,6 +3951,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let dest = conn.last_insert_rowid();
+        crate::db::allow_two_open_mounts(&conn);
         for barcode in [copy_cart, dest_cart] {
             conn.execute(
                 "INSERT OR IGNORE INTO cartridges (barcode, media_type, nominal_capacity)

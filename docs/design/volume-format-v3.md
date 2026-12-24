@@ -1729,6 +1729,21 @@ The on-tape `stage_sets` and `stage_slices` carry the columns the main catalog g
 every fact of a staging from this one file (ADR-0012 item 295). The MANIFEST still states
 `compression`, `tar_version` and `continues` (§1.9), for the heir.
 
+### A.5 Migration 002 (2.5.0)
+
+The first numbered migration. A.1 to A.3 describe the baseline, which stays as it is; 002
+(`src/db/migrations/002_marks_and_floors.sql`) then changes the main catalog so. It rebuilds no
+table and changes no kept row. It adds no table or column to the on-tape `catalog.db` (A.4).
+
+| | |
+|---|---|
+| New table | `pending_marks`: what waits for the operator (an import not settled, the volumes it brought back, a version a rebuild could not take as the catalog's) |
+| New columns | `encryption_keys.secret_on_host`; `snapshots.taken_at`, `snapshots.left_out_recorded`; `stage_sets.tapectl_version`, `stage_sets.decrypt_proof`. In a row from before, each reads "not recorded" (NULL, or 0 for `left_out_recorded`) |
+| Held by the schema | one operator tenant; one escrow key; one open mount a cartridge; a volume label that is one name |
+| Gone | `pending_rewrites`, `pending_rewrite_sets` (`volume rewrite` left in 2.5.0). An unfinished rewrite's row becomes an `events` row, `rewrite_left_unfinished` |
+
+A catalog that already breaks one of the four rules is refused by name and left at schema 1.
+
 ## Appendix B. #562's rules, each with the section that carries it
 
 | Rule (#562) | Section |

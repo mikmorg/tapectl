@@ -2197,56 +2197,6 @@ pub(crate) mod command_tests {
         snapshot_delete(&conn, "unit1", 1, true, false).unwrap();
     }
 
-    /// `volume rewrite` (removed in 2.5.0) left a row in `pending_rewrite_sets`
-    /// for each stage set it took, and nothing clears a finished one's: the
-    /// delete takes the version's own with it, or the foreign key would stop
-    /// it. The rewrite's own row and another version's stay.
-    #[test]
-    fn delete_takes_a_finished_rewrites_record_of_the_versions_sets() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let (conn, snap_id, _slice_files) = setup_deletable_snapshot(tmp.path());
-        let volume_id = insert_volume(&conn, "VOL-SRC");
-        conn.execute(
-            "INSERT INTO snapshots (unit_id, version, status, source_path)
-             SELECT unit_id, 9, 'current', '/s' FROM snapshots WHERE id = ?1",
-            params![snap_id],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO stage_sets (snapshot_id, status, slice_size) VALUES (?1, 'cleaned', 1)",
-            params![conn.last_insert_rowid()],
-        )
-        .unwrap();
-        let other = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO pending_rewrites (id, source_volume_id, destination_label, consent,
-                                           state, finished_at, outcome)
-             VALUES (1, ?1, 'VOL-NEW', 'copies_elsewhere', 'written', '2026-01-01', 'completed')",
-            params![volume_id],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO pending_rewrite_sets (rewrite_id, stage_set_id)
-             SELECT 1, id FROM stage_sets",
-            [],
-        )
-        .unwrap();
-
-        snapshot_delete(&conn, "unit1", 1, true, false).unwrap();
-        let sets: Vec<i64> = conn
-            .prepare("SELECT stage_set_id FROM pending_rewrite_sets")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert_eq!(sets, [other], "another version's row stays");
-        let rewrites: i64 = conn
-            .query_row("SELECT COUNT(*) FROM pending_rewrites", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(rewrites, 1);
-    }
-
     /// The cascade must be all-or-nothing. Driven by a trigger that rejects
     /// the final `DELETE FROM snapshots`, i.e. a failure at the LAST
     /// statement — the case that, untransacted, left every dependent row

@@ -785,7 +785,7 @@ mod tests {
         conn.execute(
             "INSERT INTO volumes (label, backend_type, backend_name, capacity_bytes, status) \
              VALUES (?1, 'lto', 'p', 10485760, 'sealed')",
-            params![format!("V-{unit_name}")],
+            params![format!("V-{}", unit_name.replace('/', "-"))],
         )
         .unwrap();
         let volume_id = conn.last_insert_rowid();
@@ -951,7 +951,7 @@ mod tests {
             cleaned,
             under_copied,
             ..
-        } = released_after(&conn, &config, "V-testlib/alpha");
+        } = released_after(&conn, &config, "V-testlib-alpha");
         assert_eq!(under_copied.len(), 1, "{under_copied:?}");
         assert!(
             cleaned.is_none(),
@@ -994,7 +994,7 @@ mod tests {
             cleaned,
             under_copied,
             ..
-        } = released_after(&conn, &config, "V-testlib/alpha");
+        } = released_after(&conn, &config, "V-testlib-alpha");
         assert!(under_copied.is_empty(), "{under_copied:?}");
         assert!(
             cleaned.is_some(),

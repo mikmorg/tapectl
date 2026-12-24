@@ -378,14 +378,6 @@ pub(super) fn delete_version_rows(tx: &Connection, snap_id: i64) -> Result<()> {
          (SELECT id FROM stage_sets WHERE snapshot_id = ?1)",
         params![snap_id],
     )?;
-    // `volume rewrite` (until 2.4.0) kept a row for each stage set it took,
-    // and left a finished one's: it would stop the delete below by its
-    // foreign key.
-    tx.execute(
-        "DELETE FROM pending_rewrite_sets WHERE stage_set_id IN
-         (SELECT id FROM stage_sets WHERE snapshot_id = ?1)",
-        params![snap_id],
-    )?;
     tx.execute(
         "DELETE FROM stage_sets WHERE snapshot_id = ?1",
         params![snap_id],

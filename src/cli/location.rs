@@ -1073,6 +1073,7 @@ mod tests {
     /// "the cartridge is the thing that moves" visible.
     fn setup_bound() -> Connection {
         let conn = setup();
+        crate::db::allow_two_open_mounts(&conn);
         conn.execute(
             "INSERT INTO volumes (label, backend_type, backend_name, media_type,
                                   capacity_bytes, status)
