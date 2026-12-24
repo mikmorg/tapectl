@@ -1860,16 +1860,21 @@ mod tests {
     ///
     /// The positive control, on the same faults: with the reread told to
     /// keep everything, each stages well, and the slice it leaves, read by
-    /// age alone, is an error or is not its cut.
+    /// age alone, does not decrypt, or decrypts to other bytes than its cut.
     #[test]
     fn a_slice_sealed_wrong_is_never_kept() {
         let (id, recipients) = recipient();
         let cut = cut_of(300_000);
         type Arm = fn(&mut Faults);
-        let faults: [(&str, Arm); 3] = [
-            ("its cut was 300000 bytes", |f| f.bend_cut_at = Some(1)),
-            ("does not decrypt", |f| f.lose_end_at = Some(1)),
-            ("does not decrypt", |f| f.bend_cipher_at = Some(1)),
+        // What is said, whether age alone opens the slice, and the fault. A
+        // cut changed before the cipher is sealed as it then is: age opens
+        // it, and what comes out is not the cut.
+        let faults: [(&str, bool, Arm); 3] = [
+            ("its cut was 300000 bytes", true, |f| {
+                f.bend_cut_at = Some(1)
+            }),
+            ("does not decrypt", false, |f| f.lose_end_at = Some(1)),
+            ("does not decrypt", false, |f| f.bend_cipher_at = Some(1)),
         ];
         for algorithm in PACKINGS {
             for threaded in [false, true] {
@@ -1886,7 +1891,7 @@ mod tests {
                 assert_eq!(info.plain_size, cut.len() as i64);
                 assert_eq!(stock_read(&left.unwrap(), &id, algorithm).unwrap(), cut);
 
-                for (i, (says, arm)) in faults.iter().enumerate() {
+                for (i, (says, opens, arm)) in faults.iter().enumerate() {
                     let at = format!("fault {i}, {algorithm:?}, threaded {threaded}");
                     let mut f = Faults::default();
                     arm(&mut f);
@@ -1914,7 +1919,10 @@ mod tests {
                         stage_one(&cut, algorithm, threaded, Vec::new(), &recipients, f);
                     ended.unwrap_or_else(|e| panic!("{at}: the control stages: {e}"));
                     let left = left.expect("the control's slice is there");
-                    if let Ok(read) = stock_read(&left, &id, algorithm) {
+                    let read = stock_read(&left, &id, algorithm);
+                    assert_eq!(read.is_ok(), *opens, "{at}: {:?}", read.err());
+                    if let Ok(read) = read {
+                        assert_eq!(read.len(), cut.len(), "{at}");
                         assert_ne!(read, cut, "{at}: the fault reached the slice");
                     }
                 }
