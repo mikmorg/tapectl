@@ -334,16 +334,17 @@ pub fn import_doubt(conn: &Connection) -> Result<ImportDoubt> {
     Ok(doubt)
 }
 
-/// A SQL boolean: the volume `volume_id_expr` was brought back into service
-/// by an import that is not settled, so its tape may not hold what the
-/// catalog says. Whether it counts as a copy at all is
+/// A SQL text: what the catalog an import replaced said of the volume
+/// `volume_id_expr` (`retired`, `erased`, `quarantined`) which that import
+/// brought back into service, while it is not settled; NULL for any other
+/// volume. Such a tape may not hold what the catalog says. Whether it counts as a copy at all is
 /// [`coverage::eligible`]'s to say, and it does; only the last-copy floor
 /// asks this one ([`coverage::versions_at_stake`]).
 pub fn brought_back(volume_id_expr: &str) -> String {
     format!(
-        "EXISTS (SELECT 1 FROM pending_marks pm
-                  WHERE pm.volume_id = {volume_id_expr} AND pm.settled_at IS NULL
-                    AND pm.kind = '{}')",
+        "(SELECT pm.verdict FROM pending_marks pm
+           WHERE pm.volume_id = {volume_id_expr} AND pm.settled_at IS NULL
+             AND pm.kind = '{}' ORDER BY pm.id DESC LIMIT 1)",
         Kind::ImportReturned.as_str()
     )
 }
@@ -408,6 +409,22 @@ impl UnsettledImports {
             .map(|(label, was)| format!("\"{label}\" ({was})"))
             .collect::<Vec<_>>()
             .join(", ")
+    }
+
+    /// How to settle it.
+    pub fn way_on(&self) -> String {
+        let first = match self.in_doubt.first() {
+            Some((label, _)) => format!(
+                "read each tape that came back (`tapectl volume verify {label} --device \
+                 <DEVICE>`) or give it up again (`tapectl volume retire {label}`), then: "
+            ),
+            None if self.not_compared() => "look for what was retired, erased or quarantined \
+                since the backup was made, in your own record, and say it again (`tapectl \
+                volume retire <LABEL>`), then: "
+                .to_string(),
+            None => String::new(),
+        };
+        format!("{first}tapectl db settle-import")
     }
 
     /// What stands, in one sentence with no end mark.

@@ -350,10 +350,22 @@ pub(crate) fn print_affected_units(impacts: &[RetireImpact], say_none: bool, las
             impact.unit_status,
             crate::render::plural(impact.other_copies, "other copy", "other copies")
         );
-        for version in impact.at_stake.iter().filter(|v| v.copies_after == 0) {
+        for version in impact.at_stake.iter().filter(|v| v.is_last_copy()) {
             println!(
                 "      *** v{} — {last_copy} (ADR-0008 Tier 3) ***",
                 version.version
+            );
+        }
+        for (version, volumes) in impact
+            .at_stake
+            .iter()
+            .filter_map(|v| Some((v.version, v.in_doubt()?)))
+        {
+            println!(
+                "      *** v{version} — its only other copies are on {}, which an import not \
+                 settled brought back into service; this is REFUSED until it is \
+                 (ADR-0008 Tier 3) ***",
+                crate::destructive::named_in_doubt(volumes)
             );
         }
         if impact.other_copies != 0 {
@@ -2536,6 +2548,102 @@ pub(crate) mod tests {
     /// holds that a rebuild did not record as the catalog's is counted by no
     /// `writes` row, so the impact analysis cannot see it. Its open mark is
     /// an impact line and a Tier 2 fact wherever the volume is given up.
+    /// An import not settled is a fact of the consent (the owner's ruling
+    /// of 2026-12-23) when a volume that counts is given up while another
+    /// one is in doubt, or while which ones are is not known; and no fact
+    /// when nothing else is, when the volume no longer counts, or once the
+    /// import is settled. The `--json` conflict list is not touched by it.
+    #[test]
+    fn retire_states_the_import_as_a_fact() {
+        use super::tests::volume_unretire_inverse::{setup, LABEL};
+        use crate::db::marks::{record_import, settle_imports, ImportRecord, ReturnedVolume};
+        let config = Config::default();
+        let import = |conn: &Connection, compared: bool, returned: &[(i64, &str)]| {
+            let record = ImportRecord {
+                compared,
+                detail: "kept".into(),
+                newest_record: None,
+                replaced_newest_record: None,
+                returned: returned
+                    .iter()
+                    .map(|(id, label)| ReturnedVolume {
+                        volume_id: *id,
+                        label: label.to_string(),
+                        was: "erased".into(),
+                    })
+                    .collect(),
+            };
+            record_import(conn, "S1", "/b/old.db", &record).unwrap();
+        };
+        let world = || {
+            let (conn, v, _) = setup("sealed");
+            conn.execute_batch(
+                "INSERT INTO volumes (label, uuid, backend_type, backend_name, capacity_bytes,
+                                      status)
+                 VALUES ('R1', 'uuid-r1', 'lto', 'lto0', 1000, 'sealed');",
+            )
+            .unwrap();
+            let r1 = conn.last_insert_rowid();
+            (conn, v, r1)
+        };
+        let facts = |conn: &Connection| -> Vec<String> {
+            let plan = crate::destructive::volume::plan_retire(conn, LABEL, true).unwrap();
+            match plan.tier(conn, &config).unwrap() {
+                Tier::Two { below_policy } => below_policy,
+                Tier::One => Vec::new(),
+            }
+        };
+
+        let (conn, _, r1) = world();
+        assert!(facts(&conn).is_empty(), "control: no import");
+        import(&conn, true, &[(r1, "R1")]);
+        let (said, heard) = crate::progress::heard::during(|| facts(&conn));
+        assert_eq!(said.len(), 1, "{said:?}");
+        for part in [
+            "from /b/old.db and the import is not settled",
+            "\"R1\" (erased) out of service",
+            "A copy this gives up may be the last real one",
+        ] {
+            assert!(said[0].contains(part), "{}", said[0]);
+        }
+        assert!(
+            heard.stderr.contains(&format!("warning: {}", said[0])),
+            "{:?}",
+            heard.stderr
+        );
+        let asked = Globals {
+            json: true,
+            ..Globals::default()
+        };
+        let err = volume_retire(&conn, &config, LABEL, asked).expect_err("no consent");
+        assert!(err.to_string().contains(&said[0]), "{err}");
+        let (_, payload, _) =
+            as_main_reports_it(&["tapectl", "--json", "volume", "retire", LABEL], err);
+        assert_eq!(payload.unwrap()["version_conflicts"], serde_json::json!([]));
+        // Given up already, the doubtful one is no fact any more.
+        conn.execute("UPDATE volumes SET status = 'retired' WHERE id = ?1", [r1])
+            .unwrap();
+        assert!(facts(&conn).is_empty());
+        conn.execute("UPDATE volumes SET status = 'sealed' WHERE id = ?1", [r1])
+            .unwrap();
+        settle_imports(&conn).unwrap();
+        assert!(facts(&conn).is_empty(), "settled");
+
+        // The only one in doubt is the one given up.
+        let (conn, v, _) = world();
+        import(&conn, true, &[(v, LABEL)]);
+        assert!(facts(&conn).is_empty());
+
+        // Compared with nothing: which came back is not known.
+        let (conn, _, _) = world();
+        import(&conn, false, &[]);
+        let said = facts(&conn);
+        assert!(
+            said.len() == 1 && said[0].contains("cannot say which volumes came back"),
+            "{said:?}"
+        );
+    }
+
     mod version_conflicts_given_up {
         use super::floor_read_again::status_of;
         use super::volume_unretire_inverse::{setup, BARCODE, LABEL};

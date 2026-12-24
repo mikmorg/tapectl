@@ -1286,8 +1286,10 @@ tapectl audit
 - **An older backup forgets what happened after it, in both directions. Put that
   back before anything else: before any `snapshot create`, `stage create`,
   `collection run`, `unit remove`, `volume retire`, `cartridge retire`, `cartridge erase` or
-  `cartridge mark-erased`.** `db import` asks about none of this, and neither
-  `audit` nor `status` can show it, because the imported catalog does not know it.
+  `cartridge mark-erased`.** From 2.5.0 the import lists what it brings back (item 2),
+  before it asks and after it is done, and the catalog it puts in place says that it was
+  imported until you settle it (item 3). What it cannot list is item 1: no catalog here
+  knows a tape written since.
   1. *Tapes written since the backup are missing from it.* Rebuild each one
      (next bullet). Until that is done the catalog is also behind on version
      numbers: a unit snapshotted and written to tape after the backup has, on
@@ -1324,6 +1326,19 @@ tapectl audit
      tapectl-replaced-<UTC stamp>.db "SELECT label, status, observed_condition
      FROM volumes"`). When it does not, go by your own records of what left the
      shelf.
+  3. *Say that you have looked.* Until you do, `audit` warns on every run
+     (`catalog_imported`) with the volumes that came back by name, `status` has a line,
+     and `volume retire`, `volume compact-finish`, `cartridge retire` and `cartridge
+     mark-erased` refuse to give up a copy when every other copy of a version is on such
+     a volume: its tape may be gone, and the one you are giving up the last real copy.
+     When each is rebuilt, read or given up again:
+
+     ```bash
+     tapectl db settle-import
+     ```
+
+     It lists what it settles and asks. It reads no tape; it is your word. From then on
+     those volumes are like any other. Importing again settles nothing.
 
   The daily backup makes that window hours. The Heir Kit's catalog (runbook C,
   step 6) is as old as the last `key escrow-kit`, so both lists can be long.

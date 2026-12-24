@@ -16,6 +16,7 @@ tapectl db [OPTIONS] <COMMAND>
 - [`fsck`](#tapectl-db-fsck) — Check database integrity
 - [`export`](#tapectl-db-export) — Export database as JSON
 - [`import`](#tapectl-db-import) — Put a backup in the live catalog's place, keeping the one it replaces
+- [`settle-import`](#tapectl-db-settle-import) — Say that you have looked at what a `db import` brought back
 - [`stats`](#tapectl-db-stats) — Show database statistics, and what each table weighs
 
 ### tapectl db backup
@@ -88,6 +89,8 @@ Refused, with nothing changed, while a tapectl command is running against the ca
 
 An older backup undoes what the catalog has learned since. A volume retired, erased or quarantined after the backup was made is sealed in it, and counts as a copy again: before it asks, the import lists each volume it would return to service, and lists them again when it is done (`returned_to_service` under `--json`). And a version made before the newer tapes are rebuilt can take a number a tape already holds. So rebuild from every tape written or changed since the backup BEFORE any `snapshot create`, `stage create`, `unit remove`, `volume retire` or `cartridge erase`.
 
+The catalog it puts in place says that it was imported, from what file, and which volumes came back into service, until `db settle-import`: `audit` warns on every run, `status` has a line, and a copy whose only others are on volumes that came back cannot be given up.
+
 ```text
 tapectl db import [OPTIONS] <PATH>
 ```
@@ -95,6 +98,26 @@ tapectl db import [OPTIONS] <PATH>
 **Arguments**
 
 - `<PATH>` — The backup file to put in the catalog's place
+
+### tapectl db settle-import
+
+Say that you have looked at what a `db import` brought back
+
+A backup is older than the catalog it replaces: a volume retired, erased or quarantined since is in service again, and its tape may not hold what the catalog says. Until the import is settled `audit` warns of it, and `volume retire`, `volume compact-finish`, `cartridge retire` and `cartridge mark-erased` refuse to give up a copy when every other copy is on such a volume.
+
+Before running it, rebuild from each tape written since the backup (`catalog rebuild --from-volume`), then read each volume named (`volume verify`) or give it up again (`volume retire`). It reads no tape: it is your word that you have looked. It shows each import and each volume that came back and still counts as a copy, and asks first (`--yes` answers). Every open import is settled at once. With none open it says so and exits 0.
+
+```text
+tapectl db settle-import [OPTIONS]
+```
+
+**Examples**
+
+```bash
+# See what is not settled, and change nothing
+tapectl db settle-import --dry-run
+tapectl db settle-import
+```
 
 ### tapectl db stats
 

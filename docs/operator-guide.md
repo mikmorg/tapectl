@@ -4188,6 +4188,7 @@ tapectl db backup /backup
 tapectl db fsck --repair
 tapectl db stats
 tapectl db export > tapectl-catalog.json   # every table, as JSON
+tapectl db settle-import   # after a db import, once you have looked at what came back
 ```
 
 ```text
@@ -4235,13 +4236,17 @@ catalog it replaces, byte for byte with its journals, as `tapectl-replaced-<UTC>
 the new one. It refuses, changing nothing, while a tapectl command is running against the
 catalog: it takes the locks every session holds (the staging admission lock, every drive's
 lock, every volume's and every stage set's) and keeps them until the new catalog is in
-place, so a write cannot go on recording into the catalog it replaces. Its last line names
-`catalog rebuild --from-volume`, for each tape written after the backup was made.
+place, so a write cannot go on recording into the catalog it replaces. Its closing lines name
+`catalog rebuild --from-volume`, for each tape written after the backup was made, and each
+volume the import brought back into service.
 
-An older backup forgets what happened after it was taken, and the import does not ask about
-it. A volume retired, erased or quarantined since then reads `sealed` and `ok` again and
-counts as a live copy, so a `volume retire` of another tape of the same units can pass its
-copy floor on a copy that is gone. A unit snapshotted and written to tape since then is
+An older backup forgets what happened after it was taken. A volume retired, erased or
+quarantined since then reads `sealed` and `ok` again and counts as a live copy. From 2.5.0
+the imported catalog says so until you settle it: `audit` warns (`catalog_imported`),
+`status` has a line, and no command gives up a volume whose version's only other copies are
+on volumes that came back (ADR-0008 Tier 3, no `--force`): read those tapes, or give them up
+first. When you have looked at each, `tapectl db settle-import` records that; it asks, and
+reads no tape. A unit snapshotted and written to tape since then is
 behind its own tape: a `snapshot create` made before that tape is rebuilt reuses a version
 number the tape already holds for other content. So rebuild from every tape written since
 the backup, and give up again every volume given up since (`volume retire`, a full `volume

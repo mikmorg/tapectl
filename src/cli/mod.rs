@@ -231,6 +231,7 @@ pub const RARE: &[&str] = &[
     "key import",
     "db export",
     "db import",
+    "db settle-import",
     "db stats",
     "catalog stats",
     "catalog rebuild",
@@ -802,10 +803,38 @@ Examples:
     /// holds. So rebuild from every tape written or changed since the backup
     /// BEFORE any `snapshot create`, `stage create`, `unit remove`,
     /// `volume retire` or `cartridge erase`.
+    ///
+    /// The catalog it puts in place says that it was imported, from what
+    /// file, and which volumes came back into service, until `db
+    /// settle-import`: `audit` warns on every run, `status` has a line, and
+    /// a copy whose only others are on volumes that came back cannot be
+    /// given up.
     Import {
         /// The backup file to put in the catalog's place
         path: String,
     },
+    /// Say that you have looked at what a `db import` brought back
+    ///
+    /// A backup is older than the catalog it replaces: a volume retired,
+    /// erased or quarantined since is in service again, and its tape may not
+    /// hold what the catalog says. Until the import is settled `audit` warns
+    /// of it, and `volume retire`, `volume compact-finish`, `cartridge
+    /// retire` and `cartridge mark-erased` refuse to give up a copy when
+    /// every other copy is on such a volume.
+    ///
+    /// Before running it, rebuild from each tape written since the backup
+    /// (`catalog rebuild --from-volume`), then read each volume named
+    /// (`volume verify`) or give it up again (`volume retire`). It reads no
+    /// tape: it is your word that you have looked. It shows each import and
+    /// each volume that came back and still counts as a copy, and asks first
+    /// (`--yes` answers). Every open import is settled at once. With none
+    /// open it says so and exits 0.
+    #[command(after_long_help = "\
+Examples:
+  # See what is not settled, and change nothing
+  tapectl db settle-import --dry-run
+  tapectl db settle-import")]
+    SettleImport,
     /// Show database statistics, and what each table weighs
     ///
     /// The database's size, then every table's row count and size, largest

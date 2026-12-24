@@ -4345,6 +4345,117 @@ fn a_backup_whose_event_cannot_be_written_is_still_a_backup() {
     }
 }
 
+/// The whole life of an import not settled, through the binary: `db import`
+/// ends by saying so, `status` has its one line (and `--json` no key for
+/// it), `audit` warns by name, `volume retire` of the other copy's volume is
+/// refused, and `db settle-import` asks: refused with no terminal and no
+/// `--yes`, a dry run changes nothing, and after `--yes` all of them are
+/// quiet and a second one has nothing to settle.
+#[test]
+fn settle_needs_the_operators_word() {
+    let home = TempDir::new().expect("tempdir");
+    let tapectl = |args: &[&str]| -> (i32, String, String) {
+        let out = run_tapectl(home.path(), args);
+        (
+            out.status.code().expect("an exit code"),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    };
+    let ok = |args: &[&str]| -> String {
+        let (code, stdout, stderr) = tapectl(args);
+        assert_eq!(code, 0, "{args:?}: {stdout}{stderr}");
+        stdout
+    };
+    ok(&["init"]);
+    let db = home.path().join(".tapectl").join("tapectl.db");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO units (uuid, name, tenant_id, status)
+                 VALUES ('u1', 'photos', 1, 'active');
+             INSERT INTO snapshots (unit_id, version, snapshot_type, status, source_path)
+                 VALUES (1, 1, 'full', 'current', '/src');
+             INSERT INTO stage_sets (snapshot_id, status, slice_size) VALUES (1, 'staged', 1000);
+             INSERT INTO volumes (label, uuid, backend_type, backend_name, capacity_bytes, status)
+                 VALUES ('HERE', 'uuid-h', 'lto', 'lto0', 1000, 'sealed'),
+                        ('BACK', 'uuid-b', 'lto', 'lto0', 1000, 'sealed');
+             INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+                 VALUES (1, 1, 1, 'completed'), (1, 1, 2, 'completed');",
+        )
+        .unwrap();
+    let (code, stdout, _) = tapectl(&["db", "settle-import"]);
+    assert_eq!(
+        (code, stdout.trim()),
+        (0, "no import waits to be settled"),
+        "control"
+    );
+    let backup = home.path().join("b.db");
+    let backup = backup.to_str().unwrap();
+    ok(&["db", "backup", backup]);
+    ok(&["--yes", "volume", "retire", "BACK"]);
+    let said = ok(&["--yes", "db", "import", backup]);
+    assert!(
+        said.trim_end()
+            .ends_with("say so: `tapectl db settle-import`")
+            && said.contains("volume \"BACK\" was retired"),
+        "{said}"
+    );
+
+    let status = ok(&["status"]);
+    let line = status
+        .lines()
+        .find(|l| l.starts_with("catalog: imported "))
+        .unwrap_or_else(|| panic!("the line: {status}"));
+    assert!(
+        line.ends_with(", not settled (1 volume brought back into service): tapectl audit"),
+        "{line}"
+    );
+    let doc = ok(&["--json", "status"]);
+    assert!(
+        !doc.contains("settle") && !doc.contains("\"import"),
+        "no key for it: {doc}"
+    );
+    let warned = || -> usize {
+        let (code, stdout, stderr) = tapectl(&["--json", "audit"]);
+        assert!(code == 1 || code == 2, "{stdout}{stderr}");
+        stdout.matches("catalog_imported").count()
+    };
+    assert!(warned() >= 1, "audit names it");
+    let (code, _, stderr) = tapectl(&["--yes", "volume", "retire", "HERE"]);
+    assert_ne!(code, 0);
+    assert!(
+        stderr.contains("tapectl db settle-import") && stderr.contains("BACK"),
+        "{stderr}"
+    );
+
+    let (code, stdout, stderr) = tapectl(&["db", "settle-import"]);
+    assert_eq!(code, 2, "{stdout}{stderr}");
+    assert!(stderr.contains("volume \"BACK\" was retired"), "{stderr}");
+    let (code, stdout, _) = tapectl(&["--json", "db", "settle-import"]);
+    let doc: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(code, 2, "{doc}");
+    assert_eq!(doc["settled"], 0, "{doc}");
+    assert_eq!(doc["volumes"][0]["label"], "BACK", "{doc}");
+    let dry = ok(&["--dry-run", "db", "settle-import"]);
+    assert!(
+        dry.starts_with("would settle, with no changes made:") && dry.contains("BACK"),
+        "{dry}"
+    );
+    assert!(warned() >= 1, "nothing above settled it");
+
+    let doc: serde_json::Value =
+        serde_json::from_str(ok(&["--json", "--yes", "db", "settle-import"]).trim()).unwrap();
+    assert_eq!(doc["settled"], 1, "{doc}");
+    assert_eq!(warned(), 0, "settled");
+    assert!(!ok(&["status"]).contains("catalog: imported"));
+    assert_eq!(
+        ok(&["db", "settle-import"]).trim(),
+        "no import waits to be settled"
+    );
+    ok(&["--yes", "volume", "retire", "HERE"]);
+}
+
 /// Review 16 TC-3: `volume import` holds a label to the rule every other
 /// label passes (`volume init`, `collection`): an empty label, a path, a
 /// padded one are refused with exit 2 and no row. And the capacity it prints

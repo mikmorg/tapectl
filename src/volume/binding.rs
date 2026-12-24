@@ -505,24 +505,46 @@ pub(crate) fn refuse_unwitnessed_displacement(
     // (`refuse_last_eligible_copy`), so where a live volume holds the LAST
     // copy of a version the remedy has a step before it.
     let mut only_copies: Vec<String> = Vec::new();
+    let mut in_doubt: Vec<String> = Vec::new();
     for (volume_id, label) in &live_rows {
         for impact in retire_impacts(conn, *volume_id)? {
-            for version in impact.at_stake.iter().filter(|v| v.copies_after == 0) {
-                only_copies.push(format!(
-                    "\"{label}\" holds the only copy of unit \"{}\" v{}",
-                    impact.unit_name, version.version
-                ));
+            for version in &impact.at_stake {
+                if version.is_last_copy() {
+                    only_copies.push(format!(
+                        "\"{label}\" holds the only copy of unit \"{}\" v{}",
+                        impact.unit_name, version.version
+                    ));
+                } else if let Some(volumes) = version.in_doubt() {
+                    in_doubt.push(format!(
+                        "every other copy of unit \"{}\" v{} than \"{label}\"'s is on {}",
+                        impact.unit_name,
+                        version.version,
+                        crate::destructive::named_in_doubt(volumes)
+                    ));
+                }
             }
         }
     }
-    let copy_first = if only_copies.is_empty() {
+    let settle_first = if in_doubt.is_empty() {
         String::new()
+    } else {
+        format!(
+            "Right now {}, which an import that is not settled brought back into service: \
+             those two commands refuse (ADR-0008 Tier 3) until `tapectl db settle-import`, \
+             and running either one says what to look at first.\n\
+             \n",
+            in_doubt.join(" and ")
+        )
+    };
+    let copy_first = if only_copies.is_empty() {
+        settle_first
     } else {
         format!(
             "Right now {}, so those two commands refuse (ADR-0008 Tier 3: no --force, \
              and --yes does not reach it) until another cartridge holds a copy. \
              Running either one prints the steps that make it.\n\
-             \n",
+             \n\
+             {settle_first}",
             only_copies.join(" and ")
         )
     };

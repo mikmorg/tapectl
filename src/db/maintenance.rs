@@ -1144,6 +1144,21 @@ pub fn db_import_closing_lines(
             }
         }
     }
+    // Last, since it comes last: after the rebuilds, and after each volume
+    // above was read or given up again.
+    let until = match returned {
+        Some([]) => "`tapectl audit` says so on every run".to_string(),
+        Some(_) => "`tapectl audit` says so on every run, and no command gives up a copy \
+                    whose only others are on the volumes above"
+            .to_string(),
+        None => "`tapectl audit` says so on every run, and a command that gives a copy up says \
+                 so before it asks"
+            .to_string(),
+    };
+    lines.push(format!(
+        "this import is not settled: until it is, {until}. When you have looked at each of \
+         these, say so: `tapectl db settle-import`"
+    ));
     lines
 }
 

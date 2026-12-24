@@ -878,6 +878,157 @@ fn every_command_that_gives_a_volume_up_refuses_the_only_copy() {
     }
 }
 
+/// The owner's ruling of 2026-12-23: while an import is not settled, no
+/// command gives up a volume whose version's only other copies are on
+/// volumes that import brought back into service. Each of the four asks the
+/// one floor; `--yes` and `--force` given, it refuses with nothing changed,
+/// and each way out its words name is followed to its end.
+mod while_an_import_is_not_settled {
+    use super::*;
+    use crate::db::marks::{record_import, settle_imports, ImportRecord, ReturnedVolume};
+
+    type Command = fn(&Connection) -> crate::error::Result<()>;
+
+    fn yes() -> Globals {
+        Globals {
+            yes: true,
+            ..Globals::default()
+        }
+    }
+
+    fn retire(c: &Connection, label: &str) -> crate::error::Result<()> {
+        volume_retire(c, &Config::default(), label, yes())
+    }
+
+    /// `L6-CART` on cartridge `BC-RET` and `OTHER-VOL`, sealed, a copy of
+    /// unitA v1 each; `returned` were brought back by an import.
+    fn world(returned: &[&str]) -> Connection {
+        let (conn, _, _) = cartridge_retire::setup(true);
+        conn.execute("UPDATE volumes SET status = 'sealed'", [])
+            .unwrap();
+        let returned = returned
+            .iter()
+            .map(|label| ReturnedVolume {
+                volume_id: conn
+                    .query_row("SELECT id FROM volumes WHERE label = ?1", [label], |r| {
+                        r.get(0)
+                    })
+                    .unwrap(),
+                label: label.to_string(),
+                was: "retired".into(),
+            })
+            .collect();
+        let record = ImportRecord {
+            compared: true,
+            detail: "kept".into(),
+            newest_record: None,
+            replaced_newest_record: None,
+            returned,
+        };
+        record_import(&conn, "S1", "/b/old.db", &record).unwrap();
+        conn
+    }
+
+    fn statuses(c: &Connection) -> Vec<String> {
+        c.prepare(
+            "SELECT label || '=' || status FROM volumes UNION ALL
+             SELECT barcode || '=' || status FROM cartridges ORDER BY 1",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect()
+    }
+
+    fn holds(command: &str, run: Command) {
+        let conn = world(&["OTHER-VOL"]);
+        let before = statuses(&conn);
+        let said = run(&conn).expect_err("in doubt").to_string();
+        for part in [
+            "every other copy of unit \"unitA\" v1 is in doubt",
+            "from /b/old.db, and that import is not settled",
+            "volume \"OTHER-VOL\" (retired in the catalog the import replaced)",
+            "There is no --force for this, and --yes does not reach it. Nothing was changed.",
+            "    tapectl volume verify OTHER-VOL --device <DEVICE>\n",
+            "    tapectl db settle-import\n",
+            "    tapectl volume retire OTHER-VOL\n",
+            "\"L6-CART\" then holds the last copy",
+        ] {
+            assert!(said.contains(part), "{command}: {part}\n{said}");
+        }
+        assert_eq!(statuses(&conn), before, "{command}");
+
+        // The first way out: the tapes read, the import settled.
+        settle_imports(&conn).unwrap();
+        run(&conn).unwrap_or_else(|e| panic!("{command}: {e}"));
+        assert_ne!(statuses(&conn), before, "{command}");
+
+        // The second: the doubtful one given up first. This one is then the
+        // last copy, and is refused as one, whose own words name a new copy.
+        let conn = world(&["OTHER-VOL"]);
+        retire(&conn, "OTHER-VOL").expect("L6-CART is sound");
+        let said = run(&conn).expect_err("the last copy").to_string();
+        assert!(said.contains("LAST eligible copy"), "{command}: {said}");
+
+        // Brought back itself, its copies elsewhere sound: it goes.
+        let conn = world(&["L6-CART"]);
+        run(&conn).unwrap_or_else(|e| panic!("{command}: {e}"));
+
+        // Both brought back: giving the other up first is no way out, and
+        // is not offered. A copy found on a tape written since is.
+        let conn = world(&["L6-CART", "OTHER-VOL"]);
+        let said = run(&conn).expect_err("both in doubt").to_string();
+        assert!(
+            !said.contains("tapectl volume retire OTHER-VOL")
+                && said.contains("tapectl catalog rebuild --from-volume --device <DEVICE>"),
+            "{command}: {said}"
+        );
+        let other = retire(&conn, "OTHER-VOL")
+            .expect_err("circular")
+            .to_string();
+        assert!(other.contains("is in doubt"), "{other}");
+        conn.execute_batch(
+            "INSERT INTO volumes (label, backend_type, backend_name, media_type,
+                                  capacity_bytes, status)
+                 VALUES ('LATER', 'lto', 'lto0', 'LTO-6', 2500000000000, 'sealed');
+             INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+                 SELECT stage_set_id, snapshot_id, last_insert_rowid(), 'completed'
+                   FROM writes LIMIT 1;",
+        )
+        .unwrap();
+        run(&conn).unwrap_or_else(|e| panic!("{command}: {e}"));
+        retire(&conn, "OTHER-VOL").expect("LATER is sound");
+    }
+
+    #[test]
+    fn volume_retire_refuses_the_last_copy_not_in_doubt() {
+        holds("volume retire", |c| retire(c, "L6-CART"));
+    }
+
+    #[test]
+    fn volume_compact_finish_refuses_the_last_copy_not_in_doubt() {
+        holds("volume compact-finish", |c| {
+            crate::volume::recovery::compact_finish(c, &Config::default(), "L6-CART", true)
+                .map(|_| ())
+        });
+    }
+
+    #[test]
+    fn cartridge_retire_refuses_the_last_copy_not_in_doubt() {
+        holds("cartridge retire", |c| {
+            cartridge_retire(c, &Config::default(), "BC-RET", None, true, yes())
+        });
+    }
+
+    #[test]
+    fn cartridge_mark_erased_refuses_the_last_copy_not_in_doubt() {
+        holds("cartridge mark-erased", |c| {
+            cartridge_mark_erased(c, &Config::default(), "BC-RET", true, yes())
+        });
+    }
+}
+
 mod cartridge_mark_erased_consent {
     use super::*;
     use crate::cli::cartridge::command_tests::cartridge_mark_erased_consent::{

@@ -217,6 +217,10 @@ struct Ctx<'a> {
     /// no tape holds that lies under one is fixed by that collection's run,
     /// the command `status` gives for it.
     collections: &'a crate::collection::Roots,
+    /// Every open mark (`db::marks`), read once for the checks that show
+    /// one, `version_conflict` and `catalog_imported`. Empty under `--unit`,
+    /// where neither runs.
+    marks: &'a [crate::db::marks::OpenMark],
     /// How many copies short of its floor `copy_count` found the CURRENT
     /// unit; 0 when it found none short, and outside the per-unit loop.
     /// `location_presence` runs after it and reads this, so that the copies
@@ -479,6 +483,14 @@ const CHECKS: &[Check] = &[
         },
     },
     Check {
+        // The owner's ruling of 2026-12-23: a catalog put back from a backup
+        // says so until `db settle-import`.
+        name: "catalog_imported",
+        scope: Scope::Archive {
+            run: check_catalog_imported,
+        },
+    },
+    Check {
         // Issue #308 (ADR-0012, 2026-10-07 item 29): a raised TapeAlert
         // on a live volume's cartridge (`policy::tape_alerts`).
         name: "tape_alert",
@@ -576,6 +588,10 @@ fn collect_findings(
 
     let collections = crate::collection::Roots::of(config);
     let copies_short = std::cell::Cell::new(0);
+    let marks = match unit_filter {
+        None => crate::db::marks::open(conn, None)?,
+        Some(_) => Vec::new(),
+    };
 
     let ctx = Ctx {
         conn,
@@ -586,6 +602,7 @@ fn collect_findings(
         written_sets: &written_sets,
         unit_filter,
         collections: &collections,
+        marks: &marks,
         copies_short: &copies_short,
         // Set per-unit below, inside the loop -- see `Ctx::resolved`'s doc.
         // The archive-wide checks after the loop read this same base `ctx`
@@ -2893,14 +2910,16 @@ fn check_last_verify_failed(ctx: &Ctx<'_>) -> Result<Findings> {
 }
 
 // VERSION CONFLICT (r33, the CTO's ruling of 2026-12-22). One warning per
-// open mark (`rebuild::version_conflicts_pending`, one statement), on every
+// open mark (`rebuild::VersionConflict::of`, out of `Ctx::marks`), on every
 // run until a rebuild of the tape finds the version the same or the volume
 // is given up. A warning, never a violation (ADR-0004).
 fn check_version_conflict(ctx: &Ctx<'_>) -> Result<Findings> {
     Ok(Findings {
         violations: Vec::new(),
-        warnings: crate::volume::rebuild::version_conflicts_pending(ctx.conn, None)?
-            .into_iter()
+        warnings: ctx
+            .marks
+            .iter()
+            .filter_map(crate::volume::rebuild::VersionConflict::of)
             .map(|c| AuditFinding {
                 unit: format!("volume:{}", c.volume),
                 check: "version_conflict".into(),
@@ -2908,6 +2927,24 @@ fn check_version_conflict(ctx: &Ctx<'_>) -> Result<Findings> {
                 action: c.way_on(),
             })
             .collect(),
+    })
+}
+
+// CATALOG IMPORTED (the owner's ruling of 2026-12-23). One warning while an
+// import is not settled, however many are, naming the volumes it brought back
+// into service that still count. A warning, never a violation (ADR-0004).
+fn check_catalog_imported(ctx: &Ctx<'_>) -> Result<Findings> {
+    let Some(import) = crate::db::marks::UnsettledImports::of(ctx.marks) else {
+        return Ok(Findings::default());
+    };
+    Ok(Findings {
+        violations: Vec::new(),
+        warnings: vec![AuditFinding {
+            unit: "catalog".into(),
+            check: "catalog_imported".into(),
+            message: import.fact(),
+            action: import.way_on(),
+        }],
     })
 }
 
@@ -3586,6 +3623,7 @@ mod tests {
             unit_filter: None,
             resolved: Some(&resolved),
             collections: &collections,
+            marks: &[],
             copies_short: &copies_short,
         };
         let Err(err) = check_verify_age(&ctx, &unit, Some(&resolved)) else {
@@ -6341,6 +6379,96 @@ mod tests {
         assert!(named(&conn).is_empty(), "given up: answered");
     }
 
+    /// A catalog put back from a backup says so on every run until the
+    /// operator settles it: the volumes that came back by name, and none once
+    /// it is given up again; one the import could not list, as that. `--unit`
+    /// judges the unit alone.
+    #[test]
+    fn audit_warns_of_an_unsettled_import() {
+        use crate::db::marks::{record_import, settle_imports, ImportRecord, ReturnedVolume};
+        let conn = crate::db::open_memory().unwrap();
+        let config = Config::default();
+        conn.execute_batch(
+            "INSERT INTO volumes (id, label, backend_type, backend_name, capacity_bytes, status)
+                 VALUES (1, 'R1', 'lto', 'lto0', 1000, 'sealed'),
+                        (2, 'R2', 'lto', 'lto0', 1000, 'sealed');",
+        )
+        .unwrap();
+        let named = |conn: &Connection| -> Vec<AuditFinding> {
+            let (violations, warnings) = collect_findings(conn, &config, None).unwrap();
+            assert!(violations.iter().all(|f| f.check != "catalog_imported"));
+            warnings
+                .into_iter()
+                .filter(|f| f.check == "catalog_imported")
+                .collect()
+        };
+        assert!(named(&conn).is_empty(), "control: no import, no finding");
+        let returned = |id: i64, was: &str| ReturnedVolume {
+            volume_id: id,
+            label: format!("R{id}"),
+            was: was.into(),
+        };
+        let mut record = ImportRecord {
+            compared: true,
+            detail: "kept".into(),
+            newest_record: None,
+            replaced_newest_record: None,
+            returned: vec![returned(1, "retired"), returned(2, "erased")],
+        };
+        record_import(&conn, "S1", "/b/one.db", &record).unwrap();
+        for _ in 0..2 {
+            let found = named(&conn);
+            assert_eq!(found.len(), 1, "{found:?}");
+            for part in [
+                "from /b/one.db and the import is not settled",
+                "\"R1\" (retired), \"R2\" (erased) out of service",
+                "may not hold what this catalog says",
+            ] {
+                assert!(found[0].message.contains(part), "{}", found[0].message);
+            }
+            for part in [
+                "tapectl volume verify R1 --device <DEVICE>",
+                "tapectl volume retire R1",
+                "tapectl db settle-import",
+            ] {
+                assert!(found[0].action.contains(part), "{}", found[0].action);
+            }
+        }
+        assert!(run(&conn, &config, None, false, true).unwrap() >= 1);
+        let (_, of_a_unit) = collect_findings(&conn, &config, Some("no-such")).unwrap_or_default();
+        assert!(of_a_unit.iter().all(|f| f.check != "catalog_imported"));
+
+        conn.execute("UPDATE volumes SET status = 'retired' WHERE id = 1", [])
+            .unwrap();
+        let message = named(&conn)[0].message.clone();
+        assert!(
+            !message.contains("R1") && message.contains("R2"),
+            "{message}"
+        );
+        conn.execute("UPDATE volumes SET status = 'retired'", [])
+            .unwrap();
+        let message = named(&conn)[0].message.clone();
+        assert!(message.contains("no volume it brought back"), "{message}");
+
+        record.compared = false;
+        record.returned.clear();
+        record_import(&conn, "S2", "/b/two.db", &record).unwrap();
+        let found = named(&conn);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0]
+                .message
+                .contains("from /b/two.db (and 1 import before it)")
+                && found[0]
+                    .message
+                    .contains("cannot say which volumes came back"),
+            "{}",
+            found[0].message
+        );
+        assert_eq!(settle_imports(&conn).unwrap(), 2);
+        assert!(named(&conn).is_empty(), "settled");
+    }
+
     /// Review 15 Q5 (B7-2): a full readback that failed after an older
     /// pass. Every freshness reader takes the newest PASS, so the volume read
     /// as fresh; now `last_verify_failed` names it, and a newer pass (or a
@@ -8993,6 +9121,7 @@ mod tests {
             "source_missing",
             "last_verify_failed",
             "version_conflict",
+            "catalog_imported",
         ];
 
         #[test]
@@ -9016,8 +9145,8 @@ mod tests {
             // four range invariants (#478, X27).
             assert_eq!(
                 names.len(),
-                24,
-                "expected 11 per-unit + 13 archive-wide CHECKS rows, got: {names:?}"
+                25,
+                "expected 11 per-unit + 14 archive-wide CHECKS rows, got: {names:?}"
             );
 
             for &known in KNOWN_CHECK_NAMES {

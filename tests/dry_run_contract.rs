@@ -161,6 +161,9 @@ const TABLE: &[(&[&str], Verdict)] = &[
     // It was fenced with its siblings anyway (`db.rs` as a whole was outside
     // #241's file scope), never fixed here, only moved out of `Excluded`.
     (&["db", "import"], Verdict::Honours),
+    // Lists what it would settle and asks nothing; proven in
+    // `tests/cli_smoke.rs` (`settle_needs_the_operators_word`).
+    (&["db", "settle-import"], Verdict::Honours),
     (&["db", "stats"], Verdict::ReadOnly),
     // Issue #430: a cleaning is recorded as an event on the drive; `--dry-run`
     // reports what it would record (the cartridge named or found in the

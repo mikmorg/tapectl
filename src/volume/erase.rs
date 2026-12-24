@@ -1260,6 +1260,9 @@ fn erase_in_contact(
                     .to_string(),
             );
         }
+        // "A copy that counts" may be one an import put back in service.
+        let erased: Vec<i64> = checked.volumes.iter().map(|v| v.id).collect();
+        lost.extend(crate::destructive::the_import_in_doubt(conn, &erased)?);
         report.notes.extend(lost);
     }
     // Without the chip serial nothing proves afterwards that the cartridge
@@ -4502,6 +4505,44 @@ mod tests {
             .collect();
         assert_eq!(said.len(), 1, "{text}");
         assert!(!text.contains("no other copy"), "{text}");
+    }
+
+    /// The owner's ruling of 2026-12-23: where the copy that counts is on a
+    /// volume an import not settled brought back into service, the erase says
+    /// so beside "another copy that counts now". A fact: nothing is refused.
+    #[test]
+    fn the_erase_says_when_the_other_copy_came_back_with_an_import() {
+        use crate::db::marks::{record_import, settle_imports, ImportRecord, ReturnedVolume};
+        let conn = crate::db::open_memory().unwrap();
+        let c = add_cartridge(&conn, "L6-0001", SERIAL, "pending_erase");
+        let v = add_volume(&conn, "L6-0001", UUID, "retired");
+        mount(&conn, c, v);
+        let other = add_volume(&conn, "L6-0002", "other-uuid", "sealed");
+        add_version_on(&conn, "photos", 1, &[v, other]);
+        let record = ImportRecord {
+            compared: true,
+            detail: "kept".into(),
+            newest_record: None,
+            replaced_newest_record: None,
+            returned: vec![ReturnedVolume {
+                volume_id: other,
+                label: "L6-0002".into(),
+                was: "erased".into(),
+            }],
+        };
+        record_import(&conn, "S1", "/b/old.db", &record).unwrap();
+        let said = |conn: &Connection| -> usize {
+            shown_before_the_label(conn, &sealed_tape("L6-0001"))
+                .iter()
+                .filter(|l| {
+                    l.contains("\"L6-0002\" (erased) out of service")
+                        && l.contains("may be the last real one")
+                })
+                .count()
+        };
+        assert_eq!(said(&conn), 1);
+        settle_imports(&conn).unwrap();
+        assert_eq!(said(&conn), 0, "settled");
     }
 
     /// Item 316's second bullet (DP-3): a sealed tape whose volume the

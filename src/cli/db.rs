@@ -297,6 +297,7 @@ pub fn run(
         DbCommands::Import { path: import_path } => {
             import(paths, import_path, globals)?;
         }
+        DbCommands::SettleImport => settle_import(conn, globals)?,
         DbCommands::Stats => {
             let page_count: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
             let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
@@ -481,6 +482,111 @@ pub fn import(paths: &TapectlPaths, import_path: &str, globals: Globals) -> Resu
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// `db settle-import` (the owner's ruling of 2026-12-23): the operator's word
+/// that what an import brought back has been looked at. Tier 2 (ADR-0008).
+/// The marks are read again inside the transaction, and what was answered on
+/// is what is settled.
+fn settle_import(conn: &Connection, globals: Globals) -> Result<()> {
+    use crate::db::marks::{self, UnsettledImports};
+    let Globals {
+        json: json_output,
+        dry_run,
+        yes: assume_yes,
+    } = globals;
+    let Some(open) = UnsettledImports::of(&marks::open(conn, None)?) else {
+        if json_output {
+            crate::render::print_json(
+                &serde_json::json!({"settled": 0, "imports": [], "volumes": []}),
+            );
+        } else {
+            println!("no import waits to be settled");
+        }
+        return Ok(());
+    };
+    let json = |settled: usize| {
+        let mut doc = serde_json::json!({
+            "settled": settled,
+            "imports": open.each.iter().map(|(at, file, compared, detail)| serde_json::json!({
+                "imported_at": crate::render::json_time(at), "source": file,
+                "compared": compared, "replaced": detail,
+            })).collect::<Vec<_>>(),
+            "volumes": open.in_doubt.iter().map(|(label, was)| serde_json::json!({
+                "label": label, "was": was,
+            })).collect::<Vec<_>>(),
+        });
+        if dry_run {
+            doc["dry_run"] = serde_json::json!(true);
+        }
+        doc
+    };
+    let mut facts: Vec<String> = open
+        .each
+        .iter()
+        .map(|(at, file, compared, detail)| {
+            format!(
+                "imported {} from {file}; {detail}{}",
+                crate::render::table_time(at),
+                if *compared {
+                    ""
+                } else {
+                    "; compared with nothing, so which volumes came back into service is \
+                     not known"
+                }
+            )
+        })
+        .collect();
+    facts.extend(open.in_doubt.iter().map(|(label, was)| {
+        format!(
+            "volume \"{label}\" was {was} in the catalog replaced, and counts as a copy here: \
+             from now on like any other"
+        )
+    }));
+    if open.in_doubt.is_empty() && !open.not_compared() {
+        facts.push("no volume it brought back into service counts as a copy now".into());
+    }
+    if dry_run {
+        if json_output {
+            crate::render::print_json(&json(0));
+        } else {
+            println!("would settle, with no changes made:");
+            for fact in &facts {
+                println!("  {fact}");
+            }
+        }
+        return Ok(());
+    }
+    crate::cli::consent::confirm("settle the import", &facts, assume_yes).map_err(|e| {
+        if json_output {
+            let reason = e.to_string();
+            let mut doc = json(0);
+            doc["consent"] = serde_json::json!("refused");
+            doc["reason"] = serde_json::json!(reason);
+            crate::error::TapectlError::with_json(doc, e)
+        } else {
+            e
+        }
+    })?;
+    let tx = crate::db::busy::immediate_tx(conn)?;
+    if UnsettledImports::of(&marks::open(&tx, None)?).as_ref() != Some(&open) {
+        return Err(crate::error::TapectlError::Other(
+            "db settle-import refused: what is not settled changed while the question waited. \
+             Nothing was changed; run it again"
+                .into(),
+        ));
+    }
+    let settled = marks::settle_imports(&tx)?;
+    tx.commit()?;
+    if json_output {
+        crate::render::print_json(&json(settled));
+    } else {
+        println!(
+            "settled {}",
+            crate::render::plural(settled as i64, "import", "imports")
+        );
     }
     Ok(())
 }
