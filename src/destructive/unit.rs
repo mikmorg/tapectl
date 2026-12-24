@@ -230,7 +230,86 @@ pub(crate) struct MarkTapeOnly {
     pub(crate) evidence: Vec<crate::policy::evidence::CoverageEvidence>,
     pub(crate) evidence_summary: Option<String>,
     pub(crate) newest_copies: i64,
+    pub(crate) rests: RestsOnAnImport,
     pub(crate) change: TapeOnly,
+}
+
+/// What a unit's copies on tape rest on while a `db import` is not settled:
+/// marking it tape-only is what permits deleting its source, so it is not
+/// marked on such copies unasked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RestsOnAnImport {
+    /// On no volume an import not settled brought back.
+    No,
+    /// The import was compared with nothing: which volumes came back, so
+    /// whether a copy of this unit is on one, is not known.
+    NotKnown { import: String },
+    /// Some copies are on volumes it brought back; every version in service
+    /// has another.
+    SomeCopies { import: String, copies: String },
+    /// A version in service has no other copy.
+    EveryCopy { import: String, copies: String },
+}
+
+impl RestsOnAnImport {
+    fn of(conn: &Connection, unit: &Unit) -> Result<RestsOnAnImport> {
+        let marks = crate::db::marks::open(conn, None)?;
+        let Some(open) = crate::db::marks::UnsettledImports::of(&marks) else {
+            return Ok(RestsOnAnImport::No);
+        };
+        let import = format!("{}. To settle it: {}", open.fact(), open.way_on());
+        let found = crate::policy::coverage::copies_in_doubt(conn, unit.id)?;
+        let on = |v: &crate::policy::coverage::CopiesInDoubt| {
+            format!(
+                "v{} on {}",
+                v.version,
+                crate::destructive::impacts::named_in_doubt(&v.volumes)
+            )
+        };
+        let list = |every_copy: bool| {
+            found
+                .iter()
+                .filter(|v| v.every_copy == every_copy)
+                .map(on)
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        Ok(if found.iter().any(|v| v.every_copy) {
+            RestsOnAnImport::EveryCopy {
+                import,
+                copies: list(true),
+            }
+        } else if !found.is_empty() {
+            RestsOnAnImport::SomeCopies {
+                import,
+                copies: list(false),
+            }
+        } else if open.not_compared() {
+            RestsOnAnImport::NotKnown { import }
+        } else {
+            RestsOnAnImport::No
+        })
+    }
+
+    /// What the consent states. The one place that says what each reading
+    /// means for the marking: none refuses.
+    pub(crate) fn facts(&self) -> Vec<String> {
+        match self {
+            RestsOnAnImport::No => Vec::new(),
+            RestsOnAnImport::NotKnown { import } => vec![import.clone()],
+            RestsOnAnImport::SomeCopies { import, copies } => vec![
+                import.clone(),
+                format!("copies of this unit that may not be there: {copies}"),
+            ],
+            RestsOnAnImport::EveryCopy { import, copies } => vec![
+                import.clone(),
+                format!(
+                    "every copy this catalog knows may not be there: {copies}. Its source may be \
+                     the only one"
+                ),
+            ],
+        }
+    }
 }
 
 /// The unit [`apply_mark_tape_only`] marks.
@@ -428,6 +507,7 @@ pub(crate) fn plan_mark_tape_only(
         evidence,
         evidence_summary,
         newest_copies,
+        rests: RestsOnAnImport::of(conn, &unit)?,
         change: TapeOnly {
             unit,
             unit_name: unit_name.to_string(),

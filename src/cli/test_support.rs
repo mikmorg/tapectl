@@ -1027,6 +1027,64 @@ mod while_an_import_is_not_settled {
             cartridge_mark_erased(c, &Config::default(), "BC-RET", true, yes())
         });
     }
+
+    /// Marking a unit tape-only is what permits deleting its source: with
+    /// every policy met, copies that rest on a volume the import brought back
+    /// are still asked about, in the give-up family's words, and what is said
+    /// tells some copies from all of them.
+    #[test]
+    fn mark_tape_only_asks_about_copies_in_doubt() {
+        let mut met = Config::default();
+        met.defaults.min_copies = 1;
+        met.defaults.min_locations = 0;
+        met.compaction.tape_only_safety_multiplier = 1;
+        let mark = |c: &Connection, yes| unit_mark_tape_only(c, &met, "unitA", yes, false);
+        let some = "copies of this unit that may not be there: v1 on volume \"OTHER-VOL\" \
+                    (retired in the catalog the import replaced)";
+        let every = "every copy this catalog knows may not be there: v1 on volume \"L6-CART\" \
+                     (retired in the catalog the import replaced), volume \"OTHER-VOL\"";
+        for (returned, says, not) in [
+            (&["OTHER-VOL"][..], some, "every copy"),
+            (&["L6-CART", "OTHER-VOL"], every, "copies of this unit that"),
+        ] {
+            let conn = world(returned);
+            let said = mark(&conn, false).expect_err("it asks").to_string();
+            for part in [
+                "the catalog was imported on",
+                "the import is not settled",
+                "tapectl db settle-import",
+                says,
+            ] {
+                assert!(said.contains(part), "{returned:?}: {part}\n{said}");
+            }
+            assert!(!said.contains(not), "{returned:?}: {said}");
+            assert_eq!(status_of_unit(&conn, "unitA"), "active");
+            // It asks, and does not refuse.
+            mark(&conn, true).unwrap();
+            assert_eq!(status_of_unit(&conn, "unitA"), "tape_only");
+            // Settled, there is nothing to ask.
+            let conn = world(returned);
+            settle_imports(&conn).unwrap();
+            mark(&conn, false).unwrap();
+        }
+
+        // An import that brought back no copy of this unit asks nothing;
+        // one that was compared with nothing cannot say so.
+        let conn = world(&[]);
+        mark(&conn, false).unwrap();
+        let conn = world(&[]);
+        let record = ImportRecord {
+            compared: false,
+            detail: "there was no catalog here to replace".into(),
+            newest_record: None,
+            replaced_newest_record: None,
+            returned: vec![],
+        };
+        record_import(&conn, "S1", "/b/older.db", &record).unwrap();
+        let said = mark(&conn, false).expect_err("not known").to_string();
+        assert!(said.contains("it was not compared with"), "{said}");
+        mark(&conn, true).unwrap();
+    }
 }
 
 mod cartridge_mark_erased_consent {

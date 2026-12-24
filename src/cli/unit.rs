@@ -1370,6 +1370,7 @@ pub fn unit_mark_tape_only(
         evidence,
         evidence_summary,
         newest_copies,
+        rests,
         change,
     } = crate::destructive::unit::plan_mark_tape_only(conn, config, unit_name)?;
 
@@ -1463,6 +1464,9 @@ pub fn unit_mark_tape_only(
             facts.push(fact);
         }
     }
+    // An import not settled (the owner's ruling of 2026-12-23): the counts
+    // above take the volumes it brought back as they stand.
+    facts.extend(rests.facts());
     if !facts.is_empty() {
         if let Some(line) = &evidence_summary {
             facts.push(line.clone());

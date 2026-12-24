@@ -2845,7 +2845,9 @@ impl VersionAtStake {
 /// ([`crate::db::marks::brought_back`]). For that a version is held by a
 /// `completed` write on one sound volume, or by a stage set every slice of
 /// which a sound volume holds; a warehouse deposit is its volume's, sound or
-/// not with it. A span in progress is at stake too when a sound volume holds
+/// not with it: in the catalog the import replaced, a given-up volume's
+/// deposits did not count either (a deposit counts where its volume is
+/// [`eligible`]), so the two readings agree. A span in progress is at stake too when a sound volume holds
 /// none of some slice of the range, so that a slice whose other holder is in
 /// doubt is seen.
 ///
@@ -2854,6 +2856,8 @@ impl VersionAtStake {
 /// eligible volume is a copy here exactly as it is in `audit` and the
 /// reports (ADR-0006, issue #73), and issue #96 is the record of what a
 /// seventh hand-written copy of this SQL costs.
+///
+/// [`copies_in_doubt`] asks the same of a unit's copies as they are.
 pub fn versions_at_stake(
     conn: &Connection,
     unit_id: i64,
@@ -2875,25 +2879,8 @@ pub fn versions_at_stake(
                 EXISTS (SELECT 1 FROM write_positions ap
                          WHERE ap.write_id = w.id AND ap.status = 'written'
                            AND NOT {elsewhere_at_all}) AS alone,
-                EXISTS (SELECT 1 FROM stage_sets cs
-                         WHERE cs.snapshot_id = s.id
-                           AND (EXISTS (SELECT 1 FROM writes cw
-                                         JOIN volumes cv ON cv.id = cw.volume_id
-                                         WHERE cw.stage_set_id = cs.id
-                                           AND cw.status = 'completed' AND cv.id <> ?2
-                                           AND {sound})
-                                OR (EXISTS (SELECT 1 FROM stage_slices cl
-                                             WHERE cl.stage_set_id = cs.id)
-                                    AND NOT EXISTS (SELECT 1 FROM stage_slices cl
-                                                     WHERE cl.stage_set_id = cs.id
-                                                       AND NOT {each_soundly})))) AS sound,
-                (SELECT json_group_array(json_array(dv.label, {was}))
-                   FROM volumes dv
-                  WHERE dv.id <> ?2 AND {counts} AND {was} IS NOT NULL
-                    AND EXISTS (SELECT 1 FROM writes dw
-                                 JOIN stage_sets ds ON ds.id = dw.stage_set_id
-                                 WHERE dw.volume_id = dv.id AND ds.snapshot_id = s.id
-                                   AND {holds})) AS in_doubt
+                {sound} AS sound,
+                {in_doubt} AS in_doubt
          FROM snapshots s
          JOIN stage_sets ss ON ss.snapshot_id = s.id
          JOIN writes w ON w.stage_set_id = ss.id
@@ -2911,11 +2898,8 @@ pub fn versions_at_stake(
         eligible = eligible("v"),
         elsewhere_at_all = held_elsewhere("ap.stage_slice_id", "?2"),
         soundly = held_soundly_elsewhere("sp.stage_slice_id", "?2"),
-        each_soundly = held_soundly_elsewhere("cl.id", "?2"),
-        sound = sound("cv"),
-        was = crate::db::marks::brought_back("dv.id"),
-        counts = eligible("dv"),
-        holds = holds_slices("dw"),
+        sound = a_sound_copy("s.id", "?2"),
+        in_doubt = volumes_in_doubt("s.id", "?2"),
     );
     let mut stmt = conn.prepare(&sql)?;
     // `current`, `alone`, `sound` and `in_doubt`, beside each row.
@@ -2936,9 +2920,7 @@ pub fn versions_at_stake(
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let mut rows: Vec<VersionAtStake> = Vec::new();
     for (mut at, (current, alone, sound, in_doubt)) in read {
-        let mut in_doubt: Vec<(String, String)> = serde_json::from_str(&in_doubt)
-            .map_err(|e| crate::error::TapectlError::Other(format!("volumes in doubt: {e}")))?;
-        in_doubt.sort();
+        let in_doubt = read_volumes_in_doubt(&in_doubt)?;
         at.elsewhere = if at.copies_after == 0 && (current || alone) {
             Elsewhere::Nothing
         } else if !sound && !in_doubt.is_empty() {
@@ -2958,6 +2940,101 @@ pub fn versions_at_stake(
         }
     }
     Ok(rows)
+}
+
+/// A SQL boolean: a copy of the version `snapshot` on volumes other than
+/// `without` rests on none an import not settled brought back: one [`sound`]
+/// volume with a `completed` write of it, or a stage set every slice of
+/// which one holds.
+fn a_sound_copy(snapshot: &str, without: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM stage_sets cs
+                  WHERE cs.snapshot_id = {snapshot}
+                    AND (EXISTS (SELECT 1 FROM writes cw
+                                  JOIN volumes cv ON cv.id = cw.volume_id
+                                  WHERE cw.stage_set_id = cs.id
+                                    AND cw.status = 'completed' AND cv.id <> {without}
+                                    AND {sound})
+                         OR (EXISTS (SELECT 1 FROM stage_slices cl
+                                      WHERE cl.stage_set_id = cs.id)
+                             AND NOT EXISTS (SELECT 1 FROM stage_slices cl
+                                              WHERE cl.stage_set_id = cs.id
+                                                AND NOT {each_soundly}))))",
+        sound = sound("cv"),
+        each_soundly = held_soundly_elsewhere("cl.id", without),
+    )
+}
+
+/// A SQL text, a JSON array of `[label, what the replaced catalog said]`: the
+/// volumes other than `without` that count, hold slices of the version
+/// `snapshot` and were brought back by an import not settled. Read by
+/// [`read_volumes_in_doubt`].
+fn volumes_in_doubt(snapshot: &str, without: &str) -> String {
+    format!(
+        "(SELECT json_group_array(json_array(dv.label, {was}))
+            FROM volumes dv
+           WHERE dv.id <> {without} AND {counts} AND {was} IS NOT NULL
+             AND EXISTS (SELECT 1 FROM writes dw
+                          JOIN stage_sets ds ON ds.id = dw.stage_set_id
+                          WHERE dw.volume_id = dv.id AND ds.snapshot_id = {snapshot}
+                            AND {holds}))",
+        was = crate::db::marks::brought_back("dv.id"),
+        counts = eligible("dv"),
+        holds = holds_slices("dw"),
+    )
+}
+
+fn read_volumes_in_doubt(json: &str) -> crate::error::Result<Vec<(String, String)>> {
+    let mut volumes: Vec<(String, String)> = serde_json::from_str(json)
+        .map_err(|e| crate::error::TapectlError::Other(format!("volumes in doubt: {e}")))?;
+    volumes.sort();
+    Ok(volumes)
+}
+
+/// A version in service with a copy on a volume an import not settled
+/// brought back ([`copies_in_doubt`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopiesInDoubt {
+    pub version: i64,
+    /// Those volumes, each with what the replaced catalog said of it.
+    pub volumes: Vec<(String, String)>,
+    /// It has no copy that rests on none of them.
+    pub every_copy: bool,
+}
+
+/// The versions of `unit_id` in service (neither `reclaimable` nor
+/// `purged`) with a copy in doubt, by version: [`versions_at_stake`]'s two
+/// readings, with no volume given up.
+pub fn copies_in_doubt(
+    conn: &Connection,
+    unit_id: i64,
+) -> crate::error::Result<Vec<CopiesInDoubt>> {
+    // No volume has the id 0.
+    let sql = format!(
+        "SELECT s.version, {}, {} FROM snapshots s
+         WHERE s.unit_id = ?1 AND s.status NOT IN ('reclaimable', 'purged')
+         ORDER BY s.version",
+        a_sound_copy("s.id", "0"),
+        volumes_in_doubt("s.id", "0"),
+    );
+    let rows = conn
+        .prepare(&sql)?
+        .query_map(params![unit_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?))
+        })?
+        .collect::<std::result::Result<Vec<(i64, bool, String)>, _>>()?;
+    let mut found = Vec::new();
+    for (version, sound, volumes) in rows {
+        let volumes = read_volumes_in_doubt(&volumes)?;
+        if !volumes.is_empty() {
+            found.push(CopiesInDoubt {
+                version,
+                volumes,
+                every_copy: !sound,
+            });
+        }
+    }
+    Ok(found)
 }
 
 /// One version a tape holds that no other volume holds a copy of now
