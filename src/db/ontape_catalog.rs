@@ -41,6 +41,19 @@
 //! shape is refused, naming what was found ([`check_shape`]): there is no
 //! compatibility (ADR-0012 items 242 and 258(d)).
 //!
+//! # What 2.5.0 added
+//!
+//! Six columns and a table: when each version was taken, what its snapshot
+//! left out (`snapshots.taken_at`, `snapshots.left_out_recorded`,
+//! `snapshot_left_out`), and when, by which tapectl and with which tar
+//! command each staging was made, and which keys were proved to open it
+//! (`stage_sets.staged_at`, `tapectl_version`, `tar_command`,
+//! `decrypt_proof`). **A tape states one only when its writer's catalog
+//! recorded it**: never a default and never today's date. The tapes tapectl
+//! 2.0.0 to 2.4.0 wrote have none of them, and they are sound tapes, so
+//! [`check_shape`] never asks for them: a reader takes a column or table the
+//! file lacks as "not recorded".
+//!
 //! The file is stamped as the catalog database is: SQLite's
 //! `application_id` is [`crate::db::APPLICATION_ID`], and `user_version` is
 //! copied from the source catalog (2 since 2.5.0, 1 before). Neither says which
@@ -87,8 +100,27 @@ CREATE TABLE snapshots (
     snapshot_type TEXT,
     source_path   TEXT,
     total_size    INTEGER,
-    file_count    INTEGER
+    file_count    INTEGER,
+    -- When `snapshot create` took this version (UTC, YYYY-MM-DD HH:MM:SS,
+    -- by the clock of the host that took it).
+    -- NULL: the catalog that wrote this tape did not record it.
+    taken_at      TEXT,
+    -- 1: snapshot_left_out holds the whole list of what this version left
+    -- out (no row: nothing was). 0: not recorded.
+    left_out_recorded INTEGER NOT NULL DEFAULT 0 CHECK(left_out_recorded IN (0, 1))
 );
+CREATE TABLE snapshot_left_out (
+    snapshot_id INTEGER NOT NULL,
+    seq         INTEGER NOT NULL CHECK(seq >= 0),
+    reason      TEXT NOT NULL CHECK(reason IN ('pattern','socket')),
+    pattern     TEXT,
+    path        TEXT NOT NULL,
+    kind        TEXT NOT NULL CHECK(kind IN ('file','folder')),
+    files       INTEGER NOT NULL CHECK(files >= 0),
+    bytes       INTEGER NOT NULL CHECK(bytes >= 0),
+    CHECK((reason = 'pattern') = (pattern IS NOT NULL)),
+    PRIMARY KEY (snapshot_id, seq)
+) WITHOUT ROWID;
 CREATE TABLE stage_sets (
     id                   INTEGER PRIMARY KEY,
     snapshot_id          INTEGER NOT NULL,
@@ -99,7 +131,20 @@ CREATE TABLE stage_sets (
     key_fingerprints     TEXT,
     compression          TEXT,
     compression_level    INTEGER,
-    tar_version          TEXT
+    tar_version          TEXT,
+    -- When the stream was read and cut (UTC). NULL: not recorded.
+    staged_at            TEXT,
+    -- The tapectl that ran tar, cut, packed and encrypted these slices (File
+    -- 0 names the one that wrote the tape). NULL: not recorded.
+    tapectl_version      TEXT,
+    -- How tar was run. NULL: not recorded.
+    tar_command          TEXT,
+    -- A JSON array: every slice was decrypted and compared as it was staged,
+    -- and the public keys whose key file opened them all. NULL: not recorded.
+    decrypt_proof        TEXT
+                         CHECK(decrypt_proof IS NULL
+                               OR (json_valid(decrypt_proof)
+                                   AND json_type(decrypt_proof) = 'array'))
 );
 CREATE TABLE stage_slices (
     id               INTEGER PRIMARY KEY,
@@ -172,7 +217,11 @@ fn has_table(conn: &Connection, table: &str) -> Result<bool> {
 }
 
 /// The tables, and the columns of them that an older shape lacked, that
-/// every `catalog.db` this tapectl writes carries ([`SCHEMA`]).
+/// every `catalog.db` tapectl 2.0.0 and later writes carries.
+///
+/// **What 2.5.0 added is not here and must not be** (see the module doc):
+/// the tapes written before it lack it, and a name added here would refuse
+/// every one of them.
 const REQUIRED: &[(&str, &[&str])] = &[
     ("tenants", &[]),
     ("units", &[]),
@@ -260,6 +309,12 @@ pub struct SnapshotRow {
     pub source_path: String,
     pub total_size: Option<i64>,
     pub file_count: Option<i64>,
+    /// When `snapshot create` took the version (UTC, the catalog's form);
+    /// `None`: this tape does not say.
+    pub taken_at: Option<String>,
+    /// Whether [`left_out`] gives everything the version left out; false:
+    /// this tape does not say.
+    pub left_out_recorded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,6 +333,15 @@ pub struct StageSetRow {
     pub compression_level: Option<i64>,
     /// The writer's `tar --version` first line.
     pub tar_version: Option<String>,
+    /// When the staging was made (UTC, the catalog's form); `None`, as for
+    /// the three below: this tape does not say.
+    pub staged_at: Option<String>,
+    /// The tapectl that made the staging.
+    pub tapectl_version: Option<String>,
+    /// How tar was run for it.
+    pub tar_command: Option<String>,
+    /// The JSON array of the public keys proved to open every slice.
+    pub decrypt_proof: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -482,6 +546,14 @@ pub fn read(path: &Path) -> Result<OnTapeCatalog> {
 pub fn read_all_but_files(path: &Path) -> Result<(Connection, OnTapeCatalog)> {
     let conn = Connection::open(path)?;
     check_shape(&conn)?;
+    // A column 2.5.0 added, or NULL where the file is older.
+    let or_null = |table: &str, column: &str| -> Result<String> {
+        Ok(if has_column(&conn, table, column)? {
+            column.to_string()
+        } else {
+            "NULL".to_string()
+        })
+    };
 
     let tenants = {
         let mut stmt = conn.prepare("SELECT id, name FROM tenants ORDER BY id")?;
@@ -514,10 +586,18 @@ pub fn read_all_but_files(path: &Path) -> Result<(Connection, OnTapeCatalog)> {
     };
 
     let snapshots = {
-        let mut stmt = conn.prepare(
-            "SELECT id, unit_id, version, snapshot_type, source_path, total_size, file_count
+        // The flag speaks of the table: without the table it says nothing.
+        let recorded = if has_table(&conn, "snapshot_left_out")? {
+            or_null("snapshots", "left_out_recorded")?
+        } else {
+            "NULL".to_string()
+        };
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, unit_id, version, snapshot_type, source_path, total_size, file_count,
+                    {}, {recorded}
              FROM snapshots ORDER BY id",
-        )?;
+            or_null("snapshots", "taken_at")?,
+        ))?;
         let rows = stmt
             .query_map([], |r| {
                 Ok(SnapshotRow {
@@ -528,6 +608,21 @@ pub fn read_all_but_files(path: &Path) -> Result<(Connection, OnTapeCatalog)> {
                     source_path: r.get(4)?,
                     total_size: r.get(5)?,
                     file_count: r.get(6)?,
+                    taken_at: recorded_time(r, 7, "snapshots.taken_at")?,
+                    left_out_recorded: match r.get::<_, Option<i64>>(8)? {
+                        None | Some(0) => false,
+                        Some(1) => true,
+                        Some(other) => {
+                            let (id, version): (i64, i64) = (r.get(0)?, r.get(2)?);
+                            return Err(refused_value(
+                                8,
+                                format!(
+                                    "snapshots row {id} (v{version}): left_out_recorded is \
+                                     {other}, not 0 or 1"
+                                ),
+                            ));
+                        }
+                    },
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -535,12 +630,16 @@ pub fn read_all_but_files(path: &Path) -> Result<(Connection, OnTapeCatalog)> {
     };
 
     let stage_sets = {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT id, snapshot_id, slice_size, num_slices, stream_bytes,
                     total_encrypted_size, key_fingerprints, compression,
-                    compression_level, tar_version
+                    compression_level, tar_version, {}, {}, {}, {}
              FROM stage_sets ORDER BY id",
-        )?;
+            or_null("stage_sets", "staged_at")?,
+            or_null("stage_sets", "tapectl_version")?,
+            or_null("stage_sets", "tar_command")?,
+            or_null("stage_sets", "decrypt_proof")?,
+        ))?;
         let rows = stmt
             .query_map([], |r| {
                 Ok(StageSetRow {
@@ -554,6 +653,26 @@ pub fn read_all_but_files(path: &Path) -> Result<(Connection, OnTapeCatalog)> {
                     compression: r.get(7)?,
                     compression_level: r.get(8)?,
                     tar_version: r.get(9)?,
+                    staged_at: recorded_time(r, 10, "stage_sets.staged_at")?,
+                    tapectl_version: r.get(11)?,
+                    tar_command: r.get(12)?,
+                    decrypt_proof: {
+                        let proof: Option<String> = r.get(13)?;
+                        if let Some(p) = &proof {
+                            if !serde_json::from_str::<serde_json::Value>(p)
+                                .is_ok_and(|v| v.is_array())
+                            {
+                                let id: i64 = r.get(0)?;
+                                return Err(refused_value(
+                                    13,
+                                    format!(
+                                        "stage_sets row {id}: decrypt_proof is not a JSON array"
+                                    ),
+                                ));
+                            }
+                        }
+                        proof
+                    },
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -585,14 +704,12 @@ pub fn read_all_but_files(path: &Path) -> Result<(Connection, OnTapeCatalog)> {
                             0 => false,
                             1 => true,
                             other => {
-                                return Err(rusqlite::Error::FromSqlConversionFailure(
+                                return Err(refused_value(
                                     7,
-                                    rusqlite::types::Type::Integer,
                                     format!(
                                         "stage_slices row {id} (stage set {set}, slice \
                                          {number}): continues is {other}, not 0 or 1"
-                                    )
-                                    .into(),
+                                    ),
                                 ))
                             }
                         }
@@ -612,6 +729,44 @@ pub fn read_all_but_files(path: &Path) -> Result<(Connection, OnTapeCatalog)> {
         files: Vec::new(),
     };
     Ok((conn, cat))
+}
+
+/// A value outside a column's allowed set (§1.4), as the error of the row
+/// that holds it.
+fn refused_value(column: usize, why: String) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(column, rusqlite::types::Type::Null, why.into())
+}
+
+/// A recorded time in the catalog's own form (`YYYY-MM-DD HH:MM:SS`, UTC), or
+/// `None`. Text of any other form is an absence, as for every date read from
+/// a tape (`format::catalog_timestamp`): not guessed at, and no reason to
+/// refuse a tape.
+fn recorded_time(
+    r: &rusqlite::Row<'_>,
+    column: usize,
+    name: &str,
+) -> rusqlite::Result<Option<String>> {
+    let text: Option<String> = r.get(column)?;
+    let known = text.filter(|t| {
+        let well_formed = chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S").is_ok();
+        if !well_formed {
+            tracing::warn!(column = name, value = %t, "catalog.db: not a time; taken as not recorded");
+        }
+        well_formed
+    });
+    Ok(known)
+}
+
+/// What the version `snapshot_id` left out, whole, in the order the writing
+/// catalog listed it: only for a version this file says is recorded
+/// ([`SnapshotRow::left_out_recorded`]). A row the writer never makes (its
+/// reason, its kind or its path's escape) is refused, naming it.
+pub fn left_out(
+    conn: &Connection,
+    snapshot_id: i64,
+) -> Result<Vec<super::snapshot_left_out::LeftOut>> {
+    super::snapshot_left_out::load(conn, snapshot_id)
+        .map_err(|e| TapectlError::Other(format!("catalog.db snapshot_left_out: {e}")))
 }
 
 /// Build the filtered `catalog.db` for exactly `stage_set_ids` (this write's
@@ -684,11 +839,20 @@ fn copy_rows(conn: &Connection, stage_set_ids: &[i64], out: &Connection) -> Resu
             .join(",")
     };
 
-    // stage_sets: the given ids, verbatim.
+    // stage_sets: the given ids, verbatim, but that a staging which does not
+    // say which tapectl made it says neither when nor how. `stage create` has
+    // recorded the version beside the time since 2.5.0; a `staged_at` alone
+    // is a staging of before it or, in a catalog 2.4.0 or earlier rebuilt,
+    // the day of that rebuild, which must never reach a tape as the
+    // staging's.
     {
         let sql = format!(
             "SELECT id, snapshot_id, slice_size, num_slices, stream_bytes, total_encrypted_size,
-                    key_fingerprints, compression, compression_level, tar_version
+                    key_fingerprints, compression, compression_level, tar_version,
+                    CASE WHEN tapectl_version IS NOT NULL THEN staged_at END,
+                    tapectl_version,
+                    CASE WHEN tapectl_version IS NOT NULL THEN tar_command END,
+                    decrypt_proof
              FROM stage_sets WHERE id IN ({})",
             ph()
         );
@@ -696,12 +860,13 @@ fn copy_rows(conn: &Connection, stage_set_ids: &[i64], out: &Connection) -> Resu
         let mut insert = out.prepare(
             "INSERT INTO stage_sets (id, snapshot_id, slice_size, num_slices, stream_bytes,
                                      total_encrypted_size, key_fingerprints, compression,
-                                     compression_level, tar_version)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                                     compression_level, tar_version, staged_at,
+                                     tapectl_version, tar_command, decrypt_proof)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         )?;
         let mut rows = stmt.query(params_from_iter(stage_set_ids.iter()))?;
         while let Some(row) = rows.next()? {
-            let values: Vec<rusqlite::types::Value> = (0..10)
+            let values: Vec<rusqlite::types::Value> = (0..14)
                 .map(|i| row.get(i))
                 .collect::<rusqlite::Result<_>>()?;
             insert.execute(params_from_iter(values))?;
@@ -711,7 +876,8 @@ fn copy_rows(conn: &Connection, stage_set_ids: &[i64], out: &Connection) -> Resu
     // snapshots reachable from those stage_sets.
     {
         let sql = format!(
-            "SELECT DISTINCT s.id, s.unit_id, s.version, s.snapshot_type, s.source_path, s.total_size, s.file_count
+            "SELECT DISTINCT s.id, s.unit_id, s.version, s.snapshot_type, s.source_path, s.total_size, s.file_count,
+                    s.taken_at, s.left_out_recorded
              FROM snapshots s JOIN stage_sets ss ON ss.snapshot_id = s.id
              WHERE ss.id IN ({})",
             ph()
@@ -726,14 +892,27 @@ fn copy_rows(conn: &Connection, stage_set_ids: &[i64], out: &Connection) -> Resu
                 row.get::<_, String>(4)?,
                 row.get::<_, Option<i64>>(5)?,
                 row.get::<_, Option<i64>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, i64>(8)?,
             ))
         })?;
         let mut insert = out.prepare(
-            "INSERT INTO snapshots (id, unit_id, version, snapshot_type, source_path, total_size, file_count)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO snapshots (id, unit_id, version, snapshot_type, source_path, total_size, file_count,
+                                    taken_at, left_out_recorded)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
         for r in rows {
-            let (id, unit_id, version, snapshot_type, source_path, total_size, file_count) = r?;
+            let (
+                id,
+                unit_id,
+                version,
+                snapshot_type,
+                source_path,
+                total_size,
+                file_count,
+                taken_at,
+                left_out_recorded,
+            ) = r?;
             insert.execute(rusqlite::params![
                 id,
                 unit_id,
@@ -741,7 +920,9 @@ fn copy_rows(conn: &Connection, stage_set_ids: &[i64], out: &Connection) -> Resu
                 snapshot_type,
                 source_path,
                 total_size,
-                file_count
+                file_count,
+                taken_at,
+                left_out_recorded
             ])?;
         }
     }
@@ -901,6 +1082,31 @@ fn copy_rows(conn: &Connection, stage_set_ids: &[i64], out: &Connection) -> Resu
                 sha256,
                 link_target
             ])?;
+        }
+    }
+
+    // What each version left out, for the versions whose list is recorded
+    // whole: rows beside a flag of 0 (a snapshot of before 2.5.0) are not
+    // known to be all of it, so the tape says nothing of that version.
+    {
+        let sql = format!(
+            "SELECT l.snapshot_id, l.seq, l.reason, l.pattern, l.path, l.kind, l.files, l.bytes
+             FROM snapshot_left_out l JOIN snapshots s ON s.id = l.snapshot_id
+             WHERE s.left_out_recorded = 1 AND l.snapshot_id IN ({versions})
+             ORDER BY l.snapshot_id, l.seq"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut insert = out.prepare(
+            "INSERT INTO snapshot_left_out (snapshot_id, seq, reason, pattern, path, kind,
+                                            files, bytes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )?;
+        let mut rows = stmt.query(params_from_iter(stage_set_ids.iter()))?;
+        while let Some(row) = rows.next()? {
+            let values: Vec<rusqlite::types::Value> = (0..8)
+                .map(|i| row.get(i))
+                .collect::<rusqlite::Result<_>>()?;
+            insert.execute(params_from_iter(values))?;
         }
     }
 
@@ -1077,9 +1283,9 @@ mod tests {
 
     /// Review 15 SC2-3: `SCHEMA` is a hand copy of the catalog's tables, and
     /// the baseline is frozen, so the next numbered migration must meet this
-    /// test: every on-tape column is the catalog's, with its type; the three
+    /// test: every on-tape column is the catalog's, with its type; the four
     /// tables Appendix A.4 carries "as A.3" (`file_versions`, `stage_files`,
-    /// `stage_ids`) are the catalog's column for column, CHECKs included.
+    /// `stage_ids`, `snapshot_left_out`) are the catalog's column for column, CHECKs included.
     /// A failure is the question "does this ride on tape?", and a yes moves
     /// on-tape bytes: a CTO decision.
     #[test]
@@ -1094,7 +1300,7 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        assert_eq!(tables.len(), 9, "{tables:?}");
+        assert_eq!(tables.len(), 10, "{tables:?}");
         for table in &tables {
             let theirs = columns_of(&catalog, table);
             assert!(!theirs.is_empty(), "the catalog has no table {table}");
@@ -1107,7 +1313,12 @@ mod tests {
                 );
             }
         }
-        for table in ["file_versions", "stage_files", "stage_ids"] {
+        for table in [
+            "file_versions",
+            "stage_files",
+            "stage_ids",
+            "snapshot_left_out",
+        ] {
             assert_eq!(
                 columns_of(&on_tape, table),
                 columns_of(&catalog, table),
@@ -1119,6 +1330,315 @@ mod tests {
                 "{table}'s CHECKs"
             );
         }
+    }
+
+    /// The `catalog.db` schema of tapectl 2.0.0 to 2.4.0, written out: every
+    /// tape written before 2.5.0 holds this, the recorded ones among them.
+    const SCHEMA_2_0_0: &str = r#"
+CREATE TABLE tenants (
+    id          INTEGER PRIMARY KEY,
+    name        TEXT NOT NULL
+);
+CREATE TABLE units (
+    id          INTEGER PRIMARY KEY,
+    uuid        TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    tenant_id   INTEGER NOT NULL,
+    status      TEXT
+);
+CREATE TABLE snapshots (
+    id            INTEGER PRIMARY KEY,
+    unit_id       INTEGER NOT NULL,
+    version       INTEGER NOT NULL,
+    snapshot_type TEXT,
+    source_path   TEXT,
+    total_size    INTEGER,
+    file_count    INTEGER
+);
+CREATE TABLE stage_sets (
+    id                   INTEGER PRIMARY KEY,
+    snapshot_id          INTEGER NOT NULL,
+    slice_size           INTEGER,
+    num_slices           INTEGER,
+    stream_bytes         INTEGER,
+    total_encrypted_size INTEGER,
+    key_fingerprints     TEXT,
+    compression          TEXT,
+    compression_level    INTEGER,
+    tar_version          TEXT
+);
+CREATE TABLE stage_slices (
+    id               INTEGER PRIMARY KEY,
+    stage_set_id     INTEGER NOT NULL,
+    slice_number     INTEGER NOT NULL,
+    size_bytes       INTEGER,
+    encrypted_bytes  INTEGER,
+    sha256_plain     TEXT,
+    sha256_encrypted TEXT,
+    continues        INTEGER NOT NULL DEFAULT 0 CHECK(continues IN (0, 1))
+);
+CREATE TABLE paths (
+    id      INTEGER PRIMARY KEY,
+    unit_id INTEGER NOT NULL,
+    path    TEXT NOT NULL
+);
+CREATE TABLE file_versions (
+    snapshot_id INTEGER NOT NULL,
+    path_id     INTEGER NOT NULL,
+    kind        INTEGER NOT NULL CHECK(kind IN (0, 1, 2, 3)),
+    size_bytes  INTEGER NOT NULL,
+    mtime_ns    INTEGER,
+    sha256      BLOB CHECK(sha256 IS NULL
+                           OR (typeof(sha256) = 'blob' AND length(sha256) = 32)),
+    link_target TEXT,
+    PRIMARY KEY (snapshot_id, path_id)
+) WITHOUT ROWID;
+CREATE TABLE stage_files (
+    stage_set_id INTEGER NOT NULL,
+    seq          INTEGER NOT NULL CHECK(seq >= 0),
+    kind         TEXT NOT NULL CHECK(kind IN ('f','d','l','h','p','c','b')),
+    slice        INTEGER NOT NULL CHECK(slice >= 1),
+    path_id      INTEGER NOT NULL,
+    size         INTEGER NOT NULL CHECK(size >= 0),
+    sha256       BLOB CHECK(sha256 IS NULL
+                            OR (typeof(sha256) = 'blob' AND length(sha256) = 32)),
+    start        INTEGER NOT NULL CHECK(start >= 0),
+    "end"        INTEGER NOT NULL CHECK("end" > start),
+    link_path_id INTEGER,
+    CHECK((kind = 'h') = (link_path_id IS NOT NULL)),
+    CHECK((kind IN ('f','h')) = (sha256 IS NOT NULL)),
+    PRIMARY KEY (stage_set_id, seq)
+) WITHOUT ROWID;
+CREATE TABLE stage_ids (
+    stage_set_id INTEGER NOT NULL,
+    kind         TEXT NOT NULL CHECK(kind IN ('u','g')),
+    id           INTEGER NOT NULL CHECK(id >= 0 AND id <= 4294967295),
+    name         TEXT CHECK(name IS NULL OR name <> ''),
+    PRIMARY KEY (stage_set_id, kind, id)
+) WITHOUT ROWID;
+"#;
+
+    /// `unit-a` with every fact 2.5.0 records, as `snapshot create` and
+    /// `stage create` leave it: `(snapshot id, stage set id)`.
+    fn with_every_fact(conn: &Connection) -> (i64, i64) {
+        let (_unit, ss) = insert_unit_snapshot_stageset_slice_file(conn, "unit-a");
+        let snap = snapshot_of(conn, ss);
+        conn.execute_batch(&format!(
+            "UPDATE snapshots SET taken_at = '2020-02-03 04:05:06', left_out_recorded = 1
+              WHERE id = {snap};
+             UPDATE stage_sets SET staged_at = '2020-02-04 05:06:07', tapectl_version = '2.5.0',
+                    tar_command = '\"tar\" \"--create\"', decrypt_proof = '[\"age1pq1x\"]'
+              WHERE id = {ss};
+             INSERT INTO snapshot_left_out VALUES
+                 ({snap}, 0, 'pattern', '*.iso', 'a\\tb.iso', 'file', 1, 4),
+                 ({snap}, 1, 'pattern', 'cache/', 'cache', 'folder', 2, 6),
+                 ({snap}, 2, 'socket', NULL, 's.sock', 'file', 1, 0);"
+        ))
+        .unwrap();
+        (snap, ss)
+    }
+
+    /// 2.5.0: when the version was taken, what it left out, and when, by
+    /// which tapectl and how its staging was made go on the tape and come
+    /// back, exactly as the catalog holds them.
+    #[test]
+    fn the_facts_a_catalog_recorded_round_trip() {
+        let conn = crate::db::open_memory().unwrap();
+        let (snap, ss) = with_every_fact(&conn);
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("catalog.db");
+        write(&conn, &[ss], &p).unwrap();
+        let (on_tape, cat) = read_all_but_files(&p).unwrap();
+        assert_eq!(
+            cat.snapshots[0].taken_at.as_deref(),
+            Some("2020-02-03 04:05:06")
+        );
+        assert!(cat.snapshots[0].left_out_recorded);
+        let rows = left_out(&on_tape, snap).unwrap();
+        assert_eq!(
+            rows,
+            crate::db::snapshot_left_out::load(&conn, snap).unwrap()
+        );
+        assert_eq!(rows.len(), 3);
+        let set = &cat.stage_sets[0];
+        assert_eq!(set.staged_at.as_deref(), Some("2020-02-04 05:06:07"));
+        assert_eq!(set.tapectl_version.as_deref(), Some("2.5.0"));
+        assert_eq!(set.tar_command.as_deref(), Some("\"tar\" \"--create\""));
+        assert_eq!(set.decrypt_proof.as_deref(), Some("[\"age1pq1x\"]"));
+    }
+
+    /// Nothing left out is a fact of its own, and is stated: the flag with
+    /// no row.
+    #[test]
+    fn a_version_that_left_nothing_out_says_so() {
+        let conn = crate::db::open_memory().unwrap();
+        let (snap, ss) = with_every_fact(&conn);
+        conn.execute("DELETE FROM snapshot_left_out", []).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("catalog.db");
+        write(&conn, &[ss], &p).unwrap();
+        let (on_tape, cat) = read_all_but_files(&p).unwrap();
+        assert!(cat.snapshots[0].left_out_recorded);
+        assert!(left_out(&on_tape, snap).unwrap().is_empty());
+    }
+
+    /// The rule of the whole change: what the catalog did not record is not
+    /// on the tape. A catalog of before 2.5.0 holds two things that look
+    /// recorded and are not: a `staged_at` (in one 2.4.0 rebuilt, the day of
+    /// the rebuild) and left-out rows nobody said were all of them. Neither
+    /// is written, whatever else the row holds.
+    #[test]
+    fn a_fact_the_catalog_did_not_record_is_not_on_the_tape() {
+        let conn = crate::db::open_memory().unwrap();
+        let (_snap, ss) = with_every_fact(&conn);
+        conn.execute_batch(
+            "UPDATE snapshots SET taken_at = NULL, left_out_recorded = 0;
+             UPDATE stage_sets SET tapectl_version = NULL, decrypt_proof = NULL;",
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for origin in ["staged", "rebuilt"] {
+            conn.execute("UPDATE stage_sets SET origin = ?1", [origin])
+                .unwrap();
+            let p = dir.path().join(format!("{origin}.db"));
+            write(&conn, &[ss], &p).unwrap();
+            let on_tape = Connection::open(&p).unwrap();
+            let said: String = on_tape
+                .query_row(
+                    "SELECT quote(s.taken_at) || quote(s.left_out_recorded) || quote(ss.staged_at)
+                            || quote(ss.tapectl_version) || quote(ss.tar_command)
+                            || quote(ss.decrypt_proof)
+                            || (SELECT COUNT(*) FROM snapshot_left_out)
+                       FROM snapshots s JOIN stage_sets ss ON ss.snapshot_id = s.id",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(said, "NULL0NULLNULLNULLNULL0", "{origin}");
+        }
+        let held: i64 = conn
+            .query_row("SELECT COUNT(*) FROM snapshot_left_out", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(held, 3, "positive control: the catalog has the rows");
+    }
+
+    /// The control for every tape written before 2.5.0: a file of the 2.0.0
+    /// schema, written out here and not derived from [`SCHEMA`], is read, not
+    /// refused, and says of every new fact that it is not recorded.
+    #[test]
+    fn a_catalog_db_of_the_2_0_0_schema_reads_with_nothing_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("catalog.db");
+        let old = Connection::open(&p).unwrap();
+        old.execute_batch(SCHEMA_2_0_0).unwrap();
+        old.execute_batch(&format!(
+            "PRAGMA application_id = {}; PRAGMA user_version = 1;
+             INSERT INTO tenants VALUES (1, 't1');
+             INSERT INTO units VALUES (1, 'u-uuid', 'unit-a', 1, 'active');
+             INSERT INTO snapshots VALUES (1, 1, 1, 'full', '/tmp', 10, 1);
+             INSERT INTO stage_sets VALUES (1, 1, 1000, 1, 10240, 20, NULL, 'none', NULL,
+                                            'tar (GNU tar) 1.35');
+             INSERT INTO stage_slices VALUES (1, 1, 1, 10, 20, 'p', 'e', 0);
+             INSERT INTO paths VALUES (1, 1, 'a.txt');
+             INSERT INTO file_versions VALUES (1, 1, 1, 10, 0, NULL, NULL);",
+            crate::db::APPLICATION_ID
+        ))
+        .unwrap();
+        for (table, column) in [
+            ("snapshots", "taken_at"),
+            ("snapshots", "left_out_recorded"),
+            ("stage_sets", "staged_at"),
+            ("stage_sets", "tapectl_version"),
+            ("stage_sets", "tar_command"),
+            ("stage_sets", "decrypt_proof"),
+        ] {
+            assert!(
+                !has_column(&old, table, column).unwrap(),
+                "{table}.{column}"
+            );
+        }
+        assert!(!has_table(&old, "snapshot_left_out").unwrap());
+        drop(old);
+
+        let cat = read(&p).expect("a sound older tape is never refused");
+        assert_eq!(cat.files.len(), 1);
+        assert_eq!(
+            cat.stage_sets[0].tar_version.as_deref(),
+            Some("tar (GNU tar) 1.35"),
+            "what it does say is read"
+        );
+        assert_eq!(cat.snapshots[0].taken_at, None);
+        assert!(!cat.snapshots[0].left_out_recorded);
+        let set = &cat.stage_sets[0];
+        assert_eq!(
+            (
+                &set.staged_at,
+                &set.tapectl_version,
+                &set.tar_command,
+                &set.decrypt_proof
+            ),
+            (&None, &None, &None, &None)
+        );
+    }
+
+    /// A value no writer makes: a flag outside 0 and 1, a reason, a kind or a
+    /// path outside the allowed set and a proof that is no array are refused,
+    /// naming the row (§1.4); a date that is none is an absence, not a reason
+    /// to refuse the tape.
+    #[test]
+    fn a_bad_new_value_is_refused_naming_the_row_and_a_bad_date_is_none() {
+        let conn = crate::db::open_memory().unwrap();
+        let (snap, ss) = with_every_fact(&conn);
+        let dir = tempfile::tempdir().unwrap();
+        let edited = |n: usize, edit: &str| {
+            let p = dir.path().join(format!("{n}.db"));
+            write(&conn, &[ss], &p).unwrap();
+            Connection::open(&p)
+                .unwrap()
+                .execute_batch(&format!("PRAGMA ignore_check_constraints = 1; {edit};"))
+                .unwrap();
+            read_all_but_files(&p)
+        };
+        for (n, (edit, needle)) in [
+            (
+                "UPDATE snapshots SET left_out_recorded = 2",
+                "left_out_recorded is 2",
+            ),
+            (
+                "UPDATE stage_sets SET decrypt_proof = '{}'",
+                "decrypt_proof is not a JSON array",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let err = edited(n, edit).unwrap_err().to_string();
+            assert!(err.contains(needle), "{edit}: {err}");
+        }
+        for (n, (edit, needle)) in [
+            ("UPDATE snapshot_left_out SET reason = 'size'", "size"),
+            ("UPDATE snapshot_left_out SET kind = 'device'", "device"),
+            ("UPDATE snapshot_left_out SET path = 'a\\qb'", "not escaped"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (on_tape, _) = edited(10 + n, edit).unwrap();
+            let err = left_out(&on_tape, snap).unwrap_err().to_string();
+            assert!(
+                err.contains("catalog.db snapshot_left_out") && err.contains(needle),
+                "{edit}: {err}"
+            );
+        }
+        let (_, cat) = edited(
+            20,
+            "UPDATE snapshots SET taken_at = 'last tuesday';
+             UPDATE stage_sets SET staged_at = ''",
+        )
+        .unwrap();
+        assert_eq!(cat.snapshots[0].taken_at, None);
+        assert_eq!(cat.stage_sets[0].staged_at, None);
+        assert_eq!(cat.stage_sets[0].tapectl_version.as_deref(), Some("2.5.0"));
     }
 
     #[test]
