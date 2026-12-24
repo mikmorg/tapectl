@@ -250,8 +250,10 @@ struct Reread {
     /// records that the slices were read back.
     opened_by: Option<Vec<String>>,
     /// Of the keys the slices are sealed to, the aliases of the others: the
-    /// escrow key among them always, and said to be it.
-    not_by: Vec<String>,
+    /// escrow key among them always, and said to be it. `None` when the
+    /// catalog does not know what they are sealed to (rebuilt from a tape
+    /// that does not say).
+    not_by: Option<Vec<String>>,
 }
 
 impl Reread {
@@ -264,9 +266,10 @@ impl Reread {
         let list =
             |json: Option<String>| json.and_then(|j| serde_json::from_str::<Vec<String>>(&j).ok());
         let opened_by = list(proof);
-        let mut not_by = Vec::new();
-        if let Some(opened) = &opened_by {
-            for key in list(sealed_to).unwrap_or_default() {
+        let mut not_by = None;
+        if let (Some(opened), Some(sealed_to)) = (&opened_by, list(sealed_to)) {
+            let not_by = not_by.insert(Vec::new());
+            for key in sealed_to {
                 if opened.contains(&key) {
                     continue;
                 }
@@ -293,15 +296,20 @@ impl Reread {
         let Some(opened) = &self.opened_by else {
             return "  Reread:    not recorded".to_string();
         };
-        let of = opened.len() + self.not_by.len();
-        let mut line = format!(
-            "  Reread:    every slice decrypted and checked; opened with {} of its {of} keys",
-            opened.len()
-        );
-        if !self.not_by.is_empty() {
-            line.push_str(&format!("; not proved: {}", self.not_by.join(", ")));
+        let n = opened.len();
+        let checked = "  Reread:    every slice decrypted and checked; opened with";
+        match &self.not_by {
+            None => format!(
+                "{checked} {n} of its keys; the others are not recorded, and the escrow key is \
+                 never proved here"
+            ),
+            Some(not_by) if not_by.is_empty() => format!("{checked} each of its {n} keys"),
+            Some(not_by) => format!(
+                "{checked} {n} of its {} keys; not proved: {}",
+                n + not_by.len(),
+                not_by.join(", ")
+            ),
         }
-        line
     }
 }
 
@@ -2519,6 +2527,19 @@ mod tests {
                 opened.len(),
                 sealed_to.len()
             )
+        );
+
+        // Rebuilt from a tape that gives the proof and not the recipients.
+        conn.execute("UPDATE stage_sets SET key_fingerprints = NULL", [])
+            .unwrap();
+        let line = Reread::of(&conn, set).unwrap().line();
+        assert!(
+            line.ends_with(&format!(
+                "opened with {} of its keys; the others are not recorded, and the escrow key is \
+                 never proved here",
+                opened.len()
+            )),
+            "{line}"
         );
 
         conn.execute("UPDATE stage_sets SET decrypt_proof = NULL", [])
