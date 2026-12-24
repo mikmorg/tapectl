@@ -452,6 +452,9 @@ pub enum Import {
         returned_to_service: Option<Vec<ReturnedToService>>,
         /// What `db fsck` finds in it ([`faults_of`]).
         faults: Vec<String>,
+        /// Its keys whose files are not under this home's `keys/`, or are
+        /// other keys: what a host that was lost shows here first.
+        keys: Vec<crate::crypto::keys::KeyFileFinding>,
     },
 }
 
@@ -578,7 +581,14 @@ fn db_import_stepping(
         }
     }
     let checked = crate::db::check_import_source(source)?;
-    let faults = crate::db::with_read_only(source, |conn| faults_of(conn, checked.index_damaged))?;
+    let (faults, keys) = crate::db::with_read_only(source, |conn| {
+        let written = crate::policy::tenancy::written_stage_sets(conn, None)?;
+        let sealed_to = |key: &str| crate::policy::tenancy::a_tape_may_be_sealed_to(&written, key);
+        Ok((
+            faults_of(conn, checked.index_damaged)?,
+            crate::crypto::keys::key_file_findings(conn, &paths.keys_dir, &sealed_to)?,
+        ))
+    })?;
     let live_exists = live.symlink_metadata().is_ok();
     let now = chrono::Utc::now();
     let kept = kept_catalog_path(live, now);
@@ -745,6 +755,7 @@ fn db_import_stepping(
         kept: live_exists.then_some(kept_display),
         returned_to_service: compared.map(|c| c.returned),
         faults,
+        keys,
     })
 }
 
@@ -785,6 +796,22 @@ pub fn db_import_fault_lines(faults: &[String]) -> Vec<String> {
         if faults.len() == 1 { "it" } else { "them" }
     )];
     lines.extend(faults.iter().map(|fault| format!("  {fault}")));
+    lines
+}
+
+/// The closing lines for the keys whose files did not come back with the
+/// catalog, as `tapectl audit` says them from now on.
+pub fn db_import_key_lines(keys: &[crate::crypto::keys::KeyFileFinding]) -> Vec<String> {
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![
+        "its keys and the files under keys/ do not agree; `tapectl audit` says so until they do:"
+            .to_string(),
+    ];
+    for k in keys {
+        lines.push(format!("  {}: {}", k.message, k.action));
+    }
     lines
 }
 
@@ -4368,6 +4395,59 @@ mod tests {
             }
             assert!(db_import_fault_lines(&[]).is_empty());
         }
+    }
+
+    /// C-1: a lost host. The catalog comes back from its backup and the key
+    /// files do not, or the new home's own files stand under their names: the
+    /// import says so as it closes, and refuses for none of it.
+    #[test]
+    fn an_import_names_the_keys_that_did_not_come_back() {
+        let home = |dir: &TempDir| {
+            let paths = crate::config::TapectlPaths::new(dir.path().join("home"));
+            paths.ensure_dirs().unwrap();
+            paths
+        };
+        let (lost, new) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let old = home(&lost);
+        let conn = crate::db::open(&old.db_file).unwrap();
+        crate::tenant::add_tenant(&conn, &old, "op", None, true).unwrap();
+        drop(conn);
+        let source = old.db_file.to_str().unwrap();
+
+        let paths = home(&new);
+        let minted = crate::db::open(&paths.db_file).unwrap();
+        crate::tenant::add_tenant(&minted, &paths, "op", None, true).unwrap();
+        drop(minted);
+        let (_, backup) = crate::crypto::keys::key_paths(&paths.keys_dir, "op", "backup");
+        fs::remove_file(&backup).unwrap();
+
+        let Import::Imported { keys, .. } = db_import(&paths, source, false, &mut yes).unwrap()
+        else {
+            panic!("an import");
+        };
+        let said: Vec<_> = keys.iter().map(|k| (k.alias.as_str(), k.wrong)).collect();
+        assert_eq!(said, [("op-backup", false), ("op-primary", true)]);
+        let lines = db_import_key_lines(&keys);
+        assert!(lines[0].contains("`tapectl audit`"), "{lines:?}");
+        assert!(lines[1].contains("is not on this host"), "{lines:?}");
+        assert!(
+            lines[2].contains("keys/op-primary.age.key is not the key"),
+            "{lines:?}"
+        );
+
+        // With the keys back, nothing. (Another home: an import a second
+        // would meet the catalog the first one kept.)
+        let new = TempDir::new().unwrap();
+        let paths = home(&new);
+        for entry in fs::read_dir(&old.keys_dir).unwrap() {
+            let entry = entry.unwrap();
+            fs::copy(entry.path(), paths.keys_dir.join(entry.file_name())).unwrap();
+        }
+        let Import::Imported { keys, .. } = db_import(&paths, source, false, &mut yes).unwrap()
+        else {
+            panic!("an import");
+        };
+        assert!(db_import_key_lines(&keys).is_empty(), "{keys:?}");
     }
 
     /// `photos` v1 and v2 on the sealed volume V1, one slice each at two tape

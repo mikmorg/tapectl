@@ -571,6 +571,148 @@ pub fn save_adopted_keypair(
     Ok(())
 }
 
+/// One key the catalog records whose file under `keys/` is another key, is
+/// missing or cannot be read (C-1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyFileFinding {
+    /// The key's alias, which names its file.
+    pub alias: String,
+    /// The file is there and is another key: what is sealed to this one does
+    /// not open, and nothing said so. The others are for the operator to
+    /// judge: a key can be kept off this host on purpose.
+    pub wrong: bool,
+    pub message: String,
+    /// The way on.
+    pub action: String,
+}
+
+/// Every key of the catalog, the escrow recipient aside, against its file
+/// `keys/<alias>.age.key`: one statement, and one small file read a key.
+///
+/// A key with no file is a finding only where the catalog says that the file
+/// was here (`secret_on_host`): not a public key given to `key import`, and
+/// not a row from before 2.5.0, which does not say. The escrow secret is on
+/// paper, never here (ADR-0005). Nor is a key rotated out a finding once no
+/// tape in service holds data sealed to it (`sealed_to`, asked by public
+/// key; a tape whose recipients are not known counts): nothing new is sealed
+/// to it either, so a private half that is gone for good ends with `key
+/// rotate` and, in time, its tapes.
+pub fn key_file_findings(
+    conn: &Connection,
+    keys_dir: &Path,
+    sealed_to: &dyn Fn(&str) -> bool,
+) -> Result<Vec<KeyFileFinding>> {
+    // `SELECT *`: a backup of schema 1, asked before `db import` migrates
+    // it, has no `secret_on_host`, which then says nothing.
+    let mut stmt = conn.prepare(
+        "SELECT encryption_keys.*,
+                (SELECT name FROM tenants WHERE id = encryption_keys.tenant_id) AS tenant
+           FROM encryption_keys WHERE is_escrow = 0 ORDER BY alias",
+    )?;
+    let says_where = stmt.column_index("secret_on_host").is_ok();
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>("alias")?,
+                r.get::<_, String>("public_key")?,
+                r.get::<_, bool>("is_active")?,
+                r.get::<_, Option<String>>("tenant")?,
+                if says_where {
+                    r.get::<_, Option<bool>>("secret_on_host")?
+                } else {
+                    None
+                },
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut found = Vec::new();
+    for (alias, public_key, active, tenant, on_host) in rows {
+        if !active && !sealed_to(&public_key) {
+            continue;
+        }
+        let file = format!("{alias}.age.key");
+        let (wrong, message) = match held_key(&keys_dir.join(&file)) {
+            Held::Key(derived) if derived == public_key => continue,
+            Held::Key(_) => (
+                true,
+                format!(
+                    "the key file keys/{file} is not the key the catalog records as \"{alias}\": \
+                     {} tapes are sealed to the recorded key, and this file does not open them",
+                    if active { "new" } else { "older" }
+                ),
+            ),
+            Held::Unreadable(why) => (
+                false,
+                format!("the key file keys/{file} cannot be read: {why}"),
+            ),
+            Held::Missing if on_host == Some(true) => (
+                false,
+                if active {
+                    format!(
+                        "the private half of \"{alias}\" is not on this host: what is sealed to \
+                         it alone cannot be opened here"
+                    )
+                } else {
+                    format!(
+                        "the private half of \"{alias}\", a key no longer active, is not on this \
+                         host: older tapes sealed to it alone cannot be opened here"
+                    )
+                },
+            ),
+            Held::Missing => continue,
+        };
+        let mut action = format!(
+            "{}put {file} back into {} from a backup made with --include-keys",
+            if wrong {
+                "keep the file that is there under another name, and "
+            } else {
+                ""
+            },
+            keys_dir.display()
+        );
+        if let (true, Some(tenant)) = (active, tenant) {
+            action.push_str(&format!(
+                "; if no copy of it is left, `tapectl key rotate --tenant {tenant}`"
+            ));
+        }
+        action.push_str(" (docs/keys-and-recovery.md, runbook C, step 9)");
+        found.push(KeyFileFinding {
+            action,
+            alias,
+            wrong,
+            message,
+        });
+    }
+    Ok(found)
+}
+
+/// What a key file holds, as every reader of `keys/` reads it
+/// ([`read_secret_key`]).
+enum Held {
+    /// The public half of the identity in it.
+    Key(String),
+    Missing,
+    Unreadable(String),
+}
+
+fn held_key(path: &Path) -> Held {
+    match fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Held::Missing,
+        Err(e) => return Held::Unreadable(e.to_string()),
+        Ok(m) if !m.is_file() => return Held::Unreadable("it is not a file".into()),
+        Ok(_) => {}
+    }
+    let secret = match fs::read_to_string(path) {
+        Ok(text) => secret_key_line(&text),
+        Err(e) => return Held::Unreadable(e.to_string()),
+    };
+    match secret.map(|s| s.parse::<AnyIdentity>()) {
+        Some(Ok(identity)) => Held::Key(identity.to_public()),
+        Some(Err(e)) => Held::Unreadable(e.to_string()),
+        None => Held::Unreadable("it holds no secret key".into()),
+    }
+}
+
 /// Derive the key file paths for a given tenant + alias.
 pub fn key_paths(
     keys_dir: &Path,
@@ -1715,5 +1857,178 @@ mod tests {
             .unwrap()
             .identities
             .is_empty());
+    }
+
+    // --- each key file against its row (C-1) --------------------------------
+
+    /// The findings where every key has a tape sealed to it.
+    fn findings(
+        conn: &rusqlite::Connection,
+        paths: &crate::config::TapectlPaths,
+    ) -> Result<Vec<KeyFileFinding>> {
+        key_file_findings(conn, &paths.keys_dir, &|_| true)
+    }
+
+    /// A home with an operator, one public key imported for it, and the
+    /// escrow recipient.
+    fn home_with_keys(tmp: &TempDir) -> (rusqlite::Connection, crate::config::TapectlPaths, i64) {
+        let paths = crate::config::TapectlPaths::new(tmp.path().join("home"));
+        paths.ensure_dirs().unwrap();
+        let conn = crate::db::open(&paths.db_file).unwrap();
+        let op = crate::tenant::add_tenant(&conn, &paths, "op", None, true).unwrap();
+        for (alias, escrow) in [("op-friend", false), ("op-escrow", true)] {
+            let kp = generate_keypair();
+            let (print, key) = (&kp.fingerprint, &kp.public_key);
+            if escrow {
+                crate::db::queries::insert_escrow_key(&conn, op, alias, print, key, None).unwrap();
+            } else {
+                let file = tmp.path().join("friend.age.pub");
+                save_public_key(&file, key).unwrap();
+                crate::cli::key::run(
+                    &conn,
+                    &paths,
+                    &crate::cli::key::KeyCommands::Import {
+                        tenant: Some("op".into()),
+                        alias: Some("friend".into()),
+                        path: file.display().to_string(),
+                        key_type: "primary".into(),
+                        escrow: false,
+                        reactivate: false,
+                    },
+                    crate::cli::Globals::default(),
+                )
+                .unwrap();
+            }
+        }
+        assert!(
+            findings(&conn, &paths).unwrap().is_empty(),
+            "the keys as they were made"
+        );
+        (conn, paths, op)
+    }
+
+    /// The file of another key in the place of one the catalog records: the
+    /// one finding graded wrong, active or not.
+    #[test]
+    fn a_key_file_that_is_another_key_is_named() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, _) = home_with_keys(&tmp);
+        let (_, primary) = key_paths(&paths.keys_dir, "op", "primary");
+        let (_, backup) = key_paths(&paths.keys_dir, "op", "backup");
+        fs::copy(&backup, &primary).unwrap();
+        let found = findings(&conn, &paths).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].wrong);
+        assert_eq!(found[0].alias, "op-primary");
+        assert!(
+            found[0].message.contains(
+                "keys/op-primary.age.key is not the key the catalog records as \"op-primary\""
+            ),
+            "{found:?}"
+        );
+        assert!(found[0].action.contains("runbook C"), "{found:?}");
+        // Read as what it is, and no private half is told.
+        assert!(!format!("{found:?}").contains("AGE-SECRET-KEY"));
+
+        // One that cannot be read is a warning with its reason.
+        fs::write(&primary, "not a key\n").unwrap();
+        let found = findings(&conn, &paths).unwrap();
+        assert_eq!((found.len(), found[0].wrong), (1, false), "{found:?}");
+        assert!(
+            found[0].message.contains("holds no secret key"),
+            "{found:?}"
+        );
+    }
+
+    /// A private half this host wrote and no longer has: a warning, in other
+    /// words for a key no longer active. A row that does not say (from
+    /// before 2.5.0) is no finding.
+    #[test]
+    fn a_missing_private_half_is_named() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, _) = home_with_keys(&tmp);
+        for alias in ["primary", "backup"] {
+            fs::remove_file(key_paths(&paths.keys_dir, "op", alias).1).unwrap();
+        }
+        conn.execute(
+            "UPDATE encryption_keys SET is_active = 0 WHERE alias = 'op-backup'",
+            [],
+        )
+        .unwrap();
+        let found = findings(&conn, &paths).unwrap();
+        let said: Vec<_> = found.iter().map(|f| (f.alias.as_str(), f.wrong)).collect();
+        assert_eq!(said, [("op-backup", false), ("op-primary", false)]);
+        assert!(
+            found[0].message.contains("a key no longer active"),
+            "{found:?}"
+        );
+        assert!(
+            found[1]
+                .message
+                .contains("the private half of \"op-primary\" is not on this host"),
+            "{found:?}"
+        );
+        // A key rotated out that no tape in service is sealed to opens
+        // nothing: `key rotate` is the way out of a private half that is
+        // gone (runbook C, step 9), whatever its file is now.
+        let nothing = |_: &str| false;
+        let said = key_file_findings(&conn, &paths.keys_dir, &nothing).unwrap();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0].alias, "op-primary");
+        assert!(said[0].action.contains("`tapectl key rotate --tenant op`"));
+        conn.execute("UPDATE encryption_keys SET secret_on_host = NULL", [])
+            .unwrap();
+        assert!(findings(&conn, &paths).unwrap().is_empty());
+    }
+
+    /// `key import` is given a public key alone: its private half was never
+    /// here. A file put there later is still compared.
+    #[test]
+    fn an_imported_public_key_is_not() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, _) = home_with_keys(&tmp);
+        let on_host = |alias: &str| -> Option<bool> {
+            conn.query_row(
+                "SELECT secret_on_host FROM encryption_keys WHERE alias = ?1",
+                [alias],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(on_host("op-friend"), Some(false));
+        assert_eq!(on_host("op-primary"), Some(true));
+        let (_, friend) = key_paths(&paths.keys_dir, "op", "friend");
+        fs::copy(key_paths(&paths.keys_dir, "op", "primary").1, &friend).unwrap();
+        let found = findings(&conn, &paths).unwrap();
+        assert_eq!((found.len(), found[0].wrong), (1, true), "{found:?}");
+    }
+
+    /// The escrow secret is on paper: no file is looked for, even where the
+    /// row did not say so.
+    #[test]
+    fn the_escrow_row_is_not() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, _) = home_with_keys(&tmp);
+        conn.execute(
+            "UPDATE encryption_keys SET secret_on_host = 1 WHERE is_escrow = 1",
+            [],
+        )
+        .unwrap();
+        assert!(findings(&conn, &paths).unwrap().is_empty());
+    }
+
+    /// A backup of schema 1 has no `secret_on_host`: its files are still
+    /// compared, and a missing one is not judged.
+    #[test]
+    fn a_catalog_of_schema_1_is_read_too() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, _) = home_with_keys(&tmp);
+        conn.execute_batch("ALTER TABLE encryption_keys DROP COLUMN secret_on_host")
+            .unwrap();
+        let (_, primary) = key_paths(&paths.keys_dir, "op", "primary");
+        fs::remove_file(&primary).unwrap();
+        assert!(findings(&conn, &paths).unwrap().is_empty());
+        fs::copy(key_paths(&paths.keys_dir, "op", "backup").1, &primary).unwrap();
+        assert_eq!(findings(&conn, &paths).unwrap().len(), 1);
     }
 }

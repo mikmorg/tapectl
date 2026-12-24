@@ -127,6 +127,17 @@ pub fn written_stage_sets(
     Ok(out)
 }
 
+/// Whether one of the sets of [`written_stage_sets`] is sealed to
+/// `public_key`, or may be: a rebuild without the operator's or the escrow
+/// key leaves a set's recipients unrecorded, and that is not "no".
+pub fn a_tape_may_be_sealed_to(written: &BTreeMap<i64, Vec<WrittenSet>>, public_key: &str) -> bool {
+    let key = [public_key.to_string()];
+    written
+        .values()
+        .flatten()
+        .any(|(.., fps)| readable_by(fps.as_deref(), &key) != Some(false))
+}
+
 /// Those of `written` that none of `tenant_keys` can open, as
 /// `(stage_set_id, version, volume_label)`.
 fn unreadable(written: &[WrittenSet], tenant_keys: &[String]) -> Vec<(i64, i64, String)> {

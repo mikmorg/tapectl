@@ -50,6 +50,7 @@ pub fn add_tenant(
             &kp.public_key,
             "primary",
             Some("Auto-generated primary key"),
+            queries::PrivateHalf::OnThisHost,
         )?;
         events::log_created(
             &tx,
@@ -71,6 +72,7 @@ pub fn add_tenant(
             &backup_kp.public_key,
             "backup",
             Some("Auto-generated backup key"),
+            queries::PrivateHalf::OnThisHost,
         )?;
         events::log_created(
             &tx,
@@ -223,6 +225,7 @@ pub fn add_tenant_adopting(
         &identity.public_key,
         "primary",
         Some("Adopted from an existing identity file"),
+        queries::PrivateHalf::OnThisHost,
     )?;
     events::log_created(&tx, "encryption_key", key_id, &full_alias, Some(tenant_id))?;
     keys::save_adopted_keypair(&paths.keys_dir, name, ADOPTED_ALIAS, identity)?;

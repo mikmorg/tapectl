@@ -509,8 +509,10 @@ pub fn import(paths: &TapectlPaths, import_path: &str, globals: Globals) -> Resu
             kept,
             returned_to_service,
             faults,
+            keys,
         } => {
-            let faults = crate::db::maintenance::db_import_fault_lines(&faults);
+            let mut faults = crate::db::maintenance::db_import_fault_lines(&faults);
+            faults.extend(crate::db::maintenance::db_import_key_lines(&keys));
             if json_output {
                 // No key says it: said beside the document, on stderr.
                 for line in &faults {

@@ -694,7 +694,14 @@ fn run(
         } => {
             // 0 clean, 1 warnings, 2 violations — its ERRORS exit 70
             // (`cli::error_contract`, issue #408), so 2 is only ever a verdict.
-            let exit_code = cli::audit::run(&conn, &cfg, unit.as_deref(), action_plan, cli.json)?;
+            let exit_code = cli::audit::run(
+                &conn,
+                &cfg,
+                &paths.keys_dir,
+                unit.as_deref(),
+                action_plan,
+                cli.json,
+            )?;
             exit_if_nonzero(exit_code);
         }
         Commands::Report { ref command } => {

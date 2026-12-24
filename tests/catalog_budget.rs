@@ -307,7 +307,9 @@ fn run(command: Command, conn: &Connection, config: &Config) {
                 .unwrap();
         }
         Command::Audit => {
-            tapectl::cli::audit::run(conn, config, None, false, true).unwrap();
+            // A `keys/` with nothing in it: `key_files` still reads every row.
+            let keys = std::path::Path::new("/nonexistent/keys");
+            tapectl::cli::audit::run(conn, config, keys, None, false, true).unwrap();
         }
         Command::IndexBuild => {
             // A write carrying unit-0000's stage set (the first the fixture
@@ -408,8 +410,12 @@ fn budget(command: Command) -> (usize, usize, &'static [&'static str]) {
         // (measured 261 -> 262 statements at 40 units, 1221 -> 1222 at 200).
         // From `pending_marks` since migration 002, the marks of every kind
         // in that one statement (`db::marks::open`), so an import not
-        // settled (`catalog_imported`) costs no statement of its own.
-        Command::Audit => (18 + 8 * LARGE, 8, &["encryption_keys", "h", "v", "w"]),
+        // settled (`catalog_imported`) costs no statement of its own. Then
+        // C-1 (the owner's ruling of 2026-12-23): ONE more statement over the
+        // whole catalog, the keys each one's file under `keys/` is compared
+        // with (`key_files`): 19 + 8 a unit, no new full scan
+        // (`encryption_keys` is already read in full for the tenants' keys).
+        Command::Audit => (19 + 8 * LARGE, 8, &["encryption_keys", "h", "v", "w"]),
         // Per unit by design today: the unit list, then for each unit
         // under the root its policy (`policy::resolve`) and its copy count
         // — three statements a unit.

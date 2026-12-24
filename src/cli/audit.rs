@@ -9,11 +9,12 @@ use crate::policy::{self, ResolvedPolicy};
 pub fn run(
     conn: &Connection,
     config: &Config,
+    keys_dir: &std::path::Path,
     unit_filter: Option<&str>,
     action_plan: bool,
     json_output: bool,
 ) -> Result<i32> {
-    let (violations, warnings) = collect_findings(conn, config, unit_filter)?;
+    let (violations, warnings) = collect_findings_in(conn, config, Some(keys_dir), unit_filter)?;
 
     // Output
     let exit_code = if !violations.is_empty() {
@@ -213,6 +214,9 @@ struct Ctx<'a> {
     /// through to `restage_action`'s remedy wording without a second
     /// `policy::resolve` call (issue #96).
     resolved: Option<&'a ResolvedPolicy>,
+    /// The home's `keys/`, for `key_files`; `None` where a test of another
+    /// check has no home.
+    keys_dir: Option<&'a std::path::Path>,
     /// The configured collections' roots, read once (review 17 U3): a unit
     /// no tape holds that lies under one is fixed by that collection's run,
     /// the command `status` gives for it.
@@ -491,6 +495,15 @@ const CHECKS: &[Check] = &[
         },
     },
     Check {
+        // C-1 (the owner's ruling of 2026-12-23): a key file under `keys/`
+        // that is not the key the catalog records, or is gone. Scoped to
+        // the archive: one finding per key.
+        name: "key_files",
+        scope: Scope::Archive {
+            run: check_key_files,
+        },
+    },
+    Check {
         // Issue #308 (ADR-0012, 2026-10-07 item 29): a raised TapeAlert
         // on a live volume's cartridge (`policy::tape_alerts`).
         name: "tape_alert",
@@ -536,9 +549,13 @@ const CHECKS: &[Check] = &[
 /// assert on the actual finding set — `check` names, counts, which unit —
 /// rather than only the collapsed exit code, which two different finding
 /// combinations can produce identically.
-fn collect_findings(
+///
+/// `keys_dir`: the home's `keys/`, for the `key_files` check; `None` leaves
+/// that one check out.
+fn collect_findings_in(
     conn: &Connection,
     config: &Config,
+    keys_dir: Option<&std::path::Path>,
     unit_filter: Option<&str>,
 ) -> Result<(Vec<AuditFinding>, Vec<AuditFinding>)> {
     let mut warnings: Vec<AuditFinding> = Vec::new();
@@ -601,6 +618,7 @@ fn collect_findings(
         tenants: &tenants,
         written_sets: &written_sets,
         unit_filter,
+        keys_dir,
         collections: &collections,
         marks: &marks,
         copies_short: &copies_short,
@@ -2948,6 +2966,33 @@ fn check_catalog_imported(ctx: &Ctx<'_>) -> Result<Findings> {
     })
 }
 
+// KEY FILES (C-1). Each key the catalog records against its file under the
+// home's `keys/`: a file that is another key is a violation, one that is
+// missing where the catalog says it was here, or unreadable, a warning (the
+// owner's ruling of 2026-12-23). One finding per key, and no off switch.
+fn check_key_files(ctx: &Ctx<'_>) -> Result<Findings> {
+    let Some(keys_dir) = ctx.keys_dir else {
+        return Ok(Findings::default());
+    };
+    let mut out = Findings::default();
+    let sealed_to =
+        |key: &str| crate::policy::tenancy::a_tape_may_be_sealed_to(ctx.written_sets, key);
+    for f in crate::crypto::keys::key_file_findings(ctx.conn, keys_dir, &sealed_to)? {
+        let list = if f.wrong {
+            &mut out.violations
+        } else {
+            &mut out.warnings
+        };
+        list.push(AuditFinding {
+            unit: format!("key:{}", f.alias),
+            check: "key_files".into(),
+            message: f.message,
+            action: f.action,
+        });
+    }
+    Ok(out)
+}
+
 // TAPE ALERT (#308). One warning per live volume whose cartridge raised a
 // medium or unclassed TapeAlert no passed full verify STARTED after, and one
 // per drive for its cleaning and drive flags (T5, ADR-0012 item 347 Q23),
@@ -3587,6 +3632,16 @@ fn finding_json(f: &AuditFinding, severity: &str) -> serde_json::Value {
     })
 }
 
+/// [`collect_findings_in`] of a catalog whose test has no home.
+#[cfg(test)]
+fn collect_findings(
+    conn: &Connection,
+    config: &Config,
+    unit_filter: Option<&str>,
+) -> Result<(Vec<AuditFinding>, Vec<AuditFinding>)> {
+    collect_findings_in(conn, config, None, unit_filter)
+}
+
 #[cfg(test)]
 mod tests {
     //! Issue #89 / ADR-0004: `copy_count_for_unit`/`location_count_for_unit`
@@ -3597,6 +3652,116 @@ mod tests {
     //! change; these tests cover both the extracted per-unit helpers and
     //! one full `run()` pass proving the violation actually surfaces.
     use super::*;
+
+    /// The `keys/` of a catalog with no home: none of its rows says a key
+    /// file was there.
+    const NO_KEYS: &str = "/nonexistent/keys";
+
+    /// C-1: a key file that is another key is a violation, one that is gone a
+    /// warning, each naming its key; the keys as they were made are neither.
+    #[test]
+    fn a_wrong_key_file_is_a_violation_and_a_missing_one_a_warning() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = crate::config::TapectlPaths::new(tmp.path().join("home"));
+        paths.ensure_dirs().unwrap();
+        let conn = crate::db::open(&paths.db_file).unwrap();
+        crate::tenant::add_tenant(&conn, &paths, "op", None, true).unwrap();
+        let file = |alias: &str| crate::crypto::keys::key_paths(&paths.keys_dir, "op", alias).1;
+        let found = || {
+            let (violations, warnings) =
+                collect_findings_in(&conn, &Config::default(), Some(&paths.keys_dir), None)
+                    .unwrap();
+            let of = |list: Vec<AuditFinding>| -> Vec<String> {
+                list.into_iter()
+                    .filter(|f| f.check == "key_files")
+                    .map(|f| f.unit)
+                    .collect()
+            };
+            (of(violations), of(warnings))
+        };
+        assert_eq!(found(), (vec![], vec![]));
+        std::fs::copy(file("backup"), file("primary")).unwrap();
+        std::fs::remove_file(file("backup")).unwrap();
+        assert_eq!(
+            found(),
+            (
+                vec!["key:op-primary".to_string()],
+                vec!["key:op-backup".to_string()]
+            )
+        );
+        let exit = run(
+            &conn,
+            &Config::default(),
+            &paths.keys_dir,
+            None,
+            false,
+            false,
+        );
+        assert_eq!(exit.unwrap(), 2);
+    }
+
+    /// C-1: a key rotated out is asked for as long as a tape in service is
+    /// sealed to it, or may be (its recipients are not recorded); then no
+    /// longer, which is the way out for a private half that is gone.
+    #[test]
+    fn a_key_rotated_out_is_asked_for_while_a_tape_needs_it() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = crate::config::TapectlPaths::new(tmp.path().join("home"));
+        paths.ensure_dirs().unwrap();
+        let conn = crate::db::open(&paths.db_file).unwrap();
+        crate::tenant::add_tenant(&conn, &paths, "op", None, true).unwrap();
+        let public = |alias: &str| -> String {
+            conn.query_row(
+                "SELECT public_key FROM encryption_keys WHERE alias = ?1",
+                [alias],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let (primary, backup) = (public("op-primary"), public("op-backup"));
+        let file = |alias: &str| crate::crypto::keys::key_paths(&paths.keys_dir, "op", alias).1;
+        std::fs::copy(file("backup"), file("primary")).unwrap();
+        conn.execute(
+            "UPDATE encryption_keys SET is_active = 0 WHERE alias = 'op-primary'",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO units (id, uuid, name, tenant_id) VALUES (1, 'u', 'photos', 1);
+             INSERT INTO snapshots (id, unit_id, version, source_path, status)
+                 VALUES (1, 1, 1, '/p', 'current');
+             INSERT INTO stage_sets (id, snapshot_id, status, slice_size, encrypted)
+                 VALUES (1, 1, 'staged', 512, 1);
+             INSERT INTO volumes (id, label, backend_type, backend_name, capacity_bytes, status)
+                 VALUES (1, 'V1', 'lto', 'x', 100, 'sealed');
+             INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+                 VALUES (1, 1, 1, 'completed');",
+        )
+        .unwrap();
+        let named = |recipients: Option<&[&String]>| -> Vec<String> {
+            conn.execute(
+                "UPDATE stage_sets SET key_fingerprints = ?1",
+                [recipients.map(|r| serde_json::to_string(r).unwrap())],
+            )
+            .unwrap();
+            let (violations, _) =
+                collect_findings_in(&conn, &Config::default(), Some(&paths.keys_dir), None)
+                    .unwrap();
+            violations
+                .into_iter()
+                .filter(|f| f.check == "key_files")
+                .map(|f| f.unit)
+                .collect()
+        };
+        let asked = ["key:op-primary"];
+        assert_eq!(named(Some(&[&primary, &backup])), asked);
+        assert_eq!(named(None), asked);
+        assert_eq!(named(Some(&[&backup])), Vec::<String>::new());
+        // Given up, the tape needs no key.
+        conn.execute("UPDATE volumes SET status = 'retired'", [])
+            .unwrap();
+        assert_eq!(named(Some(&[&primary])), Vec::<String>::new());
+    }
 
     /// Review round 9 U7 (ADR-0012 item 359): a catalog error in the verify
     /// age query is the command's error (exit 75 when busy), not "never
@@ -3621,6 +3786,7 @@ mod tests {
             tenants: &tenants,
             written_sets: &written_sets,
             unit_filter: None,
+            keys_dir: None,
             resolved: Some(&resolved),
             collections: &collections,
             marks: &[],
@@ -3998,7 +4164,15 @@ mod tests {
     fn run_reports_a_violation_when_the_only_other_copy_is_quarantined() {
         let (conn, _unit_id) = setup_unit_with_two_volumes("audit-e2e", "quarantined");
         let config = Config::default();
-        let exit_code = run(&conn, &config, Some("audit-e2e"), false, false).unwrap();
+        let exit_code = run(
+            &conn,
+            &config,
+            NO_KEYS.as_ref(),
+            Some("audit-e2e"),
+            false,
+            false,
+        )
+        .unwrap();
         assert_eq!(
             exit_code, 2,
             "a unit with only 1 eligible copy (min_copies=2 default) must be a violation, not clean"
@@ -4606,7 +4780,7 @@ mod tests {
                  second volume must carry the same stage sets as the first"
             );
 
-            let exit_code = run(&conn, &config, None, false, false).unwrap();
+            let exit_code = run(&conn, &config, NO_KEYS.as_ref(), None, false, false).unwrap();
             assert_eq!(
                 exit_code, 1,
                 "exactly one warning class is reachable here — the compaction check — \
@@ -4835,7 +5009,15 @@ mod tests {
 
             // (c): run()'s exit code must be 2 (violation), not 0 (clean)
             // or an early Err from resolve() aborting the whole audit.
-            let exit_code = run(&conn, &config, Some("bad_policy_unit"), false, false).unwrap();
+            let exit_code = run(
+                &conn,
+                &config,
+                NO_KEYS.as_ref(),
+                Some("bad_policy_unit"),
+                false,
+                false,
+            )
+            .unwrap();
             assert_eq!(exit_code, 2);
         }
 
@@ -4939,7 +5121,15 @@ mod tests {
             assert_eq!(violations[0].unit, "excludes_typo_unit");
             assert_eq!(violations[0].check, "dirty");
 
-            let exit_code = run(&conn, &config, Some("excludes_typo_unit"), false, false).unwrap();
+            let exit_code = run(
+                &conn,
+                &config,
+                NO_KEYS.as_ref(),
+                Some("excludes_typo_unit"),
+                false,
+                false,
+            )
+            .unwrap();
             assert_eq!(exit_code, 2);
         }
 
@@ -5147,7 +5337,15 @@ mod tests {
                 w[0].action
             );
             assert_eq!(
-                run(&conn, &config, Some("released"), false, false).unwrap(),
+                run(
+                    &conn,
+                    &config,
+                    NO_KEYS.as_ref(),
+                    Some("released"),
+                    false,
+                    false
+                )
+                .unwrap(),
                 1
             );
         }
@@ -6235,8 +6433,9 @@ mod tests {
     fn drill_age_warns_with_none_and_with_an_old_one_and_is_quiet_after_a_fresh_one() {
         let conn = crate::db::open_memory().unwrap();
         let mut config = Config::default();
-        let exit =
-            |conn: &Connection, config: &Config| run(conn, config, None, false, false).unwrap();
+        let exit = |conn: &Connection, config: &Config| {
+            run(conn, config, NO_KEYS.as_ref(), None, false, false).unwrap()
+        };
         let drill_warnings = |conn: &Connection, config: &Config| {
             collect_findings(conn, config, None)
                 .unwrap()
@@ -6320,10 +6519,16 @@ mod tests {
                 .map(|f| (f.check.clone(), f.message.clone()))
                 .collect::<Vec<_>>()
         );
-        assert_eq!(run(&conn, &config, None, false, false).unwrap(), 1);
+        assert_eq!(
+            run(&conn, &config, NO_KEYS.as_ref(), None, false, false).unwrap(),
+            1
+        );
         conn.execute("INSERT INTO drills (volume_id) VALUES (1)", [])
             .unwrap();
-        assert_eq!(run(&conn, &config, None, false, false).unwrap(), 0);
+        assert_eq!(
+            run(&conn, &config, NO_KEYS.as_ref(), None, false, false).unwrap(),
+            0
+        );
     }
 
     /// r33 ruling 6: one advisory finding per open mark, on every run, with
@@ -6371,7 +6576,7 @@ mod tests {
             );
         }
         assert!(
-            run(&conn, &config, None, false, true).unwrap() >= 1,
+            run(&conn, &config, NO_KEYS.as_ref(), None, false, true).unwrap() >= 1,
             "exit 1 or more"
         );
         conn.execute("UPDATE volumes SET status = 'retired'", [])
@@ -6434,7 +6639,7 @@ mod tests {
                 assert!(found[0].action.contains(part), "{}", found[0].action);
             }
         }
-        assert!(run(&conn, &config, None, false, true).unwrap() >= 1);
+        assert!(run(&conn, &config, NO_KEYS.as_ref(), None, false, true).unwrap() >= 1);
         let (_, of_a_unit) = collect_findings(&conn, &config, Some("no-such")).unwrap_or_default();
         assert!(of_a_unit.iter().all(|f| f.check != "catalog_imported"));
 
@@ -8912,13 +9117,29 @@ mod tests {
                 "positive control: unanswered, it warns"
             );
             assert_eq!(
-                run(&conn, &Config::default(), None, false, true).unwrap(),
+                run(
+                    &conn,
+                    &Config::default(),
+                    NO_KEYS.as_ref(),
+                    None,
+                    false,
+                    true
+                )
+                .unwrap(),
                 1
             );
             q36_cleaned(&conn, a, "HUJ808A5L4", at);
             assert_eq!(q36_found(&conn), [], "cleaned at {at}");
             assert_eq!(
-                run(&conn, &Config::default(), None, false, true).unwrap(),
+                run(
+                    &conn,
+                    &Config::default(),
+                    NO_KEYS.as_ref(),
+                    None,
+                    false,
+                    true
+                )
+                .unwrap(),
                 0
             );
         }
@@ -9041,7 +9262,15 @@ mod tests {
             q36_cleaned(&conn, a, "HUJ808A5L4", "2026-10-06 09:00:00");
             assert_eq!(q36_found(&conn), want, "flag {code} after a cleaning");
             assert_eq!(
-                run(&conn, &Config::default(), None, false, true).unwrap(),
+                run(
+                    &conn,
+                    &Config::default(),
+                    NO_KEYS.as_ref(),
+                    None,
+                    false,
+                    true
+                )
+                .unwrap(),
                 1,
                 "flag {code}: audit still warns"
             );
@@ -9122,6 +9351,7 @@ mod tests {
             "last_verify_failed",
             "version_conflict",
             "catalog_imported",
+            "key_files",
         ];
 
         #[test]
@@ -9145,8 +9375,8 @@ mod tests {
             // four range invariants (#478, X27).
             assert_eq!(
                 names.len(),
-                25,
-                "expected 11 per-unit + 14 archive-wide CHECKS rows, got: {names:?}"
+                26,
+                "expected 11 per-unit + 15 archive-wide CHECKS rows, got: {names:?}"
             );
 
             for &known in KNOWN_CHECK_NAMES {

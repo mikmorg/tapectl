@@ -265,7 +265,15 @@ impl Home {
 
     /// `audit`'s exit code, as the command returns it.
     fn audit_exit(&self) -> i32 {
-        crate::cli::audit::run(&self.conn, &self.config, None, false, true).unwrap()
+        crate::cli::audit::run(
+            &self.conn,
+            &self.config,
+            "/nonexistent/keys".as_ref(),
+            None,
+            false,
+            true,
+        )
+        .unwrap()
     }
 }
 

@@ -460,6 +460,7 @@ pub fn run(
                 &primary.public_key,
                 "primary",
                 None,
+                queries::PrivateHalf::OnThisHost,
             )?;
             events::log_created(&tx, "encryption_key", p_id, &p_alias, Some(t.id))?;
             let b_id = queries::insert_key(
@@ -470,6 +471,7 @@ pub fn run(
                 &backup.public_key,
                 "backup",
                 None,
+                queries::PrivateHalf::OnThisHost,
             )?;
             events::log_created(&tx, "encryption_key", b_id, &b_alias, Some(t.id))?;
             tx.commit()?;
@@ -584,6 +586,7 @@ pub fn run(
                     &pub_key,
                     key_type,
                     None,
+                    queries::PrivateHalf::Elsewhere,
                 )?;
                 events::log_created(&tx, "encryption_key", key_id, &full_alias, Some(t.id))?;
 
@@ -666,6 +669,7 @@ fn register_key(
         &kp.public_key,
         key_type,
         description,
+        queries::PrivateHalf::OnThisHost,
     )?;
     events::log_created(&tx, "encryption_key", key_id, full_alias, Some(tenant_id))?;
     tx.commit()?;
