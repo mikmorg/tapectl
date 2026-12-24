@@ -349,6 +349,75 @@ fn step_7_asks_for_written_again_after_an_interrupted_run() {
     assert!(!out.contains(ASKED), "asked once it was answered: {out}");
 }
 
+/// An `init` that refuses has minted nothing, so it leaves no "not confirmed"
+/// mark: followed as its words say (the backup imported), the re-run finds the
+/// home initialised and goes on, with no question about a secret that never
+/// was, and no advice to set the archive's home aside. An `init` that failed
+/// after it made the catalog may have printed one: the mark stays.
+#[test]
+fn step_7_forgets_the_escrow_question_of_an_init_that_made_nothing() {
+    let rig = Rig::new();
+    let step7 = |tapectl: &str| {
+        format!(
+            "scripts/first-run.sh --no-service-user --work-dir {} --from 7 --to 7 --home {} \
+             --tapectl {tapectl} --staging {}",
+            rig.p("work").display(),
+            rig.p("home/a").display(),
+            rig.p("work").display(),
+        )
+    };
+    let real = env!("CARGO_BIN_EXE_tapectl");
+    let mark = rig.p("state/tapectl/escrow-not-confirmed");
+    let tapectl = |args: &[&str]| {
+        let mut c = Command::new(real);
+        c.arg("--home").arg(rig.p("home/a")).args(args);
+        let o = rig.spawn(c, None);
+        assert!(o.status.success(), "{args:?}: {:?}", text(&o));
+    };
+    // The archive's home, its backup, and then its catalog lost.
+    tapectl(&["init", "--operator", "fr-tester"]);
+    let backup = rig.p("backup.db");
+    tapectl(&["db", "backup", backup.to_str().unwrap()]);
+    for file in ["tapectl.db", "tapectl.db-wal", "tapectl.db-shm"] {
+        let _ = std::fs::remove_file(rig.p("home/a").join(file));
+    }
+
+    let o = rig.on_a_terminal(&step7(real), &["no"]);
+    let out = redacted(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(
+        out.contains("db import") && out.contains("init did not finish"),
+        "init's own refusal, and the stop: {out}"
+    );
+    assert!(!out.contains("<SECRET>"), "{out}");
+    assert!(!mark.exists(), "nothing was minted: {out}");
+
+    tapectl(&["--yes", "db", "import", backup.to_str().unwrap()]);
+    let o = rig.on_a_terminal(&step7(real), &["no"]);
+    let out = redacted(&o);
+    assert!(o.status.success(), "{out}");
+    assert!(out.contains("already initialised"), "{out}");
+    assert!(
+        !out.contains("An earlier run minted") && !out.contains("move the home aside"),
+        "{out}"
+    );
+
+    // The control: a catalog made, then a failure.
+    std::fs::remove_dir_all(rig.p("home/a")).unwrap();
+    let failing = rig.stub(
+        "inst/tapectl",
+        &format!(
+            "case \"$*\" in *' init '*) mkdir -p {home} && : > {home}/tapectl.db; exit 1;; esac\n\
+             exec {real} \"$@\"",
+            home = rig.p("home/a").display()
+        ),
+    );
+    let o = rig.on_a_terminal(&step7(failing.to_str().unwrap()), &["no"]);
+    let out = redacted(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(mark.exists(), "the secret may have been printed: {out}");
+}
+
 /// Item 337: step 7 refuses an X25519 escrow public key (ESCROW_PUBLIC_KEY,
 /// `--escrow-public-key`) with the binary's own refusal, from init's dry run,
 /// before the paper is asked for and before anything is created. A

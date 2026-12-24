@@ -1902,9 +1902,10 @@ install_tape_lock_dir
 FR_CMD="scripts/first-run.sh"
 [ "$PROFILE_GIVEN" = 0 ] || FR_CMD+=" --profile $(printf %q "${PROFILE:-none}")"
 # The home whose minted escrow secret was printed and not yet confirmed as
-# written down: written before a minting init, removed at `written`. A run
-# stopped in between (Ctrl-C, a dropped terminal) leaves it, and the re-run,
-# which finds the home initialised, asks again (review 2 of r31-a, S1).
+# written down: written before a minting init, removed at `written`, and by an
+# init that refused or failed before it made the catalog, which minted nothing.
+# A run stopped in between (Ctrl-C, a dropped terminal) leaves it, and the
+# re-run, which finds the home initialised, asks again (review 2 of r31-a, S1).
 ESCROW_MARK="$(dirname "$LOG")/escrow-not-confirmed"
 # escrow_on_paper: nothing goes on until the word is typed; then the mark goes.
 escrow_on_paper() {
@@ -2027,7 +2028,11 @@ EOF
   note "PAPER READY? The escrow secret appears exactly once, next."
   confirm "Run init now? (type y — Enter means no, nothing has been created)" || die "stopped before init: nothing was minted or written. Re-run with --from $STEP and answer y when the paper is ready"
   [ -n "$ADOPT" ] || [ "$AUTO" = 1 ] || printf '%s\n' "$EFFECTIVE_HOME" >"$ESCROW_MARK"
-  run_nolog tc "${INIT_ARGS[@]}"
+  run_nolog tc "${INIT_ARGS[@]}" || {
+    _rc=$?
+    svc_test -e "$EFFECTIVE_HOME/tapectl.db" || rm -f "$ESCROW_MARK"
+    die "init did not finish (exit $_rc; read the reason above). Follow it, then re-run with --from $STEP"
+  }
   # FR-2: a minted secret is shown once, so nothing scrolls it away before it
   # is on paper. Under --auto, --mint-escrow was the consent (item 188) and
   # nobody is there to answer.
