@@ -11,7 +11,7 @@ use rusqlite::{params, Connection};
 use tracing::{info, warn};
 
 use crate::config::TapectlPaths;
-use crate::db::{events, search_index};
+use crate::db::{events, invariants, search_index};
 use crate::error::{Result, TapectlError};
 pub use crate::policy::coverage::ReturnedToService;
 
@@ -437,6 +437,8 @@ pub enum Import {
         /// that this dry run could not read ([`previewed_return`]): the list
         /// above may miss what they hold.
         later_changes_unread: Option<String>,
+        /// What `db fsck` would find in the source ([`faults_of`]).
+        faults: Vec<String>,
     },
     /// The source is the live catalog now.
     Imported {
@@ -448,6 +450,8 @@ pub enum Import {
         /// listed them; `None` when there was no catalog to compare the
         /// source with, or the two could not be compared.
         returned_to_service: Option<Vec<ReturnedToService>>,
+        /// What `db fsck` finds in it ([`faults_of`]).
+        faults: Vec<String>,
     },
 }
 
@@ -574,6 +578,7 @@ fn db_import_stepping(
         }
     }
     let checked = crate::db::check_import_source(source)?;
+    let faults = crate::db::with_read_only(source, |conn| faults_of(conn, checked.index_damaged))?;
     let live_exists = live.symlink_metadata().is_ok();
     let now = chrono::Utc::now();
     let kept = kept_catalog_path(live, now);
@@ -616,6 +621,7 @@ fn db_import_stepping(
             kept: live_exists.then_some(kept_display),
             returned_to_service: returned,
             later_changes_unread,
+            faults,
         });
     }
 
@@ -643,6 +649,7 @@ fn db_import_stepping(
         kept_fact,
     ];
     facts.extend(db_import_returned_facts(import_path, returned));
+    facts.extend(db_import_fault_facts(import_path, &faults));
     if doubt_kept {
         facts.push(
             "the catalog here was itself put back by an import that was compared with \
@@ -737,7 +744,48 @@ fn db_import_stepping(
         source_schema_version: checked.schema_version,
         kept: live_exists.then_some(kept_display),
         returned_to_service: compared.map(|c| c.returned),
+        faults,
     })
+}
+
+/// What `db fsck` finds in a catalog that passes SQLite's integrity check,
+/// asked of a backup before it is imported: rows whose parent is gone, a
+/// search index that is damaged (`index_damaged`, which its integrity check
+/// said) or has not the paths' count, and the contradictions of
+/// [`crate::db::invariants`]. Reads only, and takes no lock, so FTS5's own
+/// comparison is `db fsck`'s to make, after the import.
+fn faults_of(conn: &Connection, index_damaged: bool) -> Result<Vec<String>> {
+    let mut faults = foreign_key_check_issues(conn)?;
+    let counts = search_index::counts(conn)?;
+    if index_damaged || counts.paths != counts.indexed {
+        faults.push(search_index::finding(counts));
+    }
+    faults.extend(invariants::findings(conn)?.findings);
+    Ok(faults)
+}
+
+/// The consent facts for a backup's faults ([`faults_of`]): none is a reason
+/// to refuse it, which may be the only one there is.
+pub fn db_import_fault_facts(import_path: &str, faults: &[String]) -> Vec<String> {
+    faults
+        .iter()
+        .map(|fault| format!("{import_path} has a fault `tapectl db fsck` names: {fault}"))
+        .collect()
+}
+
+/// The closing lines for the same faults, once the backup is the catalog.
+pub fn db_import_fault_lines(faults: &[String]) -> Vec<String> {
+    if faults.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![format!(
+        "the catalog imported has {} of its own, which came with the backup. `tapectl db \
+         fsck` names {} and says what can be done:",
+        crate::render::plural(faults.len() as i64, "fault", "faults"),
+        if faults.len() == 1 { "it" } else { "them" }
+    )];
+    lines.extend(faults.iter().map(|fault| format!("  {fault}")));
+    lines
 }
 
 /// Write into `incoming`, the copy of `source` that is about to be the live
@@ -1224,7 +1272,8 @@ fn copy_database_in_one_step(
 /// The file search index is compared with the paths it indexes
 /// ([`crate::db::search_index`]), which SQLite's integrity check does not do;
 /// `repair` makes it again, and since that loses nothing it is not counted in
-/// `repaired`.
+/// `repaired`. Then the contradictions no schema rule stops
+/// ([`crate::db::invariants`]): findings only, which `repair` leaves alone.
 ///
 /// `dry_run` (issue #247) only changes anything when `repair` is also true:
 /// the violation report above is computed either way (it is itself the
@@ -1278,9 +1327,16 @@ pub fn db_fsck(conn: &Connection, repair: bool, dry_run: bool) -> Result<FsckRep
         if let Some(counts) = index_differs {
             report.issues.push(search_index::finding(counts));
         }
+        let read = invariants::findings(conn)?;
+        report.notes.extend(read.notes);
+        if !read.findings.is_empty() {
+            report.issues.extend(read.findings);
+            report.notes.push(invariants::WAY_ON.into());
+        }
     } else {
         report.notes.push(
-            "the file search index was not checked: the catalog fails SQLite's integrity check"
+            "the file search index and the catalog's own rules were not checked: the catalog \
+             fails SQLite's integrity check"
                 .into(),
         );
     }
@@ -4092,5 +4148,95 @@ mod tests {
         let report = db_fsck(&conn, false, false).unwrap();
         assert_eq!(report.issues.len(), 1, "{:?}", report.issues);
         writer.execute_batch("ROLLBACK").unwrap();
+    }
+
+    /// A contradiction is a finding with its way on, exit 1, and nothing
+    /// `--repair` touches.
+    #[test]
+    fn fsck_names_a_contradiction_and_repair_leaves_it() {
+        let dir = TempDir::new().unwrap();
+        let conn = crate::db::open(&indexed_catalog(&dir)).unwrap();
+        conn.execute("UPDATE units SET encrypt = 5", []).unwrap();
+        for repair in [false, true] {
+            let report = db_fsck(&conn, repair, false).unwrap();
+            assert!(report.integrity_ok);
+            assert_eq!(
+                report.issues,
+                vec!["unit photos has a yes-or-no value that is neither: encrypt is 5"]
+            );
+            assert_eq!(report.notes, vec![invariants::WAY_ON]);
+            assert_eq!(crate::cli::db::fsck_exit_code(&report), 1);
+        }
+    }
+
+    /// `db import` asks the same of the backup, before it replaces anything:
+    /// each fault is a fact in the question, and is said again once the
+    /// backup is the catalog. None refuses it. A backup of schema 1, which
+    /// has no table of marks, is asked what it can be.
+    #[test]
+    fn import_shows_what_fsck_would_find_in_the_backup() {
+        for schema_1 in [false, true] {
+            let src = TempDir::new().unwrap();
+            let path = src.path().join("old.db");
+            let conn = if schema_1 {
+                let mut conn = Connection::open(&path).unwrap();
+                crate::db::migrate_to(&mut conn, Some(1)).unwrap();
+                conn
+            } else {
+                crate::db::open(&path).unwrap()
+            };
+            conn.execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 INSERT INTO tenants (id, name) VALUES (1, 'acme');
+                 INSERT INTO units (id, uuid, name, tenant_id, encrypt)
+                     VALUES (1, 'u-1', 'photos', 1, 5);
+                 INSERT INTO paths (unit_id, path) VALUES (1, 'a.jpg');
+                 INSERT INTO paths_fts(paths_fts) VALUES('delete-all');
+                 INSERT INTO cartridge_volumes (cartridge_id, volume_id) VALUES (7, 8);",
+            )
+            .unwrap();
+            drop(conn);
+            let home = TempDir::new().unwrap();
+            let paths = crate::config::TapectlPaths::new(home.path().to_path_buf());
+            let source = path.to_str().unwrap();
+            let expected = [
+                "1 row in cartridge_volumes references missing volumes",
+                "the file search index does not match",
+                "unit photos has a yes-or-no value that is neither",
+            ];
+            let Import::Previewed { faults, .. } =
+                db_import(&paths, source, true, &mut yes).unwrap()
+            else {
+                panic!("a dry run");
+            };
+            for what in expected {
+                assert!(
+                    faults.iter().any(|f| f.contains(what)),
+                    "{what}: {faults:?}"
+                );
+            }
+            let mut asked = Vec::new();
+            let mut consent = |_: &str, facts: &[String]| -> Result<()> {
+                asked = facts.to_vec();
+                Ok(())
+            };
+            let Import::Imported { faults, .. } =
+                db_import(&paths, source, false, &mut consent).unwrap()
+            else {
+                panic!("an import");
+            };
+            let lines = db_import_fault_lines(&faults);
+            for what in expected {
+                assert!(
+                    asked
+                        .iter()
+                        .any(|f| f.contains("has a fault `tapectl db fsck` names")
+                            && f.contains(what)),
+                    "{what}: {asked:?}"
+                );
+                assert!(lines.iter().any(|l| l.contains(what)), "{what}: {lines:?}");
+            }
+            assert!(db_import_fault_lines(&[]).is_empty());
+        }
     }
 }

@@ -334,6 +334,43 @@ pub fn import_doubt(conn: &Connection) -> Result<ImportDoubt> {
     Ok(doubt)
 }
 
+/// What is contradictory in the open marks themselves, for `db fsck`: a kind
+/// this build does not know, which no command of it shows or settles, and a
+/// volume marked by an import that is not open, which the floor would go on
+/// holding in doubt with no import to settle. `None` where the catalog has
+/// no such table yet (schema 1).
+pub fn contradictions(conn: &Connection) -> Result<Option<Vec<String>>> {
+    if !has_the_table(conn)? {
+        return Ok(None);
+    }
+    let known = Kind::ALL
+        .iter()
+        .map(|k| format!("'{}'", k.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT 'a pending mark of a kind this tapectl does not know (' || quote(m.kind) || ')'
+                || CASE WHEN v.label IS NULL THEN '' ELSE ' on volume ' || v.label END
+           FROM pending_marks m LEFT JOIN volumes v ON v.id = m.volume_id
+          WHERE m.settled_at IS NULL AND m.kind NOT IN ({known})
+         UNION ALL
+         SELECT 'volume ' || COALESCE(v.label, '?') || ' is marked as brought back by an import \
+                of ' || quote(m.subject_name) || ' that is not itself open'
+           FROM pending_marks m LEFT JOIN volumes v ON v.id = m.volume_id
+          WHERE m.settled_at IS NULL AND m.kind = '{returned}'
+            AND NOT EXISTS (SELECT 1 FROM pending_marks i
+                             WHERE i.kind = '{import}' AND i.subject = m.subject
+                               AND i.settled_at IS NULL)",
+        returned = Kind::ImportReturned.as_str(),
+        import = Kind::Import.as_str(),
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let found = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Some(found))
+}
+
 /// A SQL text: what the catalog an import replaced said of the volume
 /// `volume_id_expr` (`retired`, `erased`, `quarantined`) which that import
 /// brought back into service, while it is not settled; NULL for any other

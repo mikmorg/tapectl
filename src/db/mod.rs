@@ -3,6 +3,7 @@ pub mod catalog_snapshot;
 pub mod events;
 pub mod export;
 pub mod files;
+pub mod invariants;
 pub mod maintenance;
 pub mod marks;
 pub mod models;
@@ -475,6 +476,9 @@ pub struct ImportSource {
     pub schema_version: i64,
     /// This binary's [`latest_schema_version`].
     pub latest: i64,
+    /// Its file search index is damaged, and nothing else is
+    /// ([`search_index::Integrity::OnlyTheIndex`]).
+    pub index_damaged: bool,
 }
 
 /// The tables every catalog of tapectl's has had since migration 001. A file
@@ -549,7 +553,8 @@ fn check_import_conn(
                 .collect::<rusqlite::Result<Vec<_>>>()
         })
         .map_err(|e| refuse(format!("it does not read as an SQLite database ({e})")))?;
-    if search_index::integrity(&integrity) == search_index::Integrity::Damaged {
+    let integrity_said = search_index::integrity(&integrity);
+    if integrity_said == search_index::Integrity::Damaged {
         let shown: Vec<&str> = integrity.iter().take(3).map(String::as_str).collect();
         let more = if integrity.len() > shown.len() {
             format!(" (and {} more)", integrity.len() - shown.len())
@@ -620,6 +625,7 @@ fn check_import_conn(
     Ok(ImportSource {
         schema_version,
         latest,
+        index_damaged: integrity_said == search_index::Integrity::OnlyTheIndex,
     })
 }
 

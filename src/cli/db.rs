@@ -439,11 +439,16 @@ pub fn import(paths: &TapectlPaths, import_path: &str, globals: Globals) -> Resu
             kept,
             returned_to_service,
             later_changes_unread,
+            faults,
         } => {
+            let faults = crate::db::maintenance::db_import_fault_facts(import_path, &faults);
             if json_output {
                 // No key says it: said beside the document, on stderr.
                 if let Some(unread) = &later_changes_unread {
                     crate::progress::say(&format!("warning: {unread}"));
+                }
+                for fault in &faults {
+                    crate::progress::say(&format!("warning: {fault}"));
                 }
                 crate::render::print_json(&serde_json::json!({
                     "source": import_path, "destination": destination, "dry_run": true,
@@ -467,14 +472,23 @@ pub fn import(paths: &TapectlPaths, import_path: &str, globals: Globals) -> Resu
                 if let Some(unread) = &later_changes_unread {
                     println!("  {unread}");
                 }
+                for fault in &faults {
+                    println!("  {fault}");
+                }
             }
         }
         Import::Imported {
             source_schema_version,
             kept,
             returned_to_service,
+            faults,
         } => {
+            let faults = crate::db::maintenance::db_import_fault_lines(&faults);
             if json_output {
+                // No key says it: said beside the document, on stderr.
+                for line in &faults {
+                    crate::progress::say(line);
+                }
                 crate::render::print_json(&serde_json::json!({
                     "source": import_path, "status": "imported",
                     "source_schema_version": source_schema_version,
@@ -487,6 +501,9 @@ pub fn import(paths: &TapectlPaths, import_path: &str, globals: Globals) -> Resu
                     kept.as_deref(),
                     returned_to_service.as_deref(),
                 ) {
+                    println!("{line}");
+                }
+                for line in &faults {
                     println!("{line}");
                 }
             }
