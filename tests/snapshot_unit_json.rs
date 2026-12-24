@@ -180,6 +180,36 @@ fn snapshot_diff_of_a_staged_and_an_unstaged_version_is_not_all_modified() {
     assert_eq!(v["files"]["modified"][0]["path"], "b.txt", "{v}");
 }
 
+/// C-2: an edit at the same size within the second of the snapshot is a new
+/// version (it was `unchanged`, and never archived), and the diff names it.
+#[test]
+fn an_edit_in_the_same_second_is_a_new_version() {
+    let (home, _root, d) = unit_v1(&["a.txt", "b.txt"]);
+    let file = d.join("a.txt");
+    let then = std::fs::metadata(&file).unwrap().modified().unwrap();
+    let since = then.duration_since(std::time::UNIX_EPOCH).unwrap();
+    let millis = if since.subsec_millis() < 500 {
+        900
+    } else {
+        100
+    };
+    std::fs::write(&file, "two").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(
+            std::time::UNIX_EPOCH
+                + std::time::Duration::from_secs(since.as_secs())
+                + std::time::Duration::from_millis(millis),
+        )
+        .unwrap();
+    ok(home.path(), &["snapshot", "create", "u1"]);
+    let v = diff_json(home.path());
+    assert_eq!(v["modified"], 1, "{v}");
+    assert_eq!(v["files"]["modified"][0]["path"], "a.txt", "{v}");
+}
+
 /// Q75, U1: two unstaged versions; a same-size edit with a new mtime is
 /// modified (size alone, with both hashes NULL, read it as unchanged).
 #[test]

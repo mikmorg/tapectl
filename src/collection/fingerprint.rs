@@ -34,7 +34,6 @@
 //! "walk, then compare" convenience wrapper every *Dirty* caller uses.
 
 use std::collections::{HashMap, HashSet};
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use rusqlite::Connection;
@@ -204,7 +203,7 @@ pub(super) fn walk_fingerprint(
         out.push(FileStamp {
             path: rel,
             size_bytes: meta.len() as i64,
-            mtime_ns: crate::db::files::mtime_ns_from_secs(meta.mtime()),
+            mtime_ns: crate::db::files::mtime_ns_of(&meta),
         });
     }
     out.sort();
@@ -1481,17 +1480,12 @@ mod tests {
 
         // The junk file changes (still excluded, still not tracked) — a
         // SIZE-changing edit, deliberately not just a same-size content
-        // swap: `walk_fingerprint`'s `mtime_ns` is `meta.mtime()`
-        // truncated to whole SECONDS (chrono::DateTime::from_timestamp(_,
-        // 0)), so a same-size rewrite that lands within the same
-        // wall-clock second as `snapshot_create` produces an IDENTICAL
-        // mtime_size fingerprint regardless of whether exclusion filtering
-        // runs at all — that would make this assertion pass for the wrong
-        // reason (a genuine risk caught by mutation-testing this test: it
-        // originally used a same-size edit and kept passing even with the
-        // matcher neutralized to always return `false`). A size change is
-        // unambiguously visible to mtime_size with no timing dependency,
-        // so this assertion only passes when exclusion is what's actually
+        // swap: a rewrite inside one tick of the filesystem's clock keeps
+        // its mtime, and the assertion would then pass whether exclusion
+        // filtering runs or not (caught by mutation-testing this test). A
+        // size change is unambiguously visible to mtime_size with no timing
+        // dependency, so this assertion only passes when exclusion is what's
+        // actually
         // keeping the unit clean. Must stay clean, not just be clean once.
         std::fs::write(
             tmp.path().join("junk.tmp"),

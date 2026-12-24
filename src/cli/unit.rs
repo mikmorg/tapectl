@@ -972,14 +972,12 @@ pub fn check_integrity(conn: &Connection, unit_name: &str) -> Result<IntegrityRe
             continue;
         }
         let meta = fs::metadata(&full_path)?;
-        // ADR-0012 item 208: an edit moves the mtime, damage does not. The
-        // walk records whole seconds (`mtime_ns_from_secs`), so the live
-        // file is read at the same resolution.
-        let mtime_moved = {
-            use std::os::unix::fs::MetadataExt;
-            let now = crate::db::files::mtime_ns_from_secs(meta.mtime());
-            recorded_mtime.is_some_and(|then| now != Some(then))
-        };
+        // ADR-0012 item 208: an edit moves the mtime, damage does not.
+        let mtime_moved = recorded_mtime.is_some()
+            && !crate::db::files::mtime_agrees(
+                *recorded_mtime,
+                crate::db::files::mtime_ns_of(&meta),
+            );
         if meta.len() as i64 != *expected_size {
             // ADR-0012 item 224: the mtime decides a size change too. A size
             // change whose mtime moved since the snapshot is an edit,
@@ -2776,6 +2774,53 @@ pub(crate) mod command_tests {
             (1.into(), 0.into())
         );
         assert_eq!(json["details"][0]["status"], "CHANGED");
+    }
+
+    /// An edit in the second of the snapshot is CHANGED, not BITROT: the
+    /// version's mtime has the fraction. Recorded in whole seconds, as 2.4.0
+    /// did, the two cannot be told apart, and it is still called damage.
+    #[test]
+    fn a_same_second_edit_is_changed_not_bitrot() {
+        for (then, now, status) in [
+            (
+                1_788_264_000_000_000_007_i64,
+                1_788_264_000_500_000_000,
+                "CHANGED",
+            ),
+            (
+                1_788_264_000_000_000_000,
+                1_788_264_000_500_000_000,
+                "BITROT",
+            ),
+            (
+                1_788_264_000_500_000_000,
+                1_788_264_000_500_000_000,
+                "BITROT",
+            ),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let f = tmp.path().join("f.txt");
+            std::fs::write(&f, b"HELLO").unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&f)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_nanos(now))
+                .unwrap();
+            let (conn, v1) = setup_conn_with_unit(tmp.path().to_str().unwrap());
+            insert_file_with_mtime(
+                &conn,
+                v1,
+                "f.txt",
+                5,
+                &direct_old_style_hash(b"hello"),
+                Some(0),
+            );
+            conn.execute("UPDATE file_versions SET mtime_ns = ?1", [then])
+                .unwrap();
+            let report = check_integrity(&conn, "unit1").unwrap();
+            assert_eq!(report.details[0].status, status, "{then} {now}");
+        }
     }
 
     /// ...and a size change at the recorded mtime stays SIZE_MISMATCH,

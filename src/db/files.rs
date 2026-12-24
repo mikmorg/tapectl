@@ -144,14 +144,65 @@ pub fn sha256_column(value: Option<Vec<u8>>) -> Option<String> {
     value.map(|b| sha256_to_hex(&b))
 }
 
-/// Whole seconds since the epoch -> `mtime_ns`. The walks record whole
-/// seconds, so a recorded version and a fresh walk compare equal.
-pub fn mtime_ns_from_secs(secs: i64) -> Option<i64> {
-    secs.checked_mul(1_000_000_000)
+const SECOND: i64 = 1_000_000_000;
+
+/// A file's `mtime_ns`, as both walks record it: to the nanosecond, so that
+/// an edit in the second of the snapshot is seen. `None` for a time no
+/// nanosecond count in an i64 holds (before 1677-09-21 or after 2262-04-11).
+///
+/// tapectl 2.4.0 and before recorded whole seconds, so what is read back is
+/// compared by [`mtime_agrees`], never by `==`.
+pub fn mtime_ns_of(meta: &std::fs::Metadata) -> Option<i64> {
+    use std::os::unix::fs::MetadataExt;
+    meta.mtime()
+        .checked_mul(SECOND)?
+        .checked_add(meta.mtime_nsec())
+}
+
+/// Whether two recorded or walked mtimes are the same file time: equal, or
+/// one of them a whole second and the other inside it. A version recorded by
+/// tapectl 2.4.0 or before, and the tapes it wrote, have whole seconds, and
+/// the file they are of has not changed since.
+///
+/// What that costs: a file whose time IS a whole second (an archive's
+/// member, a copy made by a tool that drops the fraction) and is edited in
+/// that very second still agrees, as every file did before.
+///
+/// [`mtime_agrees_sql`] is the same rule in SQL.
+pub fn mtime_agrees(a: Option<i64>, b: Option<i64>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            a == b
+                || (a % SECOND == 0 && a.div_euclid(SECOND) == b.div_euclid(SECOND))
+                || (b % SECOND == 0 && a.div_euclid(SECOND) == b.div_euclid(SECOND))
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// [`mtime_agrees`] of two columns, a SQL boolean and never NULL.
+fn mtime_agrees_sql(a: &str, b: &str) -> String {
+    let in_the_second_of = |whole: &str, other: &str| {
+        format!("({whole} % {SECOND} = 0 AND {other} >= {whole} AND {other} - {whole} < {SECOND})")
+    };
+    format!(
+        "({a} IS {b} OR COALESCE({} OR {}, 0))",
+        in_the_second_of(a, b),
+        in_the_second_of(b, a)
+    )
+}
+
+/// Whole seconds since the epoch -> `mtime_ns`, as 2.4.0 and before recorded
+/// every file's.
+#[cfg(test)]
+pub(crate) fn mtime_ns_from_secs(secs: i64) -> Option<i64> {
+    secs.checked_mul(SECOND)
 }
 
 /// `mtime_ns` -> the RFC 3339 text tapectl has always shown and the on-tape
-/// `catalog.db` carries (`2026-09-01T12:00:00+00:00` for a whole second).
+/// `catalog.db` carries (`2026-09-01T12:00:00+00:00` for a whole second,
+/// with the fraction for any other).
 pub fn mtime_ns_to_rfc3339(ns: i64) -> Option<String> {
     let secs = ns.div_euclid(1_000_000_000);
     let nanos = ns.rem_euclid(1_000_000_000) as u32;
@@ -165,7 +216,7 @@ pub fn mtime_ns_to_rfc3339(ns: i64) -> Option<String> {
 ///
 /// `Ok(None)` for a time the walk spelled before migration 030 but that no
 /// nanosecond count in an i64 holds (before 1677-09-21 or after 2262-04-11):
-/// the walk records no mtime for such a file now ([`mtime_ns_from_secs`]),
+/// the walk records no mtime for such a file now ([`mtime_ns_of`]),
 /// so `None` is what a fresh walk of the same file gives, and a DR rebuild
 /// must not fail over one far-off timestamp.
 #[cfg(test)]
@@ -300,7 +351,8 @@ pub struct ListComparison {
     pub changed: i64,
     /// Regular files both hold where a side records no sha256.
     pub unhashed: i64,
-    /// Paths both hold, directories aside, with another mtime.
+    /// Paths both hold, directories aside, with another mtime
+    /// ([`mtime_agrees`]).
     pub mtime_moved: i64,
     /// The catalog's size of the unit's dotfile less the tape's.
     pub dotfile_delta: i64,
@@ -340,10 +392,11 @@ pub fn compare_version(
                         COALESCE(SUM(t.kind = 1 AND fv.kind = 1 AND t.path <> ?3
                                      AND (t.sha256 IS NULL OR fv.sha256 IS NULL)), 0),
                         COALESCE(SUM(fv.kind IS NOT NULL AND t.kind <> 0 AND t.path <> ?3
-                                     AND t.mtime_ns IS NOT fv.mtime_ns), 0),
+                                     AND NOT {agrees}), 0),
                         COALESCE(SUM(CASE WHEN t.path = ?3 AND fv.kind IS NOT NULL
                                           THEN fv.size_bytes - t.size_bytes ELSE 0 END), 0)
-                   FROM {BOTH}"
+                   FROM {BOTH}",
+                agrees = mtime_agrees_sql("t.mtime_ns", "fv.mtime_ns"),
             ),
             bound,
             |r| {
@@ -700,5 +753,74 @@ mod tests {
             "{n} writes to the search index for {N} paths: it must be flushed once, \
              not once per row"
         );
+    }
+
+    /// A row 2.4.0 recorded in whole seconds agrees with the same file read
+    /// to the nanosecond, on either side, before 1970 too; two times with a
+    /// fraction agree only when equal. The SQL says the same of each pair.
+    #[test]
+    fn a_whole_second_row_agrees_with_any_time_in_its_second() {
+        const S: i64 = 1_788_264_000 * SECOND;
+        let cases = [
+            (Some(S), Some(S), true),
+            (Some(S), Some(S + 1), true),
+            (Some(S), Some(S + SECOND - 1), true),
+            (Some(S), Some(S + SECOND), false),
+            (Some(S), Some(S - 1), false),
+            (Some(S + 1), Some(S + 2), false),
+            (Some(S + 1), Some(S + 1), true),
+            (Some(-SECOND), Some(-SECOND + 5), true),
+            (Some(-SECOND), Some(-SECOND - 5), false),
+            (Some(0), Some(-1), false),
+            (Some(i64::MAX), Some(i64::MIN), false),
+            (Some(S), None, false),
+            (None, None, true),
+        ];
+        let conn = Connection::open_in_memory().unwrap();
+        let sql = format!("SELECT {}", mtime_agrees_sql("?1", "?2"));
+        for (a, b, expected) in cases {
+            for (a, b) in [(a, b), (b, a)] {
+                assert_eq!(mtime_agrees(a, b), expected, "{a:?} {b:?}");
+                let said: bool = conn.query_row(&sql, params![a, b], |r| r.get(0)).unwrap();
+                assert_eq!(said, expected, "SQL: {a:?} {b:?}");
+            }
+        }
+    }
+
+    /// `catalog rebuild`'s comparison of a tape's list with the catalog's
+    /// version: whole seconds on one side are no other mtime, a fraction
+    /// that differs is.
+    #[test]
+    fn a_tapes_whole_seconds_are_not_a_moved_mtime() {
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO tenants (id, name) VALUES (1, 't');
+             INSERT INTO units (id, uuid, name, tenant_id) VALUES (1, 'u', 'photos', 1);
+             INSERT INTO snapshots (id, unit_id, version, source_path) VALUES (1, 1, 1, '/p');",
+        )
+        .unwrap();
+        let entry = |path: &str, mtime_ns: i64| {
+            Ok(FileEntry {
+                path: path.into(),
+                kind: FileKind::Regular,
+                size_bytes: 1,
+                mtime_ns: Some(mtime_ns),
+                sha256: None,
+                link_target: None,
+            })
+        };
+        insert_version(
+            &conn,
+            1,
+            [entry("a", 5 * SECOND + 7), entry("b", 5 * SECOND + 7)],
+        )
+        .unwrap();
+        let found = compare_version(
+            &conn,
+            1,
+            [entry("a", 5 * SECOND), entry("b", 5 * SECOND + 8)],
+        )
+        .unwrap();
+        assert_eq!((found.mtime_moved, found.changed), (1, 0), "{found:?}");
     }
 }

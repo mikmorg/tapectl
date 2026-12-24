@@ -879,7 +879,7 @@ pub fn snapshot_diff(
                 // and mtime.
                 let differs = match (hash1, hash2) {
                     (Some(h1), Some(h2)) => h1 != h2 || size1 != size2,
-                    _ => size1 != size2 || mtime1 != mtime2,
+                    _ => size1 != size2 || !crate::db::files::mtime_agrees(*mtime1, *mtime2),
                 };
                 if differs {
                     modified.push((path.clone(), *size1, *size2));

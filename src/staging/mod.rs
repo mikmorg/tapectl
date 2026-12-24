@@ -3507,7 +3507,7 @@ fn count_under(dir: &Path) -> (i64, i64) {
 /// and each socket. Sockets are left out of every unit, pattern or none.
 fn walk_directory_reporting(path: &str, global_excludes: &[String]) -> Result<Walk> {
     use crate::db::snapshot_left_out::{LeftOut, Reason};
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::os::unix::fs::FileTypeExt;
     use walkdir::WalkDir;
 
     let base = Path::new(path);
@@ -3623,10 +3623,8 @@ fn walk_directory_reporting(path: &str, global_excludes: &[String]) -> Result<Wa
         // falsely flagging every symlink-containing unit as perpetually
         // dirty. Only `total_size` below excludes it (see that comment).
         let size = if is_dir { 0 } else { meta.len() as i64 };
-        // Whole seconds, as the walk has always recorded them (and as
-        // `collection::fingerprint`'s walk does), so a version recorded
-        // before migration 030 and a fresh walk still compare equal.
-        let mtime_ns = crate::db::files::mtime_ns_from_secs(meta.mtime());
+        // As `collection::fingerprint`'s walk reads it.
+        let mtime_ns = crate::db::files::mtime_ns_of(&meta);
 
         // Classify by filesystem type (issue #33/H7) via entry.file_type(),
         // which — under WalkDir::follow_links(false), already set above —
@@ -7284,29 +7282,19 @@ mod tests {
         let snap_id = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
 
         // Touch the file without changing its size or content, as fast as
-        // possible, for as long as the stage runs. The mtime stays inside
-        // the second the snapshot recorded: moved to another second it is
-        // refused before tar starts (review 16 WP-12, a version's first
-        // stage), and this test is about a change WHILE tar reads. Every
-        // touch still moves the change time, and the milliseconds.
+        // possible, for as long as the stage runs. The mtime stays the one
+        // the snapshot recorded: another is refused before tar starts
+        // (review 16 WP-12, a version's first stage), and this test is about
+        // a change WHILE tar reads. Every touch still moves the change time.
         let recorded = fs::metadata(&busy).unwrap().modified().unwrap();
-        let second = std::time::UNIX_EPOCH
-            + std::time::Duration::from_secs(
-                recorded
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs(),
-            );
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let toucher = {
             let stop = stop.clone();
             let busy = busy.clone();
             std::thread::spawn(move || {
                 let f = fs::File::options().write(true).open(&busy).unwrap();
-                let mut ms = 0u64;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    ms = ms % 998 + 1;
-                    let _ = f.set_modified(second + std::time::Duration::from_millis(ms));
+                    let _ = f.set_modified(recorded);
                 }
             })
         };

@@ -369,8 +369,8 @@ pub(crate) const RACY_WINDOW_NS: i128 = 2_000_000_000;
 ///     conflated — full dirty-detection machinery (`unit info --dirty`,
 ///     `mark-tape-only`'s guard) is issue #36's scope, not this one's.
 ///
-/// Returns whether the file's mtime moved since `recorded_mtime_ns` (whole
-/// seconds, as the walk records it; review 15 B6-4). A size change whose
+/// Returns whether the file's mtime moved since `recorded_mtime_ns`
+/// ([`crate::db::files::mtime_agrees`]; review 15 B6-4). A size change whose
 /// mtime did not move is no edit's mark: it is not called DIRTY but sent to
 /// `unit check-integrity`, as that command calls it SIZE_MISMATCH (ADR-0012
 /// item 224). With no recorded mtime a size change stays DIRTY.
@@ -388,8 +388,9 @@ fn check_source_size(
         }
     })?;
 
-    let mtime_moved = recorded_mtime_ns
-        .is_some_and(|then| crate::db::files::mtime_ns_from_secs(metadata.mtime()) != Some(then));
+    let now = crate::db::files::mtime_ns_of(&metadata);
+    let mtime_moved =
+        recorded_mtime_ns.is_some() && !crate::db::files::mtime_agrees(recorded_mtime_ns, now);
     if metadata.len() as i64 != expected_size && recorded_mtime_ns.is_some() && !mtime_moved {
         return Err(TapectlError::Other(format!(
             "source file size changed at its recorded mtime: {rel_path} (expected \
@@ -767,6 +768,28 @@ mod tests {
         assert!(!msg.contains("BITROT"), "{msg}");
         assert!(msg.contains("tapectl snapshot create"), "{msg}");
         assert!(msg.contains("a.txt"), "{msg}");
+    }
+
+    /// ...in the same second as well, where the version recorded the
+    /// fraction: the file was edited, not damaged.
+    #[test]
+    fn a_same_second_edit_is_dirty_not_bitrot() {
+        let tmp = TempDir::new().unwrap();
+        let f = tmp.path().join("a.txt");
+        std::fs::write(&f, b"HELLO").unwrap();
+        let now = crate::db::files::mtime_ns_of(&std::fs::metadata(&f).unwrap()).unwrap();
+        let second = now - now.rem_euclid(1_000_000_000);
+        for (recorded, edited) in [(second + 1, now != second + 1), (second, false)] {
+            let (conn, sid) = snapshot_with_mtime("a.txt", 5, b"hello", 0);
+            conn.execute("UPDATE file_versions SET mtime_ns = ?1", [recorded])
+                .unwrap();
+            let plan = plan(&conn, sid, tmp.path().to_str().unwrap(), &[]).unwrap();
+            let msg = judge_against_baselines(&plan, &[streamed("a.txt", b"HELLO")])
+                .unwrap_err()
+                .to_string();
+            assert_eq!(msg.contains("DIRTY"), edited, "{recorded}: {msg}");
+            assert_eq!(msg.contains("BITROT"), !edited, "{recorded}: {msg}");
+        }
     }
 
     /// ...and at the recorded mtime it stays BITROT suspected.
