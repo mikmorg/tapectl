@@ -4296,6 +4296,55 @@ fn db_backup_keep_reports_the_backup_before_a_prune_that_fails() {
     }
 }
 
+/// A complete copy is a backup whether or not the catalog could record it:
+/// the result is printed, the exit is 0 (a caller, the timer's wrapper among
+/// them, keeps the file) and stderr says what the backup-age check will not
+/// know. A trigger stands in for whatever stops the event.
+#[test]
+fn a_backup_whose_event_cannot_be_written_is_still_a_backup() {
+    let home = TempDir::new().expect("tempdir");
+    assert!(run_tapectl(home.path(), &["init"]).status.success());
+    let db = home.path().join(".tapectl").join("tapectl.db");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER no_backup_event BEFORE INSERT ON events
+             WHEN NEW.action = 'db_backup' BEGIN SELECT RAISE(ABORT, 'not today'); END;",
+        )
+        .unwrap();
+    for json in [false, true] {
+        let to = home.path().join(format!("b-{json}.db"));
+        let mut args = vec!["db", "backup", to.to_str().unwrap()];
+        if json {
+            args.insert(0, "--json");
+        }
+        let out = run_tapectl(home.path(), &args);
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+        if json {
+            let doc: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+            assert_eq!(doc["check"], "ok", "{doc}");
+        } else {
+            assert!(stdout.contains("database backed up to"), "{stdout}");
+        }
+        assert!(
+            stderr.contains(&format!(
+                "warning: the backup at {} is complete and checked; only its record in the \
+                 catalog could not be written (",
+                to.display()
+            )) && stderr.contains("not today")
+                && stderr.contains("the backup-age check will not count it"),
+            "{stderr}"
+        );
+        let copy = rusqlite::Connection::open(&to).unwrap();
+        let ok: String = copy
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ok, "ok");
+    }
+}
+
 /// Review 16 TC-3: `volume import` holds a label to the rule every other
 /// label passes (`volume init`, `collection`): an empty label, a path, a
 /// padded one are refused with exit 2 and no row. And the capacity it prints

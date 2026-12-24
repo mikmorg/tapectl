@@ -248,9 +248,12 @@ fn optimize(conn: &Connection) {
 /// The wait for another connection's lock before `SQLITE_BUSY` (`db::busy`).
 const BUSY_TIMEOUT_MS: i64 = 5000;
 
-/// Set WAL mode and other pragmas.
+/// Set WAL mode and other pragmas. `synchronous` is said, though FULL is
+/// SQLite's default: under WAL, NORMAL would let a power cut take commits
+/// back, and a commit here can be the only record of a finished tape.
 fn configure(conn: &Connection) -> Result<()> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)?;
     Ok(())
@@ -428,6 +431,7 @@ fn migrate_to(conn: &mut Connection, target: Option<usize>) -> Result<()> {
 pub fn open_for_repair(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
     refuse_another_catalog(&conn, path)?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
     conn.pragma_update(None, "foreign_keys", "OFF")?;
     conn.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)?;
     Ok(conn)
@@ -958,14 +962,25 @@ mod tests {
         assert_eq!(count, 1);
     }
 
+    /// The catalog on disk is in WAL mode, and every connection that writes
+    /// it, `db fsck --repair`'s too, syncs each commit (2 is FULL).
     #[test]
-    fn test_wal_mode() {
-        let conn = open_memory().unwrap();
-        let mode: String = conn
-            .pragma_query_value(None, "journal_mode", |row| row.get(0))
-            .unwrap();
-        // In-memory databases use "memory" journal mode, but WAL was requested
-        assert!(mode == "wal" || mode == "memory");
+    fn the_catalog_is_wal_and_every_commit_is_synced() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("tapectl.db");
+        let read = |conn: &Connection| -> (String, i64) {
+            (
+                conn.pragma_query_value(None, "journal_mode", |row| row.get(0))
+                    .unwrap(),
+                conn.pragma_query_value(None, "synchronous", |row| row.get(0))
+                    .unwrap(),
+            )
+        };
+        assert_eq!(read(&open(&path).unwrap()), ("wal".to_string(), 2));
+        assert_eq!(
+            read(&open_for_repair(&path).unwrap()),
+            ("wal".to_string(), 2)
+        );
     }
 
     /// T3-7: a stage set whose UPDATE changes no row (another open's sweep

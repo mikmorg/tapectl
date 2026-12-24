@@ -256,6 +256,16 @@ pub struct BackupReport {
     pub check_failure: Option<String>,
 }
 
+impl BackupReport {
+    /// The check's word, as `--json` and the event have it.
+    pub fn check(&self) -> &'static str {
+        match self.check_failure {
+            None => "ok",
+            Some(_) => "failed",
+        }
+    }
+}
+
 /// SQLite's integrity check on a backup, opened read only so no sidecar is
 /// left beside it. `None` is a pass. The env hook
 /// `TAPECTL_TEST_BACKUP_CHECK_FAILS` makes a test copy fail.
@@ -366,6 +376,40 @@ pub fn db_backup(
         db_bytes,
         keys_bytes,
     }))
+}
+
+/// Write the event of a backup `db backup` made, its age and its check for
+/// `status` and `audit` (ADR-0012 item 250), waiting out a busy catalog for
+/// `policy`: the copy is done, so this is work to record, not a command to
+/// fail fast.
+pub fn record_backup(
+    conn: &Connection,
+    report: &BackupReport,
+    include_keys: bool,
+    policy: crate::db::busy::BusyPolicy,
+) -> Result<()> {
+    crate::db::busy::retry(policy, "the backup", || {
+        crate::db::events::log_event(
+            conn,
+            "catalog",
+            0,
+            None,
+            crate::db::events::DB_BACKUP,
+            None,
+            None,
+            Some(&report.file.display().to_string()),
+            Some(
+                &serde_json::json!({
+                    "bytes": report.db_bytes,
+                    "check": report.check(),
+                    "keys_included": include_keys,
+                })
+                .to_string(),
+            ),
+            None,
+        )?;
+        Ok(())
+    })
 }
 
 /// What `db import` did ([`db_import`]), for the caller to print.
@@ -1437,6 +1481,47 @@ mod tests {
     /// a test, no terminal): refused.
     fn not_given(action: &str, facts: &[String]) -> Result<()> {
         crate::cli::consent::confirm(action, facts, false)
+    }
+
+    /// The backup's record waits out a busy catalog for its policy and then
+    /// says it was busy, which the command reports as a warning, the copy
+    /// standing; with the catalog free it is one event.
+    #[test]
+    fn a_backups_record_waits_for_a_busy_catalog() {
+        use std::time::Duration;
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("tapectl.db");
+        let conn = crate::db::open(&path).unwrap();
+        conn.pragma_update(None, "busy_timeout", 20).unwrap();
+        let report = BackupReport {
+            file: tmp.path().join("b.db"),
+            keys_dir: None,
+            db_bytes: 7,
+            keys_bytes: 0,
+            check_failure: None,
+        };
+        let quick = crate::db::busy::BusyPolicy {
+            budget: Duration::from_millis(200),
+            first_pause: Duration::from_millis(10),
+            max_pause: Duration::from_millis(20),
+        };
+        let other = crate::db::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let err = record_backup(&conn, &report, false, quick).expect_err("held");
+        assert!(crate::db::busy::is_busy_error(&err), "{err:?}");
+        assert!(crate::db::events::last_backup(&conn).unwrap().is_none());
+        let freed = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            other.execute_batch("ROLLBACK").unwrap();
+        });
+        let long = crate::db::busy::BusyPolicy {
+            budget: Duration::from_secs(60),
+            ..quick
+        };
+        record_backup(&conn, &report, false, long).unwrap();
+        freed.join().unwrap();
+        let (_, file, check, _) = crate::db::events::last_backup(&conn).unwrap().unwrap();
+        assert!(file.ends_with("b.db") && check == "ok", "{file} {check}");
     }
 
     /// Issue #38/H12: `db_import`'s always-on ADR-0008 Tier-2 consent

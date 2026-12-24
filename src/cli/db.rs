@@ -104,32 +104,7 @@ pub fn run(
                 }
             }
             if let crate::db::maintenance::Backup::Copied(report) = backup {
-                // ADR-0012 item 250: one event per real backup, so `status`
-                // can tell a reporting tool the newest backup's age and check.
-                let check = if report.check_failure.is_none() {
-                    "ok"
-                } else {
-                    "failed"
-                };
-                crate::db::events::log_event(
-                    conn,
-                    "catalog",
-                    0,
-                    None,
-                    crate::db::events::DB_BACKUP,
-                    None,
-                    None,
-                    Some(&report.file.display().to_string()),
-                    Some(
-                        &serde_json::json!({
-                            "bytes": report.db_bytes,
-                            "check": check,
-                            "keys_included": include_keys,
-                        })
-                        .to_string(),
-                    ),
-                    None,
-                )?;
+                let check = report.check();
                 if let Some(why) = &report.check_failure {
                     eprintln!(
                         "error: the backup at {} fails its integrity check ({why}); the file is \
@@ -165,6 +140,30 @@ pub fn run(
                     println!(
                         "database backed up to {to} ({size}); private keys not included — pass \
                          --include-keys to copy them"
+                    );
+                }
+                // The copy is what was asked for, and it is made and said:
+                // its record in the catalog failing is no reason for a caller
+                // to throw the copy away (IO-10). So the exit stands.
+                if let Err(e) = crate::db::maintenance::record_backup(
+                    conn,
+                    &report,
+                    *include_keys,
+                    crate::db::busy::BusyPolicy::DEFAULT,
+                ) {
+                    let why = if crate::db::busy::is_busy_error(&e) {
+                        "catalog busy".to_string()
+                    } else {
+                        e.to_string()
+                    };
+                    let copy = match report.check_failure {
+                        None => "is complete and checked",
+                        Some(_) => "was made, and fails its check",
+                    };
+                    eprintln!(
+                        "warning: the backup at {} {copy}; only its record in the catalog \
+                         could not be written ({why}), so the backup-age check will not count it",
+                        report.file.display()
                     );
                 }
                 // Item 365 (Q14): pruned only after a copy that passes its
