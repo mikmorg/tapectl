@@ -429,18 +429,20 @@ pub fn run(
             // encrypted to the keys this rotation retires, read before they
             // are retired. Named, never refused: a write puts them on tape as
             // staged.
-            let retiring: Vec<String> = conn
+            // Read in the rotation's own transaction (C-3): a staging that
+            // begins meanwhile is in it, or begins after it, with the new
+            // keys. A failure anywhere rolls the whole rotation back rather
+            // than leaving the tenant keyless.
+            let tx = crate::db::busy::immediate_tx(conn)?;
+            let retiring: Vec<String> = tx
                 .prepare(
                     "SELECT public_key FROM encryption_keys
                      WHERE tenant_id = ?1 AND is_active = 1 AND is_escrow = 0",
                 )?
                 .query_map(rusqlite::params![t.id], |r| r.get(0))?
                 .collect::<std::result::Result<_, _>>()?;
-            let affected = crate::policy::tenancy::staged_sets_sealed_to(conn, &retiring)?;
+            let affected = crate::policy::tenancy::staged_sets_sealed_to(&tx, &retiring)?;
 
-            // Deactivate + insert atomically: a failure anywhere rolls the whole
-            // rotation back rather than leaving the tenant keyless.
-            let tx = conn.unchecked_transaction()?;
             // is_escrow = 0 exempts the escrow row from rotation (ADR-0005):
             // without it, rotating the OPERATOR tenant would deactivate the
             // escrow key too, since its own row's tenant_id is the

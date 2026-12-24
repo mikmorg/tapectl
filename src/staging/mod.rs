@@ -1085,6 +1085,86 @@ fn after_failed_stage(conn: &Connection, config: &Config, stage_set_id: i64, e: 
     }
 }
 
+/// The refusal of `stage_create_inner`'s first step (ADR-0005, issue #115).
+fn require_escrow(conn: &Connection) -> Result<()> {
+    if queries::escrow_public_key(conn)?.is_none() {
+        return Err(TapectlError::Other(
+            "no escrow recipient is registered — staged slices would be unrecoverable \
+             with the escrow key and volume write would refuse them (ADR-0005). \
+             Register one first: `tapectl key generate --escrow`, or adopt an existing \
+             public key with `tapectl key import --escrow escrow.pub`, where escrow.pub is \
+             what `age-keygen -y escrow.key > escrow.pub` writes from its secret (age 1.3 \
+             or later)"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The recipients a stage of `unit` begun now encrypts to: the active keys
+/// of the tenant the catalog gives the unit NOW (`tenant reassign` can move
+/// it while a stage waits for its turn) and of the operator, and the escrow
+/// key, each once. Refuses what no slice may be sealed to.
+fn recipients_of(conn: &Connection, unit: &models::Unit) -> Result<Vec<String>> {
+    let tenant_id: i64 = conn.query_row(
+        "SELECT tenant_id FROM units WHERE id = ?1",
+        params![unit.id],
+        |r| r.get(0),
+    )?;
+    let tenant_keys = queries::get_active_keys_for_tenant(conn, tenant_id)?;
+    // Refuse rather than silently encrypt operator-only: a tenant with zero
+    // active keys (e.g. an interrupted rotation, pre-H13 fix) would otherwise
+    // produce slices the tenant can never decrypt themselves.
+    if tenant_keys.is_empty() {
+        return Err(TapectlError::Other(format!(
+            "tenant for unit \"{}\" has no active keys — refusing to encrypt \
+             (the tenant could not decrypt its own data); run `tapectl key rotate` \
+             or restore the tenant's keys first",
+            unit.name
+        )));
+    }
+    let operator = queries::get_operator_tenant(conn)?
+        .ok_or_else(|| TapectlError::Other("no operator tenant".into()))?;
+    let operator_keys = queries::get_active_keys_for_tenant(conn, operator.id)?;
+    // ADR-0005: every recipient list gets the escrow public key appended (a
+    // no-op if it's already present; its absence is refused by the caller),
+    // and names each key once: a unit the operator tenant owns has the
+    // operator's keys in both halves of the chain (item 336, plan step 10).
+    let recipients = queries::recipient_list_with_escrow(
+        conn,
+        tenant_keys
+            .iter()
+            .chain(operator_keys.iter())
+            .map(|k| k.public_key.clone())
+            .collect(),
+    )?;
+    // Parse every recipient now, for the same reason: a malformed public key
+    // in the database would otherwise surface from the first slice's
+    // encryption, after tar had started. Post-quantum only (ADR-0012 items
+    // 336 and 337): an X25519 home is refused here by name, before a byte of
+    // its source is read. The encryptor itself is built per slice (age draws
+    // a fresh file key each time) through the same parse.
+    crate::crypto::recipient::check_write_recipients(&recipients)?;
+    Ok(recipients)
+}
+
+/// What a stage says when the keys changed while it ran (C-3): it goes on
+/// with the recipients it began with, which its row records.
+const KEYS_CHANGED: &str =
+    "the keys changed while this was staged (key rotate or tenant reassign). It is sealed to the \
+     keys that were active when it began. Stage it again to seal it to the new ones.";
+
+/// Whether a stage of `unit` begun now would be sealed to other keys than
+/// `sealed_to`. Keys that now refuse a stage are other keys.
+fn keys_changed(conn: &Connection, unit: &models::Unit, sealed_to: &[String]) -> bool {
+    let set = |keys: &[String]| {
+        keys.iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    recipients_of(conn, unit).map_or(true, |now| set(&now) != set(sealed_to))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stage_create_inner(
     conn: &Connection,
@@ -1112,60 +1192,15 @@ fn stage_create_inner(
     // that helper is also how `volume write` builds its ENVELOPE recipient
     // lists, and must keep working as a no-op for callers that are not
     // minting new ciphertext (issue #115's scope fence).
-    if queries::escrow_public_key(conn)?.is_none() {
-        return Err(TapectlError::Other(
-            "no escrow recipient is registered — staged slices would be unrecoverable \
-             with the escrow key and volume write would refuse them (ADR-0005). \
-             Register one first: `tapectl key generate --escrow`, or adopt an existing \
-             public key with `tapectl key import --escrow escrow.pub`, where escrow.pub is \
-             what `age-keygen -y escrow.key > escrow.pub` writes from its secret (age 1.3 \
-             or later)"
-                .into(),
-        ));
-    }
+    require_escrow(conn)?;
 
     let snapshot = get_snapshot(conn, snapshot_id)?;
     let unit = get_unit_for_snapshot(conn, &snapshot)?;
     // Issue #354 (c): the recipient list is a pure database read, so it is
     // built — and every refusal it can raise is raised — here, before the
-    // `stage_sets` INSERT and before tar, beside the escrow check above. It
-    // used to be built at the top of the encryption loop, after tar had
-    // archived the whole unit, so a tenant with no active keys cost a full
-    // tar run to discover.
-    let tenant_keys = queries::get_active_keys_for_tenant(conn, unit.tenant_id)?;
-    // Refuse rather than silently encrypt operator-only: a tenant with zero
-    // active keys (e.g. an interrupted rotation, pre-H13 fix) would otherwise
-    // produce slices the tenant can never decrypt themselves.
-    if tenant_keys.is_empty() {
-        return Err(TapectlError::Other(format!(
-            "tenant for unit \"{}\" has no active keys — refusing to encrypt \
-             (the tenant could not decrypt its own data); run `tapectl key rotate` \
-             or restore the tenant's keys first",
-            unit.name
-        )));
-    }
-    let operator = queries::get_operator_tenant(conn)?
-        .ok_or_else(|| TapectlError::Other("no operator tenant".into()))?;
-    let operator_keys = queries::get_active_keys_for_tenant(conn, operator.id)?;
-
-    let all_pubkeys: Vec<String> = tenant_keys
-        .iter()
-        .chain(operator_keys.iter())
-        .map(|k| k.public_key.clone())
-        .collect();
-    // ADR-0005: every recipient list gets the escrow public key appended
-    // (a no-op if it's already present; its absence was refused above), and
-    // names each key once: a unit the operator tenant owns has the
-    // operator's keys in both halves of the chain above (item 336, plan
-    // step 10).
-    let all_pubkeys = queries::recipient_list_with_escrow(conn, all_pubkeys)?;
-    // Parse every recipient now, for the same reason: a malformed public key
-    // in the database would otherwise surface from the first slice's
-    // encryption, after tar had started. Post-quantum only (ADR-0012 items
-    // 336 and 337): an X25519 home is refused here by name, before a byte of
-    // its source is read. The encryptor itself is built per slice (age draws
-    // a fresh file key each time) through the same parse.
-    crate::crypto::recipient::check_write_recipients(&all_pubkeys)?;
+    // `stage_sets` INSERT and before tar, beside the escrow check above. The
+    // list this stage encrypts to is read again as its row is inserted.
+    recipients_of(conn, &unit)?;
 
     // Where this stage reads the unit's files: the recorded folder, or its
     // counterpart in the run's snapshot of the collection root (ADR-0012
@@ -1332,19 +1367,28 @@ fn stage_create_inner(
     // id any name in it carries. The new id is above that too
     // ([`highest_stage_set_id_named_in`]).
     let named_on_disk = highest_stage_set_id_named_in(staging_dir)?;
-    let (stage_set_id, stage_lock) = busy::retry(BusyPolicy::DEFAULT, "the new stage set", || {
+    //
+    // C-3: the recipients are read again in the transaction that inserts the
+    // row, and recorded in it, so a `key rotate` or `tenant reassign` either
+    // came first, and its keys are used, or finds this row and names it
+    // (`policy::tenancy::staged_sets_sealed_to`).
+    let record = || {
         let insert_tx = busy::immediate_tx(conn)?;
+        let recipients = recipients_of(&insert_tx, &unit)?;
         let stage_set_id = insert_stage_set(
             &insert_tx,
             snapshot_id,
             resolved.slice_size,
             &compression,
             named_on_disk,
+            &recipients,
         )?;
         let stage_lock = lock::acquire(&paths.db_file, stage_set_id)?;
         insert_tx.commit()?;
-        Ok((stage_set_id, stage_lock))
-    })?;
+        Ok((stage_set_id, stage_lock, recipients))
+    };
+    let (stage_set_id, stage_lock, recipients) =
+        busy::retry(BusyPolicy::DEFAULT, "the new stage set", record)?;
     stage_set_id_holder.set(Some(stage_set_id));
     lock_holder.set(Some(stage_lock));
     // The stage set is committed and locked: the next stage to be admitted
@@ -1375,11 +1419,6 @@ fn stage_create_inner(
     // derivation must move in lockstep with this — both go through
     // `archive_base_name`.
     let archive_base = archive_base_name(&unit.uuid, snapshot.version, stage_set_id);
-
-    // fingerprint == public_key by construction for every key in this system
-    // (see crypto::keys::generate_keypair and `key import`), so the recorded
-    // fingerprints are exactly the (now escrow-augmented) recipient list.
-    let key_fingerprints = all_pubkeys.clone();
 
     // Step 4: tar, its stream checked as it passes, cut into slices of whole
     // members, each packed alone when the staging is compressed and
@@ -1416,7 +1455,7 @@ fn stage_create_inner(
     // #601: each slice's cut is packed and encrypted on a thread of its own,
     // and its file written and synced on another, while this thread reads,
     // checks and cuts the stream; the slices are recorded here, in order.
-    let encrypting = archive::Encrypting::new(&staging, &archive_base, &all_pubkeys, packing);
+    let encrypting = archive::Encrypting::new(&staging, &archive_base, &recipients, packing);
     // tar's own report keeps the folder it ran in beside its command (issue
     // #455: the one place the operator sees what tar read, a snapshot's copy
     // of the folder included); `stage_sets.tar_command` names no folder.
@@ -1634,13 +1673,12 @@ fn stage_create_inner(
 
         tx.execute(
             "UPDATE stage_sets SET status = 'staged', num_slices = ?1, stream_bytes = ?2,
-             total_encrypted_size = ?3, key_fingerprints = ?4, staged_at = datetime('now')
-             WHERE id = ?5",
+             total_encrypted_size = ?3, staged_at = datetime('now')
+             WHERE id = ?4",
             params![
                 totals.slices as i64,
                 finished.stream_bytes as i64,
                 totals.encrypted,
-                serde_json::to_string(&key_fingerprints).unwrap(),
                 stage_set_id,
             ],
         )?;
@@ -1700,8 +1738,15 @@ fn stage_create_inner(
     // the set, as the phase timings' is, and the command succeeds (the write
     // family's `unfinished_after_seal` shape, item 33).
     let label = format!("{} v{}", unit.name, snapshot.version);
+    let changed = keys_changed(conn, &unit, &recipients);
+    if changed {
+        let _ = writeln!(notices, "NOTE: {label}: {KEYS_CHANGED}");
+    }
     let report = generate_stage_report(conn, stage_set_id, &unit, &snapshot, &tenant).and_then(
         |mut report| {
+            if changed {
+                report.push_str(&format!("\nNOTE: {KEYS_CHANGED}\n"));
+            }
             report.push_str(&render_phase_timings(&timings));
             write_stage_report(paths, stage_set_id, &report)
         },
@@ -1765,6 +1810,9 @@ const STAGE_SET_HIGH_WATER: &str = "stage_set_id_high_water";
 /// older catalog in its place, whose mark is lower than ids the replaced
 /// catalog handed out and whose files are still in staging.
 ///
+/// `recipients` is what its slices will be encrypted to, recorded as the
+/// stage begins.
+///
 /// Call it inside the transaction that inserts the row: that transaction is
 /// IMMEDIATE, so the write lock serialises two stages reading the mark.
 fn insert_stage_set(
@@ -1773,6 +1821,7 @@ fn insert_stage_set(
     slice_size: i64,
     compression: &str,
     named_on_disk: i64,
+    recipients: &[String],
 ) -> Result<i64> {
     use rusqlite::OptionalExtension;
     let marked: i64 = tx
@@ -1801,9 +1850,19 @@ fn insert_stage_set(
             ))
         })?;
     tx.execute(
-        "INSERT INTO stage_sets (id, snapshot_id, slice_size, compression, encrypted)
-         VALUES (?1, ?2, ?3, ?4, 1)",
-        params![id, snapshot_id, slice_size, compression],
+        // fingerprint == public_key by construction for every key in this
+        // system (see crypto::keys::generate_keypair and `key import`), so
+        // the recorded fingerprints are exactly the recipient list.
+        "INSERT INTO stage_sets (id, snapshot_id, slice_size, compression, encrypted,
+                                 key_fingerprints)
+         VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+        params![
+            id,
+            snapshot_id,
+            slice_size,
+            compression,
+            serde_json::to_string(recipients).unwrap()
+        ],
     )?;
     tx.execute(
         "INSERT INTO meta (key, value) VALUES (?1, ?2)
@@ -5643,6 +5702,114 @@ mod tests {
         assert_eq!(status, "staged");
     }
 
+    /// `key rotate` of alice, as the command runs it, on a connection of its
+    /// own to the same home.
+    fn rotate_alice(paths: &TapectlPaths) {
+        let other = crate::db::open(&paths.db_file).unwrap();
+        crate::cli::key::run(
+            &other,
+            paths,
+            &crate::cli::key::KeyCommands::Rotate {
+                tenant: "alice".into(),
+            },
+            crate::cli::Globals::default(),
+        )
+        .unwrap();
+    }
+
+    fn recorded_recipients(conn: &Connection, stage_set_id: i64) -> Vec<String> {
+        let list: String = conn
+            .query_row(
+                "SELECT key_fingerprints FROM stage_sets WHERE id = ?1",
+                params![stage_set_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&list).unwrap()
+    }
+
+    fn active_keys_of_alice(conn: &Connection) -> Vec<String> {
+        let alice = queries::get_tenant_by_name(conn, "alice").unwrap().unwrap();
+        queries::get_active_keys_for_tenant(conn, alice.id)
+            .unwrap()
+            .into_iter()
+            .map(|k| k.public_key)
+            .collect()
+    }
+
+    /// C-3: a staging records its recipients as it begins, so one that is
+    /// running is named by the reading `key rotate` and `tenant reassign`
+    /// print, before it has a slice too, as what it is.
+    #[test]
+    fn key_rotate_names_a_staging_that_is_running() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        write_dense_file(&src.join("a.bin"), 64 * 1024);
+        let snap_id = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        let keys = active_keys_of_alice(&conn);
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (say, db) = (seen.clone(), paths.db_file.clone());
+        failpoint::on(failpoint::AFTER_TAR, move || {
+            let other = crate::db::open(&db).unwrap();
+            // As it is before its first slice is recorded.
+            other.execute("DELETE FROM stage_slices", []).unwrap();
+            let sets = crate::policy::tenancy::staged_sets_sealed_to(&other, &keys).unwrap();
+            say.borrow_mut()
+                .extend(crate::policy::tenancy::staged_sets_lines(
+                    &sets,
+                    "encrypted to the keys just retired",
+                ));
+        });
+        let _ = stage_create_reporting(&conn, &paths, &config, snap_id, false, &mut Vec::new());
+        let text = seen.borrow().join("\n");
+        assert!(text.contains("1 set being staged now"), "{text}");
+        assert!(text.contains("unit1 v1"), "{text}");
+        assert!(!text.contains("still staged"), "{text}");
+    }
+
+    /// C-3: the keys rotated while the stage runs: it keeps the keys it began
+    /// with, its row says which, and it says so on stderr and in its report.
+    #[test]
+    fn a_staging_says_when_the_keys_changed_under_it() {
+        for (point, changed_under_it) in [
+            (failpoint::BEFORE_RECORD, false),
+            (failpoint::AFTER_TAR, true),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let (conn, paths, config, src) = setup_unit_with_excludes(&tmp, vec![]);
+            write_dense_file(&src.join("a.bin"), 64 * 1024);
+            let snap_id = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+            let before = active_keys_of_alice(&conn);
+            let home = TapectlPaths::new(tmp.path().join("home"));
+            failpoint::on(point, move || rotate_alice(&home));
+            let mut said = Vec::new();
+            let set =
+                stage_create_reporting(&conn, &paths, &config, snap_id, false, &mut said).unwrap();
+            let after = active_keys_of_alice(&conn);
+            assert_ne!(before, after, "the rotation ran");
+            let (sealed_to, other) = if changed_under_it {
+                (before, after)
+            } else {
+                (after, before)
+            };
+            let recorded = recorded_recipients(&conn, set);
+            assert!(sealed_to.iter().all(|k| recorded.contains(k)), "{point}");
+            assert!(other.iter().all(|k| !recorded.contains(k)), "{point}");
+            let report = fs::read_dir(&paths.stage_reports_dir)
+                .unwrap()
+                .map(|e| fs::read_to_string(e.unwrap().path()).unwrap())
+                .collect::<String>();
+            let said = String::from_utf8(said).unwrap();
+            for text in [&report, &said] {
+                assert_eq!(
+                    text.contains("the keys changed while this was staged"),
+                    changed_under_it,
+                    "{point}: {text}"
+                );
+            }
+        }
+    }
+
     /// A hard-linked file is one inode, which tar stores once (a link member), while the
     /// snapshot's recorded size counts every link — so the figure overstates
     /// the need, and a unit that fits must not be turned away: asked about,
@@ -6230,7 +6397,7 @@ mod tests {
     fn a_stage_set_id_is_never_reused_after_the_highest_is_deleted() {
         let conn = crate::db::open_memory().unwrap();
         let snapshot_id = bare_snapshot(&conn);
-        let insert = || insert_stage_set(&conn, snapshot_id, 1 << 20, "none", 0).unwrap();
+        let insert = || insert_stage_set(&conn, snapshot_id, 1 << 20, "none", 0, &[]).unwrap();
 
         assert_eq!((insert(), insert(), insert()), (1, 2, 3));
         // The highest goes, then the next two: the old behaviour gave 3 back.
@@ -6255,7 +6422,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            insert_stage_set(&conn, snapshot_id, 1 << 20, "none", 0).unwrap(),
+            insert_stage_set(&conn, snapshot_id, 1 << 20, "none", 0, &[]).unwrap(),
             42,
             "no mark yet: one above the table's highest"
         );
@@ -6265,7 +6432,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            insert_stage_set(&conn, snapshot_id, 1 << 20, "none", 0).unwrap(),
+            insert_stage_set(&conn, snapshot_id, 1 << 20, "none", 0, &[]).unwrap(),
             43,
             "a stale mark below the table's highest changes nothing"
         );
@@ -6306,7 +6473,8 @@ mod tests {
                     .unwrap()
             };
             let before = sets(&conn);
-            let err = insert_stage_set(&conn, snapshot_id, 1 << 20, "none", named).unwrap_err();
+            let err =
+                insert_stage_set(&conn, snapshot_id, 1 << 20, "none", named, &[]).unwrap_err();
             assert!(
                 err.to_string()
                     .contains("no id is left for a new stage set"),
@@ -6323,11 +6491,11 @@ mod tests {
         let conn = crate::db::open_memory().unwrap();
         let snapshot_id = bare_snapshot(&conn);
         assert_eq!(
-            insert_stage_set(&conn, snapshot_id, 1 << 20, "none", 17).unwrap(),
+            insert_stage_set(&conn, snapshot_id, 1 << 20, "none", 17, &[]).unwrap(),
             18
         );
         assert_eq!(
-            insert_stage_set(&conn, snapshot_id, 1 << 20, "none", 3).unwrap(),
+            insert_stage_set(&conn, snapshot_id, 1 << 20, "none", 3, &[]).unwrap(),
             19,
             "a lower name on disk lowers nothing"
         );

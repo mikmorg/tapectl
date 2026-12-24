@@ -258,22 +258,23 @@ pub fn run(
             // ADR-0012 item 365 (Q20, review 15 B8-2): the staged sets the
             // destination's keys cannot open, read before the move. Named,
             // never refused: a write puts them on tape as staged.
-            let affected = crate::policy::tenancy::staged_sets_unreadable_after_reassign(
-                conn, src.id, dst.id,
-            )?;
-            let affected_json = affected
-                .as_deref()
-                .map(crate::policy::tenancy::staged_sets_json);
-            let affected_lines = affected
-                .as_deref()
-                .map(|sets| {
+            let affected = |conn: &Connection| -> Result<_> {
+                let sets = crate::policy::tenancy::staged_sets_unreadable_after_reassign(
+                    conn, src.id, dst.id,
+                )?;
+                let lines = sets.as_deref().map_or_else(Vec::new, |sets| {
                     crate::policy::tenancy::staged_sets_lines(
                         sets,
                         &format!("encrypted without any of \"{to}\"'s keys"),
                     )
-                })
-                .unwrap_or_default();
+                });
+                let json = sets
+                    .as_deref()
+                    .map(crate::policy::tenancy::staged_sets_json);
+                Ok((json, lines))
+            };
             if dry_run {
+                let (affected_json, affected_lines) = affected(conn)?;
                 let would_move: i64 = conn.query_row(
                     "SELECT COUNT(*) FROM units WHERE tenant_id = ?1",
                     rusqlite::params![src.id],
@@ -303,8 +304,12 @@ pub fn run(
                 .prepare("SELECT current_path FROM units WHERE tenant_id = ?1")?
                 .query_map(rusqlite::params![src.id], |r| r.get(0))?
                 .collect::<std::result::Result<_, _>>()?;
-            // A-4 (#613): the move and its audit row in one transaction.
-            let tx = conn.unchecked_transaction()?;
+            // A-4 (#613): the move and its audit row in one transaction, and
+            // (C-3) the staged sets read in it: a staging that begins
+            // meanwhile is among them, or begins after it, with the new
+            // tenant's keys.
+            let tx = crate::db::busy::immediate_tx(conn)?;
+            let (affected_json, affected_lines) = affected(&tx)?;
             let moved: usize = tx.execute(
                 "UPDATE units SET tenant_id = ?1 WHERE tenant_id = ?2",
                 rusqlite::params![dst.id, src.id],

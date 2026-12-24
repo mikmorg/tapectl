@@ -185,25 +185,31 @@ pub struct StagedSet {
     pub unit: String,
     pub version: i64,
     pub stage_set_id: i64,
+    /// Its `stage create` is still running.
+    pub running: bool,
 }
 
 /// The encrypted stage sets of `tenant_id`'s units (every tenant's when
-/// `None`) that are staging or staged with a slice not yet released, with
-/// their recipient lists.
+/// `None`) that are staging, or staged with a slice not yet released, with
+/// their recipient lists. One that is staging counts from its first moment
+/// (C-3): its row holds its recipients, and its slices are still to come. A
+/// staging that died is `failed` from the next open on
+/// (`db::recover_orphaned_sessions`).
 fn staged_sets_of(
     conn: &Connection,
     tenant_id: Option<i64>,
 ) -> Result<Vec<(StagedSet, Option<String>)>> {
     let mut stmt = conn.prepare(
-        "SELECT u.name, sn.version, ss.id, ss.key_fingerprints
+        "SELECT u.name, sn.version, ss.id, ss.key_fingerprints, ss.status = 'staging'
          FROM stage_sets ss
          JOIN snapshots sn ON sn.id = ss.snapshot_id
          JOIN units u ON u.id = sn.unit_id
          WHERE (?1 IS NULL OR u.tenant_id = ?1)
-           AND ss.status IN ('staging', 'staged')
            AND ss.encrypted = 1
-           AND EXISTS (SELECT 1 FROM stage_slices sl
-                       WHERE sl.stage_set_id = ss.id AND sl.released_at IS NULL)
+           AND (ss.status = 'staging'
+                OR (ss.status = 'staged'
+                    AND EXISTS (SELECT 1 FROM stage_slices sl
+                                WHERE sl.stage_set_id = ss.id AND sl.released_at IS NULL)))
          ORDER BY u.name, sn.version, ss.id",
     )?;
     let rows = stmt
@@ -213,6 +219,7 @@ fn staged_sets_of(
                     unit: r.get(0)?,
                     version: r.get(1)?,
                     stage_set_id: r.get(2)?,
+                    running: r.get(4)?,
                 },
                 r.get::<_, Option<String>>(3)?,
             ))
@@ -275,22 +282,37 @@ pub fn staged_sets_json(sets: &[StagedSet]) -> serde_json::Value {
 
 /// The text lines naming [`StagedSet`]s and how to re-stage each to the
 /// recipients a write would use now: `why` says what the old recipients are.
+/// One still being staged is said apart: it has to finish first.
 pub fn staged_sets_lines(sets: &[StagedSet], why: &str) -> Vec<String> {
-    if sets.is_empty() {
-        return Vec::new();
-    }
-    let mut lines = vec![format!(
-        "{} still staged {why}; a write puts {} on tape as staged. To re-stage one to the \
-         recipients a write would use now:",
-        crate::render::plural(sets.len() as i64, "set", "sets"),
-        if sets.len() == 1 { "it" } else { "them" }
-    )];
-    for s in sets {
-        lines.push(format!(
+    let (running, staged): (Vec<&StagedSet>, Vec<&StagedSet>) =
+        sets.iter().partition(|s| s.running);
+    let them = |sets: &[&StagedSet]| if sets.len() == 1 { "it" } else { "them" };
+    let count = |sets: &[&StagedSet]| crate::render::plural(sets.len() as i64, "set", "sets");
+    let restage = |s: &&StagedSet| {
+        format!(
             "  {} v{}: `tapectl stage clean --unit {} --version {} --force`, then `tapectl \
              stage create {} --version {}`",
             s.unit, s.version, s.unit, s.version, s.unit, s.version
+        )
+    };
+    let mut lines = Vec::new();
+    if !staged.is_empty() {
+        lines.push(format!(
+            "{} still staged {why}; a write puts {} on tape as staged. To re-stage one to the \
+             recipients a write would use now:",
+            count(&staged),
+            them(&staged)
         ));
+        lines.extend(staged.iter().map(restage));
+    }
+    if !running.is_empty() {
+        lines.push(format!(
+            "{} being staged now, {why}; a write puts {} on tape as staged. Let the staging \
+             finish, then re-stage one to the recipients a write would use now:",
+            count(&running),
+            them(&running)
+        ));
+        lines.extend(running.iter().map(restage));
     }
     lines
 }
@@ -470,12 +492,14 @@ mod tests {
                 StagedSet {
                     unit: "photos".into(),
                     version: 1,
-                    stage_set_id: v1
+                    stage_set_id: v1,
+                    running: false,
                 },
                 StagedSet {
                     unit: "photos".into(),
                     version: 4,
-                    stage_set_id: v4
+                    stage_set_id: v4,
+                    running: false,
                 },
             ]
         );
@@ -490,7 +514,8 @@ mod tests {
             Some(vec![StagedSet {
                 unit: "photos".into(),
                 version: 1,
-                stage_set_id: v1
+                stage_set_id: v1,
+                running: false,
             }]),
             "only the set none of other's keys opens"
         );
