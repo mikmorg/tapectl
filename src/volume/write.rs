@@ -23183,7 +23183,7 @@ mod layout_3_tables_tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(stamp, (crate::db::APPLICATION_ID, 1));
+        assert_eq!(stamp, (crate::db::APPLICATION_ID, 2));
     }
 
     /// Item 265 (#557): a write refuses, by name, a unit whose file table the

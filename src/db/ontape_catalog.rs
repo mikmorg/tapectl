@@ -43,7 +43,7 @@
 //!
 //! The file is stamped as the catalog database is: SQLite's
 //! `application_id` is [`crate::db::APPLICATION_ID`], and `user_version` is
-//! copied from the source catalog (the baseline's 1). Neither says which
+//! copied from the source catalog (2 since 2.5.0, 1 before). Neither says which
 //! shape a file has, so [`check_shape`] probes the tables and columns too.
 
 use std::collections::HashMap;

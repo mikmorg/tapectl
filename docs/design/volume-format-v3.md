@@ -1629,7 +1629,9 @@ ratified, item 290; items 287 and 288; the plan's determinations under D9).
   refused by name. **Determined** (T3.1): the value is `0x54504354` ("TPCT", 1414546260,
   `db::APPLICATION_ID`); a database with another nonzero id is refused as not a catalog of
   tapectl's. The baseline's `user_version` is 1, and the on-tape `catalog.db` copies it, so
-  that stamp reads 1 on every Layout 3 tape (it read 41 on the last Layout 2 tapes).
+  that stamp reads 1 on a Layout 3 tape 2.0.0 to 2.4.0 wrote (it read 41 on the last Layout 2
+  tapes) and 2 from 2.5.0 (A.5). Nothing reads the number: a reader probes the file's tables
+  and columns.
 - Until `v2.0.0` is tagged the baseline is edited in place; no migration 002 is written.
   After the tag it is frozen and changes are numbered migrations again.
 
