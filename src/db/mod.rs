@@ -1808,6 +1808,126 @@ mod tests {
         }
     }
 
+    /// A home whose catalog has retired R1, and a backup of schema `version`
+    /// that has it sealed.
+    fn a_backup_and_a_later_catalog(
+        version: usize,
+    ) -> (
+        tempfile::TempDir,
+        crate::config::TapectlPaths,
+        std::path::PathBuf,
+    ) {
+        const R1: &str = "INSERT INTO volumes (label, uuid, backend_type, backend_name,
+                                               capacity_bytes, status)
+                          VALUES ('R1', 'uuid-r1', 'lto', 'lto0', 1000, 'sealed');";
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = crate::config::TapectlPaths::new(tmp.path().join("home"));
+        paths.ensure_dirs().unwrap();
+        let backup = tmp.path().join("backup.db");
+        let mut conn = Connection::open(&backup).unwrap();
+        configure(&conn).unwrap();
+        migrate_to(&mut conn, Some(version)).unwrap();
+        conn.execute_batch(R1).unwrap();
+        let live = open(&paths.db_file).unwrap();
+        live.execute_batch(R1).unwrap();
+        live.execute("UPDATE volumes SET status = 'retired'", [])
+            .unwrap();
+        (tmp, paths, backup)
+    }
+
+    /// The import, with consent.
+    fn import(paths: &crate::config::TapectlPaths, backup: &Path) {
+        maintenance::db_import(paths, backup.to_str().unwrap(), false, &mut |_, _| Ok(()))
+            .expect("the import");
+    }
+
+    /// The open marks as `(verdict, volume)`, sorted.
+    fn marks_of(conn: &Connection) -> Vec<(String, Option<String>)> {
+        let mut all: Vec<_> = marks::open(conn, None)
+            .unwrap()
+            .into_iter()
+            .map(|m| (m.verdict, m.label))
+            .collect();
+        all.sort();
+        all
+    }
+
+    fn compared_and_r1() -> Vec<(String, Option<String>)> {
+        vec![
+            (marks::COMPARED.into(), None),
+            ("retired".into(), Some("R1".into())),
+        ]
+    }
+
+    /// `db import` puts a schema 1 backup in place at schema 1, so the build
+    /// that wrote it can still open it (`first-run.sh --upgrade`'s way back
+    /// is this import): the record is its event alone, in a table schema 1
+    /// has. The next open by this build migrates it and raises the marks
+    /// from that event; and a second import, over a catalog that still has
+    /// only the event, carries them on from it.
+    #[test]
+    fn an_import_never_migrates() {
+        let (_tmp, paths, backup) = a_backup_and_a_later_catalog(1);
+        for round in 0..2 {
+            if round == 1 {
+                // The kept copy is named by the second.
+                std::thread::sleep(std::time::Duration::from_millis(1100));
+            }
+            import(&paths, &backup);
+            with_read_only(&paths.db_file, |conn| {
+                assert_eq!(user_version(conn), 1, "round {round}");
+                let has: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name = 'pending_marks'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(has, 0, "round {round}: no table of a later schema");
+                assert_eq!(
+                    marks::import_doubt(conn)?.returned,
+                    vec![(1, "retired".to_string())],
+                    "round {round}: said by the event"
+                );
+                Ok(())
+            })
+            .unwrap();
+        }
+        with_read_only(&backup, |conn| {
+            assert_eq!(user_version(conn), 1, "the backup is only read");
+            let events: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE action = 'db_import'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(events, 0);
+            Ok(())
+        })
+        .unwrap();
+        let conn = open(&paths.db_file).unwrap();
+        assert_eq!(user_version(&conn), 2);
+        assert_eq!(marks_of(&conn), compared_and_r1());
+    }
+
+    /// An import by a build whose schema is later than the backup's writes
+    /// the marks into the backup's own schema 2 tables, and the open that
+    /// migrates it keeps them. Kept for every later schema: a migration that
+    /// changes `pending_marks` has to answer this one.
+    #[test]
+    fn a_schema_2_backup_is_marked_by_a_later_build() {
+        with_pending_test_migration(|| {
+            let (_tmp, paths, backup) = a_backup_and_a_later_catalog(2);
+            import(&paths, &backup);
+            with_read_only(&paths.db_file, |conn| {
+                assert_eq!(user_version(conn), 2, "imported, not migrated");
+                assert_eq!(marks_of(conn), compared_and_r1());
+                Ok(())
+            })
+            .unwrap();
+            let conn = open(&paths.db_file).unwrap();
+            assert_eq!(user_version(&conn), 3);
+            assert_eq!(marks_of(&conn), compared_and_r1());
+        });
+    }
+
     #[test]
     fn a_second_open_mount_is_the_schemas_to_refuse() {
         let conn = open_memory().unwrap();

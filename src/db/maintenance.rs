@@ -574,7 +574,8 @@ fn db_import_stepping(
     }
     let checked = crate::db::check_import_source(source)?;
     let live_exists = live.symlink_metadata().is_ok();
-    let kept = kept_catalog_path(live, chrono::Utc::now());
+    let now = chrono::Utc::now();
+    let kept = kept_catalog_path(live, now);
     if live_exists && kept.symlink_metadata().is_ok() {
         return Err(TapectlError::Other(format!(
             "db import refuses: {} exists, where the catalog it replaces would be kept; \
@@ -628,9 +629,11 @@ fn db_import_stepping(
     // Review 16 CP-2: what the live catalog knows that the backup does not,
     // where it makes a copy count again. Read under the session locks, so
     // nothing is recording into the live catalog while it is read.
-    let returned = returned_to_service(live, source, live_exists, LiveRead::UnderTheLocks);
+    let compared = returned_to_service(live, source, live_exists, LiveRead::UnderTheLocks);
 
     let action = format!("import \"{import_path}\" over the live database");
+    let doubt_kept = compared.as_ref().is_some_and(|c| c.doubt_kept);
+    let returned = compared.as_ref().map(|c| c.returned.as_slice());
     let mut facts = vec![
         format!(
             "this OVERWRITES the entire live database at {dest_display} with the contents of {import_path}"
@@ -638,7 +641,15 @@ fn db_import_stepping(
         version_fact,
         kept_fact,
     ];
-    facts.extend(db_import_returned_facts(import_path, returned.as_deref()));
+    facts.extend(db_import_returned_facts(import_path, returned));
+    if doubt_kept {
+        facts.push(
+            "the catalog here was itself put back by an import that was compared with \
+             nothing and is not settled: which volumes that one brought back into service \
+             stays unknown after this one"
+                .to_string(),
+        );
+    }
 
     consent(&action, &facts)?;
 
@@ -670,11 +681,36 @@ fn db_import_stepping(
         let mut dst_conn = rusqlite::Connection::open(&incoming)?;
         copy_database_in_one_step(src_conn, &mut dst_conn)?;
         drop(dst_conn);
+        // What was imported, and what it put back in service: in the
+        // catalog before it is the live one, so no catalog is ever an
+        // import that does not say so.
+        let record = crate::db::marks::ImportRecord {
+            compared: compared.is_some() && !doubt_kept,
+            detail: if live_exists {
+                format!("the catalog it replaced is kept at {kept_display}")
+            } else {
+                "there was no catalog here to replace".to_string()
+            },
+            newest_record: newest_record(src_conn)?,
+            replaced_newest_record: compared.as_ref().and_then(|c| c.newest_record.clone()),
+            returned: returned
+                .unwrap_or_default()
+                .iter()
+                .map(|v| crate::db::marks::ReturnedVolume {
+                    volume_id: v.volume_id,
+                    label: v.label.clone(),
+                    was: v.now.clone(),
+                })
+                .collect(),
+        };
+        record_the_import(&incoming, source, now, &record)?;
         fs::File::open(&incoming)?.sync_all()?;
         Ok(())
     });
     if let Err(e) = built {
-        let _ = fs::remove_file(&incoming);
+        for path in [incoming.clone(), with_sidecar(&incoming, "-journal")] {
+            let _ = fs::remove_file(path);
+        }
         return Err(e);
     }
 
@@ -699,8 +735,67 @@ fn db_import_stepping(
     Ok(Import::Imported {
         source_schema_version: checked.schema_version,
         kept: live_exists.then_some(kept_display),
-        returned_to_service: returned,
+        returned_to_service: compared.map(|c| c.returned),
     })
+}
+
+/// Write into `incoming`, the copy of `source` that is about to be the live
+/// catalog, that it was imported ([`crate::db::marks::record_import`]), and
+/// that `source` is a backup of it: it holds all this catalog holds at this
+/// moment, so the backup-age check counts from now. One transaction, in a
+/// rollback journal, so that no `-wal` is left beside a file about to be
+/// renamed.
+fn record_the_import(
+    incoming: &Path,
+    source: &Path,
+    now: chrono::DateTime<chrono::Utc>,
+    record: &crate::db::marks::ImportRecord,
+) -> Result<()> {
+    let file = fs::canonicalize(source)
+        .unwrap_or_else(|_| source.to_path_buf())
+        .display()
+        .to_string();
+    let bytes = fs::metadata(source).at("read the size of", source)?.len();
+    let conn = Connection::open(incoming)?;
+    conn.pragma_update(None, "journal_mode", "DELETE")?;
+    let tx = crate::db::busy::immediate_tx(&conn)?;
+    let stamp = now.format("%Y%m%dT%H%M%SZ").to_string();
+    crate::db::marks::record_import(&tx, &stamp, &file, record)?;
+    crate::db::events::log_event(
+        &tx,
+        "catalog",
+        0,
+        None,
+        crate::db::events::DB_BACKUP,
+        None,
+        None,
+        Some(&file),
+        Some(
+            &serde_json::json!({
+                "bytes": bytes, "check": "ok", "keys_included": false, "from": "db_import",
+            })
+            .to_string(),
+        ),
+        None,
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// The time of the newest event `conn`'s catalog has.
+fn newest_record(conn: &Connection) -> Result<Option<String>> {
+    Ok(conn.query_row("SELECT MAX(timestamp) FROM events", [], |r| r.get(0))?)
+}
+
+/// The backup and the live catalog, compared.
+struct Compared {
+    /// The volumes the import brings back into service.
+    returned: Vec<ReturnedToService>,
+    /// The live catalog is itself an import not settled and compared with
+    /// nothing, so what came back with it stays unknown.
+    doubt_kept: bool,
+    /// The live catalog's newest event.
+    newest_record: Option<String>,
 }
 
 /// How [`returned_to_service`] opens the live catalog.
@@ -734,12 +829,12 @@ fn returned_to_service(
     source: &Path,
     live_exists: bool,
     read: LiveRead,
-) -> Option<Vec<ReturnedToService>> {
+) -> Option<Compared> {
     if !live_exists {
         return None;
     }
     match compare_with_the_live_catalog(live, source, read) {
-        Ok(list) => Some(list),
+        Ok(compared) => Some(compared),
         Err(e) => {
             warn!("db import: the live catalog and the backup could not be compared: {e}");
             None
@@ -747,14 +842,14 @@ fn returned_to_service(
     }
 }
 
-fn compare_with_the_live_catalog(
-    live: &Path,
-    source: &Path,
-    read: LiveRead,
-) -> Result<Vec<ReturnedToService>> {
+fn compare_with_the_live_catalog(live: &Path, source: &Path, read: LiveRead) -> Result<Compared> {
     let compare = |live_conn: &Connection| {
         crate::db::with_read_only(source, |older| {
-            crate::policy::coverage::returned_to_service_by(live_conn, older)
+            Ok(Compared {
+                returned: crate::policy::coverage::returned_to_service_by(live_conn, older)?,
+                doubt_kept: crate::db::marks::import_doubt(live_conn)?.not_compared,
+                newest_record: newest_record(live_conn)?,
+            })
         })
     };
     match read {
@@ -796,16 +891,18 @@ fn previewed_return(
     let wal = with_sidecar(live, "-wal");
     let later_changes = live_exists && fs::metadata(&wal).is_ok_and(|m| m.len() > 0);
     if !later_changes {
-        let returned = returned_to_service(live, source, live_exists, LiveRead::Immutable);
-        return (returned, None);
+        let compared = returned_to_service(live, source, live_exists, LiveRead::Immutable);
+        return (compared.map(|c| c.returned), None);
     }
     if with_sidecar(live, "-shm").symlink_metadata().is_ok() {
-        if let Ok(list) = compare_with_the_live_catalog(live, source, LiveRead::BesideItsSidecars) {
-            return (Some(list), None);
+        if let Ok(compared) =
+            compare_with_the_live_catalog(live, source, LiveRead::BesideItsSidecars)
+        {
+            return (Some(compared.returned), None);
         }
     }
     (
-        returned_to_service(live, source, live_exists, LiveRead::Immutable),
+        returned_to_service(live, source, live_exists, LiveRead::Immutable).map(|c| c.returned),
         Some(format!(
             "the live catalog may have changes that are not yet in its main file ({} is not \
              empty), and this dry run read the main file alone: a volume retired, erased or \
@@ -834,12 +931,18 @@ pub fn db_import_returned_facts(
         )],
         Some(list) => list
             .iter()
-            .map(|v| {
-                format!(
+            .map(|v| match v.carried {
+                false => format!(
                     "volume \"{}\" is {} in the live catalog and sealed in {import_path}: the \
                      import returns it to service, and it counts as a copy again",
                     v.label, v.now
-                )
+                ),
+                true => format!(
+                    "volume \"{}\" was {} in a catalog an earlier import replaced, and that \
+                     import is not settled: it is sealed in {import_path} too, and goes on \
+                     counting as a copy",
+                    v.label, v.now
+                ),
             })
             .collect(),
     }
@@ -1028,9 +1131,15 @@ pub fn db_import_closing_lines(
                     ));
                 }
                 lines.push(format!(
-                    "volume \"{}\" was {} in the catalog this import replaced, and is sealed \
+                    "volume \"{}\" was {} in the catalog {} replaced, and is sealed \
                      and counts as a copy again; {again}",
-                    v.label, v.now
+                    v.label,
+                    v.now,
+                    if v.carried {
+                        "an earlier import"
+                    } else {
+                        "this import"
+                    }
                 ));
             }
         }
@@ -1749,6 +1858,174 @@ mod tests {
                 ),
                 "the order of work is said: {text}"
             );
+        }
+
+        /// The import is in the catalog it puts in place, before that is the
+        /// live one: what file, which volumes came back and what the replaced
+        /// catalog said of each, and that the file is a backup of it. The
+        /// marks stay open through a second import of the same backup, which
+        /// answers nothing (the live catalog has every one of them sealed by
+        /// then), and are gone once the operator settles them. The backup
+        /// itself is not written to.
+        #[test]
+        fn an_imported_catalog_says_so_until_settled() {
+            use crate::db::marks::{self, Kind, COMPARED};
+            let ((_dt, dest), (_st, src)) = an_older_backup_and_a_live_catalog();
+            let source = src.db_file.to_str().unwrap();
+            let marked = || -> Vec<(Kind, Option<String>, String)> {
+                let conn = crate::db::open(&dest.db_file).unwrap();
+                let mut all: Vec<_> = marks::open(&conn, None)
+                    .unwrap()
+                    .into_iter()
+                    .map(|m| (m.kind, m.label, m.verdict))
+                    .collect();
+                all.sort_by(|a, b| (&a.1, &a.2).cmp(&(&b.1, &b.2)));
+                all
+            };
+            let returned = || {
+                [("A2", "retired"), ("E2", "erased"), ("Q2", "quarantined")]
+                    .map(|(l, was)| (Kind::ImportReturned, Some(l.to_string()), was.to_string()))
+            };
+            let kept = match db_import(&dest, source, false, &mut yes).expect("the import") {
+                Import::Imported { kept, .. } => kept.expect("a catalog was replaced"),
+                other => panic!("an import imports: {other:?}"),
+            };
+            let mut expected = vec![(Kind::Import, None, COMPARED.to_string())];
+            expected.extend(returned());
+            assert_eq!(marked(), expected);
+
+            let conn = crate::db::open(&dest.db_file).unwrap();
+            let file = fs::canonicalize(&src.db_file).unwrap();
+            let (stamp, details): (String, String) = conn
+                .query_row(
+                    "SELECT field, details FROM events
+                      WHERE entity_type = 'catalog' AND action = 'db_import' AND new_value = ?1",
+                    [file.to_str().unwrap()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert!(kept.contains(&stamp), "one time names both: {stamp} {kept}");
+            let record: marks::ImportRecord = serde_json::from_str(&details).unwrap();
+            assert!(
+                record.compared && record.detail.contains(&kept),
+                "{record:?}"
+            );
+            for v in &record.returned {
+                let label: String = conn
+                    .query_row(
+                        "SELECT label FROM volumes WHERE id = ?1",
+                        [v.volume_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(label, v.label, "the id is the imported catalog's own");
+            }
+            let backup: String = conn
+                .query_row(
+                    "SELECT details FROM events WHERE action = 'db_backup' AND new_value = ?1",
+                    [file.to_str().unwrap()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let backup: serde_json::Value = serde_json::from_str(&backup).unwrap();
+            assert_eq!(
+                (backup["check"].as_str(), backup["keys_included"].as_bool()),
+                (Some("ok"), Some(false)),
+                "{backup}"
+            );
+            drop(conn);
+            crate::db::with_read_only(&src.db_file, |c| {
+                assert!(
+                    marks::open(c, None).unwrap().is_empty(),
+                    "the source is read only"
+                );
+                Ok(())
+            })
+            .unwrap();
+
+            // The same backup again, over the catalog that says all of them
+            // are sealed.
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            let mut asked: Vec<String> = Vec::new();
+            let mut consent = |_: &str, facts: &[String]| -> Result<()> {
+                asked = facts.to_vec();
+                Ok(())
+            };
+            let again = match db_import(&dest, source, false, &mut consent).expect("again") {
+                Import::Imported {
+                    returned_to_service,
+                    ..
+                } => returned_to_service.expect("compared"),
+                other => panic!("an import imports: {other:?}"),
+            };
+            assert_eq!(marked(), expected, "importing again answers nothing");
+            assert!(again.iter().all(|v| v.carried), "{again:?}");
+            for label in ["A2", "E2", "Q2"] {
+                let named = naming(&asked, label);
+                assert!(
+                    named.len() == 1 && named[0].contains("an earlier import replaced"),
+                    "{label}: {asked:?}"
+                );
+            }
+
+            let conn = crate::db::open(&dest.db_file).unwrap();
+            assert_eq!(marks::settle_imports(&conn).unwrap(), 1);
+            assert!(marks::open(&conn, None).unwrap().is_empty());
+            let settled: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM events WHERE action = 'db_import_settled'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(settled, 1);
+            drop(conn);
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            db_import(&dest, source, false, &mut yes).expect("a third time");
+            assert_eq!(
+                marked(),
+                vec![(Kind::Import, None, COMPARED.to_string())],
+                "what was settled is not raised again; the new import is its own"
+            );
+        }
+
+        /// The record is written into the copy before the rename: when it
+        /// cannot be, the live catalog is as it was, byte for byte, and
+        /// nothing half-made is beside it.
+        #[test]
+        fn an_import_that_cannot_write_its_mark_changes_nothing() {
+            let ((_dt, dest), (_st, src)) = an_older_backup_and_a_live_catalog();
+            for (what, trigger) in [
+                (
+                    "the event",
+                    "CREATE TRIGGER no_mark BEFORE INSERT ON events
+                     WHEN NEW.action = 'db_import' BEGIN SELECT RAISE(ABORT, 'not today'); END;",
+                ),
+                (
+                    "a mark",
+                    "DROP TRIGGER no_mark;
+                     CREATE TRIGGER no_mark BEFORE INSERT ON pending_marks
+                     WHEN NEW.volume_id IS NOT NULL
+                     BEGIN SELECT RAISE(ABORT, 'not today'); END;",
+                ),
+            ] {
+                let conn = crate::db::open(&src.db_file).unwrap();
+                conn.execute_batch(trigger).unwrap();
+                drop(conn);
+                let before = fs::read(&dest.db_file).unwrap();
+                let err = db_import(&dest, src.db_file.to_str().unwrap(), false, &mut yes)
+                    .expect_err(what);
+                assert!(err.to_string().contains("not today"), "{what}: {err}");
+                assert!(fs::read(&dest.db_file).unwrap() == before, "{what}");
+                let left: Vec<String> = fs::read_dir(&dest.home)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+                    .filter(|n| n.contains(".import-"))
+                    .collect();
+                assert!(left.is_empty(), "{what}: {left:?}");
+                assert_eq!(marker_tenant_name(&dest), "dest-original");
+                std::thread::sleep(std::time::Duration::from_millis(1100));
+            }
         }
 
         /// A live catalog that cannot be read is the state `db import` is

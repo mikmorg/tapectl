@@ -179,6 +179,306 @@ pub fn settle(
     Ok(settled > 0)
 }
 
+// ── What an import leaves until it is settled ──
+
+/// The record of one `db import`, written into the catalog it puts in place:
+/// its `events` row's `details`, and what its marks are made from
+/// ([`record_import`]). Migration 002 reads the same JSON, for an import of a
+/// schema 1 backup, which has no table to mark.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ImportRecord {
+    /// The import was compared with the catalog it replaced, so `returned`
+    /// is every volume it is known to have brought back.
+    pub compared: bool,
+    /// One sentence for the operator: where the replaced catalog is.
+    pub detail: String,
+    /// The newest event of the catalog imported, and of the one replaced.
+    #[serde(default)]
+    pub newest_record: Option<String>,
+    #[serde(default)]
+    pub replaced_newest_record: Option<String>,
+    #[serde(default)]
+    pub returned: Vec<ReturnedVolume>,
+}
+
+/// A volume an import brought back into service.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReturnedVolume {
+    /// Its row in the catalog imported.
+    pub volume_id: i64,
+    pub label: String,
+    /// What the replaced catalog said of it: `retired`, `erased` or
+    /// `quarantined`.
+    pub was: String,
+}
+
+/// The `events.action` of an import (entity `catalog`; `field` its stamp,
+/// `new_value` the file, `details` an [`ImportRecord`]).
+pub const IMPORT_EVENT: &str = "db_import";
+/// The `events.action` of the operator's settling it (`field` its stamp).
+pub const IMPORT_SETTLED_EVENT: &str = "db_import_settled";
+
+/// Whether `conn`'s catalog has the table: schema 2 or later. An import
+/// writes into, and reads, a catalog it must not migrate.
+fn has_the_table(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT user_version >= 2 FROM pragma_user_version",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// Record the import `stamp` of `file` in the catalog about to take the live
+/// one's place: its event, and, where the catalog has the table, its marks.
+/// A schema 1 catalog gets the event alone; the open that migrates it raises
+/// the marks from that row.
+pub fn record_import(
+    tx: &Connection,
+    stamp: &str,
+    file: &str,
+    record: &ImportRecord,
+) -> Result<()> {
+    let details = serde_json::to_string(record)
+        .map_err(|e| crate::error::TapectlError::Other(format!("the import's record: {e}")))?;
+    crate::db::events::log_event(
+        tx,
+        "catalog",
+        0,
+        None,
+        IMPORT_EVENT,
+        Some(stamp),
+        None,
+        Some(file),
+        Some(&details),
+        None,
+    )?;
+    if !has_the_table(tx)? {
+        return Ok(());
+    }
+    const BY: &str = "db import";
+    raise(
+        tx,
+        &Raise {
+            kind: Kind::Import,
+            volume_id: None,
+            subject: stamp,
+            subject_name: file,
+            version: None,
+            verdict: if record.compared {
+                COMPARED
+            } else {
+                NOT_COMPARED
+            },
+            detail: &record.detail,
+            by: BY,
+        },
+    )?;
+    for v in &record.returned {
+        raise(
+            tx,
+            &Raise {
+                kind: Kind::ImportReturned,
+                volume_id: Some(v.volume_id),
+                subject: stamp,
+                subject_name: file,
+                version: None,
+                verdict: &v.was,
+                detail: "",
+                by: BY,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// What imports not settled leave in doubt in a catalog.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportDoubt {
+    /// The volumes brought back, given up since or not: the row's id and
+    /// what the replaced catalog said of it.
+    pub returned: Vec<(i64, String)>,
+    /// One of them was not compared with the catalog it replaced.
+    pub not_compared: bool,
+}
+
+/// What the imports of `conn`'s catalog leave in doubt, for the import that
+/// replaces that catalog in its turn: the doubt is not answered by importing
+/// again. Reads a schema 1 catalog too, from its events.
+pub fn import_doubt(conn: &Connection) -> Result<ImportDoubt> {
+    let mut doubt = ImportDoubt::default();
+    if has_the_table(conn)? {
+        for mark in open(conn, None)? {
+            match (mark.kind, mark.volume_id) {
+                (Kind::Import, _) => doubt.not_compared |= mark.verdict == NOT_COMPARED,
+                (Kind::ImportReturned, Some(id)) => doubt.returned.push((id, mark.verdict)),
+                _ => {}
+            }
+        }
+        return Ok(doubt);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT COALESCE(details, '') FROM events
+          WHERE entity_type = 'catalog' AND action = ?1 ORDER BY id",
+    )?;
+    let records = stmt
+        .query_map([IMPORT_EVENT], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for record in records {
+        if let Ok(record) = serde_json::from_str::<ImportRecord>(&record) {
+            doubt.not_compared |= !record.compared;
+            doubt
+                .returned
+                .extend(record.returned.into_iter().map(|v| (v.volume_id, v.was)));
+        }
+    }
+    Ok(doubt)
+}
+
+/// A SQL boolean: the volume `volume_id_expr` was brought back into service
+/// by an import that is not settled, so its tape may not hold what the
+/// catalog says. Whether it counts as a copy at all is
+/// [`coverage::eligible`]'s to say, and it does; only the last-copy floor
+/// asks this one ([`coverage::versions_at_stake`]).
+pub fn brought_back(volume_id_expr: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM pending_marks pm
+                  WHERE pm.volume_id = {volume_id_expr} AND pm.settled_at IS NULL
+                    AND pm.kind = '{}')",
+        Kind::ImportReturned.as_str()
+    )
+}
+
+/// The imports not settled, and what they leave in doubt now: the words of
+/// `audit`, `status` and the commands that give a tape up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsettledImports {
+    /// The newest one's date (UTC time) and file, and how many there are.
+    pub at: String,
+    pub file: String,
+    pub count: usize,
+    /// Each one's `(raised_at, file, compared, detail)`, oldest first.
+    pub each: Vec<(String, String, bool, String)>,
+    /// The volumes brought back that still count as copies, each with what
+    /// the replaced catalog said of it, by label. One given up or
+    /// quarantined again is no longer in doubt, and is not here.
+    pub in_doubt: Vec<(String, String)>,
+}
+
+impl UnsettledImports {
+    /// Out of the open marks ([`open`]); `None` when no import is open.
+    pub fn of(marks: &[OpenMark]) -> Option<UnsettledImports> {
+        let mut imports: Vec<&OpenMark> = marks.iter().filter(|m| m.kind == Kind::Import).collect();
+        imports.sort_by(|a, b| a.raised_at.cmp(&b.raised_at));
+        let newest = imports.last()?;
+        let mut in_doubt: Vec<(String, String)> = marks
+            .iter()
+            .filter(|m| m.kind == Kind::ImportReturned && m.counts)
+            .filter_map(|m| Some((m.label.clone()?, m.verdict.clone())))
+            .collect();
+        in_doubt.sort();
+        in_doubt.dedup_by(|a, b| a.0 == b.0);
+        Some(UnsettledImports {
+            at: newest.raised_at.clone(),
+            file: newest.subject_name.clone(),
+            count: imports.len(),
+            each: imports
+                .iter()
+                .map(|m| {
+                    (
+                        m.raised_at.clone(),
+                        m.subject_name.clone(),
+                        m.verdict != NOT_COMPARED,
+                        m.detail.clone(),
+                    )
+                })
+                .collect(),
+            in_doubt,
+        })
+    }
+
+    /// Whether which volumes came back is not fully known.
+    pub fn not_compared(&self) -> bool {
+        self.each.iter().any(|(_, _, compared, _)| !compared)
+    }
+
+    /// The volumes in doubt, each with what was said of it.
+    pub fn volumes(&self) -> String {
+        self.in_doubt
+            .iter()
+            .map(|(label, was)| format!("\"{label}\" ({was})"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// What stands, in one sentence with no end mark.
+    pub fn fact(&self) -> String {
+        let date = self.at.get(..10).unwrap_or(&self.at);
+        let earlier = match self.count {
+            1 => String::new(),
+            n => format!(
+                " (and {} before it)",
+                crate::render::plural(n as i64 - 1, "import", "imports")
+            ),
+        };
+        let mut said = format!(
+            "the catalog was imported on {date} from {}{earlier} and the import is not settled",
+            self.file
+        );
+        if !self.in_doubt.is_empty() {
+            let one = self.in_doubt.len() == 1;
+            said.push_str(&format!(
+                ": the catalog it replaced had {} out of service; here {}, and may not hold \
+                 what this catalog says",
+                self.volumes(),
+                if one {
+                    "it counts as a copy"
+                } else {
+                    "they count as copies"
+                }
+            ));
+        }
+        if self.not_compared() {
+            said.push_str(
+                ": it was not compared with the catalog it replaced, so tapectl cannot say \
+                 which volumes came back into service with it",
+            );
+        }
+        if self.in_doubt.is_empty() && !self.not_compared() {
+            said.push_str(": no volume it brought back into service counts as a copy now");
+        }
+        said
+    }
+}
+
+/// Settle every open import and the volumes marked with it, on the
+/// operator's word, and log each. Returns how many imports were open.
+pub fn settle_imports(tx: &Connection) -> Result<usize> {
+    let imports: Vec<OpenMark> = open(tx, None)?
+        .into_iter()
+        .filter(|m| m.kind == Kind::Import)
+        .collect();
+    tx.execute(
+        "UPDATE pending_marks SET settled_at = datetime('now'), settled_by = 'operator'
+          WHERE settled_at IS NULL AND kind IN (?1, ?2)",
+        params![Kind::Import.as_str(), Kind::ImportReturned.as_str()],
+    )?;
+    for import in &imports {
+        crate::db::events::log_event(
+            tx,
+            "catalog",
+            0,
+            None,
+            IMPORT_SETTLED_EVENT,
+            Some(&import.subject),
+            None,
+            Some(&import.subject_name),
+            None,
+            None,
+        )?;
+    }
+    Ok(imports.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

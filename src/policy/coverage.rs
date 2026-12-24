@@ -551,14 +551,22 @@ pub fn is_given_up(conn: &Connection, volume_id: i64) -> crate::error::Result<bo
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReturnedToService {
     pub label: String,
+    /// The volume's row in the OLDER catalog, the live one once imported.
+    pub volume_id: i64,
     /// The live catalog's `status` (`retired`, `erased`, or the status of a
     /// quarantined volume).
     pub status: String,
     /// The live catalog's `observed_condition`.
     pub condition: String,
     /// What the live catalog says in one word: the status of a volume given
-    /// up (`retired`, `erased`), else `quarantined`.
+    /// up (`retired`, `erased`), else `quarantined`. Of a [`carried`]
+    /// volume, what the catalog an earlier import replaced said.
+    ///
+    /// [`carried`]: ReturnedToService::carried
     pub now: String,
+    /// The live catalog holds the volume in service only because an import
+    /// that is not settled brought it back: importing again answers nothing.
+    pub carried: bool,
     /// The barcode of the cartridge the OLDER catalog has the volume's mount
     /// on (open or closed), when it has one: the commands that say it again
     /// run on that catalog once it is imported, and a cartridge relabelled
@@ -579,14 +587,16 @@ pub struct ReturnedToService {
 ///
 /// A volume is matched by its uuid when both catalogs record one, else by
 /// its label. A volume the two agree on, one only `live` holds and one
-/// `older` does not count as a copy are not listed.
+/// `older` does not count as a copy are not listed. A volume `live` counts
+/// only because an import not settled brought it back is listed as that
+/// import's ([`crate::db::marks::import_doubt`]).
 pub fn returned_to_service_by(
     live: &Connection,
     older: &Connection,
 ) -> crate::error::Result<Vec<ReturnedToService>> {
     // A volume has one mount row in its life (`UNIQUE(volume_id)`), so the
     // cartridge it is, or was, on is one row, in either catalog.
-    type Counted = (String, Option<String>, Option<String>, Option<String>);
+    type Counted = (String, Option<String>, Option<String>, Option<String>, i64);
     let mut stmt = older.prepare(&format!(
         "SELECT label, uuid,
                 (SELECT c.barcode FROM cartridge_volumes cv
@@ -594,51 +604,69 @@ pub fn returned_to_service_by(
                   WHERE cv.volume_id = volumes.id),
                 (SELECT c.status FROM cartridge_volumes cv
                    JOIN cartridges c ON c.id = cv.cartridge_id
-                  WHERE cv.volume_id = volumes.id)
+                  WHERE cv.volume_id = volumes.id),
+                id
          FROM volumes WHERE {}",
         eligible("volumes")
     ))?;
     let counted: Vec<Counted> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
         .collect::<std::result::Result<_, _>>()?;
+    let doubted: std::collections::BTreeMap<i64, String> = crate::db::marks::import_doubt(live)?
+        .returned
+        .into_iter()
+        .collect();
     let mut stmt = live.prepare(&format!(
         "SELECT label, uuid, status, observed_condition,
                 CASE WHEN {given_up} THEN status ELSE 'quarantined' END,
                 (SELECT c.status FROM cartridge_volumes cv
                    JOIN cartridges c ON c.id = cv.cartridge_id
-                  WHERE cv.volume_id = volumes.id)
-         FROM volumes WHERE {given_up} OR {quarantined} ORDER BY label",
+                  WHERE cv.volume_id = volumes.id),
+                id, {given_up} OR {quarantined}
+         FROM volumes ORDER BY label",
         given_up = given_up("volumes"),
         quarantined = quarantined("volumes"),
     ))?;
-    let gone: Vec<(Option<String>, Option<String>, ReturnedToService)> = stmt
+    type Gone = (Option<String>, Option<String>, ReturnedToService);
+    let gone: Vec<Option<Gone>> = stmt
         .query_map([], |r| {
-            Ok((
+            let out_of_service: bool = r.get(7)?;
+            let said = match (out_of_service, doubted.get(&r.get(6)?)) {
+                (true, _) => r.get(4)?,
+                (false, Some(was)) => was.clone(),
+                (false, None) => return Ok(None),
+            };
+            Ok(Some((
                 r.get(1)?,
                 r.get(5)?,
                 ReturnedToService {
                     label: r.get(0)?,
+                    volume_id: 0,
                     status: r.get(2)?,
                     condition: r.get(3)?,
-                    now: r.get(4)?,
+                    now: said,
+                    carried: !out_of_service,
                     cartridge: None,
                     cartridge_unretired: false,
                 },
-            ))
+            )))
         })?
         .collect::<std::result::Result<_, _>>()?;
     let mut returned = Vec::new();
-    for (uuid, retired_here, mut v) in gone {
-        let Some((_, _, barcode, status)) =
+    for (uuid, retired_here, mut v) in gone.into_iter().flatten() {
+        let Some((_, _, barcode, status, id)) =
             counted
                 .iter()
-                .find(|(label, theirs, _, _)| match (&uuid, theirs) {
+                .find(|(label, theirs, _, _, _)| match (&uuid, theirs) {
                     (Some(a), Some(b)) => a == b,
                     _ => *label == v.label,
                 })
         else {
             continue;
         };
+        v.volume_id = *id;
         v.cartridge = barcode.clone();
         v.cartridge_unretired = retired_here.as_deref() == Some("retired_permanent")
             && status
