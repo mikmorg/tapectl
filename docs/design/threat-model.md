@@ -33,7 +33,10 @@ keeps X25519's classical strength as its floor, so it is no weaker than item 8's
 choice if ML-KEM falls. The implementation (the age crate's `pq` module and its
 dependencies) has had no independent audit; item 336 records that and its
 proofs (the C2SP CCTV vectors through tapectl's own decrypt paths, and the real
-Go age ≥ 1.3 decrypting tapectl's files). Tapes 2.0 and 2.1 wrote stay X25519,
+Go age ≥ 1.3 decrypting tapectl's files). From 2.5.0 every staged slice is also
+decrypted before it is kept, and its header opened with each secret key file on
+the host; the escrow key's part of the header is proved only by the paper key
+(the drill, or a `catalog rebuild` with it). Tapes 2.0 and 2.1 wrote stay X25519,
 and 2.2.0 still reads them; a 2.x home is not carried forward (item 337).
 
 | Party | Has | tapectl's stance |

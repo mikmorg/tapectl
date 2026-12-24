@@ -1185,6 +1185,26 @@ At its peak staging holds the unit's slices, about the unit's stream size. The s
 is read once, by tar: each file's sha256 is taken from the stream as it passes, with no
 second read and no hashing threads.
 
+**Every slice is read back before it is kept.** As a slice's ciphertext goes to staging,
+the same bytes are decrypted in memory, decompressed if the unit is compressed, and
+compared with what was encrypted. A slice that does not come back as it went in is
+removed and the stage fails, naming the slice: run it again, and if it fails again write
+no tapes from that machine or that build until the cause is known. There is nothing to
+turn on, and no plaintext touches the disk. Each secret key file in the home's `keys/`
+that belongs to the unit's tenant or to the operator is also proved to open every slice.
+`stage info` says the outcome:
+
+```
+  Reread:    every slice decrypted and checked; opened with 4 of its 5 keys; not proved: op-escrow (the escrow key: its secret is on paper)
+```
+
+The escrow key is never proved here, because its secret is on paper: only a use of the
+paper key proves it, such as the drill or a `catalog rebuild` with it. A host that keeps no
+file of some other key stages all the same, with a NOTE naming the key. A file that is
+there and is a different key refuses the stage before anything is read: put the key's own
+file back, or, when no copy of it is left, `tapectl key rotate --tenant <tenant>`. A
+staging made before 2.5.0, or rebuilt from a tape that does not say, reads `not recorded`.
+
 **The writer's tar.** `stage create` refuses to run with a tar below GNU tar 1.35 built
 with ACL support, and says what it found and what the floor is (`config check` says the
 same beforehand); see [install.md](install.md#the-writers-tar) for building one. It

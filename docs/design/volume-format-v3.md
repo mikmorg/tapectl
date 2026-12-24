@@ -918,10 +918,15 @@ in `[defaults]`, an archive set or a unit's dotfile, the most specific winning, 
   bytes. **Determined** (the coordinator's, from T0.5's measurement, with a margin): the
   format states the worst growth of each of gzip, xz and zstd as **0.1% of `slice_size`
   plus 64 KiB**.
-- **The check at staging.** Staging decodes every slice it has just packed and compares
-  the sha256 of the decoded bytes with the cut's `sha256_plain`, both taken as the bytes
-  pass, before the bytes go on; a difference refuses the staging. Item 253's "each file's
-  sha256 from the bytes that go to tape" holds through it.
+- **The check at staging.** Staging reads every slice back, packed or not, before it is kept:
+  the slice's ciphertext is decrypted in memory as it passes to its file, decoded when it is
+  packed, and its length and sha256 compared with the cut's `size_bytes` and `sha256_plain`; a
+  difference refuses the staging. (Before 2.5.0 only a packed slice was decoded, before its
+  encryption.) The payload is opened with the file key the encryption drew, and the header must
+  hold one stanza for each recipient and give that key to each secret key file of the host;
+  `decrypt_proof` (A.4) names those. No secret of the escrow key is on a host, so that its
+  stanza opens is proved only by a use of the paper key. Item 253's "each file's sha256 from
+  the bytes that go to tape" holds through it.
 - **A decompressor's exit status is never the verdict** (invariant 6): BusyBox `unxz`
   exits 0 after writing wrong bytes, and on a slice whose first age chunk is damaged it
   exits 0 on empty input (T0.5). A slice's decoded length against `size_bytes`, its
