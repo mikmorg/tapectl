@@ -1723,6 +1723,10 @@ Exactly the tables `catalog rebuild` reads (`db::ontape_catalog`, generation 3),
 | `stage_files` | as A.3, for the stagings this tape holds a slice of |
 | `stage_ids` | as A.3, for the same stagings |
 
+`file_versions.mtime_ns` is Unix time in nanoseconds. From 2.5.0 its value has the
+fraction the source's filesystem keeps; 2.4.0 and before wrote the same column in whole
+seconds. A reader takes a whole-second value and one inside that second as the same time.
+
 `paths` has no `UNIQUE(unit_id, path)` index, no full-text index and no triggers. Layout
 2's generation-1 and generation-2 `files` table is not carried (item 258(d)).
 

@@ -74,7 +74,7 @@ outstanding); resolved, acknowledged (settle is the word)
 Of a volume: it counts as a copy only because a `db import` that is not
 settled put back a catalog older than the one that gave it up, so its tape may
 not hold what the catalog says. It counts everywhere as before; the last-copy
-floor alone does not rest on it.
+floor alone does not rest on it, and marking a unit tape-only asks about it.
 
 **Dirty**:
 A unit whose source directory no longer matches the snapshot describing it:

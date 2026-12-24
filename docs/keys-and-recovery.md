@@ -141,8 +141,10 @@ A rotation does not re-encrypt what is already staged. A staged set still holdin
 slices to write keeps the recipients it was staged for, so a later `volume write`
 puts it on tape encrypted to the keys just retired. `key rotate` names each such
 set (and `--json` lists them as `affected_staged_sets`, each with its `unit`,
-`version` and `stage_set_id`); it does not refuse. If the rotation was because a
-key leaked, re-stage each one before it is written:
+`version` and `stage_set_id`); it does not refuse. A `stage create` still running
+is named too, as one being staged now: it finishes with the keys it began with, and
+says so when it ends, on the terminal and in its stage report. If the rotation was
+because a key leaked, re-stage each one before it is written:
 
 ```bash
 tapectl stage clean --unit photos --version 3 --force
@@ -1135,13 +1137,20 @@ is the same procedure for a service-user host.
 9. **Rotate what needs it, before staging anything new.** Everything staged is
    encrypted to the active keys of its tenant and of the operator, plus the
    escrow recipient. A tenant, the operator included, needs a rotation when one
-   of its active keys has no private half anyone holds. Nothing warns you:
-   neither `audit` nor `config check` reports it, and `stage create` encrypts
-   to the lost key without a word.
+   of its active keys has no private half anyone holds. `tapectl audit` compares
+   each key's row with its file in `<home>/keys/` (from 2.5.0) and names what does
+   not agree, as `key_files`:
+   ```bash
+   tapectl audit
+   ```
+   A file that is another key than the row's is a violation, and a private half
+   this home wrote and no longer has is a warning. It cannot name a missing file
+   for a key registered before 2.5.0: the catalog did not record then whether the
+   private half was here. `stage create` encrypts to the key either way.
 
-   **If step 5 put key files back**, compare each tenant's rows with its files,
-   the operator included, both ways. Match by exact alias, as in
-   [Tenant keys](#tenant-keys):
+   **If step 5 put key files back** and the catalog has keys from before 2.5.0,
+   compare each tenant's rows with its files yourself as well, the operator
+   included, both ways. Match by exact alias, as in [Tenant keys](#tenant-keys):
    ```bash
    tapectl key list --tenant family
    ls <home>/keys/
@@ -1191,8 +1200,10 @@ is the same procedure for a service-user host.
    **If you skipped step 6** (no kit), rotate the operator even when its key
    files came back. `init` in step 3 gave the operator a new key pair with
    catalog rows, and step 5 copied the old files over those names, so the rows
-   now name public keys whose private halves are gone. `restore` still reads old
-   tapes with the old files, but new data would be encrypted to the lost keys.
+   now name public keys whose private halves are gone: `audit` reports each as a
+   violation (`key_files`). `restore` still reads old tapes with the old files, so
+   keep them, but new data would be encrypted to the lost keys. The rotation is what
+   answers `audit`: no tape is sealed to that pair, so it asks for it no longer.
    If the old machine ever rotated the operator, register its rotated files
    first, as above:
    ```bash
@@ -1275,8 +1286,10 @@ tapectl audit
   catalog (a write, a verify, a stage, anything in contact with a drive),
   naming the lock it found held and the process holding it, and changes
   nothing: run it again once that command has finished.
-- `db import` copies the backup as it is and checks no foreign keys, which is
-  why `db fsck` follows. If `db fsck` reports that the integrity check fails,
+- `db import` copies the backup as it is, faults included: it shows what `db fsck`
+  would find in it before it asks, and names it again once it is done. It also
+  names each key whose file is not in `keys/`, or is another key there (from 2.5.0):
+  put the files back as the next bullet says. If `db fsck` reports that the integrity check fails,
   `db fsck --repair` refuses and deletes nothing: import an older backup
   instead.
 - If `keys/` was lost too, copy the files from the backup's key directory

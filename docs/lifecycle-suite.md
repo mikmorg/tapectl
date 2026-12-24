@@ -62,7 +62,7 @@ the journal of everything done).
 | `tape-only-and-reclaim` | mark-tape-only preconditions (copies/locations), reclaim and purge a superseded snapshot |
 | `compaction` | mhvtl-only: needs four cartridges, so it SKIPs, visibly, under `--single-cartridge` (which a real drive requires). compact-finish's copy-elsewhere refusal, then success once satisfied |
 | `retire-and-reuse` | Retire (refused sole-copy, then safe), cartridge reuse, ADR-0003 sealed-tape refusal |
-| `db-loss` | db backup/import, DB-less raw-volume + `volume import`, the pure heir path, `catalog rebuild` from tape |
+| `db-loss` | db backup/import (the import warned about by `audit` until `db settle-import`, and the key files that are not the catalog's named), DB-less raw-volume + `volume import`, the pure heir path, `catalog rebuild` from tape |
 | `escrow-ordering` | issue #115 regression: stage-before-escrow refusal, then a working escrow restore |
 | `restore-file-and-catalog` | catalog vs. `find`, single-file restore (unicode/empty/symlink), integrity checks |
 | `collection` | Folder-per-unit sync/status/plan/run, rename resolved by dotfile uuid |

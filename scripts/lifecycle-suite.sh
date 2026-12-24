@@ -2846,13 +2846,17 @@ dl_backup() {
 # expected to work end-to-end.
 dl_scenario_a_db_import() {
     if [ "$DRY_RUN" = 1 ]; then
-        echo "PLAN: new home; tapectl init; tapectl db import \$sd/backup.db; copy keys; tapectl catalog locate photos (assert VOL-A named); tapectl restore unit --unit photos --from VOL-A --to DIR (assert identical)"
+        echo "PLAN: new home; tapectl init; tapectl db import \$sd/backup.db (assert it names the key files that are not its catalog's); copy keys; tapectl catalog locate photos (assert VOL-A named); tapectl restore unit --unit photos --from VOL-A --to DIR (assert identical)"
         return 0
     fi
     local sd newhome; sd="$(dirname "$HOME_DIR")"; newhome="$sd/newhome-a"
     mkdir -p "$newhome"
     NEWHOME_TCTL "$newhome" init --operator "$OPERATOR" --no-escrow >"$sd/dl.a.init.txt" 2>&1 || { cat "$sd/dl.a.init.txt"; return 1; }
     NEWHOME_TCTL "$newhome" db import "$sd/backup.db" --yes >"$sd/dl.a.import.txt" 2>&1 || { cat "$sd/dl.a.import.txt"; return 1; }
+    # The keys/ here is the new home's own: the import says that it is not the
+    # one the catalog it brought back records.
+    grep "is not the key the catalog records as" "$sd/dl.a.import.txt" >/dev/null || {
+        echo "db import did not name the key files that are not its catalog's:"; cat "$sd/dl.a.import.txt"; return 1; }
     mkdir -p "$newhome/keys"
     cp -a "$sd/backup.keys/." "$newhome/keys/" 2>/dev/null || { echo "could not copy backup.keys into the new home"; return 1; }
     local logf="$sd/dl.a.locate.json"
@@ -2862,6 +2866,37 @@ dl_scenario_a_db_import() {
     NEWHOME_TCTL "$newhome" restore unit --unit photos --from VOL-A --to "$to" --device "$TAPE_DEV" \
         >"$sd/dl.a.restore.txt" 2>&1 || { cat "$sd/dl.a.restore.txt"; return 1; }
     assert_identical "$SRC/photos" "$to"
+}
+
+# (a), after it: an import says so on every audit until it is settled, and
+# settling it is a question. The one copy each unit has is the scenario's own
+# doing (copy_count); with keys/ back, `key_files` is quiet.
+dl_settle_import() {
+    if [ "$DRY_RUN" = 1 ]; then
+        echo "PLAN: on newhome-a: tapectl audit --json (warns catalog_imported, exit not 0); tapectl db settle-import (no --yes -> refused); audit still warns; tapectl db settle-import --yes; audit no longer warns; tapectl db fsck clean"
+        return 0
+    fi
+    local sd home f rc want; sd="$(dirname "$HOME_DIR")"; home="$sd/newhome-a"
+    dl_audit_says() { # dl_audit_says <tag> <yes|no>: whether catalog_imported fires
+        f="$sd/dl.settle.$1.json"; want="$2"
+        NEWHOME_TCTL "$home" audit --json >"$f" 2>"$f.err"; rc=$?
+        audit_passes "$rc" "$f" copy_count || { echo "audit exited $rc with violations other than copy_count:"; cat "$f"; return 1; }
+        python3 - "$f" "$rc" "$want" <<'PY' || { echo "audit ($1) is not as expected"; cat "$f"; return 1; }
+import json, sys
+checks = [f["check"] for f in json.load(open(sys.argv[1])).get("findings", [])]
+assert ("catalog_imported" in checks) == (sys.argv[3] == "yes"), checks
+assert sys.argv[3] == "no" or sys.argv[2] != "0", "exit 0 with an import not settled"
+assert "key_files" not in checks, checks
+PY
+    }
+    dl_audit_says before yes || return 1
+    if NEWHOME_TCTL "$home" db settle-import >"$sd/dl.settle.refused.txt" 2>&1; then
+        echo "db settle-import settled without being answered:"; cat "$sd/dl.settle.refused.txt"; return 1
+    fi
+    dl_audit_says refused yes || return 1
+    NEWHOME_TCTL "$home" db settle-import --yes >"$sd/dl.settle.txt" 2>&1 || { cat "$sd/dl.settle.txt"; return 1; }
+    dl_audit_says settled no || return 1
+    NEWHOME_TCTL "$home" db fsck
 }
 
 # (b) NEW empty home, NO backup at all: `restore raw-volume` is DB-less by
@@ -3084,6 +3119,7 @@ scenario_db_loss() {
     check dl.setup     bootstrap_archive_v1 VOL-A
     check dl.backup    dl_backup
     check dl.scenario_a dl_scenario_a_db_import
+    check dl.settle_import dl_settle_import
     check dl.scenario_b dl_scenario_b_raw_and_import
     check dl.scenario_c dl_scenario_c_pure_heir
     check dl.scenario_d dl_scenario_d_catalog_rebuild
@@ -3708,11 +3744,13 @@ pm_run_step() { # pm_run_step <line...>
 # legitimately trips a dirty/under-copied finding until re-archived).
 pm_post_step_invariants() { # pm_post_step_invariants <op>
     local op="$1" fsck_json
-    fsck_json="$(TCTL db fsck --json 2>&1)"
+    # `issues` too: an index that differs and a contradiction in the records
+    # leave the integrity check passing (2.5.0), and no command may make one.
+    fsck_json="$(TCTL db fsck --json 2>"$RUN/log-pm.${PM_STEP_TAG:-step}.fsck.stderr")"
     echo "$fsck_json" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
-assert d.get("integrity_ok"), d
+assert d.get("integrity_ok") and d.get("issues") == [], d
 ' || { echo "db fsck not clean after op \"$op\": $fsck_json"; return 1; }
 
     # Per-step, not a single overwritten file: the old shared path meant the

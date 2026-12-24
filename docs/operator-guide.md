@@ -2128,8 +2128,11 @@ by `[compaction] tape_only_safety_multiplier` (2 by default; ADR-0012,
 needs 4 copies in 2 locations, and 2 copies at each named location. It also checks that nothing changed on
 disk since its last snapshot, and that its newest version is on tape (a newest
 version staged and not yet written, for one, is on no tape even when an older
-version meets the floor). A unit that meets all of it is marked with no
-question asked.
+version meets the floor). While a `db import` is not settled it asks as well when a
+copy of the unit is on a volume that import brought back into service, or when which
+volumes came back is not known: such a tape may not hold what the catalog says, and
+the question says whether some copies rest on one or all of them. A unit that meets
+all of it is marked with no question asked.
 
 A shortfall is a risk you may knowingly accept (ADR-0008 Tier 2), so it is
 asked about rather than refused: a terminal shows each shortfall and asks
@@ -2504,7 +2507,10 @@ Every other command reports what it finds in its output only, and exits 0
 whatever that is: `report needs` exits 0 with units short of a copy (`audit` is the
 command whose exit code judges). `unit check-integrity`'s counts are in its `--json`
 too: `bitrot`, `changed`, `missing` and `size_mismatch` (all 0 when every file
-matches), and a detail per file that does not:
+matches), and a detail per file that does not. A file changed since the snapshot is
+`CHANGED` when its modified time moved, compared to the nanosecond for a snapshot taken
+by 2.5.0 or later; an older snapshot recorded whole seconds, so an edit within the
+second of it reads `BITROT`:
 
 ```text
 $ tapectl --json unit check-integrity work/invoices-2024; echo "exit=$?"
@@ -4252,7 +4258,9 @@ names the volumes.
 pass SQLite's integrity check, be a catalog of tapectl's, and be no newer than this
 binary. It runs even when the live catalog is missing or will not open, and it keeps the
 catalog it replaces, byte for byte with its journals, as `tapectl-replaced-<UTC>.db` beside
-the new one. It refuses, changing nothing, while a tapectl command is running against the
+the new one. What `db fsck` would find in the backup is shown before it asks, and each key
+whose file under `keys/` is missing or is another key is named when it is done; neither
+refuses it. It refuses, changing nothing, while a tapectl command is running against the
 catalog: it takes the locks every session holds (the staging admission lock, every drive's
 lock, every volume's and every stage set's) and keeps them until the new catalog is in
 place, so a write cannot go on recording into the catalog it replaces. Its closing lines name
@@ -4274,8 +4282,7 @@ verify` for a quarantined one), **before** any `snapshot create`, `stage create`
 ([keys-and-recovery.md](keys-and-recovery.md#d-restore-the-catalog-from-a-db-backup-copy),
 runbook D, has the steps).
 
-It validates no foreign keys of its own, so run `db fsck` on what it brought
-in before you use it. `db fsck --repair` refuses a database that fails the integrity
+Run `db fsck` on what it brought in before you use it. `db fsck --repair` refuses a database that fails the integrity
 check (item 249): that one is replaced from a backup with `db import`, never repaired in
 place.
 
