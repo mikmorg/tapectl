@@ -632,7 +632,7 @@ pub fn key_file_findings(
         }
         let file = format!("{alias}.age.key");
         let (wrong, message) = match held_key(&keys_dir.join(&file)) {
-            Held::Key(derived) if derived == public_key => continue,
+            Held::Key(identity) if identity.to_public() == public_key => continue,
             Held::Key(_) => (
                 true,
                 format!(
@@ -661,21 +661,8 @@ pub fn key_file_findings(
             ),
             Held::Missing => continue,
         };
-        let mut action = format!(
-            "{}put {file} back into {} from a backup made with --include-keys",
-            if wrong {
-                "keep the file that is there under another name, and "
-            } else {
-                ""
-            },
-            keys_dir.display()
-        );
-        if let (true, Some(tenant)) = (active, tenant) {
-            action.push_str(&format!(
-                "; if no copy of it is left, `tapectl key rotate --tenant {tenant}`"
-            ));
-        }
-        action.push_str(" (docs/keys-and-recovery.md, runbook C, step 9)");
+        let tenant = tenant.filter(|_| active);
+        let action = put_back(keys_dir, &file, wrong, tenant.as_deref());
         found.push(KeyFileFinding {
             action,
             alias,
@@ -686,11 +673,77 @@ pub fn key_file_findings(
     Ok(found)
 }
 
+/// The way on from a key file that is another key (`wrong`), is missing or
+/// cannot be read: its own file back, or, for an active key of `tenant`, a
+/// new one.
+fn put_back(keys_dir: &Path, file: &str, wrong: bool, tenant: Option<&str>) -> String {
+    let mut action = format!(
+        "{}put {file} back into {} from a backup made with --include-keys",
+        if wrong {
+            "keep the file that is there under another name, and "
+        } else {
+            ""
+        },
+        keys_dir.display()
+    );
+    if let Some(tenant) = tenant {
+        action.push_str(&format!(
+            "; if no copy of it is left, `tapectl key rotate --tenant {tenant}`"
+        ));
+    }
+    action.push_str(" (docs/keys-and-recovery.md, runbook C, step 9)");
+    action
+}
+
+/// The secret files this host holds of the keys a stage seals to, and the
+/// keys of which it holds none.
+#[derive(Default)]
+pub(crate) struct SecretsHere {
+    pub(crate) held: Vec<crate::crypto::sealing::HeldKey>,
+    /// Each key's alias, and why its file does not serve when one is there.
+    pub(crate) without: Vec<(String, Option<String>)>,
+}
+
+/// The files under `keys_dir` of `keys`, each with its tenant's name. A file
+/// that is another key is refused, naming the way on (C-1): what is sealed
+/// to the key it stands for would not open with it. A file that is not there
+/// or cannot be read is no refusal: a host may keep its secrets elsewhere.
+pub(crate) fn secrets_here(
+    keys: &[(crate::db::models::EncryptionKey, String)],
+    keys_dir: &Path,
+) -> Result<SecretsHere> {
+    let mut here = SecretsHere::default();
+    for (key, tenant) in keys {
+        let alias = &key.alias;
+        let file = format!("{alias}.age.key");
+        match held_key(&keys_dir.join(&file)) {
+            Held::Key(identity) if identity.to_public() == key.public_key => {
+                here.held.push(crate::crypto::sealing::HeldKey {
+                    alias: alias.clone(),
+                    file: format!("keys/{file}"),
+                    public_key: key.public_key.clone(),
+                    identity,
+                })
+            }
+            Held::Key(_) => {
+                return Err(TapectlError::Encryption(format!(
+                    "the key file keys/{file} is not the key the catalog records as \"{alias}\": \
+                     the slices would be sealed to the recorded key, and this file would not open \
+                     them. Nothing was staged. To go on, {}",
+                    put_back(keys_dir, &file, true, Some(tenant))
+                )))
+            }
+            Held::Missing => here.without.push((alias.clone(), None)),
+            Held::Unreadable(why) => here.without.push((alias.clone(), Some(why))),
+        }
+    }
+    Ok(here)
+}
+
 /// What a key file holds, as every reader of `keys/` reads it
 /// ([`read_secret_key`]).
 enum Held {
-    /// The public half of the identity in it.
-    Key(String),
+    Key(AnyIdentity),
     Missing,
     Unreadable(String),
 }
@@ -707,7 +760,7 @@ fn held_key(path: &Path) -> Held {
         Err(e) => return Held::Unreadable(e.to_string()),
     };
     match secret.map(|s| s.parse::<AnyIdentity>()) {
-        Some(Ok(identity)) => Held::Key(identity.to_public()),
+        Some(Ok(identity)) => Held::Key(identity),
         Some(Err(e)) => Held::Unreadable(e.to_string()),
         None => Held::Unreadable("it holds no secret key".into()),
     }

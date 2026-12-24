@@ -90,7 +90,6 @@ impl StagingDir {
     /// The same directory, every slice's header also proved to open with
     /// each of `held`: the secret files this host has of the keys the slices
     /// are sealed to.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn opened_by(self, held: Vec<HeldKey>) -> StagingDir {
         StagingDir {
             reread: Arc::new(Rereader::new(held)),

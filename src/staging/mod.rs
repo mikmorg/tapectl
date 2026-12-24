@@ -1110,6 +1110,19 @@ fn require_escrow(conn: &Connection) -> Result<()> {
 /// it while a stage waits for its turn) and of the operator, and the escrow
 /// key, each once. Refuses what no slice may be sealed to.
 fn recipients_of(conn: &Connection, unit: &models::Unit) -> Result<Vec<String>> {
+    Ok(sealed_to(conn, unit)?.recipients)
+}
+
+/// What a stage seals to ([`recipients_of`]), and the catalog's rows of the
+/// keys whose secrets may be on this host: all but the escrow key, whose
+/// secret is on paper (ADR-0005).
+struct SealedTo {
+    recipients: Vec<String>,
+    /// Each with its tenant's name.
+    keys: Vec<(models::EncryptionKey, String)>,
+}
+
+fn sealed_to(conn: &Connection, unit: &models::Unit) -> Result<SealedTo> {
     let tenant_id: i64 = conn.query_row(
         "SELECT tenant_id FROM units WHERE id = ?1",
         params![unit.id],
@@ -1149,7 +1162,18 @@ fn recipients_of(conn: &Connection, unit: &models::Unit) -> Result<Vec<String>> 
     // its source is read. The encryptor itself is built per slice (age draws
     // a fresh file key each time) through the same parse.
     crate::crypto::recipient::check_write_recipients(&recipients)?;
-    Ok(recipients)
+    let mut keys = Vec::new();
+    if tenant_id != operator.id {
+        let tenant = queries::get_tenant_by_id(conn, tenant_id)?
+            .ok_or_else(|| TapectlError::Other("tenant not found".into()))?;
+        keys.extend(tenant_keys.into_iter().map(|k| (k, tenant.name.clone())));
+    }
+    keys.extend(
+        operator_keys
+            .into_iter()
+            .map(|k| (k, operator.name.clone())),
+    );
+    Ok(SealedTo { recipients, keys })
 }
 
 /// What a stage says when the keys changed while it ran (C-3): it goes on
@@ -1157,6 +1181,27 @@ fn recipients_of(conn: &Connection, unit: &models::Unit) -> Result<Vec<String>> 
 const KEYS_CHANGED: &str =
     "the keys changed while this was staged (key rotate or tenant reassign). It is sealed to the \
      keys that were active when it began. Stage it again to seal it to the new ones.";
+
+/// What a stage says when this host has no file of a key its slices are
+/// sealed to: what was proved of them, and what was not. The escrow key is
+/// never named: its secret is never on a host.
+fn not_opened_note(label: &str, without: &[(String, Option<String>)]) -> Option<String> {
+    if without.is_empty() {
+        return None;
+    }
+    let keys = without
+        .iter()
+        .map(|(alias, why)| match why {
+            None => alias.clone(),
+            Some(why) => format!("{alias} (keys/{alias}.age.key cannot be read: {why})"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "NOTE: {label}: no key file on this host opened the slices for: {keys}. Every slice was \
+         decrypted and checked against its source; that these keys open it was not."
+    ))
+}
 
 /// Whether a stage of `unit` begun now would be sealed to other keys than
 /// `sealed_to`. Keys that now refuse a stage are other keys.
@@ -1204,7 +1249,9 @@ fn stage_create_inner(
     // built — and every refusal it can raise is raised — here, before the
     // `stage_sets` INSERT and before tar, beside the escrow check above. The
     // list this stage encrypts to is read again as its row is inserted.
-    recipients_of(conn, &unit)?;
+    // With them, each key's file on this host: one that is another key's is
+    // refused here, before a byte of the source is read.
+    crate::crypto::keys::secrets_here(&sealed_to(conn, &unit)?.keys, &paths.keys_dir)?;
 
     // Where this stage reads the unit's files: the recorded folder, or its
     // counterpart in the run's snapshot of the collection root (ADR-0012
@@ -1379,7 +1426,8 @@ fn stage_create_inner(
     // (`policy::tenancy::staged_sets_sealed_to`).
     let record = || {
         let insert_tx = busy::immediate_tx(conn)?;
-        let recipients = recipients_of(&insert_tx, &unit)?;
+        let SealedTo { recipients, keys } = sealed_to(&insert_tx, &unit)?;
+        let secrets = crate::crypto::keys::secrets_here(&keys, &paths.keys_dir)?;
         let stage_set_id = insert_stage_set(
             &insert_tx,
             snapshot_id,
@@ -1390,15 +1438,26 @@ fn stage_create_inner(
         )?;
         let stage_lock = lock::acquire(&paths.db_file, stage_set_id)?;
         insert_tx.commit()?;
-        Ok((stage_set_id, stage_lock, recipients))
+        Ok((stage_set_id, stage_lock, recipients, secrets))
     };
-    let (stage_set_id, stage_lock, recipients) =
+    let (stage_set_id, stage_lock, recipients, secrets) =
         busy::retry(BusyPolicy::DEFAULT, "the new stage set", record)?;
     stage_set_id_holder.set(Some(stage_set_id));
     lock_holder.set(Some(stage_lock));
     // The stage set is committed and locked: the next stage to be admitted
     // sees it.
     drop(admission);
+    // Every slice is read back before it is kept, and its header proved with
+    // each secret file of this host (`staging::reread`).
+    let decrypt_proof = serde_json::to_string(
+        &secrets
+            .held
+            .iter()
+            .map(|k| k.public_key.as_str())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let staging = staging.opened_by(secrets.held);
 
     // Step 2: the source against the snapshot, by metadata alone (issue
     // #364): a missing file or one at another size refuses before tar. The
@@ -1678,7 +1737,8 @@ fn stage_create_inner(
 
         tx.execute(
             "UPDATE stage_sets SET status = 'staged', num_slices = ?1, stream_bytes = ?2,
-             total_encrypted_size = ?3, staged_at = datetime('now'), tapectl_version = ?5
+             total_encrypted_size = ?3, staged_at = datetime('now'), tapectl_version = ?5,
+             decrypt_proof = ?6
              WHERE id = ?4",
             params![
                 totals.slices as i64,
@@ -1686,6 +1746,7 @@ fn stage_create_inner(
                 totals.encrypted,
                 stage_set_id,
                 crate::build_info::PKG_VERSION,
+                decrypt_proof,
             ],
         )?;
 
@@ -1744,6 +1805,9 @@ fn stage_create_inner(
     // the set, as the phase timings' is, and the command succeeds (the write
     // family's `unfinished_after_seal` shape, item 33).
     let label = format!("{} v{}", unit.name, snapshot.version);
+    if let Some(note) = not_opened_note(&label, &secrets.without) {
+        let _ = writeln!(notices, "{note}");
+    }
     let changed = keys_changed(conn, &unit, &recipients);
     if changed {
         let _ = writeln!(notices, "NOTE: {label}: {KEYS_CHANGED}");
@@ -5846,6 +5910,147 @@ mod tests {
                     "{point}: {text}"
                 );
             }
+        }
+    }
+
+    /// What the catalog records of a staging's reread.
+    fn decrypt_proof(conn: &Connection, stage_set_id: i64) -> Option<Vec<String>> {
+        let proof: Option<String> = conn
+            .query_row(
+                "SELECT decrypt_proof FROM stage_sets WHERE id = ?1",
+                params![stage_set_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        proof.map(|p| serde_json::from_str(&p).unwrap())
+    }
+
+    /// The alias, the public key and the secret file of each key alice's
+    /// unit is sealed to, the escrow key aside: alice's two, then the
+    /// operator's.
+    fn key_files(conn: &Connection, paths: &TapectlPaths) -> Vec<(String, String, PathBuf)> {
+        let mut found = Vec::new();
+        for tenant in ["alice", "op"] {
+            let t = queries::get_tenant_by_name(conn, tenant).unwrap().unwrap();
+            for k in queries::get_active_keys_for_tenant(conn, t.id).unwrap() {
+                let file = paths.keys_dir.join(format!("{}.age.key", k.alias));
+                assert!(file.is_file(), "{}", file.display());
+                found.push((k.alias, k.public_key, file));
+            }
+        }
+        found
+    }
+
+    /// The staging records which of the keys' files opened every slice: all
+    /// of this host's, said in silence; those that are here, the others
+    /// named; none, and the stage still goes on (A-3). The escrow key is in
+    /// neither: its secret is never on a host.
+    #[test]
+    fn a_staging_records_the_keys_that_opened_it_and_names_the_others() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        write_dense_file(&src.join("a.bin"), 64 * 1024);
+        let snap_id = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        let keys = key_files(&conn, &paths);
+        assert_eq!(keys.len(), 4, "a primary and a backup of each");
+        let all: Vec<String> = keys.iter().map(|(_, k, _)| k.clone()).collect();
+        let stage = || {
+            let mut said = Vec::new();
+            let set =
+                stage_create_reporting(&conn, &paths, &config, snap_id, false, &mut said).unwrap();
+            let sealed_to = recorded_recipients(&conn, set);
+            assert_eq!(sealed_to.len(), 5, "the four keys and the escrow key");
+            conn.execute(
+                "UPDATE stage_sets SET status = 'cleaned' WHERE id = ?1",
+                params![set],
+            )
+            .unwrap();
+            (
+                decrypt_proof(&conn, set).expect("the reread is recorded"),
+                String::from_utf8(said).unwrap(),
+            )
+        };
+        let (proof, said) = stage();
+        assert_eq!(proof, all);
+        assert!(!said.contains("no key file on this host"), "{said}");
+
+        fs::remove_file(&keys[0].2).unwrap();
+        let (proof, said) = stage();
+        assert_eq!(proof, all[1..]);
+        assert!(
+            said.contains(&format!(
+                "NOTE: unit1 v1: no key file on this host opened the slices for: {}. ",
+                keys[0].0
+            )),
+            "{said}"
+        );
+
+        // A file that holds no key is one that did not open them, and why is
+        // said; the rest of it is not.
+        for (_, _, file) in &keys[1..] {
+            fs::write(file, "not a key\n").unwrap();
+        }
+        let (proof, said) = stage();
+        assert_eq!(proof, Vec::<String>::new());
+        assert!(
+            said.contains(&keys[0].0)
+                && said.contains(&format!(
+                    "{} (keys/{}.age.key cannot be read: it holds no secret key)",
+                    keys[1].0, keys[1].0
+                ))
+                && !said.contains("not a key"),
+            "{said}"
+        );
+    }
+
+    /// A key file that is another key refuses the stage before the source is
+    /// read and before a stage set is made, and names the file, the key and
+    /// both ways on; each way on then stages.
+    #[test]
+    fn a_key_file_that_is_another_key_refuses_the_stage() {
+        for rotate in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let (conn, paths, mut config, src) = setup_unit_with_excludes(&tmp, vec![]);
+            write_dense_file(&src.join("a.bin"), 64 * 1024);
+            let snap_id = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+            let (alias, _, file) = key_files(&conn, &paths).remove(0);
+            let own = fs::read(&file).unwrap();
+            fs::write(
+                &file,
+                crate::crypto::keys::generate_keypair()
+                    .secret_key
+                    .as_bytes(),
+            )
+            .unwrap();
+            let tar = std::mem::replace(&mut config.tar.binary, "/nonexistent/tar".into());
+            let e = stage_create(&conn, &paths, &config, snap_id, false)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.contains(&format!(
+                    "the key file keys/{alias}.age.key is not the key the catalog records as \
+                     \"{alias}\""
+                )) && e.contains("Nothing was staged")
+                    && e.contains(&format!("put {alias}.age.key back"))
+                    && e.contains("`tapectl key rotate --tenant alice`"),
+                "{e}"
+            );
+            let sets: i64 = conn
+                .query_row("SELECT COUNT(*) FROM stage_sets", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(sets, 0, "no stage set was made");
+            config.tar.binary = tar;
+            if rotate {
+                rotate_alice(&paths);
+            } else {
+                fs::write(&file, own).unwrap();
+            }
+            let set = stage_create(&conn, &paths, &config, snap_id, false).unwrap();
+            let opened: Vec<String> = key_files(&conn, &paths)
+                .into_iter()
+                .map(|(_, k, _)| k)
+                .collect();
+            assert_eq!(decrypt_proof(&conn, set), Some(opened));
         }
     }
 

@@ -84,7 +84,6 @@ impl age::Recipient for Noting<'_> {
 
 /// A key a slice is sealed to whose secret file is on this host.
 #[derive(Clone)]
-#[allow(dead_code)]
 pub(crate) struct HeldKey {
     pub(crate) alias: String,
     /// The file, as a refusal names it.
