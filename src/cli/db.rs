@@ -593,7 +593,8 @@ fn settle_import(conn: &Connection, globals: Globals) -> Result<()> {
 
 /// `db import --json`'s `returned_to_service` (review 16 CP-2): the volumes
 /// the backup holds sealed that the replaced catalog had retired, erased or
-/// quarantined, each with what that catalog said of it; `null` when nothing
+/// quarantined, each with what that catalog said of it (the one an earlier
+/// import replaced, for a volume only that import brought back); `null` when nothing
 /// was compared (no catalog was here, or the one here did not read), which
 /// is not an empty list: that is a comparison that found none.
 fn returned_json(

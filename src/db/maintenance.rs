@@ -1975,6 +1975,20 @@ mod tests {
             };
             assert_eq!(marked(), expected, "importing again answers nothing");
             assert!(again.iter().all(|v| v.carried), "{again:?}");
+            // `--json`'s two words are what was said of it, not the live
+            // catalog's `sealed` and `ok`, which are why it is listed.
+            let said: Vec<_> = again
+                .iter()
+                .map(|v| (v.label.as_str(), v.status.as_str(), v.condition.as_str()))
+                .collect();
+            assert_eq!(
+                said,
+                [
+                    ("A2", "retired", "ok"),
+                    ("E2", "erased", "ok"),
+                    ("Q2", "sealed", "quarantined")
+                ]
+            );
             for label in ["A2", "E2", "Q2"] {
                 let named = naming(&asked, label);
                 assert!(

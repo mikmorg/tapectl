@@ -554,9 +554,15 @@ pub struct ReturnedToService {
     /// The volume's row in the OLDER catalog, the live one once imported.
     pub volume_id: i64,
     /// The live catalog's `status` (`retired`, `erased`, or the status of a
-    /// quarantined volume).
+    /// quarantined volume). Of a [`carried`] volume, `now` where that is a
+    /// status.
+    ///
+    /// [`carried`]: ReturnedToService::carried
     pub status: String,
-    /// The live catalog's `observed_condition`.
+    /// The live catalog's `observed_condition`. Of a [`carried`] volume,
+    /// `now` where that is a condition.
+    ///
+    /// [`carried`]: ReturnedToService::carried
     pub condition: String,
     /// What the live catalog says in one word: the status of a volume given
     /// up (`retired`, `erased`), else `quarantined`. Of a [`carried`]
@@ -638,14 +644,21 @@ pub fn returned_to_service_by(
                 (false, Some(was)) => was.clone(),
                 (false, None) => return Ok(None),
             };
+            let (mut status, mut condition): (String, String) = (r.get(2)?, r.get(3)?);
+            if !out_of_service {
+                match said.as_str() {
+                    "quarantined" => condition = said.clone(),
+                    _ => status = said.clone(),
+                }
+            }
             Ok(Some((
                 r.get(1)?,
                 r.get(5)?,
                 ReturnedToService {
                     label: r.get(0)?,
                     volume_id: 0,
-                    status: r.get(2)?,
-                    condition: r.get(3)?,
+                    status,
+                    condition,
                     now: said,
                     carried: !out_of_service,
                     cartridge: None,
