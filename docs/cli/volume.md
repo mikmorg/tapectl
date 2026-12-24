@@ -25,7 +25,6 @@ tapectl volume [OPTIONS] <COMMAND>
 - [`compact-read`](#tapectl-volume-compact-read) — Read live encrypted slices from a volume to staging (compaction step 1)
 - [`plan`](#tapectl-volume-plan) — Show bin-packing plan for pending staged data
 - [`compact-finish`](#tapectl-volume-compact-finish) — Retire source volume after compaction (compaction step 3)
-- [`rewrite`](#tapectl-volume-rewrite) — Compact a volume IN PLACE, on its own cartridge (stage, retire, erase, write back)
 - [`deposit`](#tapectl-volume-deposit) — Record and inspect WAREHOUSE DEPOSITS of sealed volumes (ADR-0006)
 - [`list`](#tapectl-volume-list) — List every volume, most recently written first
 - [`info`](#tapectl-volume-info) — The dossier for one volume: capacity, cartridge, place, units, writes, verifies
@@ -322,7 +321,7 @@ Return a retired volume to service: the inverse of `volume retire`
 
 Takes back a `volume retire` while the volume's cartridge is not yet erased. The volume's status goes back to the one it had before the retirement (sealed, initialized or active), and a cartridge the retirement moved to pending_erase goes back to in_use, each with an audit row: what `volume retire` recorded, undone. No question is asked: returning a volume to service removes no copy.
 
-Refused, with nothing changed: a volume that is not retired; one whose cartridge was erased or marked erased (`cartridge erase`, `cartridge mark-erased`); one retired another way (`cartridge retire`, whose way back is `cartridge unretire`; `volume rewrite` and `volume compact-finish`, which retire a source once its data is on another volume; a catalog rebuilt from tape, which records no retirement); one on a retired_permanent cartridge; and, as `volume retire` is, a volume a write, resume or verify holds right now.
+Refused, with nothing changed: a volume that is not retired; one whose cartridge was erased or marked erased (`cartridge erase`, `cartridge mark-erased`); one retired another way (`cartridge retire`, whose way back is `cartridge unretire`; `volume compact-finish`, which retires a source once its data is on another volume; a catalog rebuilt from tape, which records no retirement); one on a retired_permanent cartridge; and, as `volume retire` is, a volume a write, resume or verify holds right now.
 
 Exit status: 0 = done; 2 = an error or a refusal; 75 = the catalog was busy, or a session holds the volume.
 
@@ -433,54 +432,6 @@ tapectl volume compact-finish [OPTIONS] <LABEL>
 - `--force` — Waive the Tier-2 prompt (a version left below its policy); never a Tier-3 refusal.
   
     Waive the ADR-0008 Tier-2 prompt: proceed when the retirement leaves a live version below its policy but above zero. It defeats NEITHER Tier-3 refusal — a live slice with no copy on another volume, and the last eligible copy of a live version, each stop the retirement outright and no flag reaches them.
-
-### tapectl volume rewrite
-
-Compact a volume IN PLACE, on its own cartridge (stage, retire, erase, write back)
-
-Reads the live slices into staging, retires the volume, erases its cartridge and writes the slices back to the same cartridge as a new volume. One drive (`--device`), the source loaded. The space held by reclaimable and purged versions is freed without a second cartridge, even when the volume holds the only copy of a unit. In order:
-
-1. Checks that need no tape: the source is sealed and trusted, `--label` is free, the cartridge carries no other live volume, the drive can write its generation, the live data fits one tape, and staging has room for it. A consent the run could never be given is refused here, before anything is read.
-
-2. The live slices are read into staging (`compact-read`'s read), then each is read back from the staging disk and matched against its recorded hash. A mismatch refuses, the source untouched.
-
-3. Consent. If every live slice has a copy on another sealed volume, the usual Tier-2 prompt for a version left below its policy (a terminal asks; the global `--yes` confirms in advance; no terminal and no `--yes` refuses). If some live slice has NO copy anywhere else, the retire family's zero floor is amended for this command alone: the units and versions, the staging path and the window are shown, and the source's label must be typed at a terminal, or given as `--only-copy-on-staging LABEL` for an unattended run. `--yes` does not give it. Every other way to retire a volume keeps its absolute floor.
-
-4. The source is retired, its cartridge erased (`cartridge erase`'s own checks), `NEW` initialised on it, the staged slices written with the FULL confirm (every file read back), and only then is staging released.
-
-From the erase until `NEW` passes that readback the staging disk may hold the ONLY copy of some units. That window is named in the events and the session log. If the command stops in it, the staged slices stay staged and nothing releases them (`stage clean --force` included); the error names the command that finishes the job: `volume rewrite --resume NEW`.
-
-`--dry-run` runs the checks of step 1 and shows the plan and the consent it would need, touching nothing.
-
-Exit status: `volume write`'s (0 sealed and confirmed, 2 refused with the tape untouched, 3 confirm inconclusive, 4 stopped after the tape was touched and resumable, 5 aborted, 6 quarantined, 75 catalog busy).
-
-```text
-tapectl volume rewrite [OPTIONS] [SOURCE]
-```
-
-**Arguments**
-
-- `[SOURCE]` — Source volume label (not with --resume)
-
-**Options**
-
-- `--label <NEW>` — The label of the NEW volume written on the same cartridge (not with --resume)
-- `--resume <NEW>` — Finish a rewrite that stopped, from wherever the catalog says it stopped.
-  
-    Finish the rewrite that was to write NEW and stopped: erase, init and write from wherever the catalog says it stopped, then lift the hold on the staged slices once NEW has passed a full readback
-- `--only-copy-on-staging <SOURCE_LABEL>` — Consent to rewriting a volume that holds a unit's only copy: the SOURCE label.
-  
-    Consent, for an unattended run, to rewriting a volume that holds the only copy of some unit: the SOURCE volume's label, exactly. A different label refuses. `--yes` does not give this consent.
-- `--device <DEVICE>` — Tape device (by-id path).
-  
-    Defaults to the only configured drive; required when more than one is configured.
-- `--allow-missing-escrow` — See `volume write --allow-missing-escrow`
-- `--prewrite-hash` — See `volume write --prewrite-hash`
-- `--fill-ceiling <FILL_CEILING>` — See `volume write --fill-ceiling`: this command only
-- `--with-staged` — Write whatever else is staged beside the rewrite's slices.
-  
-    Without it the new volume carries the rewrite's slices and nothing else.
-- `--keep-staging` — Release nothing from staging after the full readback
 
 ### tapectl volume deposit
 

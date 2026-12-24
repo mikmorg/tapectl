@@ -361,8 +361,7 @@ pub fn volume_session_live(conn: &Connection, volume_id: i64) -> bool {
 // `/dev/nstN` it points at are one lock). Held in a process-wide registry
 // rather than a guard on the stack: the contact that takes it and the sweep
 // that must run under it live in different frames on several paths, and a
-// process that contacts the drive twice (`volume rewrite`'s steps,
-// `collection run`'s copies) must not try to lock it against itself — two
+// process that contacts the drive twice (`collection run`'s copies) must not try to lock it against itself — two
 // `flock`s on two open file descriptions conflict even inside one process.
 // The kernel releases it when the process exits, however it exits.
 

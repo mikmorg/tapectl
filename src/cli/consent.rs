@@ -17,13 +17,11 @@
 //!   this module would itself be the bug: it would let `--yes` waive a
 //!   guard ADR-0008 says nothing may waive.
 //!
-//! The one amendment of Tier 3 (ADR-0012 2026-10-19 item 106) is `volume
-//! rewrite`, and it does not use [`confirm`] either: the retire family keeps
-//! its absolute floor everywhere else, and the one command allowed past it
-//! is gated by [`confirm_only_copy`], a WORD typed (the source's label), which
-//! takes no `assume_yes` or `force` argument at all, so `--yes` and `--force`
-//! cannot reach it by construction — the shape [`confirm_typed`] already
-//! has for `cartridge erase`.
+//! Tier 3 has no exception: the last-copy floor of the retire family is
+//! passed by no command, no flag and no typed word
+//! (`tests/last_copy_floor.rs`). [`confirm_typed`] is `cartridge erase`'s,
+//! which names the tape in the drive and gives up no volume: it refuses one
+//! still in service.
 
 use std::io::{IsTerminal, Write};
 
@@ -135,7 +133,7 @@ pub fn confirm_typed(
     facts: &[String],
     expected: &str,
     supplied: Option<&str>,
-    word: TypedWord,
+    word: ExpectedWord,
 ) -> Result<()> {
     confirm_typed_with(
         action,
@@ -152,27 +150,8 @@ pub fn confirm_typed(
     )
 }
 
-/// What a typed consent's words are, so its mismatch refusal names them as
-/// what they are (finding U7, ADR-0012 item 347): the `expected` word, and
-/// who supplied the word compared with it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TypedWord {
-    /// The word read from the tape: its label, or its chip serial.
-    pub expected: ExpectedWord,
-    /// `true` when the caller supplied the word (`volume rewrite`, which
-    /// recorded it, issue #537), not the operator's `--confirm-label`.
-    pub recorded_by_rewrite: bool,
-}
-
-impl TypedWord {
-    /// The operator's `--confirm-label` against the label read from the tape.
-    pub const LABEL: TypedWord = TypedWord {
-        expected: ExpectedWord::Label,
-        recorded_by_rewrite: false,
-    };
-}
-
-/// What the `expected` word of a typed consent is.
+/// What the `expected` word of a typed consent is, so a refusal names it as
+/// what it is (finding U7, ADR-0012 item 347).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpectedWord {
     /// The label read from the tape (File 0's, or its seal's).
@@ -200,7 +179,7 @@ pub(crate) fn confirm_typed_with(
     facts: &[String],
     expected: &str,
     supplied: Option<&str>,
-    kinds: TypedWord,
+    kind: ExpectedWord,
     is_tty: bool,
     read_answer: impl FnOnce() -> Result<String>,
 ) -> Result<()> {
@@ -208,24 +187,16 @@ pub(crate) fn confirm_typed_with(
         if word == expected {
             return Ok(());
         }
-        let what = kinds.expected.describe();
-        return Err(TapectlError::Other(if kinds.recorded_by_rewrite {
-            format!(
-                "{action} refused: \"{word}\", which `volume rewrite` recorded of the cartridge \
-                 it is rewriting, does not match \"{expected}\", {what}. Nothing was written. \
-                 Check which cartridge is loaded: it must be the one this rewrite is rewriting."
-            )
-        } else {
-            let carries = match kinds.expected {
-                ExpectedWord::Label => "the label it carries",
-                ExpectedWord::ChipSerial => "its chip serial",
-            };
-            format!(
-                "{action} refused: --confirm-label \"{word}\" does not match \"{expected}\", \
-                 {what}. Nothing was written. Check which cartridge is loaded, then confirm \
-                 with {carries}."
-            )
-        }));
+        let what = kind.describe();
+        let carries = match kind {
+            ExpectedWord::Label => "the label it carries",
+            ExpectedWord::ChipSerial => "its chip serial",
+        };
+        return Err(TapectlError::Other(format!(
+            "{action} refused: --confirm-label \"{word}\" does not match \"{expected}\", \
+             {what}. Nothing was written. Check which cartridge is loaded, then confirm \
+             with {carries}."
+        )));
     }
     if !is_tty {
         let why = if facts.is_empty() {
@@ -235,9 +206,9 @@ pub(crate) fn confirm_typed_with(
         };
         // The word as what it is (finding U7, round 2): a tape tapectl never
         // wrote has no label, and the word is its chip serial.
-        let what = match kinds.expected {
+        let what = match kind {
             ExpectedWord::Label => "the label read from the tape",
-            ExpectedWord::ChipSerial => kinds.expected.describe(),
+            ExpectedWord::ChipSerial => kind.describe(),
         };
         return Err(TapectlError::Other(format!(
             "{action} refused: non-interactive session and no --confirm-label given. \
@@ -257,96 +228,6 @@ pub(crate) fn confirm_typed_with(
     } else {
         Err(TapectlError::Other(format!(
             "{action}: aborted, \"{}\" is not \"{expected}\"",
-            input.trim()
-        )))
-    }
-}
-
-/// The consent `volume rewrite` needs when some live slice of the volume
-/// has no copy on any other eligible volume (ADR-0012 2026-10-19 item 106):
-/// the one place the retire family's absolute zero floor is amended, and only
-/// for that command. From the erase of the source's cartridge until the new
-/// volume seals and passes a full readback, the staging disk holds the only
-/// copy of those slices; the operator says they accept that by typing the
-/// source's label.
-///
-/// **There is no `assume_yes` and no `force` here.** `--yes` and `--force`
-/// confirm a Tier-2 prompt in advance; they must not stand in for this, and
-/// the way to guarantee that is a function that cannot be handed them.
-///
-/// - `supplied` (`--only-copy-on-staging`): must equal `expected`, on a
-///   terminal or not, and stdin is never read. A different word refuses,
-///   naming both, and nothing has been changed.
-/// - no `supplied`, stdin a terminal: `facts` are shown, the word is asked
-///   for, and only that exact word (surrounding whitespace aside) proceeds.
-/// - no `supplied`, not a terminal: refuses at once, `facts` folded in, and
-///   never reads stdin (issue #33's hang; ADR-0008).
-pub fn confirm_only_copy(
-    action: &str,
-    facts: &[String],
-    expected: &str,
-    supplied: Option<&str>,
-) -> Result<()> {
-    confirm_only_copy_with(
-        action,
-        facts,
-        expected,
-        supplied,
-        stdin_is_terminal(),
-        || {
-            let mut input = String::new();
-            std::io::stdin().read_line(&mut input)?;
-            Ok(input)
-        },
-    )
-}
-
-/// [`confirm_only_copy`] with the TTY check and the stdin read injected, as
-/// [`confirm_typed_with`] is for [`confirm_typed`].
-pub(crate) fn confirm_only_copy_with(
-    action: &str,
-    facts: &[String],
-    expected: &str,
-    supplied: Option<&str>,
-    is_tty: bool,
-    read_answer: impl FnOnce() -> Result<String>,
-) -> Result<()> {
-    if let Some(word) = supplied {
-        if word == expected {
-            return Ok(());
-        }
-        return Err(TapectlError::Other(format!(
-            "{action} refused: --only-copy-on-staging \"{word}\" does not match \"{expected}\", \
-             the label of the volume being rewritten. Nothing was changed. This consent is \
-             that volume's label, typed exactly; check which volume you mean to rewrite."
-        )));
-    }
-    let why = if facts.is_empty() {
-        String::new()
-    } else {
-        format!("\n{}", facts.join("\n"))
-    };
-    if !is_tty {
-        return Err(TapectlError::Other(format!(
-            "{action} refused: some of this volume's live data has no copy on any other \
-             volume, and rewriting it in place puts its only copy on the staging disk while \
-             its cartridge is erased and rewritten. Non-interactive session and no \
-             --only-copy-on-staging given. This consent is the source's label, typed; --yes \
-             and --force do not give it. Re-run with --only-copy-on-staging {expected} if you \
-             accept that.{why}"
-        )));
-    }
-    for fact in facts {
-        eprintln!("{fact}");
-    }
-    eprint!("{action} — type {expected} to proceed: ");
-    let _ = std::io::stderr().flush();
-    let input = read_answer()?;
-    if input.trim() == expected {
-        Ok(())
-    } else {
-        Err(TapectlError::Other(format!(
-            "{action}: aborted, \"{}\" is not \"{expected}\". Nothing was changed.",
             input.trim()
         )))
     }
@@ -459,7 +340,7 @@ mod tests {
             &[],
             "L6-0001",
             Some("L6-0001"),
-            TypedWord::LABEL,
+            ExpectedWord::Label,
             false,
             || panic!("--confirm-label must never read stdin"),
         )
@@ -469,7 +350,7 @@ mod tests {
             &[],
             "L6-0001",
             Some("L6-0001"),
-            TypedWord::LABEL,
+            ExpectedWord::Label,
             true,
             || panic!("--confirm-label must never read stdin, even on a terminal"),
         )
@@ -483,7 +364,7 @@ mod tests {
             &[],
             "L6-0001",
             Some("L6-0002"),
-            TypedWord::LABEL,
+            ExpectedWord::Label,
             true,
             || panic!("must never read stdin"),
         )
@@ -500,7 +381,7 @@ mod tests {
             &facts,
             "L6-0001",
             None,
-            TypedWord::LABEL,
+            ExpectedWord::Label,
             false,
             || panic!("must never read stdin when non-TTY"),
         )
@@ -517,113 +398,26 @@ mod tests {
     /// looking for a label. The label case keeps its words (control).
     #[test]
     fn typed_non_tty_names_a_chip_serial_as_a_chip_serial() {
-        let refuse = |kinds: TypedWord, expected: &str| {
-            confirm_typed_with("erase", &[], expected, None, kinds, false, || {
+        let refuse = |kind: ExpectedWord, expected: &str| {
+            confirm_typed_with("erase", &[], expected, None, kind, false, || {
                 panic!("must never read stdin when non-TTY")
             })
             .expect_err("non-TTY without --confirm-label must refuse")
             .to_string()
         };
-        let chip = refuse(
-            TypedWord {
-                expected: ExpectedWord::ChipSerial,
-                recorded_by_rewrite: false,
-            },
-            "HA1B2C3D4E",
-        );
+        let chip = refuse(ExpectedWord::ChipSerial, "HA1B2C3D4E");
         assert!(!chip.contains("label read from the tape"), "{chip}");
         assert!(
             chip.contains("This consent is the chip serial of the cartridge in the drive")
                 && chip.contains("--confirm-label HA1B2C3D4E"),
             "{chip}"
         );
-        let label = refuse(TypedWord::LABEL, "L6-0001");
+        let label = refuse(ExpectedWord::Label, "L6-0001");
         assert!(
             label.contains("This consent is the label read from the tape, typed;")
                 && label.contains("--confirm-label L6-0001"),
             "control: {label}"
         );
-    }
-
-    // ── confirm_only_copy_with: `volume rewrite`'s typed gate (issue #483) ──
-
-    #[test]
-    fn only_copy_a_matching_flag_proceeds_without_reading_stdin() {
-        confirm_only_copy_with("rewrite", &[], "L6-0001", Some("L6-0001"), false, || {
-            panic!("--only-copy-on-staging must never read stdin")
-        })
-        .expect("the source's label, given by flag, is consent");
-        confirm_only_copy_with("rewrite", &[], "L6-0001", Some("L6-0001"), true, || {
-            panic!("--only-copy-on-staging must never read stdin, even on a terminal")
-        })
-        .expect("on a terminal too");
-    }
-
-    #[test]
-    fn only_copy_a_wrong_flag_refuses_naming_both_words_and_changing_nothing() {
-        let err = confirm_only_copy_with("rewrite", &[], "L6-0001", Some("L6-0002"), true, || {
-            panic!("must never read stdin")
-        })
-        .expect_err("a different label is no consent");
-        let msg = err.to_string();
-        assert!(msg.contains("L6-0002") && msg.contains("L6-0001"), "{msg}");
-        assert!(msg.contains("Nothing was changed"), "{msg}");
-    }
-
-    #[test]
-    fn only_copy_without_the_flag_off_a_terminal_refuses_and_never_reads_stdin() {
-        let facts = vec!["unit \"keepsake\" v1: 3 slice(s)".to_string()];
-        let err = confirm_only_copy_with("rewrite", &facts, "L6-0001", None, false, || {
-            panic!("must never read stdin when non-TTY")
-        })
-        .expect_err("non-TTY without the flag must refuse");
-        let msg = err.to_string();
-        assert!(msg.contains("--only-copy-on-staging L6-0001"), "{msg}");
-        assert!(msg.contains("--yes") && msg.contains("--force"), "{msg}");
-        assert!(msg.contains("unit \"keepsake\" v1"), "the facts: {msg}");
-    }
-
-    #[test]
-    fn only_copy_on_a_terminal_takes_only_the_exact_label() {
-        assert!(
-            confirm_only_copy_with("rewrite", &[], "L6-0001", None, true, || Ok(
-                " L6-0001\n".to_string()
-            ))
-            .is_ok()
-        );
-        // `y` and `yes` are the Tier-2 answers; neither is this consent.
-        for answer in ["y\n", "yes\n", "\n", "l6-0001\n", "L6-000\n", "L6-00011\n"] {
-            assert!(
-                confirm_only_copy_with("rewrite", &[], "L6-0001", None, true, || Ok(
-                    answer.to_string()
-                ))
-                .is_err(),
-                "{answer:?} is not the label"
-            );
-        }
-    }
-
-    /// The structural half: the gate's signature has no `assume_yes` and no
-    /// `force`, so no caller can pass `--yes` or `--force` into it. Pinned by
-    /// the source text of the two functions, so a "convenient" parameter
-    /// cannot be added later.
-    #[test]
-    fn the_only_copy_gate_takes_no_assume_yes_and_no_force() {
-        let src: &str = &crate::source_walk::production_text(include_str!("consent.rs"));
-        for name in [
-            "pub fn confirm_only_copy(",
-            "pub(crate) fn confirm_only_copy_with(",
-        ] {
-            let start = src.find(name).unwrap_or_else(|| panic!("no {name}"));
-            let end = src[start..].find(") -> Result<()>").unwrap() + start;
-            let signature = &src[start..end];
-            for forbidden in ["assume_yes", "force", "yes"] {
-                assert!(
-                    !signature.contains(forbidden),
-                    "{name} must not take `{forbidden}`: {signature}"
-                );
-            }
-        }
     }
 
     #[test]
@@ -633,7 +427,7 @@ mod tests {
             &[],
             "L6-0001",
             None,
-            TypedWord::LABEL,
+            ExpectedWord::Label,
             true,
             || Ok(" L6-0001\n".to_string())
         )
@@ -645,7 +439,7 @@ mod tests {
                     &[],
                     "L6-0001",
                     None,
-                    TypedWord::LABEL,
+                    ExpectedWord::Label,
                     true,
                     || Ok(answer.to_string())
                 )

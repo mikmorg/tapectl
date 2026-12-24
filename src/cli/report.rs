@@ -100,9 +100,8 @@ pub enum ReportCommands {
     /// Volumes flagged for compaction
     ///
     /// With `--plan`, also groups the flagged volumes whose live data fits
-    /// one destination tape, largest reclaim first, and says how to compact
-    /// each group (`volume rewrite` for one volume, in place; `--with-staged`
-    /// to carry the others onto its cartridge).
+    /// one destination tape, largest reclaim first, and prints the commands
+    /// that compact each group onto one cartridge.
     #[command(after_long_help = EXIT_REPORT)]
     CompactionCandidates {
         /// Group the candidates by what fits one destination tape
@@ -3163,9 +3162,8 @@ fn report_events(
     };
 
     if json_output {
-        // `details` is the event's own record (`volume rewrite` names the
-        // window in which staging holds the only copy there): JSON when it
-        // was written as JSON, else the text as stored.
+        // `details` is the event's own record: JSON when it was written as
+        // JSON, else the text as stored.
         let json: Vec<serde_json::Value> = rows.iter().map(|(ts, etype, label, action, field, old, new, details)| {
             let wear = repositions(action, details);
             let details = details.as_deref().map(|d| {
@@ -3417,8 +3415,9 @@ impl PlanGroup {
         all.values().sum()
     }
 
-    /// The member to rewrite in place: the one freeing the most, then by
-    /// label. Its cartridge hosts the group.
+    /// The member freeing the most, then by label: `--plan --json`'s
+    /// `host`, the volume whose own cartridge gives back the most when it is
+    /// the one used again.
     pub fn host(&self) -> &PlanCandidate {
         self.members
             .iter()
@@ -3644,42 +3643,30 @@ fn compaction_plan_lines(plan: &CompactionPlan, budget: &crate::config::TapeBudg
             100.0 * g.live_bytes() as f64 / budget.bytes.max(1) as f64,
             fmt(g.reclaimable_bytes()),
         ));
-        let host = g.host();
-        if g.members.len() == 1 {
-            lines.push(format!(
-                "    in place: tapectl volume rewrite {} --label <NEW>",
-                host.label
-            ));
-        } else {
-            let others: Vec<&str> = g
-                .members
-                .iter()
-                .filter(|m| m.label != host.label)
-                .map(|m| m.label.as_str())
-                .collect();
-            lines.push(format!(
-                "    onto {}'s cartridge: tapectl volume compact-read {} (each, its tape \
-                 loaded), then with {} loaded: tapectl volume rewrite {} --label <NEW> \
-                 --with-staged, then tapectl volume compact-finish {}",
-                host.label,
-                others.join(" / "),
-                host.label,
-                host.label,
-                others.join(" / "),
-            ));
+        // The three steps, one command per line: a line is typed with its
+        // own tape in the drive.
+        for label in &labels {
+            lines.push(format!("    tapectl volume compact-read {label}"));
+        }
+        lines.push(
+            "    tapectl volume write <NEW-LABEL> --init --full-confirm   (another cartridge)"
+                .to_string(),
+        );
+        for label in &labels {
+            lines.push(format!("    tapectl volume compact-finish {label}"));
         }
     }
     for m in &plan.too_large {
         lines.push(format!(
-            "  {} does not fit one {} tape on its own (live {}); compact it in place with \
-             `tapectl volume rewrite {} --label <NEW>` or onto a larger generation (--generation)",
+            "  {} does not fit one {} tape on its own (live {}): plan for a larger generation \
+             (--generation), or compact it onto more than one cartridge; what the first does not \
+             take stays staged for the next `volume write`",
             m.label,
             budget
                 .subject
                 .trim_start_matches("one ")
                 .trim_end_matches(" tape"),
             fmt(m.live.values().sum()),
-            m.label,
         ));
     }
     lines
@@ -7409,10 +7396,21 @@ Read error counter page  [0x3]
                 lines.contains("group 1: L6-0001, L6-0003, L6-0004"),
                 "{lines}"
             );
+            // The three steps, in the order they are typed, one command a
+            // line: every tape of the group read before the one write, and
+            // finished after it.
             assert!(
-                lines.contains("tapectl volume compact-read L6-0003 / L6-0004")
-                    && lines.contains("tapectl volume rewrite L6-0001 --label <NEW> --with-staged"),
-                "the group is hosted on the volume freeing the most: {lines}"
+                lines.contains(
+                    "    tapectl volume compact-read L6-0001\n    \
+                     tapectl volume compact-read L6-0003\n    \
+                     tapectl volume compact-read L6-0004\n    \
+                     tapectl volume write <NEW-LABEL> --init --full-confirm   (another \
+                     cartridge)\n    \
+                     tapectl volume compact-finish L6-0001\n    \
+                     tapectl volume compact-finish L6-0003\n    \
+                     tapectl volume compact-finish L6-0004"
+                ),
+                "{lines}"
             );
 
             // LTO-5 tapes (1.46 TB budget): 1.3 + 0.1 fit, 0.2 more do not.
@@ -7426,10 +7424,26 @@ Read error counter page  [0x3]
                 labels(&plan)
             );
             let lines = compaction_plan_lines(&plan, &lto5).join("\n");
+            // A group of one takes the same three steps.
             assert!(
-                lines.contains("in place: tapectl volume rewrite"),
+                lines.contains(
+                    "    tapectl volume compact-read L6-0004\n    \
+                     tapectl volume write <NEW-LABEL> --init --full-confirm"
+                ),
                 "{lines}"
             );
+            // A volume no one tape holds is told what is left to it.
+            let none = compaction_plan_lines(
+                &plan_compaction(plan_candidates(&conn, &config).unwrap(), 1_000),
+                &lto5,
+            )
+            .join("\n");
+            assert!(
+                none.contains("L6-0001 does not fit one")
+                    && none.contains("onto more than one cartridge"),
+                "{none}"
+            );
+            assert!(!none.contains("volume rewrite"), "{none}");
 
             let json = compaction_plan_json(&plan, &lto5);
             assert_eq!(json["destination"]["capacity_bytes"], 1_500_000_000_000u64);

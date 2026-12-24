@@ -784,8 +784,7 @@ marker) and `health-sweep`; a resume has `drive-open`, `revalidate`, `identify` 
 and seal checks) and `positioning` in place of the build and pre-write steps,
 and the log names each file as it is written. Every read of a tape in a command named
 above (`volume verify`, `volume read-slices`, `volume compact-read`,
-`restore`, `volume rewrite`'s read) has a `drive-open` phase, the drive's load and
-rewind; so does `volume identify`'s read inside `volume write --loaded` or `volume resume
+`restore`) has a `drive-open` phase, the drive's load and rewind; so does `volume identify`'s read inside `volume write --loaded` or `volume resume
 --loaded`. `stage create` has `check` (the source against
 the snapshot, by metadata), `archive` (tar, the stream's checks and hashing, slicing, compression and encryption
 in one pass), `recheck` (every file unchanged since) and `finalize`.
@@ -1470,9 +1469,7 @@ host check: quiet — nothing listed above is running or over its limit
 
 `volume write` runs the same check after its own fact checks and before it
 touches the drive (so do `collection run`,
-which writes through it, and `volume resume`; `volume rewrite`
-asks it once, before its read or, with `--resume`, before it goes on): when
-anything trips it prints each
+which writes through it, and `volume resume`): when anything trips it prints each
 finding — what, what was measured, the limit — and asks. `--yes` answers the
 question (the findings are still printed); a session with no terminal and no
 `--yes` declines, as every ADR-0008 Tier-2 question does, rather than hang. It
@@ -2441,7 +2438,7 @@ code, is in the [command reference](cli/README.md#exit-codes)):
 | `unit check-integrity` | every file matches, or only changed since the snapshot (`CHANGED`) | a file is `BITROT`, `MISSING` or a `SIZE_MISMATCH` | an error | — |
 | `collection sync`, `status`, `plan`, `run` | clean, every unit ran | warnings: a unit or folder refused (its dotfile, an invalid name), something under the root that belongs to no unit, a unit marked missing; the rest ran | errors: a root that is not absolute or does not exist, an unknown tenant or archive set, permission denied, a dotfile that could not be written (`run`: the write family's codes, below). Every collection is still swept, and the exit is the worst seen | — |
 | `host check` | quiet | something tripped | an error | — |
-| the write family: `volume write`, `volume resume`, `volume rewrite`, `collection run` | sealed and confirmed | (`collection run` only) sealed, and a unit was refused | an error with the medium untouched: nothing was written | the confirm was inconclusive; more codes below |
+| the write family: `volume write`, `volume resume`, `collection run` | sealed and confirmed | (`collection run` only) sealed, and a unit was refused | an error with the medium untouched: nothing was written | the confirm was inconclusive; more codes below |
 | `config check` | the config loads | — | it does not, or an error | — |
 | `restore raw-volume` | every named file dumped and checked, from a whole tape | a damaged tape, every named file dumped and checked (`damage` under `--json`) | a file failed its checksum or did not read, or an error | — |
 | `drive poll` | recorded, the drive reported nothing | recorded, and the drive raised a TapeAlert or reported an unrecovered error (named) | no reading, or a reading the catalog could not record, or an error | — |
@@ -2481,10 +2478,7 @@ The write family goes past 3 (ADR-0012, 2026-10-07; the full table is in
 resume on 3 or 4, page someone on 6. On 5 it cannot act on the code
 alone: the message says which cause, and an end of the medium wants another
 cartridge, never the same label again. Older builds exited 2
-for all of these. `volume rewrite` resumes with its own command: once the
-source is retired or its cartridge erased, a stop exits 4 and `tapectl volume
-rewrite --resume <NEW>` finishes it
-([Troubleshooting](troubleshooting.md#the-write-family-0-2-3-4-5-6-or-75)).
+for all of these ([Troubleshooting](troubleshooting.md#the-write-family-0-2-3-4-5-6-or-75)).
 
 Exit 0 says the tape is sealed and confirmed, not that it took everything
 staged: a tape that reached the drive's early warning seals short, and the
@@ -2497,13 +2491,6 @@ and each tape of `collection run`: `ending` (`"full"` or `"short"`),
 tape) and `keep_together` (the tapes that make one whole copy between them).
 `volume write` and `volume resume` also give `summary` (what the volume
 holds) and `next_command` (the next copy's command, or null).
-
-`volume rewrite --json` has `status` `"completed"` when the new volume was
-written and read back. A `--resume` that found nothing left to write (every
-staged slice already has a copy read back in full elsewhere, or the staging
-was released) closes the rewrite's record and writes no volume: its `status`
-is `"closed_without_writing"`, with the sentence that says why in `reason`,
-and it exits 0.
 
 Every other command reports what it finds in its output only, and exits 0
 whatever that is: `report needs` exits 0 with units short of a copy (`audit` is the
@@ -3718,7 +3705,7 @@ The volume returns to the status it had before the retirement, and a cartridge
 the retirement moved to `pending_erase` returns to `in_use`, each with an audit
 row. It is refused, with nothing changed, for a volume whose cartridge was
 erased or marked erased, for one retired another way (`cartridge retire`, whose
-way back is `cartridge unretire`; `volume rewrite` and `volume compact-finish`),
+way back is `cartridge unretire`; `volume compact-finish`),
 for one on a `retired_permanent` cartridge, and while a session holds the volume.
 A volume retired both ways, `cartridge retire` and then `volume retire`, takes both
 ways back: `cartridge unretire`, which leaves the volume retired, and then
@@ -4620,8 +4607,7 @@ it finds:
   printed as `conflict:` (`--json` `version_conflicts`) with what differed
   and where the catalog's version is, and marked on the volume: `audit`
   names it (`version_conflict`) on every run, and `volume retire`, `cartridge
-  retire`, `cartridge mark-erased`, `volume rewrite` and `volume
-  compact-finish` warn and ask before that volume is given up, since no other
+  retire`, `cartridge mark-erased` and `volume compact-finish` warn and ask before that volume is given up, since no other
   copy of that content is known. `status` and `report copies` do not show it.
   The tape rebuilt first owns the number. To read the other tape, see
   [troubleshooting](troubleshooting.md#catalog-rebuild-conflict-a-version-on-this-tape-is-not-the-catalogs).

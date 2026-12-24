@@ -114,8 +114,9 @@ pub(crate) struct AfterSeal<'a> {
 }
 
 impl AfterSeal<'static> {
-    /// No move, and `keep` kept: `volume rewrite`, and the proofs that
-    /// release after a write of their own.
+    /// No move, and `keep` kept: the proofs that release after a write of
+    /// their own.
+    #[cfg(test)]
     pub(crate) fn keeping(keep: impl Into<StagingKeep>) -> Self {
         AfterSeal {
             move_to: None,
@@ -150,11 +151,11 @@ pub(crate) struct Followed {
     pub(crate) release: StagingRelease,
 }
 
-/// What follows a seal for `volume write`, `volume resume` and `volume
-/// rewrite`: the move asked for, then the release of the units `label`
-/// holds a completed write or a range of, by [`follow_with`]'s order.
+/// What follows a seal for `volume write` and `volume resume`: the move
+/// asked for, then the release of the units `label` holds a completed write
+/// or a range of, by [`follow_with`]'s order.
 ///
-/// Its caller runs it only once the write, resume or rewrite returned `Ok`
+/// Its caller runs it only once the write or resume returned `Ok`
 /// (sealed AND confirmed, quick or full): it cannot tell. It never fails
 /// and never prints: a failed move is [`MoveAfterWrite::Failed`] and a
 /// failed release [`StagingRelease::Failed`], each a warning carrying the
@@ -231,7 +232,7 @@ fn release_staging_after_write(
 /// ([`crate::staging::release::unit_ids_written_to`]), each on its own under
 /// `hold` ([`crate::staging::release::release_if_covered_holding`]); `None`
 /// when it holds none. The one scope of every release after a seal: `volume
-/// write`, `volume resume` and `volume rewrite` through [`follow`], and
+/// write` and `volume resume` through [`follow`], and
 /// `collection run`, which writes every staged set and so judges every unit
 /// the tape took, not only its batch's (finding W8, ADR-0012 item 347 Q25).
 pub(crate) fn release_units_written_to(
@@ -566,12 +567,10 @@ mod tests {
     }
 
     /// The release after a seal is made here and nowhere else: the
-    /// production code of `volume write`'s, `volume resume`'s, `volume
-    /// rewrite`'s and `collection run`'s modules never asks the release's
+    /// production code of `volume write`'s, `volume resume`'s and
+    /// `collection run`'s modules never asks the release's
     /// two primitives itself, and the library never reaches the
-    /// follow-through (or the mover) through the CLI. Not a ban on
-    /// `crate::cli::volume::` as a whole: rewrite keeps its drive adapter's
-    /// `DEFAULT_BLOCK_SIZE` and `crate::cli::consent` on purpose.
+    /// follow-through (or the mover) through the CLI.
     #[test]
     fn only_the_follow_through_releases_after_a_seal() {
         // Every `#[cfg(test)]` module dropped, wherever it stands (issue
@@ -600,10 +599,6 @@ mod tests {
                     "collection/batch.rs",
                     include_str!("../collection/batch.rs"),
                 ),
-            ),
-            (
-                "volume/rewrite.rs",
-                production("volume/rewrite.rs", include_str!("../volume/rewrite.rs")),
             ),
             (
                 "volume/write.rs",
@@ -676,10 +671,6 @@ mod tests {
         assert!(
             callers[2].1.contains("post_seal::follow_with("),
             "collection run follows its seal through post_seal"
-        );
-        assert!(
-            callers[3].1.contains("post_seal::follow("),
-            "volume rewrite follows its seal through post_seal"
         );
     }
 }

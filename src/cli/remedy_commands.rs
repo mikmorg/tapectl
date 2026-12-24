@@ -61,26 +61,3 @@ pub(crate) fn assert_names_parsing_commands(msg: &str, fill: &[(&str, &str)], ex
         assert_parses(want);
     }
 }
-
-/// Runs a printed `tapectl stage ...` line as the binary would: clap parses
-/// it, and `stage::run` gets the parsed command and the line's global flags.
-/// For a test that follows a remedy to its end rather than reading its words
-/// (review 16 M1): a release a message names must release, in the state the
-/// message is printed in.
-pub(crate) fn run_stage_command(
-    command: &str,
-    conn: &rusqlite::Connection,
-    paths: &crate::config::TapectlPaths,
-    config: &crate::config::Config,
-) -> crate::error::Result<()> {
-    let argv: Vec<&str> = command.split_whitespace().collect();
-    let cli = crate::cli::Cli::try_parse_from(&argv)
-        .unwrap_or_else(|e| panic!("{command:?} is not a command line the CLI accepts: {e}"));
-    let globals = cli.globals();
-    match &cli.command {
-        crate::cli::Commands::Stage { command } => {
-            crate::cli::stage::run(conn, paths, config, command, globals)
-        }
-        _ => panic!("{command:?} does not begin `tapectl stage`"),
-    }
-}

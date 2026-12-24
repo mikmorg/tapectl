@@ -15,9 +15,9 @@ pub struct CleanArgs {
     /// retain for being below its copy floor (the larger of its policy's
     /// min_copies and the sum of its copies_at targets, times the tape-only
     /// multiplier for a tape-only unit). It never releases a set a live
-    /// write session or a pending `volume rewrite` is using. Without
-    /// `--unit` it also keeps a set an interrupted write session or a span
-    /// in progress still needs; name its unit (and version) to release it.
+    /// write session is using. Without `--unit` it also keeps a set an
+    /// interrupted write session or a span in progress still needs; name its
+    /// unit (and version) to release it.
     #[arg(long)]
     pub force: bool,
 
@@ -428,16 +428,6 @@ pub fn clean(
                     "stage_set_id": id,
                     "volumes": labels,
                 })).collect::<Vec<_>>(),
-                // Issue #483: stage sets a pending `volume rewrite`
-                // holds (they may be the only copy until its new
-                // volume has passed a full readback), never
-                // released, `--force` or not.
-                "held_by_pending_rewrite": report.held_by_pending_rewrite.iter().map(|(id, hold)| serde_json::json!({
-                    "stage_set_id": id,
-                    "source": hold.source,
-                    "destination": hold.destination,
-                    "resume": hold.resume_command(),
-                })).collect::<Vec<_>>(),
                 // Issue #262: units whose staged bytes were
                 // retained because they have not met their copy
                 // floor. Always present (empty when nothing was
@@ -503,11 +493,6 @@ pub fn clean(
                 },
                 labels.join(", ")
             );
-        }
-        // Issue #483 (ADR-0012 2026-10-19 item 106): a pending
-        // rewrite's staged slices may be the only copy of a unit.
-        for (id, hold) in &report.held_by_pending_rewrite {
-            println!("  {}", hold.describe(*id));
         }
         for kept in &kept_resumable {
             println!("  {}", kept_resumable_line(kept));

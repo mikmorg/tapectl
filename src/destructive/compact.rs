@@ -57,8 +57,7 @@ pub(crate) fn plan_finish(conn: &Connection, label: &str) -> Result<CompactFinis
 
     // Guard: every live slice the volume holds, a range's included, is held
     // by another eligible volume (T5.3; ADR-0012 item 288 over item 133).
-    // `sole_slices` is the one reading of that, shared with `volume rewrite`:
-    // a `completed` write or a `range` elsewhere counts, a volume that is
+    // `sole_slices` is the one reading of that: a `completed` write or a `range` elsewhere counts, a volume that is
     // retired, erased or quarantined does not.
     let sole = coverage::sole_slices(conn, vol_id)?;
     let mut unprotected: Vec<(String, i64)> = Vec::new();

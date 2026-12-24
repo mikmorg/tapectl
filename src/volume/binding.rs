@@ -749,7 +749,6 @@ fn operation_may_write_the_medium(op: Operation) -> bool {
         | Operation::VolumeIdentify
         | Operation::VolumeReadSlices
         | Operation::VolumeCompactRead
-        | Operation::VolumeRewrite
         | Operation::RestoreUnit
         | Operation::RestoreVolume
         | Operation::RestoreRawVolume

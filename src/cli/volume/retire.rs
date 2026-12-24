@@ -246,8 +246,8 @@ fn retired_json(label: &str, impacts: &[RetireImpact], freed: Option<&str>) -> s
 /// Refused, with nothing changed: a volume that is not `retired` (an
 /// `erased` one: its cartridge was erased or marked erased); one retired by
 /// another path (`cartridge retire`, whose way back is `cartridge
-/// unretire`; `volume rewrite` and `volume compact-finish`, which retire a
-/// source once its data is on another volume; or no recorded retirement at
+/// unretire`; `volume compact-finish`, which retires a source once its data
+/// is on another volume; or no recorded retirement at
 /// all, as in a catalog rebuilt from tape); a status before the retirement
 /// that is no status to return to; a cartridge erased or marked erased
 /// since (the mount closed, an `erased` event after the retirement, or the

@@ -2387,7 +2387,6 @@ fn run_batch(
                 "staging_released": report.release_warning.is_none() && report.under_copied.is_empty(),
                 "stage_sets_released": sets_released,
                 "units_released": report.released_units,
-                "held_by_pending_rewrite": report.cleaned.as_ref().map_or(0, |c| c.held_by_pending_rewrite.len()),
                 "under_copied": report.under_copied.iter().map(|p| serde_json::json!({
                     "unit": p.unit_name,
                     "copies": p.copies,

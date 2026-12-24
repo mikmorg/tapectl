@@ -565,11 +565,11 @@ pub enum VolumeCommands {
     /// Refused, with nothing changed: a volume that is not retired; one whose
     /// cartridge was erased or marked erased (`cartridge erase`, `cartridge
     /// mark-erased`); one retired another way (`cartridge retire`, whose way
-    /// back is `cartridge unretire`; `volume rewrite` and `volume
-    /// compact-finish`, which retire a source once its data is on another
-    /// volume; a catalog rebuilt from tape, which records no retirement); one
-    /// on a retired_permanent cartridge; and, as `volume retire` is, a volume
-    /// a write, resume or verify holds right now.
+    /// back is `cartridge unretire`; `volume compact-finish`, which retires
+    /// a source once its data is on another volume; a catalog rebuilt from
+    /// tape, which records no retirement); one on a retired_permanent
+    /// cartridge; and, as `volume retire` is, a volume a write, resume or
+    /// verify holds right now.
     ///
     /// Exit status: 0 = done; 2 = an error or a refusal; 75 = the catalog was
     /// busy, or a session holds the volume.
@@ -700,108 +700,6 @@ pub enum VolumeCommands {
         /// them.
         #[arg(long)]
         force: bool,
-    },
-
-    /// Compact a volume IN PLACE, on its own cartridge (stage, retire, erase, write back)
-    ///
-    /// Reads the live slices into staging, retires the volume, erases its
-    /// cartridge and writes the slices back to the same cartridge as a new
-    /// volume. One drive (`--device`), the source loaded. The space held by
-    /// reclaimable and purged versions is freed without a second cartridge,
-    /// even when the volume holds the only copy of a unit. In order:
-    ///
-    /// 1. Checks that need no tape: the source is sealed and trusted, `--label`
-    ///    is free, the cartridge carries no other live volume, the drive can
-    ///    write its generation, the live data fits one tape, and staging has
-    ///    room for it. A consent the run could never be given is refused here,
-    ///    before anything is read.
-    ///
-    /// 2. The live slices are read into staging (`compact-read`'s read), then
-    ///    each is read back from the staging disk and matched against its
-    ///    recorded hash. A mismatch refuses, the source untouched.
-    ///
-    /// 3. Consent. If every live slice has a copy on another sealed volume,
-    ///    the usual Tier-2 prompt for a version left below its policy (a
-    ///    terminal asks; the global `--yes` confirms in advance; no terminal and
-    ///    no `--yes` refuses). If some live slice has NO copy anywhere else,
-    ///    the retire family's zero floor is amended for this command alone: the
-    ///    units and versions, the staging path and the window are shown, and the
-    ///    source's label must be typed at a terminal, or given as
-    ///    `--only-copy-on-staging LABEL` for an unattended run. `--yes` does not
-    ///    give it. Every other way to retire a volume keeps its absolute floor.
-    ///
-    /// 4. The source is retired, its cartridge erased (`cartridge erase`'s
-    ///    own checks), `NEW` initialised on it, the staged slices written with
-    ///    the FULL confirm (every file read back), and only then is staging
-    ///    released.
-    ///
-    /// From the erase until `NEW` passes that readback the staging disk may
-    /// hold the ONLY copy of some units. That window is named in the events
-    /// and the session log. If the command stops in it, the staged slices
-    /// stay staged and nothing releases them (`stage clean --force`
-    /// included); the error names the command that finishes the job:
-    /// `volume rewrite --resume NEW`.
-    ///
-    /// `--dry-run` runs the checks of step 1 and shows the plan and the
-    /// consent it would need, touching nothing.
-    ///
-    /// Exit status: `volume write`'s (0 sealed and confirmed, 2 refused with
-    /// the tape untouched, 3 confirm inconclusive, 4 stopped after the tape
-    /// was touched and resumable, 5 aborted, 6 quarantined, 75 catalog busy).
-    Rewrite {
-        /// Source volume label (not with --resume)
-        #[arg(required_unless_present = "resume", conflicts_with = "resume")]
-        source: Option<String>,
-        /// The label of the NEW volume written on the same cartridge (not with --resume).
-        #[arg(
-            long,
-            value_name = "NEW",
-            required_unless_present = "resume",
-            conflicts_with = "resume"
-        )]
-        label: Option<String>,
-        /// Finish a rewrite that stopped, from wherever the catalog says it stopped.
-        ///
-        /// Finish the rewrite that was to write NEW and stopped: erase, init
-        /// and write from wherever the catalog says it stopped, then lift
-        /// the hold on the staged slices once NEW has passed a full readback
-        #[arg(
-            long,
-            value_name = "NEW",
-            conflicts_with_all = ["source", "label", "only_copy_on_staging", "with_staged"]
-        )]
-        resume: Option<String>,
-        /// Consent to rewriting a volume that holds a unit's only copy: the SOURCE label.
-        ///
-        /// Consent, for an unattended run, to rewriting a volume that holds
-        /// the only copy of some unit: the SOURCE volume's label, exactly. A
-        /// different label refuses. `--yes` does not give this consent.
-        #[arg(long, value_name = "SOURCE_LABEL", requires = "label")]
-        only_copy_on_staging: Option<String>,
-        /// Tape device (by-id path).
-        ///
-        /// Defaults to the only configured drive; required when more than one
-        /// is configured.
-        #[arg(long)]
-        device: Option<String>,
-        /// See `volume write --allow-missing-escrow`.
-        #[arg(long)]
-        allow_missing_escrow: bool,
-        /// See `volume write --prewrite-hash`.
-        #[arg(long)]
-        prewrite_hash: bool,
-        /// See `volume write --fill-ceiling`: this command only.
-        #[arg(long, value_parser = crate::config::parse_fill_ceiling)]
-        fill_ceiling: Option<f64>,
-        /// Write whatever else is staged beside the rewrite's slices.
-        ///
-        /// Without it the new volume carries the rewrite's slices and nothing
-        /// else.
-        #[arg(long)]
-        with_staged: bool,
-        /// Release nothing from staging after the full readback.
-        #[arg(long)]
-        keep_staging: bool,
     },
 
     /// Record and inspect WAREHOUSE DEPOSITS of sealed volumes (ADR-0006).
@@ -1090,80 +988,6 @@ fn returned_to_service_json(cleared: bool, counts_as_copy: bool) -> bool {
     cleared && counts_as_copy
 }
 
-/// `volume rewrite`'s `--json` document for a run that returned.
-///
-/// Review 16 WP-1 (ruled 2026-12-22): a `--resume` that found nothing left
-/// to write and closed its record wrote no volume, so its `status` is
-/// `closed_without_writing`, not `completed`, and `reason` (present only
-/// then) is the library's sentence: where the copies are and what is left
-/// to do with the cartridge. The exit code is 0 either way: the record is
-/// closed and nothing is owed.
-fn rewrite_done_json(report: &crate::volume::rewrite::RewriteReport) -> serde_json::Value {
-    let mut base = serde_json::json!({
-        "source": report.source,
-        "destination": report.destination,
-        "status": if report.closed_without_writing.is_some() {
-            "closed_without_writing"
-        } else {
-            "completed"
-        },
-        "consent": report.consent.as_str(),
-        "slices": report.slices,
-        "bytes": report.bytes,
-        "reclaimed_bytes": report.reclaimed_bytes,
-        "resumed": report.resumed,
-    });
-    if let (Some(why), Some(obj)) = (&report.closed_without_writing, base.as_object_mut()) {
-        obj.insert("reason".into(), why.as_str().into());
-    }
-    match &report.release {
-        Some(release) => staging_release_json(base, release),
-        None => base,
-    }
-}
-
-/// What `volume rewrite` prints on stdout for a run that returned, before
-/// the staging release's own lines. A `--resume` that closed its record
-/// without writing (review 16 WP-1) says that and why: no volume was written,
-/// so nothing is "complete", "sealed and fully read back" or "the copy of
-/// record".
-fn rewrite_done_lines(report: &crate::volume::rewrite::RewriteReport) -> Vec<String> {
-    if let Some(why) = &report.closed_without_writing {
-        return vec![
-            format!(
-                "volume rewrite \"{}\" -> \"{}\" closed without writing: nothing was written \
-                 to \"{}\", and the rewrite's record is closed",
-                report.source, report.destination, report.destination
-            ),
-            format!("  {why}"),
-        ];
-    }
-    let mut lines = vec![format!(
-        "volume rewrite \"{}\" -> \"{}\" complete: {}{}, sealed and fully read back{}",
-        report.source,
-        report.destination,
-        crate::render::plural(report.slices as i64, "slice", "slices"),
-        if report.bytes > 0 {
-            format!(" ({})", crate::util::format_bytes_binary(report.bytes))
-        } else {
-            String::new()
-        },
-        if report.resumed { " (resumed)" } else { "" },
-    )];
-    if report.reclaimed_bytes > 0 {
-        lines.push(format!(
-            "  freed on the cartridge: {} (reclaimable and purged versions)",
-            crate::util::format_bytes_binary(report.reclaimed_bytes)
-        ));
-    }
-    lines.push(format!(
-        "  \"{}\" is retired and erased; the window is closed — the new volume is the copy of \
-         record",
-        report.source
-    ));
-    lines
-}
-
 /// `base` with the release's keys added (issue #440), the names
 /// `collection run --json` already uses where they mean the same thing.
 /// Always present so a scripted consumer never branches on whether a key
@@ -1378,9 +1202,6 @@ pub(crate) fn render_staging_release(
                         labels.join(", ")
                     ));
                 }
-                for (id, hold) in &c.held_by_pending_rewrite {
-                    out.push(format!("  {}", hold.describe(*id)));
-                }
                 err.extend(stranded_lines(label, &c.stranded));
             }
             out.extend(slice_release_lines(slices));
@@ -1419,9 +1240,6 @@ pub(crate) fn render_staging_release(
                     },
                     labels.join(", ")
                 ));
-            }
-            for (id, hold) in &r.held_by_pending_rewrite {
-                out.push(format!("  {}", hold.describe(*id)));
             }
             out.extend(slice_release_lines(r));
             err.extend(stranded_lines(label, &r.stranded));
@@ -3461,95 +3279,6 @@ pub fn run(
             }
         }
 
-        VolumeCommands::Rewrite {
-            source,
-            label,
-            resume,
-            only_copy_on_staging,
-            device,
-            allow_missing_escrow,
-            prewrite_hash,
-            fill_ceiling,
-            with_staged,
-            keep_staging,
-        } => {
-            use crate::volume::rewrite;
-            // A resume decides what to do from what the drive and the catalog
-            // say when it runs: there is nothing to preview. First statement,
-            // before any lookup (issue #241's rule for a refusal).
-            if dry_run && resume.is_some() {
-                return Err(crate::cli::refuse_dry_run(
-                    "volume rewrite --resume",
-                    "what it would do depends on what the drive and the catalog say \
-                     when it runs; `tapectl stage list` shows the held slices.",
-                ));
-            }
-            // Strict, as every write path: a rewrite erases and writes.
-            let device = write_device(config, device.as_deref())?;
-            // Issue #391: `--fill-ceiling` for this command only (the
-            // capacity check and the write).
-            let config = &config.with_fill_ceiling(*fill_ceiling);
-            let opts = |source, destination| rewrite::RewriteOptions {
-                source,
-                destination,
-                device: device.as_str(),
-                only_copy_on_staging: only_copy_on_staging.as_deref(),
-                // The global `--yes` answers the Tier-2 prompt and the
-                // quiet-host question. It never reaches the typed consent.
-                assume_yes: yes,
-                with_staged: *with_staged,
-                keep_staging: *keep_staging,
-            };
-            if dry_run {
-                let (Some(src), Some(dest)) = (source.as_deref(), label.as_deref()) else {
-                    return Err(TapectlError::Other(
-                        "volume rewrite needs SOURCE and --label NEW, or --resume NEW".into(),
-                    ));
-                };
-                let plan = rewrite::plan(conn, config, &opts(src, dest))?;
-                if json_output {
-                    crate::render::print_json(&plan.to_json(src, dest));
-                } else {
-                    for line in plan.describe(src, dest) {
-                        println!("{line}");
-                    }
-                    println!("\n  DRY RUN — nothing read, nothing changed.");
-                }
-                return Ok(exit_code);
-            }
-            let steps = rewrite::DriveRewriteSteps {
-                conn,
-                paths,
-                config,
-                device: device.as_str(),
-                allow_missing_escrow: *allow_missing_escrow,
-                prewrite_hash: *prewrite_hash,
-                assume_yes: yes,
-                keep_staging: *keep_staging,
-            };
-            let report = match (resume.as_deref(), source.as_deref(), label.as_deref()) {
-                (Some(dest), _, _) => rewrite::resume(conn, config, &steps, dest, *keep_staging)?,
-                (None, Some(src), Some(dest)) => {
-                    rewrite::rewrite(conn, config, &steps, &opts(src, dest))?
-                }
-                _ => {
-                    return Err(TapectlError::Other(
-                        "volume rewrite needs SOURCE and --label NEW, or --resume NEW".into(),
-                    ))
-                }
-            };
-            if json_output {
-                crate::render::print_json(&rewrite_done_json(&report));
-            } else {
-                for line in rewrite_done_lines(&report) {
-                    println!("{line}");
-                }
-                if let Some(release) = &report.release {
-                    print_staging_release(&report.destination, release);
-                }
-            }
-        }
-
         VolumeCommands::Deposit { command } => run_deposit(conn, command, globals)?,
 
         VolumeCommands::List { status } => {
@@ -3925,10 +3654,10 @@ pub fn error_contract(command: &VolumeCommands) -> crate::error::ErrorContract {
     match command {
         VolumeCommands::Verify { .. } => crate::error::ErrorContract::Verify,
         // ADR-0012, 2026-10-07 item 20 (issue #408): the write family's
-        // one exit table. `compact` writes in its step 2.
-        VolumeCommands::Write { .. }
-        | VolumeCommands::Resume { .. }
-        | VolumeCommands::Rewrite { .. } => crate::error::ErrorContract::Write,
+        // one exit table.
+        VolumeCommands::Write { .. } | VolumeCommands::Resume { .. } => {
+            crate::error::ErrorContract::Write
+        }
         _ => crate::error::ErrorContract::Ordinary,
     }
 }
@@ -5412,67 +5141,6 @@ fn abort_json(label: &str, seal: &write::AbortSeal) -> serde_json::Value {
 mod tests {
     use super::*;
 
-    /// Review 16 WP-1: a `volume rewrite --resume` that found nothing left to
-    /// write and closed its record wrote no volume. It does not print
-    /// "complete", "sealed and fully read back", "erased" or "copy of
-    /// record", and its `--json` status is not `completed`; it says the
-    /// library's reason. A rewrite that did write keeps its words.
-    #[test]
-    fn a_rewrite_resume_that_closed_its_record_does_not_claim_a_written_volume() {
-        use crate::volume::rewrite::{Consent, RewriteReport};
-        let report = |closed: Option<&str>| RewriteReport {
-            source: "L6-0001".into(),
-            destination: "L6-0002".into(),
-            consent: Consent::CopiesElsewhere,
-            slices: 1,
-            bytes: 0,
-            reclaimed_bytes: 0,
-            resumed: true,
-            release: None,
-            closed_without_writing: closed.map(str::to_string),
-        };
-        let why = "the staged slices of the rewrite of \"L6-0001\" were released because every \
-                   one has a fully read back copy on volume(s) L6-0009, so there is nothing to \
-                   write to \"L6-0002\" and the record is closed";
-        let closed = report(Some(why));
-        let text = rewrite_done_lines(&closed).join("\n");
-        for false_claim in [
-            "complete",
-            "sealed and fully read back",
-            "copy of record",
-            "is retired and erased",
-        ] {
-            assert!(!text.contains(false_claim), "{false_claim:?} in: {text}");
-        }
-        assert!(text.contains("closed without writing"), "{text}");
-        assert!(text.contains(why), "{text}");
-        assert!(
-            text.contains("L6-0001") && text.contains("L6-0002"),
-            "{text}"
-        );
-        let json = rewrite_done_json(&closed);
-        assert_eq!(json["status"], "closed_without_writing", "{json}");
-        assert_eq!(json["reason"], why, "{json}");
-        assert_eq!(json["source"], "L6-0001");
-        assert_eq!(json["destination"], "L6-0002");
-        assert_eq!(json["resumed"], true);
-
-        // Positive control: the rewrite that wrote its destination.
-        let done = report(None);
-        let text = rewrite_done_lines(&done).join("\n");
-        assert!(
-            text.contains("complete: 1 slice, sealed and fully read back (resumed)"),
-            "{text}"
-        );
-        assert!(
-            text.contains("the new volume is the copy of record"),
-            "{text}"
-        );
-        let json = rewrite_done_json(&done);
-        assert_eq!(json["status"], "completed", "{json}");
-        assert!(json.get("reason").is_none(), "{json}");
-    }
-
     /// review10 A8 (item 360 Q99): `writable: false` only on the one outcome
     /// whose volume cannot be written again; the others keep their four keys.
     #[test]
@@ -6484,8 +6152,7 @@ mod tests {
             // a list edit: verify.rs, recovery.rs (compaction's
             // read and finish), quarantine.rs (on the write
             // path) and recorded.rs, which A5 moved out of write.rs, among
-            // them. `volume rewrite` (rewrite.rs) is a command, which follows
-            // its own seal through post_seal like this one.
+            // them.
             let sources = crate::source_walk::production_sources();
             for (name, control) in [
                 ("volume/verify.rs", "pub fn volume_verify("),
@@ -6504,10 +6171,7 @@ mod tests {
                 );
             }
             for (name, prod) in &sources {
-                if !name.starts_with("volume/")
-                    || name == "volume/write.rs"
-                    || name == "volume/rewrite.rs"
-                {
+                if !name.starts_with("volume/") || name == "volume/write.rs" {
                     continue;
                 }
                 assert!(
@@ -7918,77 +7582,6 @@ mod tests {
                 crate::cli::Commands::Volume { command } => command,
                 other => panic!("not a volume command: {other:?}"),
             })
-        }
-
-        /// Issue #483: `volume rewrite`'s flag surface. SOURCE and `--label`
-        /// together, or `--resume` alone; the typed consent has its own flag
-        /// and there is no `--force` (the Tier-2 waiver is the global
-        /// `--yes`, which does not reach the typed consent).
-        #[test]
-        fn rewrite_takes_a_source_and_a_label_or_a_resume() {
-            let VolumeCommands::Rewrite {
-                source,
-                label,
-                resume,
-                only_copy_on_staging,
-                with_staged,
-                keep_staging,
-                ..
-            } = try_parse(&["rewrite", "L6-0001", "--label", "L6-0009"]).unwrap()
-            else {
-                panic!("a rewrite");
-            };
-            assert_eq!(source.as_deref(), Some("L6-0001"));
-            assert_eq!(label.as_deref(), Some("L6-0009"));
-            assert!(resume.is_none() && only_copy_on_staging.is_none());
-            assert!(!with_staged && !keep_staging, "both default off");
-
-            let VolumeCommands::Rewrite {
-                resume,
-                source,
-                label,
-                ..
-            } = try_parse(&["rewrite", "--resume", "L6-0009"]).unwrap()
-            else {
-                panic!("a rewrite");
-            };
-            assert_eq!(resume.as_deref(), Some("L6-0009"));
-            assert!(source.is_none() && label.is_none());
-
-            let VolumeCommands::Rewrite {
-                only_copy_on_staging,
-                with_staged,
-                keep_staging,
-                ..
-            } = try_parse(&[
-                "rewrite",
-                "L6-0001",
-                "--label",
-                "L6-0009",
-                "--only-copy-on-staging",
-                "L6-0001",
-                "--with-staged",
-                "--keep-staging",
-            ])
-            .unwrap()
-            else {
-                panic!("a rewrite");
-            };
-            assert_eq!(only_copy_on_staging.as_deref(), Some("L6-0001"));
-            assert!(with_staged && keep_staging);
-
-            for bad in [
-                &["rewrite", "L6-0001"][..],
-                &["rewrite", "--label", "L6-0009"],
-                &["rewrite"],
-                &["rewrite", "L6-0001", "--label", "N", "--resume", "N"],
-                &["rewrite", "--resume", "N", "--only-copy-on-staging", "S"],
-                &["rewrite", "--resume", "N", "--with-staged"],
-                &["rewrite", "L6-0001", "--label", "N", "--force"],
-                &["rewrite", "--resume", "N", "--force"],
-            ] {
-                assert!(try_parse(bad).is_err(), "{bad:?} must be a usage error");
-            }
         }
 
         #[test]

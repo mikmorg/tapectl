@@ -585,8 +585,8 @@ type OwedRun = (i64, i64);
 /// planner's own rule, [`coverage::owed_run_carried`] (#640): its owed run
 /// ([`PlanClass::Owed`]) when there is one (a `range` row on a sealed volume,
 /// or on a volume the set is carried from, and slices owed), otherwise the
-/// whole set ([`PlanClass::Queued`]). A set staged by `compact-read` or a
-/// rewrite (its files under `compact-LABEL`) is planned as if the volumes
+/// whole set ([`PlanClass::Queued`]). A set staged by `compact-read`
+/// (its files under `compact-LABEL`) is planned as if the volumes
 /// it is carried from held nothing, as `volume::write::plan_span_set` plans
 /// it. Returns the class, the owed run, and the block-padded bytes the tape
 /// plans.
@@ -2031,7 +2031,7 @@ mod tests {
         assert!(at_off.spans_waiting.is_empty());
     }
 
-    /// #640 (ADR-0012 item 344): a set carried by a compaction or a rewrite
+    /// #640 (ADR-0012 item 344): a set carried by a compaction
     /// (its slices staged under `compact-LABEL`) is planned as the write
     /// plans it: as if its source held nothing, so the run the source holds
     /// is owed though the source's range meets the floor. Slices 1-2 of four

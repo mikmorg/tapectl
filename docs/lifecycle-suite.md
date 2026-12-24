@@ -44,7 +44,7 @@ before anything destructive runs (the same anchored-match consent shape as
 and takes HOURS on real LTO — never pass it on real hardware.
 
 Every scenario gets its own `$HOME_DIR`/source tree/tape-slot tracking
-(`--all` runs all 16, in the order `--list` prints them, without leaking
+(`--all` runs all 15, in the order `--list` prints them, without leaking
 state between them), and workspace
 output goes to `--out DIR` (default `/scratch/tapectl-lifecycle`) as
 `run-<timestamp>/`, with `REPORT.md`, one `log-<check>.txt` per check,
@@ -70,7 +70,6 @@ the journal of everything done).
 | `stale-catalog-sealed-tape` | issue #208: a catalog restored from a backup taken before the write still calls the volume `initialized`; `volume write` must be refused by the tape-side seal check (the refusal cites ADR-0003), not by the catalog |
 | `cartridge-displacement` | mhvtl-only: needs two cartridges, and SKIPs like `compaction`. issue #226: erase a cartridge bound to a sealed volume in place and re-init it without `--force` (ADR-0010). The displaced volume becomes `erased`, and the warning must tell the unit left with zero copies apart from the one with a copy elsewhere; a restore matrix off that other copy proves it is real |
 | `collection-second-copy` | mhvtl-only: needs two cartridges, and SKIPs like `compaction`. issues #226/#229: a second `--label` on `collection run` is a usage error, refused while the command line is parsed (exit 2), before anything is read or staged; one `collection run --init --move-to` initialises the blank cartridge, writes copy 1 and moves it, and keeps every unit's staging (each is at 1 of 2 copies; the release is per unit since 1.9.0), a `volume write --keep-staging` makes copy 2 from the same staged bytes, a restore matrix runs off copy 2, then staging is released |
-| `rewrite-in-place` | One cartridge, one volume, so it also runs under `--single-cartridge`. issue #483 (ADR-0012 item 106): `volume rewrite` compacts the tape on the cartridge it is on although it holds the only copy of every unit. `volume rewrite` is refused with `--yes` alone and with a wrong label (nothing changes), `--dry-run` shows the plan, then `--only-copy-on-staging VOL-R` runs it: VOL-R is erased and VOL-R2 sealed on the same cartridge, `report capacity` shows the freed space, the events name the window, `stage clean --force` finds nothing held, and the restore matrix recovers the tape-only unit `docs` and `big` from the rewritten tape |
 
 ## The restore matrix
 

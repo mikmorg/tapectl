@@ -91,12 +91,6 @@ pub struct EraseOptions<'a> {
     /// `--dry-run`: identify and cross-check, then stop.
     pub dry_run: bool,
     pub block_size: usize,
-    /// The chip serial a caller recorded of the cartridge it means to erase
-    /// (`volume rewrite`, which took its own consent before it retired the
-    /// source): the word for a tape that reads blank or EMPTY, which carries
-    /// no label to confirm (issue #537). `cartridge erase` passes `None`: the
-    /// operator types the word.
-    pub cartridge_serial: Option<&'a str>,
 }
 
 /// What File 0 of the loaded tape is.
@@ -1334,24 +1328,19 @@ fn erase_in_contact(
         .confirm_label
         .clone()
         .unwrap_or_else(|| serial.to_string());
-    // Issue #537: a tape that reads blank or EMPTY carries no label, and a
-    // caller that recorded the cartridge's chip serial (`volume rewrite`)
-    // gives that as the word. It is still compared with the serial read
-    // now: a different cartridge is refused as any wrong word is.
-    let given = match (report.medium, opts.cartridge_serial) {
-        (MediumKind::Blank | MediumKind::Empty, Some(recorded)) => Some(recorded),
-        _ => opts.confirm_label,
+    // U7: the refusal names the word as what it is.
+    let kind = if report.label().is_some() {
+        crate::cli::consent::ExpectedWord::Label
+    } else {
+        crate::cli::consent::ExpectedWord::ChipSerial
     };
-    // U7: the refusal names the word as what it is, and who supplied it.
-    let kinds = crate::cli::consent::TypedWord {
-        expected: if report.label().is_some() {
-            crate::cli::consent::ExpectedWord::Label
-        } else {
-            crate::cli::consent::ExpectedWord::ChipSerial
-        },
-        recorded_by_rewrite: opts.cartridge_serial.is_some(),
-    };
-    crate::cli::consent::confirm_typed(&report.consent_action(), &[], &word, given, kinds)?;
+    crate::cli::consent::confirm_typed(
+        &report.consent_action(),
+        &[],
+        &word,
+        opts.confirm_label,
+        kind,
+    )?;
 
     // ── 4. erase ──
     let mut store = TapeStore::open(device, opts.block_size, 0)?;
@@ -1481,15 +1470,14 @@ fn erase_in_contact(
             // on the cartridge, that is this command again: the tape then
             // reads EMPTY and the catalog still owes the record, so the
             // erase runs again, is read back and is recorded, and `volume
-            // init` (and `volume rewrite --resume`) takes it as the proof
+            // init` takes it as the proof
             // `cartridge mark-erased` would not leave.
             let owed = checked.volumes.iter().any(|v| v.status != "erased");
             let finish = if owed {
                 format!(
                     "To record it, run `tapectl cartridge erase --device {device} \
                      --confirm-label {serial}` again: the tape reads EMPTY and the catalog still \
-                     owes the record, so the erase runs again, is read back and is recorded \
-                     (`volume rewrite --resume` does this itself)."
+                     owes the record, so the erase runs again, is read back and is recorded."
                 )
             } else {
                 "Nothing in the catalog is owed this erase but the cartridge's own record: \
@@ -1859,7 +1847,6 @@ mod tests {
             confirm_label: confirm,
             dry_run,
             block_size: BS,
-            cartridge_serial: None,
         }
     }
 
@@ -3939,11 +3926,10 @@ mod tests {
     }
 
     /// U7 (ADR-0012 item 347, Q14): the mismatch refusal names the word it
-    /// compared as what it is. A foreign tape's word is its chip serial, not
-    /// "the label read from the tape"; and a word `volume rewrite` supplied
-    /// (the chip serial it recorded, issue #537) is not called a
-    /// `--confirm-label` the operator never typed. Positive control: the
-    /// operator's wrong label against a tape's label keeps its wording.
+    /// compared as what it is. The word of a foreign tape, or of one with
+    /// nothing on it, is its chip serial, not "the label read from the tape".
+    /// Positive control: the operator's wrong label against a tape's label
+    /// keeps its wording.
     #[test]
     fn the_mismatch_refusal_names_the_word_it_compared() {
         let conn = crate::db::open_memory().unwrap();
@@ -3965,15 +3951,14 @@ mod tests {
             let c = add_cartridge(&conn, "L6-0001", SERIAL, "pending_erase");
             let v = add_volume(&conn, "L6-0001", UUID, "retired");
             mount(&conn, c, v);
-            let mut o = opts(EraseMode::Short, Some("L6-0001"), false);
-            o.cartridge_serial = Some("RECORDED-SERIAL");
+            let o = opts(EraseMode::Short, Some("L6-0001"), false);
             let err = run(&conn, &fake, o, &[Some(SERIAL)])
                 .unwrap_err()
                 .to_string();
-            assert!(!err.contains("--confirm-label"), "{what}: {err}");
-            assert!(err.contains("volume rewrite"), "{what}: {err}");
             assert!(
-                err.contains("RECORDED-SERIAL") && err.contains(SERIAL),
+                err.contains("--confirm-label \"L6-0001\" does not match")
+                    && err.contains("chip serial")
+                    && err.contains(SERIAL),
                 "{what}: {err}"
             );
             assert!(writes(&fake).is_empty(), "{what}");

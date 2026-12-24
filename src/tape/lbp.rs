@@ -902,7 +902,7 @@ impl CorruptBlocks {
 /// The st nodes this process has already told about, each with the
 /// direction of the open (§5.2: once per process per node). Keyed by
 /// direction too, so a read open of a node never swallows a later write
-/// open's item-165 warning (`volume rewrite` reads the tape it then writes).
+/// open's item-165 warning.
 static WARNED: Mutex<BTreeSet<(String, bool)>> = Mutex::new(BTreeSet::new());
 
 /// Whether this is the first time this process tells about `device` for an
@@ -1821,7 +1821,7 @@ mod tests {
 
     /// The coordinator's 388b addition 3: a read open's note (log only, F4)
     /// does not use up the write open's item-165 warning for the same node,
-    /// as `volume rewrite` opens it: read first, then write. Each direction
+    /// in a process that opens it both ways: read first, then write. Each direction
     /// is still told once.
     #[test]
     fn a_read_open_never_swallows_the_write_opens_warning() {

@@ -126,8 +126,7 @@ The `contrib/` timer wrappers log 75 as "catalog busy" and do not ping
 
 ### The write family: 0, 2, 3, 4, 5, 6 or 75
 
-`volume write`, `volume resume`, `collection run`
-and `volume rewrite` (its resume below the table) share one exit table (ADR-0012, the
+`volume write`, `volume resume` and `collection run` share one exit table (ADR-0012, the
 2026-10-07 amendment, item 20). The code says what the tape and the session
 are left as, so a script knows what to do next without parsing the message:
 
@@ -140,15 +139,6 @@ are left as, so a script knows what to do next without parsing the message:
 | 5 | **aborted**: the session cannot resume — the medium ran out (end of tape) or a staged slice changed while it was written. The tape is left unsealed | a staged slice that changed: once it is right again, write the label again with the write's own flags (`tapectl volume write <label> --full-confirm --move-to <location>`). The medium's end: that cartridge cannot take this write (written again it plans the same files and meets the same end); the units are still staged, so load another cartridge and write them as a new copy (`tapectl volume write <NEW-LABEL> --init --full-confirm --move-to <location>`) |
 | 6 | **the medium proven bad**: the confirm, or a resume's contact check, found the tape is not what was written; the volume is quarantined and no longer counts as a copy | write the data to another cartridge ([A tape failed or is lost](operator-guide.md#a-tape-failed-or-is-lost)) |
 | 75 | the catalog was busy before anything was written ([above](#75-catalog-busy)) | run the command again once the other one has finished |
-
-`volume rewrite` uses the same table: a refusal in its preflight, the staged-slice re-read, the
-capacity rehearsal or the consent exits 2 with the tape untouched; once the source is retired or
-its cartridge erased, a stop exits **4** and `tapectl volume rewrite --resume NEW` finishes it.
-A `--resume` with the erase still to run rehearses the write again first (with the flags it is
-given, `--allow-missing-escrow` included), and a refusal there leaves the cartridge unerased.
-These refusals of a `--resume` before its erase exit 4 as well (the rehearsal's, an empty drive, the wrong
-cartridge, an unreadable chip, a declined quiet-host question): the source is already retired, so
-"refused, nothing changed" would be untrue, and the resume is what finishes it (ADR-0012 item 352).
 
 `collection run` writes one copy per run, and exits with the worst outcome
 among its copies, in the order 6, 5, 4, 3, 2, 0: a run with any copy
@@ -350,7 +340,7 @@ answers a prompt.
 
 | Command | Tier-2 prompt answered by |
 |---|---|
-| `volume write`, `volume resume`, `volume rewrite` (quiet-host pre-flight) | `--yes` |
+| `volume write`, `volume resume` (quiet-host pre-flight) | `--yes` |
 | `stage create`, `collection run` (a staging directory that may be too small) | `--yes` |
 | `volume retire`, `volume abort` | `--yes` |
 | `volume compact-finish` | `--yes` or `--force` |
@@ -359,7 +349,6 @@ answers a prompt.
 | `unit mark-tape-only` | `--yes` or `--force` |
 | `snapshot mark-reclaimable` | `--yes` or `--force` |
 | `cartridge erase` | neither: the label read from the tape's File 0 (its chip serial, for a tape tapectl did not write), typed at the prompt or given as `--confirm-label` |
-| `volume rewrite` | Tier-2 (a version left below policy): `--yes`. The typed consent (the only copy will be the staging disk): the source's label, typed, or `--only-copy-on-staging LABEL`; `--yes` does not give it and there is no `--force` |
 
 `snapshot mark-reclaimable` has one refusal that no prompt answers. When no
 current version supersedes the version you name, marking it reclaimable would
@@ -740,7 +729,7 @@ error: no drive answers at <device> (No such file or directory (os error 2)): th
 
 The device node the command would open is not there. Every command that opens
 the drive says this one line where it would first touch the drive: the write
-family (`volume init`, `write`, `resume`, `rewrite`,
+family (`volume init`, `write`, `resume`,
 `collection run`, `cartridge erase`), every read (`volume verify`, `identify`,
 `read-slices`, `compact-read`, `restore`, `catalog rebuild`), `drive poll` and
 `drive cleaned` (that one only when the drive's SCSI generic node is not there either:
@@ -775,8 +764,7 @@ With no `device_sg` line (what `setup` writes), the write family and `drive poll
 say the line sooner, where they look the drive up in the config: they need its
 SCSI generic node, which is derived from the tape node and is not there either.
 A plan or preview that looks the drive up the same way says it too
-(`stage for-location`, and the dry runs of `collection run` and `volume
-rewrite`). `volume plan`, `collection plan` and a `restore --dry-run` read only
+(`stage for-location`, and the dry run of `collection run`). `volume plan`, `collection plan` and a `restore --dry-run` read only
 the catalog and run with the drive off.
 
 ### Opening the drive fails: `tape I/O error: open <device>: …`
@@ -1879,8 +1867,7 @@ A drive fed more slowly than it streams stops and restarts, which wastes tape.
 A process killed for memory mid-write costs the whole session. So before
 `volume write` touches the drive, it runs the same check as
 [`tapectl host check`](cli/host.md#tapectl-host-check) (so does `volume
-resume`, its error naming `volume resume "<label>"`, and `volume rewrite`, once
-per run). A quiet host is never
+resume`, its error naming `volume resume "<label>"`). A quiet host is never
 asked anything. When something trips, you get a Tier-2 prompt with the
 findings as its facts. In a non-interactive session without `--yes`, the
 write refuses:
@@ -2037,10 +2024,7 @@ error: refusing to write: volume "<label>" is <generation>, and this tape would 
 To move a version that spans tapes onto a newer generation, `volume
 compact-read` every tape that holds a range of it, then `volume write`
 once to the one destination: the runs join into the whole version, which
-adjoins no range. `volume rewrite` reuses the source's own cartridge, so it
-keeps the source's generation and meets the refusal only for a version a
-catalog from before the rule already holds on two generations; it refuses at
-its rehearsal, before it erases anything.
+adjoins no range.
 
 ### A slice a span owes was released from staging
 
@@ -2552,68 +2536,6 @@ session's: `volume "<label>" quarantined: identity mismatch: expected
 label="<label>", uuid="<uuid>"; found label="<other>", uuid="<uuid>"` (or
 `found a present but unparseable/corrupt File 0`), or `tape already carries a
 seal marker at position <n> (ADR-0003: sealed volumes are immutable)`.
-
-### `volume rewrite`
-
-- **A source that holds a range** (a unit's slices that the tape took before its early
-  warning) is carried like any other volume: the rewrite writes the slices the source
-  holds, and a set it never took has no row (its slices stay staged until their version is
-  whole elsewhere; `--with-staged` carries them). `volume compact-read` and `volume
-  compact-finish` carry it the same way. There is no refusal to look
-  for.
-- **"refused: some of this volume's live data has no copy on any other volume"**: expected when
-  the volume holds the only copy. Give `--only-copy-on-staging <SOURCE_LABEL>` (or type the label
-  at a terminal) if you accept the window in which the staging disk holds the only copy.
-- **"the staged copy of unit ... is not what the catalog recorded"**: the staging disk changed;
-  nothing was destroyed and staging was put back. Check the disk, then run it again.
-- **"the new volume ... would not fit its cartridge"**: the live slices fit but the volume's own
-  files (envelopes, index, catalog.db, backups, padding) do not; nothing was destroyed. Compact onto
-  a larger generation, or raise `--fill-ceiling` only if you know the cartridge takes it.
-- **"The rewrite is NOT finished: its staged slices are held"** (after the erase): load the same
-  cartridge (the message names the chip serial if another is in the drive) and run
-  `tapectl volume rewrite --resume NEW`. `stage clean` prints "held by the rewrite of volume ..."
-  and `--force` does not release them.
-- **`--resume` says the staged slices were released**: every unit has a fully read back copy on
-  another volume. The record is closed and the source's cartridge is free: `volume init <LABEL>`
-  and a normal write reuse it. When the rewrite had already initialized NEW on that cartridge,
-  the cartridge still carries NEW and `volume init` refuses it; the reason then names what comes
-  first, `tapectl volume retire NEW` and `tapectl cartridge erase` with the cartridge loaded.
-  Nothing was written to NEW, and the command says so: it prints
-  `closed without writing` with that reason, never "complete", and under `--json` its `status`
-  is `closed_without_writing` with the sentence in `reason` (`completed` only when the new
-  volume was written and read back). It exits 0: the record is closed and nothing is owed.
-- **"cannot take the rewrite's staged slices"** (from `--resume`): the write to NEW sealed and
-  its confirm then failed, so NEW is quarantined, or its seal is recorded with no session left
-  to resume. A sealed tape is never written again, and `--resume` alone will say the same each
-  time. The staged slices stay held. There are two ways on, and the message names the ones
-  that are open.
-  *Re-confirm the tape.* Where the message says the rewrite "can still finish on this
-  cartridge" (NEW's write session was aborted after its seal, and the session's frozen layout
-  is still on disk), nothing more is written: with the cartridge loaded, run `tapectl volume
-  verify NEW` (the message leaves this out when a full verify has passed since the abort),
-  then `tapectl volume resume NEW`, which re-confirms the session against the tape and records
-  NEW as sealed, then `tapectl volume rewrite --resume NEW`, which finishes the rewrite. If the
-  verify or the re-confirm fails, the tape is no copy; take the other way.
-  *Write the slices elsewhere.* Load another blank cartridge and write them with a full
-  readback, `tapectl volume write <LABEL> --init --full-confirm` (it writes everything
-  staged). Before the release that follows, know what its `--force` also does, early or not.
-  It removes the kept session of every volume still waiting to be re-confirmed, NEW's
-  included, whatever `--unit` and `--version` say, and such a volume then counts as no copy
-  for good: a bare `tapectl stage clean` names them, so finish each other one first (`tapectl
-  volume verify`, then `tapectl volume resume`). And it releases a set that is still below its
-  copy floor, so write a copy that is still owed before it. Once that tape is sealed and
-  read back in full, and not before, release the staging of each set the message names,
-  `tapectl stage clean --unit <UNIT> --version <N> --force` (the message prints one line per
-  set, filled in), then `tapectl volume rewrite --resume NEW` closes the record. A bare
-  `stage clean` keeps those sets and says nothing of them, because NEW still has an unfinished
-  write of them on record, so `--resume` would only repeat itself. `--force` cannot release
-  them early: until another volume holds every slice read back in full, the rewrite's hold
-  keeps them.
-- **"sealed but was not fully read back"**: run `tapectl volume verify NEW --full`, then
-  `--resume`.
-- **The cartridge is unusable after the erase**: `volume init OTHER` on a blank cartridge, then
-  `volume write OTHER --full-confirm`, which lifts the hold when it passes.
-  Do not run `--resume` (it would use the old cartridge); then `tapectl stage clean`.
 
 ---
 
@@ -3808,9 +3730,8 @@ same (it prints `settled:`), or the volume is given up (`volume retire`,
 `cartridge retire`, `cartridge mark-erased`); `volume unretire` opens it
 again. While it is open, `audit` warns (`version_conflict`), and every command
 that gives the volume up says so and asks first (`--yes` answers), because the
-catalog knows no other copy of that content. A `volume rewrite` or `volume
-compact-finish` of that volume does **not** carry it: both copy what the
-catalog's rows name.
+catalog knows no other copy of that content. A `volume compact-read` of that
+volume does **not** carry it: it copies what the catalog's rows name.
 
 To read what the tape holds:
 
@@ -4059,7 +3980,7 @@ Stage Set   Unit             Version   Status   Slices   Size      Copies   Stag
 ```
 
 A set that is held and owes nothing was kept on purpose (`--keep-staging`, a
-location target, a rewrite's hold); a bare `tapectl stage clean` releases what
+location target); a bare `tapectl stage clean` releases what
 is already on enough tapes and keeps the rest.
 
 `status` replaced `report summary`, and `stage list --owing` replaced `report

@@ -51,6 +51,21 @@ fn volume_compact_is_its_three_steps() {
 }
 
 #[test]
+fn volume_rewrite_is_the_by_hand_steps() {
+    gone(
+        "volume rewrite L1 --label L2",
+        ErrorKind::InvalidSubcommand,
+        &[
+            "volume compact-read L1",
+            "volume retire L1",
+            "cartridge erase --confirm-label L1",
+            "volume write L2 --init --full-confirm",
+            "volume compact-finish L1",
+        ],
+    );
+}
+
+#[test]
 fn report_fire_risk_is_audit() {
     gone(
         "report fire-risk",

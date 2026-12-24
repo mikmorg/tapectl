@@ -75,8 +75,7 @@ pub(crate) fn snapshot_on_tape_refusal(
 /// `snap_id`) while a write session holds its staged slices (issue #540),
 /// `--force` or not: the delete removes the slices AND the `writes` rows that
 /// record the session. `stage clean --force` keeps a set from a session
-/// running now and from a pending `volume rewrite` (`staging::clean`'s
-/// `drop_held`); a delete also takes the record, so it refuses a session
+/// running now (`staging::clean`'s `drop_held`); a delete also takes the record, so it refuses a session
 /// that can still be taken up too: an `interrupted` write (`volume resume`
 /// continues it from these slices) and an `aborted` one whose seal is
 /// recorded (`volume resume` re-confirms it after a clean full verify,
@@ -90,9 +89,7 @@ pub(crate) fn snapshot_write_hold_refusal(
     unit_name: &str,
     version: i64,
 ) -> Result<Option<String>> {
-    use crate::staging::clean::{
-        live_session_labels, pending_rewrite_hold, reconfirmable_aborted_on,
-    };
+    use crate::staging::clean::{live_session_labels, reconfirmable_aborted_on};
     let what = format!("snapshot {unit_name} v{version}");
     let sets: Vec<i64> = conn
         .prepare("SELECT id FROM stage_sets WHERE snapshot_id = ?1 ORDER BY id")?
@@ -105,16 +102,6 @@ pub(crate) fn snapshot_write_hold_refusal(
                 "{what} is being written right now: a write session on volume \"{label}\" \
                  holds its staged slices — cannot delete. Let the session finish (or stop \
                  it), then run this again"
-            )));
-        }
-        if let Some(hold) = pending_rewrite_hold(conn, set)? {
-            return Ok(Some(format!(
-                "{what}'s staged slices are held by the rewrite of volume \"{}\", and may be \
-                 the only copy until \"{}\" has passed a full readback — cannot delete. \
-                 Finish the rewrite with `{}`",
-                hold.source,
-                hold.destination,
-                hold.resume_command()
             )));
         }
     }

@@ -1879,7 +1879,7 @@ fn a_short_seal_leaves_a_range_and_a_set_planned_and_not_written() {
     assert_eq!(snapshot_status(c, B0), "current");
 }
 
-// T5.3: a range carried by `volume rewrite` and by compaction.
+// T5.3: a range carried by compaction, onto another cartridge or its own.
 #[path = "range_carry_proofs.rs"]
 mod range_carry_proofs;
 // T5.7: compression, proven for each algorithm carried.

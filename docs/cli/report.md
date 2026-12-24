@@ -145,7 +145,7 @@ tapectl report events [OPTIONS]
 
 Volumes flagged for compaction
 
-With `--plan`, also groups the flagged volumes whose live data fits one destination tape, largest reclaim first, and says how to compact each group (`volume rewrite` for one volume, in place; `--with-staged` to carry the others onto its cartridge).
+With `--plan`, also groups the flagged volumes whose live data fits one destination tape, largest reclaim first, and prints the commands that compact each group onto one cartridge.
 
 ```text
 tapectl report compaction-candidates [OPTIONS]

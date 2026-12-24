@@ -311,8 +311,8 @@ pub enum Reading {
     Verify,
     /// A READ-path contact (issue #320, ADR-0013's 2026-09-23 amendment):
     /// `restore unit`/`restore file`, `restore raw-volume`, `catalog
-    /// rebuild`, `volume identify`, `volume read-slices`, `volume
-    /// compact-read` and the read of `volume rewrite`. ONE kind for all of
+    /// rebuild`, `volume identify`, `volume read-slices` and
+    /// `volume compact-read`. ONE kind for all of
     /// them, as ruled — a reading's kind says which way the tape was driven,
     /// and the exact command is already on the contact
     /// (`cartridge_contacts.operation`) and on every journal row

@@ -5,7 +5,7 @@
 //! the `--json` shapes the retire family shares.
 //!
 //! Moved down from `cli::operations` unchanged, so the library
-//! (`volume::{write, rewrite, binding, erase}`) no longer calls up into the
+//! (`volume::{write, binding, erase}`) no longer calls up into the
 //! CLI for them.
 //!
 //! The commands follow, one family at a time (R3 step 2), each as a `plan`
@@ -28,15 +28,15 @@ pub(crate) mod snapshot;
 pub(crate) mod unit;
 pub(crate) mod volume;
 
-pub(crate) use cartridge::{free_cartridge_if_last_live, record_cartridge_erased, ErasedBy};
+pub(crate) use cartridge::{record_cartridge_erased, ErasedBy};
 #[cfg(test)]
 pub(crate) use commit::BEFORE_THE_COMMIT;
 pub(crate) use commit::{
     before_the_commit, restate_status, Commit, IfTheRowChanged, StatusTable, Tier,
 };
 #[cfg(test)]
-pub(crate) use impacts::refuse_last_eligible_copy;
-pub(crate) use impacts::{below_policy_facts, conflicts_given_up, retire_impacts, RetireImpact};
+pub(crate) use impacts::{below_policy_facts, refuse_last_eligible_copy};
+pub(crate) use impacts::{conflicts_given_up, retire_impacts, RetireImpact};
 pub(crate) use json::{evidence_json, retire_impacts_json, retire_refusal_json};
 
 /// ADR-0012 item 356 (Q76), finding U3: the destructive commands' lookups

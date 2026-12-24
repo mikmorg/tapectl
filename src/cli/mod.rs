@@ -77,8 +77,8 @@ pub struct Cli {
     ///
     /// Long operations still write their session log under <home>/logs/:
     /// stage create, stage for-location, collection run, volume init, write,
-    /// resume, verify, read-slices, compact-read, rewrite,
-    /// restore (not a dry run), and cartridge erase.
+    /// resume, verify, read-slices, compact-read, restore (not a dry run),
+    /// and cartridge erase.
     #[arg(long, short, global = true, help_heading = GLOBAL_OPTIONS)]
     pub quiet: bool,
 
@@ -200,7 +200,6 @@ pub const RARE: &[&str] = &[
     "volume read-slices",
     "volume compact-read",
     "volume compact-finish",
-    "volume rewrite",
     "volume deposit",
     "volume import",
     "report cartridge-health",
@@ -939,8 +938,7 @@ Examples:
 ///
 /// - `volume verify`: [`ErrorContract::Verify`] (issue #356).
 /// - `audit`: [`ErrorContract::Audit`] (issue #408).
-/// - The write family — `volume write`, `volume resume`, `volume rewrite`,
-///   `collection run`:
+/// - The write family — `volume write`, `volume resume`, `collection run`:
 ///   [`ErrorContract::Write`] (ADR-0012, 2026-10-07 item 20).
 /// - `cartridge erase`: [`ErrorContract::Erase`] (ADR-0012 2026-10-12).
 /// - Everything else: [`ErrorContract::Ordinary`].
@@ -988,7 +986,7 @@ pub fn invocation_contract(args: &[std::ffi::OsString]) -> crate::error::ErrorCo
     match matches.subcommand() {
         Some(("volume", volume)) => match volume.subcommand_name() {
             Some("verify") => ErrorContract::Verify,
-            Some("write" | "resume" | "rewrite") => ErrorContract::Write,
+            Some("write" | "resume") => ErrorContract::Write,
             _ => ErrorContract::Ordinary,
         },
         Some(("collection", c)) if c.subcommand_name() == Some("run") => ErrorContract::Write,
@@ -1040,16 +1038,6 @@ pub fn progress_session_name(command: &Commands) -> Option<String> {
             }
             V::ReadSlices { from, .. } => format!("volume read-slices {from}"),
             V::CompactRead { label, .. } => format!("volume compact-read {label}"),
-            V::Rewrite {
-                source,
-                label,
-                resume,
-                ..
-            } => match (resume, source, label) {
-                (Some(new), _, _) => format!("volume rewrite --resume {new}"),
-                (None, Some(source), _) => format!("volume rewrite {source}"),
-                _ => "volume rewrite".to_string(),
-            },
             _ => return None,
         },
         Commands::Restore { command } => match command {
@@ -1369,16 +1357,6 @@ mod tests {
             name(&["stage", "create", "keepsake/a", "keepsake/b", "keepsake/c"]).as_deref(),
             Some("stage create keepsake/a +2 more")
         );
-        // Issue #483: a rewrite is hours of tape; it has a session log, named
-        // for the volume it rewrites or the one it resumes.
-        assert_eq!(
-            name(&["volume", "rewrite", "L6-0001", "--label", "L6-0009"]).as_deref(),
-            Some("volume rewrite L6-0001")
-        );
-        assert_eq!(
-            name(&["volume", "rewrite", "--resume", "L6-0009"]).as_deref(),
-            Some("volume rewrite --resume L6-0009")
-        );
     }
 
     /// U12 (ADR-0012 item 347, Q14): `--quiet`'s help names every command
@@ -1410,7 +1388,6 @@ mod tests {
                 "read-slices",
             ),
             (&["volume", "compact-read", "L"], "compact-read"),
-            (&["volume", "rewrite", "S", "--label", "L"], "rewrite"),
             (&["restore", "unit", "u", "--to", "/r"], "restore"),
             (&["cartridge", "erase"], "cartridge erase"),
         ];
@@ -1434,8 +1411,6 @@ mod tests {
         let cases: &[(&[&str], ErrorContract)] = &[
             (&["volume", "write", "L"], Write),
             (&["volume", "resume", "L"], Write),
-            (&["volume", "rewrite", "S", "--label", "L"], Write),
-            (&["volume", "rewrite", "--resume", "L"], Write),
             (&["collection", "run", "c", "--label", "L"], Write),
             (&["collection", "run", "--label", "L"], Write),
             (&["volume", "verify", "L"], Verify),

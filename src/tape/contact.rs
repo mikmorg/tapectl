@@ -194,13 +194,6 @@ pub enum Operation {
     VolumeIdentify,
     VolumeReadSlices,
     VolumeCompactRead,
-    /// `volume rewrite` (issue #483; ADR-0012 2026-10-19 item 106): its
-    /// step 1, the read of the source's live slices. Only that read is this
-    /// contact. The erase, the init and the write that follow are separate
-    /// contacts of their own commands' operations (`cartridge erase`,
-    /// `volume init`, `volume write`), because the read-only store closes
-    /// before each, and each is physically a separate contact.
-    VolumeRewrite,
     /// Also the operation recorded for `restore file`, which reaches the
     /// drive through `restore_unit` and so shares its one contact.
     RestoreUnit,
@@ -239,7 +232,6 @@ impl Operation {
             Operation::VolumeIdentify => "volume identify",
             Operation::VolumeReadSlices => "volume read-slices",
             Operation::VolumeCompactRead => "volume compact-read",
-            Operation::VolumeRewrite => "volume rewrite",
             Operation::RestoreUnit => "restore unit",
             Operation::RestoreVolume => "restore volume",
             Operation::RestoreRawVolume => "restore raw-volume",
@@ -259,7 +251,6 @@ impl Operation {
         Operation::VolumeIdentify,
         Operation::VolumeReadSlices,
         Operation::VolumeCompactRead,
-        Operation::VolumeRewrite,
         Operation::RestoreUnit,
         Operation::RestoreVolume,
         Operation::RestoreRawVolume,
@@ -293,7 +284,6 @@ impl Operation {
             Operation::VolumeIdentify
             | Operation::VolumeReadSlices
             | Operation::VolumeCompactRead
-            | Operation::VolumeRewrite
             | Operation::RestoreUnit
             | Operation::RestoreVolume
             | Operation::RestoreRawVolume
@@ -315,7 +305,6 @@ impl Operation {
             | Operation::VolumeIdentify
             | Operation::VolumeReadSlices
             | Operation::VolumeCompactRead
-            | Operation::VolumeRewrite
             | Operation::RestoreUnit
             | Operation::RestoreVolume
             | Operation::RestoreRawVolume
@@ -491,10 +480,7 @@ impl<'a> ContactSite<'a> {
         self
     }
 
-    /// The command this contact is being made for. `volume rewrite`'s read and
-    /// `volume compact-read` share one function and differ only here, which
-    /// is why the operation travels with the site instead of being a
-    /// constant inside each seam.
+    /// The command this contact is being made for.
     pub fn operation(&self) -> Operation {
         self.operation
     }
@@ -1348,7 +1334,6 @@ pub(crate) mod tests {
                 ("volume identify", Reading::Restore, None),
                 ("volume read-slices", Reading::Restore, None),
                 ("volume compact-read", Reading::Restore, None),
-                ("volume rewrite", Reading::Restore, None),
                 ("restore unit", Reading::Restore, None),
                 ("restore volume", Reading::Restore, None),
                 ("restore raw-volume", Reading::Restore, None),
@@ -1398,7 +1383,6 @@ pub(crate) mod tests {
                 "volume identify",
                 "volume read-slices",
                 "volume compact-read",
-                "volume rewrite",
                 "restore unit",
                 "restore volume",
                 "restore raw-volume",

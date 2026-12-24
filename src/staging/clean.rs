@@ -682,7 +682,6 @@ pub fn clean_staging(
         },
     )?;
     report.held_by_live_session = held.held_by_live_session;
-    report.held_by_pending_rewrite = held.held_by_pending_rewrite;
     report.sets_cleaned += plans.len();
 
     // THEN unlink — the DB no longer points at any of these paths.
@@ -698,28 +697,17 @@ pub fn clean_staging(
     Ok(report)
 }
 
-/// `candidates` less the stage sets something holds whatever a release
-/// would otherwise decide, each held one named in `report` -- the two facts
-/// every release path keeps, the whole-set one of [`clean_staging`] and the
-/// per-slice one of [`release_covered_slices`] alike.
+/// `candidates` less the stage sets a live session holds, each held one
+/// named in `report`: the fact every release path keeps, the whole-set one of
+/// [`clean_staging`] and the per-slice one of [`release_covered_slices`]
+/// alike.
 ///
-/// - Issue #376: a stage set that a live session is writing (or resuming,
-///   or confirming) to some volume is never released, `force` or not — its
-///   staged slices are what that session reads next. The session's volume
-///   lock is the fact (ADR-0008 Tier 3), not a policy judgement, so this
-///   stays within the policy-free rule. Held sets are skipped and named in
-///   the report; every other candidate is still cleaned.
-/// - Issue #483 (ADR-0012 2026-10-19 item 106): a stage set a pending
-///   `volume rewrite` holds is never released, `force` or not. The window
-///   from the rewrite's erase until its new volume has passed a full
-///   readback is one in which these staged slices may be the ONLY copy of a
-///   unit; the hold is a fact about that window (the catalog's record of the
-///   rewrite and the absence of a fully read back copy elsewhere), not a
-///   policy judgement, so it sits beside the live-session check and inside
-///   the policy-free rule. Every release path funnels through here —
-///   `stage clean`, `release_if_covered` (so `volume write`, `volume
-///   resume` and `collection run`) — and so inherits it. One query for the
-///   whole call, not one per candidate.
+/// Issue #376: a stage set that a live session is writing (or resuming, or
+/// confirming) to some volume is never released, `force` or not — its staged
+/// slices are what that session reads next. The session's volume lock is the
+/// fact (ADR-0008 Tier 3), not a policy judgement, so this stays within the
+/// policy-free rule. Held sets are skipped and named in the report; every
+/// other candidate is still cleaned.
 fn drop_held<T>(
     conn: &Connection,
     candidates: Vec<(i64, T)>,
@@ -734,29 +722,13 @@ fn drop_held<T>(
             report.held_by_live_session.push((stage_set_id, live));
         }
     }
-    let candidates = candidates_free;
-
-    let held = if candidates.is_empty() {
-        Default::default()
-    } else {
-        crate::volume::rewrite::holds(conn)?
-    };
-    let mut candidates_free = Vec::with_capacity(candidates.len());
-    for (stage_set_id, item) in candidates {
-        match held.get(&stage_set_id) {
-            Some(hold) => report
-                .held_by_pending_rewrite
-                .push((stage_set_id, hold.clone())),
-            None => candidates_free.push((stage_set_id, item)),
-        }
-    }
     Ok(candidates_free)
 }
 
 /// The volumes of `stage_set_id`'s writes whose session lock another
 /// process (or open file description) holds right now (issue #376): a live
 /// writer, resume, confirm or verify, which reads these staged slices next.
-/// [`drop_held`]'s first fact, and `snapshot delete`'s (issue #540).
+/// [`drop_held`]'s fact, and `snapshot delete`'s (issue #540).
 pub(crate) fn live_session_labels(conn: &Connection, stage_set_id: i64) -> Result<Vec<String>> {
     let rows: Vec<(i64, String)> = conn
         .prepare(
@@ -771,15 +743,6 @@ pub(crate) fn live_session_labels(conn: &Connection, stage_set_id: i64) -> Resul
         .filter(|(volume_id, _)| crate::staging::lock::volume_session_live(conn, *volume_id))
         .map(|(_, label)| label)
         .collect())
-}
-
-/// The pending `volume rewrite` holding `stage_set_id`, if one does (issue
-/// #483): [`drop_held`]'s second fact, and `snapshot delete`'s (issue #540).
-pub(crate) fn pending_rewrite_hold(
-    conn: &Connection,
-    stage_set_id: i64,
-) -> Result<Option<crate::volume::rewrite::Hold>> {
-    Ok(crate::volume::rewrite::holds(conn)?.remove(&stage_set_id))
 }
 
 /// The first volume (by id) holding an `'aborted'` write of `stage_set_id`
@@ -1043,7 +1006,6 @@ pub(crate) fn release_covered_slices(
         },
     )?;
     report.held_by_live_session = held.held_by_live_session;
-    report.held_by_pending_rewrite = held.held_by_pending_rewrite;
 
     if !released.is_empty() {
         report.slices_released.push((
@@ -1496,12 +1458,6 @@ pub struct CleanReport {
     /// volume they are planned onto (issue #376), with those volumes'
     /// labels. `--force` does not release them; they wait for the session.
     pub held_by_live_session: Vec<(i64, Vec<String>)>,
-    /// Stage sets NOT released because a pending `volume rewrite` holds them
-    /// (issue #483, ADR-0012 2026-10-19 item 106): until the rewrite's new
-    /// volume has been fully read back, these staged slices may be the only
-    /// copy. `--force` does not release them; `volume rewrite --resume`
-    /// finishes the rewrite and lifts the hold.
-    pub held_by_pending_rewrite: Vec<(i64, crate::volume::rewrite::Hold)>,
     /// Slices released on their own from stage sets that hold a range
     /// (1.7.0, issue #478; ADR-0012 item 129; [`release_covered_slices`]):
     /// per stage set, the slice numbers this call released, ascending. A set
@@ -1532,8 +1488,6 @@ impl CleanReport {
         self.lockfiles_reclaimed += other.lockfiles_reclaimed;
         self.home_leftovers_reclaimed += other.home_leftovers_reclaimed;
         self.held_by_live_session.extend(other.held_by_live_session);
-        self.held_by_pending_rewrite
-            .extend(other.held_by_pending_rewrite);
         self.slices_released.extend(other.slices_released);
         self.slices_short.extend(other.slices_short);
     }

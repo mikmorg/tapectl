@@ -342,11 +342,15 @@ fn plan_volume_return(conn: &Connection, vol_id: i64, label: &str) -> Result<Vol
     )?;
     let by = match (action.as_str(), details.as_deref()) {
         ("retired", None) => None,
-        ("retired", Some(d)) if d.contains("\"by\":\"volume rewrite\"") => Some(
-            "`volume rewrite`, which retired it once its copy was written to the new \
-             volume"
-                .to_string(),
-        ),
+        // Until 2.4.0, and in the history a later build reads. Its source was
+        // retired before the write, so where that never finished the slices
+        // are staged or on this tape alone: say what finishes it.
+        ("retired", Some(d)) if d.contains("\"by\":\"volume rewrite\"") => Some(format!(
+            "`volume rewrite`, a command of tapectl 2.4.0 and earlier, to write its slices \
+             back onto the same cartridge. If that never finished, `tapectl volume compact-read \
+             {label}` stages them again while this tape is not erased, and `tapectl volume write \
+             <NEW-LABEL> --init --full-confirm` writes what is staged onto another cartridge"
+        )),
         ("retired", Some(d)) if d.contains("was retired permanently") && retired_again => None,
         ("retired", Some(d)) if d.contains("was retired permanently") => Some(
             "`cartridge retire`, with its cartridge; `tapectl cartridge unretire <barcode>` is \

@@ -824,6 +824,60 @@ pub(crate) mod every_write_restates_the_status_it_read {
     }
 }
 
+/// ADR-0008 Tier 3 has no exception (`volume rewrite` was the last, removed
+/// in 2.5.0). Each command that gives a volume up refuses the one that holds
+/// a version's only copy, `--yes` and `--force` both given, and changes
+/// nothing. `tests/last_copy_floor.rs` holds that these are all of them.
+#[test]
+fn every_command_that_gives_a_volume_up_refuses_the_only_copy() {
+    let yes = || Globals {
+        yes: true,
+        ..Globals::default()
+    };
+    let config = Config::default();
+    type Run<'a> = &'a dyn Fn(&Connection) -> crate::error::Result<()>;
+    let commands: [(&str, Run<'_>); 4] = [
+        ("volume retire", &|c| {
+            volume_retire(c, &config, "L6-CART", yes())
+        }),
+        ("volume compact-finish", &|c| {
+            crate::volume::recovery::compact_finish(c, &config, "L6-CART", true).map(|_| ())
+        }),
+        ("cartridge retire", &|c| {
+            cartridge_retire(c, &config, "BC-RET", None, true, yes())
+        }),
+        ("cartridge mark-erased", &|c| {
+            cartridge_mark_erased(c, &config, "BC-RET", true, yes())
+        }),
+    ];
+    for (command, run) in commands {
+        let statuses = |c: &Connection| -> (String, String) {
+            c.query_row(
+                "SELECT (SELECT status FROM volumes WHERE label = 'L6-CART'), status
+                   FROM cartridges WHERE barcode = 'BC-RET'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        let sealed = |other_copy: bool| {
+            let (conn, _, _) = cartridge_retire::setup(other_copy);
+            conn.execute("UPDATE volumes SET status = 'sealed'", [])
+                .unwrap();
+            conn
+        };
+        let conn = sealed(false);
+        let before = statuses(&conn);
+        let said = run(&conn).expect_err("the only copy").to_string();
+        assert!(said.contains("LAST eligible copy"), "{command}: {said}");
+        assert_eq!(statuses(&conn), before, "{command}");
+        // The positive control: with a copy elsewhere it gives the volume up.
+        let conn = sealed(true);
+        run(&conn).unwrap_or_else(|e| panic!("{command}: {e}"));
+        assert_ne!(statuses(&conn), before, "{command}");
+    }
+}
+
 mod cartridge_mark_erased_consent {
     use super::*;
     use crate::cli::cartridge::command_tests::cartridge_mark_erased_consent::{
@@ -905,8 +959,8 @@ pub(crate) mod volume_unretire_inverse {
         refused(&conn, "is erased");
     }
 
-    /// Retired by another path: `cartridge retire`, `volume rewrite`,
-    /// `volume compact-finish`, or with no record at all.
+    /// Retired by another path: `cartridge retire`, `volume compact-finish`,
+    /// `volume rewrite` (until 2.4.0), or with no record at all.
     #[test]
     fn a_volume_retired_by_another_path_is_refused_naming_it() {
         let (conn, _, _) = setup("sealed");
@@ -950,6 +1004,10 @@ pub(crate) mod volume_unretire_inverse {
         )
         .unwrap();
         refused(&conn, "`volume rewrite`");
+        refused(
+            &conn,
+            &format!("`tapectl volume compact-read {LABEL}` stages them again"),
+        );
 
         // No record: a catalog rebuilt from tape keeps no history.
         let (conn, v, _) = setup("sealed");

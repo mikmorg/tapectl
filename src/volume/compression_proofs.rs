@@ -25,14 +25,9 @@
 //!   `restore::reader_tests::a_compressed_unit_restores_whole_and_by_path_for_each_algorithm`,
 //!   and the heir's is `tests/heir_restore.rs`: not repeated here.
 
-use std::cell::RefCell;
-
 use super::*;
-use crate::volume::erase::{EraseOutcome, EraseReport, MediumKind, Recorded};
 use crate::volume::recorded;
-use crate::volume::recovery::{self, CompactReadReport};
-use crate::volume::rewrite::{self, ExpectedVolume, RewriteOptions, RewriteSteps};
-use crate::volume::write::{CapacityNumbers, Initialized};
+use crate::volume::recovery;
 
 /// The algorithms carried (item 285).
 const ALGS: [&str; 3] = ["gzip", "xz", "zstd"];
@@ -551,181 +546,10 @@ each_algorithm!(
     prove_second_copy
 );
 
-// ── 5. rewrite and compaction ──
+// ── 5. compaction ──
 
-const CHIP: &str = "CHIP-COMPRESSION-PROOFS";
-
-/// The real steps of a rewrite on tapes in memory (the same pieces
-/// `range_carry_proofs` runs, which are private to it).
-struct MemSteps<'a> {
-    h: &'a Home,
-    tapes: RefCell<BTreeMap<String, MemStore>>,
-    source: String,
-}
-
-impl RewriteSteps for MemSteps<'_> {
-    fn device(&self) -> &str {
-        DEVICE
-    }
-
-    fn host_preflight(&self, _what: &str) -> Result<()> {
-        Ok(())
-    }
-
-    fn write_preflight(
-        &self,
-        expected: &ExpectedVolume,
-        only_stage_sets: Option<&[i64]>,
-    ) -> Result<Option<CapacityNumbers>> {
-        write::rehearse_write_capacity(
-            &self.h.conn,
-            &self.h.paths,
-            &self.h.config,
-            DEVICE,
-            BS,
-            &write::RehearsedVolume {
-                label: &expected.label,
-                media_type: &expected.media_type,
-                capacity_bytes: expected.capacity_bytes,
-                cartridge_serial: &expected.cartridge_serial,
-                manufacturer: &expected.manufacturer,
-            },
-            only_stage_sets,
-            false,
-        )
-        .map(Some)
-    }
-
-    fn read(&self, source: &str) -> Result<CompactReadReport> {
-        let mut store = copy_of(&self.tapes.borrow()[source]);
-        recovery::compact_read(
-            &self.h.conn,
-            &self.h.config,
-            source,
-            &mut store,
-            ContactSite::new(
-                &self.h.config,
-                Operation::VolumeRewrite,
-                DEVICE,
-                Medium::NoBackend,
-            ),
-        )
-    }
-
-    fn erase(&self, _confirm_label: &str, _cartridge_serial: Option<&str>) -> Result<EraseReport> {
-        let c = &self.h.conn;
-        let barcode = format!("{}-STK", self.source);
-        let cartridge: i64 = c.query_row(
-            "SELECT id FROM cartridges WHERE barcode = ?1",
-            params![barcode],
-            |r| r.get(0),
-        )?;
-        let tx = c.unchecked_transaction()?;
-        let source = volume_id(c, &self.source);
-        let source_status: String = tx.query_row(
-            "SELECT status FROM volumes WHERE id = ?1",
-            params![source],
-            |r| r.get(0),
-        )?;
-        crate::destructive::record_cartridge_erased(
-            &tx,
-            crate::destructive::ErasedBy::TheErase,
-            (cartridge, &barcode, "pending_erase"),
-            &[(source, source_status.as_str())],
-            "available",
-            None,
-        )?;
-        tx.commit()?;
-        self.tapes
-            .borrow_mut()
-            .insert(self.source.clone(), MemStore::new(BS));
-        Ok(EraseReport {
-            device: DEVICE.into(),
-            mode: "short",
-            chip_serial: Some(CHIP.into()),
-            medium: MediumKind::Tapectl,
-            file0: None,
-            sealed: None,
-            detail: None,
-            catalog_volumes: Vec::new(),
-            catalog_cartridge: None,
-            notes: Vec::new(),
-            confirm_label: None,
-            outcome: EraseOutcome::Erased,
-            medium_after: Some(MediumKind::Empty),
-            chip_serial_after: Some(CHIP.into()),
-            recorded: Some(Recorded::default()),
-            warnings: Vec::new(),
-        })
-    }
-
-    fn init(&self, label: &str) -> Result<Initialized> {
-        let mut tapes = self.tapes.borrow_mut();
-        let mut medium = tapes.remove(&self.source).expect("the cartridge's medium");
-        let r = write::volume_init(
-            &self.h.conn,
-            &self.h.config,
-            write::InitRequest {
-                label,
-                flags: write::WriteFlags::default(),
-                generation: None,
-                cartridge: write::CartridgeNaming {
-                    cartridge: Some(&format!("{}-STK", self.source)),
-                    barcode: None,
-                },
-            },
-            write::WriteDrive::over(DEVICE, BS, &mut medium),
-        );
-        tapes.insert(label.to_string(), medium);
-        r
-    }
-
-    fn write(&self, label: &str, only_stage_sets: Option<&[i64]>) -> Result<()> {
-        let mut tapes = self.tapes.borrow_mut();
-        let medium = tapes.remove(label).expect("the destination was made");
-        let mut drive = Drive::new(&self.h.conn, label, medium, Warn::Never);
-        let r = write::volume_write(
-            &self.h.conn,
-            &self.h.paths,
-            &self.h.config,
-            write::WriteRequest::new(
-                label,
-                write::WriteFlags {
-                    force: false,
-                    allow_missing_escrow: false,
-                    prewrite_hash: false,
-                    full_confirm: true,
-                    assume_yes: true,
-                },
-            )
-            // The bare `Option` (`None` is `StagedScope::Every`), not production's `rewrite_write_scope`.
-            .scoped(only_stage_sets),
-            write::WriteDrive::over(DEVICE, BS, &mut drive),
-        );
-        tapes.insert(label.to_string(), drive.medium);
-        r
-    }
-
-    fn resume_write(&self, _label: &str) -> Result<()> {
-        panic!("a proof of the carry resumes nothing");
-    }
-
-    fn chip_serial(&self) -> Option<String> {
-        Some(CHIP.into())
-    }
-}
-
-fn volume_id(conn: &Connection, label: &str) -> i64 {
-    conn.query_row(
-        "SELECT id FROM volumes WHERE label = ?1",
-        params![label],
-        |r| r.get(0),
-    )
-    .unwrap()
-}
-
-/// [`Home::write`] with the full readback, the fact that makes a write a copy
-/// a rewrite may lean on.
+/// [`Home::write`] with the full readback, as a compaction's write is asked
+/// for.
 fn write_full(h: &mut Home, label: &str, warn: Warn) {
     let medium = h.tapes.remove(label).expect("the volume was made");
     let mut drive = Drive::new(&h.conn, label, medium, warn);
@@ -770,60 +594,6 @@ fn carried_home(algorithm: &str) -> Home {
     assert_packed(&h, SPAN, algorithm);
     h
 }
-
-/// Proof 5, rewrite: `volume rewrite` of the cartridge holding the first run
-/// carries the compressed slices unchanged: the same hashes in the catalog,
-/// the same bytes on the new volume, and the unit restores.
-fn prove_rewrite(algorithm: &str) {
-    let mut h = carried_home(algorithm);
-    let rows_before = slice_rows(&h.conn);
-    let bytes_before = slice_bytes(&h, T3[0], SPAN);
-    assert_eq!(bytes_before.len(), 2);
-
-    let steps = MemSteps {
-        tapes: RefCell::new(std::mem::take(&mut h.tapes)),
-        h: &h,
-        source: T3[0].to_string(),
-    };
-    let result = rewrite::rewrite(
-        &steps.h.conn,
-        &steps.h.config,
-        &steps,
-        &RewriteOptions {
-            source: T3[0],
-            destination: "CMP5-R",
-            device: DEVICE,
-            only_copy_on_staging: Some(T3[0]),
-            assume_yes: true,
-            with_staged: false,
-            keep_staging: false,
-        },
-    );
-    let tapes = steps.tapes.into_inner();
-    h.tapes = tapes;
-    let report = result.unwrap_or_else(|e| panic!("{algorithm}: rewrite: {e}"));
-    assert_eq!(report.slices, 2, "{algorithm}: the two slices it held");
-
-    assert_eq!(
-        slice_rows(&h.conn),
-        rows_before,
-        "{algorithm}: the slices' sizes and hashes are unchanged"
-    );
-    assert_eq!(
-        slice_bytes(&h, "CMP5-R", SPAN),
-        bytes_before,
-        "{algorithm}: the new volume holds the very bytes"
-    );
-    assert_eq!(
-        recorded::recorded_ranges(&h.conn, "CMP5-R").unwrap(),
-        [range(SPAN, 1, 2)]
-    );
-    assert_restores(&h, SPAN, "CMP5-R", &[T3[1]]);
-}
-each_algorithm!(
-    volume_rewrite_carries_a_compressed_unit_unchanged,
-    prove_rewrite
-);
 
 /// Proof 5, compaction: `compact-read`, the write and `compact-finish` of the
 /// cartridge holding the first run carry the compressed slices unchanged.

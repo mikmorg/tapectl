@@ -179,8 +179,8 @@ before `]`. RESTORE.sh reads the list by deleting brackets, quotes and commas an
 splitting what is left at spaces.
 
 The rules every reader keeps (tapectl's `format::FormatClaims`, at each File 0 contact of
-`restore`, `catalog rebuild`, `volume verify`, `volume read-slices`, compaction's read,
-`volume rewrite` and the adoption of a lost write, and in the chain walk on the seal;
+`restore`, `catalog rebuild`, `volume verify`, `volume read-slices`, compaction's read
+and the adoption of a lost write, and in the chain walk on the seal;
 RESTORE.sh's `check_magic` and `check_requires`):
 
 1. **Refuse what you do not know, by name.** A tape whose File 0 or seal marker lists a
@@ -1254,39 +1254,31 @@ made (T0.7). So one run across the swap is the way to read a unit whole; a later
 another tape adds that tape's files and leaves alone the ones already restored and
 checked, and the hard-linked names it could not make are restored by the repair (§1.7).
 
-### 5.4 A range in `volume rewrite` and in compaction (normative; D21)
+### 5.4 A range in compaction (normative; D21)
 
 Item 133's refusal of a volume that holds a range is superseded (item 288): most full tapes
-hold one. D21, as ratified (item 290): **a rewrite or a compaction carries a volume's live
+hold one. D21, as ratified (item 290): **a compaction carries a volume's live
 slices as they are, by ciphertext, in slice order; the new volume's block for that staging
 lists every slice of it and gives positions to the ones this volume holds, exactly as a
-range written from staging does; whether a slice is live is its version's state; `volume
-rewrite`'s typed consent names every version of which the volume is the only holder of some
-slice.**
+range written from staging does; whether a slice is live is its version's state.** (D21
+ruled the same for `volume rewrite`, removed in 2.5.0 with its typed consent.)
 
 What follows is the coordinator's determination under it (the plan's T5.3):
 - **What is carried.** Every slice the source holds a `written` position of, in a
   `completed` or a `range` row, whose version is neither reclaimable nor purged. A source's
   `range` row is carried as the one run it is.
-- **The destination's plan** is §5.3's, held at or below the fill ceiling (item 142: a
-  rewrite may hold a unit's only copy, and never plans past the ceiling). The slices are
-  written as the run they were read as; the stagings keep the source's order.
+- **The destination's plan** is §5.3's. The slices are written as the run they were read
+  as; the stagings keep the source's order. The plan is the same whether the source is
+  still sealed (another cartridge) or retired and erased (its own).
 - **Two sources that hold runs of one staging** go onto one destination only when their
   runs join into one unbroken run. Otherwise they are not paired, and a pairing asked for
   by hand is refused, naming the staging.
 - **The destination's rows** come from confirm's split (§5.3): a carried range stays a
   range, and two runs that join into the whole staging become a whole copy.
-- **The hold of a rewrite is tested for each slice** (T5.1, determined): a staged slice of
-  a staging the rewrite staged is held while the rewrite is open and no eligible volume
-  holds that slice at a `written` position in a `completed` or `range` row that was read
-  back in full. The rewrite closes when every slice it staged passes that test.
 - **An early warning on the destination** leaves a range there: the slices not taken stay
-  staged and held, the rewrite stays open, and the stop names the ordinary `volume write`
-  with a full readback that writes them to another cartridge.
+  staged, and the next ordinary `volume write` puts them on another cartridge.
 - **`compact-finish` retires the source** only when every live slice the source holds,
   in either kind of row, is held by another eligible volume.
-- **The consent's facts** say, for a version of which the source holds some slices, which
-  slices, and name the volumes that hold the rest.
 
 ---
 
@@ -1598,8 +1590,7 @@ From Layout 2, by ADR-0012 items 241, 242, 258, 264, 267, 283 and 288, and D10:
 - **The opt-in to spanning** (item 82): `allow_spanning`, `writes.may_span` and the block's
   `may_span = true` line; and with them a spannable set as a kind of staging and a "span
   tape" as a kind of tape (items 121, 124, 125).
-- **Item 133's refusal** of a volume that holds a range in `volume rewrite` and compaction
-  (§5.4).
+- **Item 133's refusal** of a volume that holds a range in compaction (§5.4).
 - **The three generations of the on-tape `catalog.db`** (item 258(d)): one generation
   (§1.4).
 - **Layout 2's seal rule S3**, a seal with no `ended_after` read as full (§5).

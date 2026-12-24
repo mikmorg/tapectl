@@ -675,8 +675,8 @@ pub(crate) fn apply_mark_erased(conn: &Connection, erase: &MarkErased) -> Result
     );
     // A-2 (#613): the floor read again, per volume, inside the IMMEDIATE
     // transaction that records the erase, as `volume retire` does. Here and
-    // not in `record_cartridge_erased`, which `cartridge erase` and `volume
-    // rewrite` share and which writes only.
+    // not in `record_cartridge_erased`, which `cartridge erase` shares and
+    // which writes only.
     before_the_commit();
     let tx = crate::db::busy::immediate_tx(conn)?;
     let giving_up: Vec<(i64, &str)> = mounted_volumes

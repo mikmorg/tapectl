@@ -62,7 +62,7 @@ pub(crate) struct Removed {
 /// `pending` (bytes reached the tape). A row still `planned` counts: its
 /// session can be taken up. A range of a version across tapes is a `writes`
 /// row too, and so is what a deposited volume holds. Beside them, a stage
-/// running now, and staged slices a pending `volume rewrite` holds.
+/// running now.
 pub(crate) fn holders(conn: &Connection, unit_id: i64) -> Result<Vec<String>> {
     let writes: Vec<(i64, String, String, bool)> = conn
         .prepare(
@@ -109,21 +109,6 @@ pub(crate) fn holders(conn: &Connection, unit_id: i64) -> Result<Vec<String>> {
             held.push(format!("v{version}: a stage of it is running now"));
         }
     }
-
-    let rewrites: Vec<(i64, String)> = conn
-        .prepare(
-            "SELECT DISTINCT s.version, v.label FROM pending_rewrite_sets p
-               JOIN pending_rewrites r ON r.id = p.rewrite_id
-               JOIN volumes v ON v.id = r.source_volume_id
-               JOIN stage_sets ss ON ss.id = p.stage_set_id
-               JOIN snapshots s ON s.id = ss.snapshot_id
-              WHERE s.unit_id = ?1 AND r.finished_at IS NULL",
-        )?
-        .query_map(params![unit_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<std::result::Result<_, _>>()?;
-    held.extend(rewrites.into_iter().map(|(version, label)| {
-        format!("v{version}: its staged slices are held by the rewrite of volume \"{label}\"")
-    }));
     Ok(held)
 }
 
@@ -494,16 +479,6 @@ mod tests {
             "{said}"
         );
 
-        conn.execute_batch(
-            "UPDATE write_positions SET status = 'pending';
-             UPDATE pending_rewrites SET finished_at = NULL, outcome = NULL;",
-        )
-        .unwrap();
-        let said = refusal(&conn, &config, "unit1");
-        assert!(
-            said.contains("held by the rewrite of volume \"L-1\""),
-            "{said}"
-        );
         assert!(matches!(
             plan_remove(&conn, &config, "nobody"),
             Err(TapectlError::UnitNotFound(_))

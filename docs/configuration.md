@@ -559,7 +559,7 @@ printed, whatever `level` says.
 ### `[host_check]`
 
 The quiet-host check. `tapectl host check` runs it on demand, and `volume write`
-runs it before every write (`volume resume` and `volume rewrite` before theirs). An LTO drive that is fed too slowly stops and restarts,
+runs it before every write (`volume resume` before its own). An LTO drive that is fed too slowly stops and restarts,
 which wears it and uses more tape. A process killed for lack of memory in the middle
 of a write loses that write session. When a limit is exceeded, tapectl **warns and
 asks for confirmation**. It never refuses. `--yes` answers the question, and a
@@ -1118,7 +1118,7 @@ the unit is adopted.
 | `USER` | `init` | The default operator name when `--operator` is not given. Falls back to `operator`. Under a system account (a uid below `UID_MIN` from `/etc/login.defs`, or below 1000 if the file does not set it; this includes root and a `tapectl` service user), `init` refuses without `--operator` rather than name the operator after the account. |
 | `NO_COLOR` | every command | When it is set to a non-empty value, tapectl never colours its log lines on stderr. They are plain anyway whenever stderr is not a terminal. |
 | `PATH` | `stage create`, `init`, `config check`, … | Used to find a bare `[tar] binary` such as `tar`. `init` and `config check` print where it was found. |
-| `TAPECTL_PIPELINE_TRACE` | every command that writes a tape (`volume write`, `volume resume`, `volume rewrite`) | When it is `1`, the write records a trace of its feed beside the session log, `<session>.pipeline.tsv`: one row every 250 ms with the queue, the threads' waits and CPU, the host's load and the staging disks' activity ([operator guide](operator-guide.md)). It changes nothing the write does. |
+| `TAPECTL_PIPELINE_TRACE` | every command that writes a tape (`volume write`, `volume resume`, `collection run`) | When it is `1`, the write records a trace of its feed beside the session log, `<session>.pipeline.tsv`: one row every 250 ms with the queue, the threads' waits and CPU, the host's load and the staging disks' activity ([operator guide](operator-guide.md)). It changes nothing the write does. |
 | `TAPECTL_PROGRESS_INTERVAL` | every long operation | Whole seconds (at least 1) between the plain `progress:` lines printed when stderr is not a terminal, in place of 30 ([operator guide](operator-guide.md)). Any other value is ignored. |
 | `TAPECTL_SETUP_UNIT_DIR` | `setup` | Where `setup` writes its systemd user units, in place of `${XDG_CONFIG_HOME:-~/.config}/systemd/user`. |
 

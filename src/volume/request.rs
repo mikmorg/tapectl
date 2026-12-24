@@ -37,7 +37,7 @@ use super::write::{ContactStore, ResumeAsk, StagedScope, WriteScope};
 /// validation of the write applies (W1, ADR-0012 item 347 Q15). A write
 /// records it with its session, and a resume applies the recorded waiver
 /// whatever its own flag says; `volume resume` has no such flag and passes
-/// `false`, `volume rewrite` passes its own.
+/// `false`.
 /// `full_confirm` is `--full-confirm` (resume: its one home; the
 /// [`ResumeAsk`] derives from it). `assume_yes` answers
 /// `host_check::preflight`'s question and nothing else (resume asks it too
@@ -112,8 +112,8 @@ impl<'r> WriteRequest<'r> {
         }
     }
 
-    /// This request, writing `scope` (a [`WriteScope`], a [`StagedScope`]
-    /// or an `Option`, by their own conversions).
+    /// This request, writing `scope` (a [`WriteScope`] or a
+    /// [`StagedScope`]).
     pub fn scoped(self, scope: impl Into<WriteScope>) -> Self {
         WriteRequest {
             scope: scope.into(),
@@ -272,8 +272,6 @@ mod tests {
     #[test]
     fn a_bare_write_request_takes_every_staged_set_and_moves_nothing() {
         let req = WriteRequest::new("L", WriteFlags::default());
-        assert_eq!(req.scope, WriteScope::from(StagedScope::Every));
-        let req = req.scoped(None::<&[i64]>);
         assert_eq!(req.scope, WriteScope::from(StagedScope::Every));
     }
 }

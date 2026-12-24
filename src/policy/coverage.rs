@@ -468,8 +468,7 @@ pub fn holds_bytes_to_verify(volume_alias: &str) -> String {
 /// `range` (#478; ADR-0012 item 121) is confirm's outcome for a spannable
 /// set the early warning ended inside: its written slices are on this tape,
 /// and for some of them this may be the only tape. Item 121 puts it here so
-/// the retire floor sees it, and `volume rewrite`'s consent with it, since
-/// that reads [`versions_at_stake`] through `destructive::retire_impacts`.
+/// the retire floor sees it.
 /// What a range is a copy OF is item 127's per-slice count, not this
 /// predicate's question.
 ///
@@ -2749,8 +2748,8 @@ pub struct VersionAtStake {
 /// when the volume holds a `range` of it, is [`eligible`], and is the only
 /// holder of at least one of the range's slices: no other eligible volume
 /// has a `written` position of it in a `completed` or `range` write. That is
-/// [`sole_slices`]' own reading of a copy elsewhere, so the floor and the
-/// rewrite's list agree about which slices a volume alone holds. Its
+/// [`sole_slices`]' own reading of a copy elsewhere, so the floor and
+/// `compact-finish` agree about which slices a volume alone holds. Its
 /// `copies_after` is the version's count without the volume, as for a
 /// current one, and it is 0 whenever the volume alone held a slice.
 ///
@@ -2873,7 +2872,7 @@ pub fn versions_with_no_other_copy(
     Ok(rows)
 }
 
-// ── What a `volume rewrite` asks of the catalog (ADR-0012 2026-10-19 item 106) ──
+// ── The slices a volume alone holds (ADR-0012 2026-10-19 item 106) ──
 
 /// A SQL boolean: the slice `slice_expr` (a `stage_slices` id) has a
 /// `written` position in a `completed` or `range` write on an [`eligible`]
@@ -2906,18 +2905,15 @@ pub struct SoleSlice {
 }
 
 /// The live slices of `volume_id` that have NO copy on another volume that is
-/// [`eligible`] right now: the bytes whose only home, once the volume is given
-/// up, would be the staging disk a `volume rewrite` read them into.
+/// [`eligible`] right now: what `volume compact-finish` refuses to give up.
 ///
 /// "Live" is `compact-read`'s own reading: a slice of a completed write whose
 /// snapshot is neither `reclaimable` nor `purged`, so the slices returned are
 /// a subset of exactly the slices that command stages. "A copy elsewhere" is a
 /// `written` position of the same slice in a completed write on another
 /// eligible volume — a retired, erased, quarantined or unsealed volume carries
-/// nothing that counts, and neither does a warehouse deposit (the bytes a
-/// rewrite's operator can rely on are on a cartridge). That is deliberately
-/// stricter than `compact-finish`'s own gate, which asks only for a completed
-/// write on another volume of any status.
+/// nothing that counts, and neither does a warehouse deposit (a slice the
+/// source is given up for is on a cartridge).
 ///
 /// From 1.7.0 a `range` write counts on both sides (#478, ADR-0012 item 128):
 /// its `written` slices are on the volume, the range may be the only place a
@@ -2958,51 +2954,6 @@ pub fn sole_slices(conn: &Connection, volume_id: i64) -> crate::error::Result<Ve
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(rows)
-}
-
-/// A SQL boolean expression: every slice of stage set `stage_set_expr` that
-/// is STILL STAGED (`released_at IS NULL`) is held, in a write that was fully
-/// read back, by an [`eligible`] volume ([`slice_read_back_holder`]).
-///
-/// This is `volume rewrite`'s hold and close, tested for each slice the
-/// rewrite staged (`volume-format-v3.md` §5.4, "The hold of a rewrite is
-/// tested for each slice"; `layout-session.md`, "`volume rewrite`'s hold and
-/// close"). A rewrite of a source that holds only a range stages only that
-/// range's slices ([`crate::volume::recovery::compact_read`]); the rest of the
-/// staging was released and has holders of its own, which are not the
-/// rewrite's to wait on. A slice still staged is one the rewrite staged (or
-/// one still waiting to be written), and the set is held while any of them
-/// lacks a fully read back holder. A slice that is staged but has no
-/// holder counts against the set, so nothing is released on the strength of
-/// an empty test; a set with no staged slice has nothing to hold.
-pub fn staged_slices_fully_read_back(stage_set_expr: &str) -> String {
-    format!(
-        "NOT EXISTS (SELECT 1 FROM stage_slices hs
-                      WHERE hs.stage_set_id = {stage_set_expr} AND hs.released_at IS NULL
-                        AND NOT {holder})",
-        holder = slice_read_back_holder("hs")
-    )
-}
-
-/// A SQL boolean expression: the stage slice `slice_alias` (an alias of
-/// `stage_slices` in the caller's query) is held at a `written` position, in a
-/// `completed` or a `range` write that was fully read back, by an
-/// [`eligible`] volume. Embeds `writes`/`volumes` as `hw`/`hv` and
-/// `write_positions` as `hp`.
-pub fn slice_read_back_holder(slice_alias: &str) -> String {
-    format!(
-        "EXISTS (SELECT 1 FROM writes hw JOIN volumes hv ON hv.id = hw.volume_id
-                  WHERE hw.stage_set_id = {s}.stage_set_id AND hw.write_verified = 1
-                    AND {eligible}
-                    AND (hw.status = 'completed'
-                         OR (hw.status = 'range'
-                             AND EXISTS (SELECT 1 FROM write_positions hp
-                                          WHERE hp.write_id = hw.id
-                                            AND hp.stage_slice_id = {s}.id
-                                            AND hp.status = 'written'))))",
-        s = slice_alias,
-        eligible = eligible("hv")
-    )
 }
 
 // ── The cross-volume index's versions and holders (ADR-0012 items 78-80) ──
@@ -3075,7 +3026,7 @@ fn sealed_range_holder(volume_alias: &str) -> String {
 ///
 /// `also_on` is SQL for a list of volume ids whose `range` rows count
 /// whatever their status (`{volume_alias}.id IN {also_on}`): the volumes a
-/// write carries a run FROM, a `volume rewrite`'s source after its erase
+/// write carries a run FROM, one retired and erased to be written again
 /// included ([`has_sealed_range`]'s `carried_from`, T5.3). `None` for the
 /// rule alone.
 pub fn sealed_range(write_alias: &str, volume_alias: &str, also_on: Option<&str>) -> String {
@@ -3138,11 +3089,10 @@ pub fn sealed_ranges_adjoining(
 /// [`sealed_range`] row. One statement.
 ///
 /// `carried_from` is the planner's (`volume::write::plan_span_set`): the
-/// volumes this write carries a run FROM (a `volume rewrite`'s source, a
-/// compaction's), whose `range` rows count whatever their status, so the
-/// rewrite's rehearsal (source sealed), its write after the erase (source
-/// retired) and a compaction's write plan the same slices (T5.3; ADR-0012 items
-/// 106 and 288). `None` asks the rule alone; `Some` of no volume asks the
+/// volumes this write carries a run FROM (a compaction's source), whose
+/// `range` rows count whatever their status, so a write onto another
+/// cartridge (source sealed) and one onto the source's own (source retired
+/// and erased) plan the same slices (T5.3; ADR-0012 item 288). `None` asks the rule alone; `Some` of no volume asks the
 /// same.
 pub fn has_sealed_range(
     conn: &Connection,
@@ -3259,8 +3209,8 @@ pub fn owed_run(
     owed_run_of_spanning_set(conn, config, resolved, unit_status, stage_set_id)
 }
 
-/// The volumes a write carries a run of a stage set FROM (a `volume
-/// rewrite`'s source, a compaction's: the volumes whose `compact-LABEL`
+/// The volumes a write carries a run of a stage set FROM (a
+/// compaction's source: the volumes whose `compact-LABEL`
 /// staging holds its staged slices), for [`owed_run_carried`].
 pub struct CarriedFrom<'a> {
     /// `(volume id, label)` of each source.
@@ -3308,8 +3258,8 @@ pub fn owed_run_carried(
 }
 
 /// The label of the volume a staged slice file is carried from: the name of
-/// its directory after `compact-` (what `compact-read`, and so `volume
-/// rewrite`, stage into); `None` for a file staged anywhere else.
+/// its directory after `compact-` (what `compact-read` stages into);
+/// `None` for a file staged anywhere else.
 pub fn carried_from_label(staging_path: &str) -> Option<&str> {
     std::path::Path::new(staging_path)
         .parent()
@@ -7365,6 +7315,76 @@ pub(crate) mod tests {
         assert_eq!(numbers(t3), vec![3, 4, 5, 6]);
     }
 
+    /// What a copy elsewhere is: a `written` position on another volume that
+    /// is sealed and not quarantined. A released version's slices are not
+    /// live, so none of them is listed.
+    #[test]
+    fn a_slice_has_a_copy_elsewhere_only_on_another_eligible_volume() {
+        let c = IndexCatalog::new();
+        let (photos, docs, old) = (
+            c.unit("alpha", "photos"),
+            c.unit("alpha", "docs"),
+            c.unit("alpha", "old"),
+        );
+        let at = Some("2026-10-21 10:00:00");
+        let src = c.volume("SRC", "sealed", "ok", at);
+        let other = c.volume("OTHER", "sealed", "ok", at);
+        let write = |set: i64, volume: i64| {
+            c.write(set, volume, "completed");
+            c.conn
+                .execute(
+                    "INSERT INTO write_positions (write_id, stage_slice_id, position, status)
+                     SELECT ?1, id, CAST(10 * stage_set_id + slice_number AS TEXT), 'written'
+                       FROM stage_slices WHERE stage_set_id = ?2",
+                    params![c.conn.last_insert_rowid(), set],
+                )
+                .unwrap();
+        };
+        let (_, p) = c.version(photos, 1, "current", &[70, 60]);
+        let (_, d) = c.version(docs, 1, "current", &[50]);
+        let (_, o) = c.version(old, 1, "reclaimable", &[40]);
+        for set in [p, d, o] {
+            write(set, src);
+        }
+        let sole = || -> Vec<(String, i64)> {
+            sole_slices(&c.conn, src)
+                .unwrap()
+                .into_iter()
+                .map(|s| (s.unit_name, s.encrypted_bytes))
+                .collect()
+        };
+        let all = [
+            ("docs".to_string(), 50),
+            ("photos".to_string(), 70),
+            ("photos".to_string(), 60),
+        ];
+        assert_eq!(sole(), all);
+
+        write(p, other);
+        assert_eq!(sole(), all[..1], "a sealed volume that is not quarantined");
+        for (set, why) in [
+            ("observed_condition = 'quarantined'", "quarantined"),
+            ("observed_condition = 'ok', status = 'retired'", "retired"),
+            ("status = 'erased'", "erased"),
+            ("status = 'initialized'", "never sealed"),
+        ] {
+            c.conn
+                .execute(
+                    &format!("UPDATE volumes SET {set} WHERE id = ?1"),
+                    params![other],
+                )
+                .unwrap();
+            assert_eq!(sole(), all, "a copy on a {why} volume is no copy");
+        }
+        c.conn
+            .execute(
+                "UPDATE volumes SET status = 'sealed' WHERE id = ?1",
+                params![other],
+            )
+            .unwrap();
+        assert_eq!(sole(), all[..1], "positive control: sealed again");
+    }
+
     /// `(unit, version, volume, state, first_slice, last_slice)` of each row,
     /// sorted.
     fn index_ranges(
@@ -7963,7 +7983,7 @@ pub(crate) mod tests {
         });
         assert_eq!(carried(&staged), run, "the staged slices it carries");
 
-        // The source retired (a rewrite after its erase): its range still
+        // The source retired (compacted in place): its range still
         // marks the span; it is no copy, so nothing is subtracted.
         retire(&c, a);
         assert_eq!(

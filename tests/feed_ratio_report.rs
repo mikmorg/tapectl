@@ -205,9 +205,8 @@ fn a_catalog_with_no_recorded_ratio_prints_no_block_and_an_empty_array() {
 }
 
 /// `report events --json` carries each event's `details`, parsed when it is
-/// JSON: what a command recorded beyond field/old/new (`volume rewrite`'s
-/// window in which staging holds the only copy, a feed ratio's assessment)
-/// is otherwise readable only from the database.
+/// JSON: what a command recorded beyond field/old/new (a feed ratio's
+/// assessment) is otherwise readable only from the database.
 #[test]
 fn report_events_json_carries_each_events_details() {
     let home = seeded_home();

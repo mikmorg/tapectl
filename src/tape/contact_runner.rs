@@ -187,9 +187,7 @@ impl Ending {
 
 /// What a site contact does with its session's phases once it has ended
 /// (issue #386). The label is the caller's: a restore records its own as
-/// `restore <kind>`, and the one function behind `volume compact-read`
-/// and `volume rewrite` records each under the command its
-/// contact is (issue #650 D2).
+/// `restore <kind>` (issue #650 D2).
 #[derive(Clone, Copy)]
 pub(crate) enum Timings<'w> {
     /// Records nothing and drains nothing: the phases are an enclosing
@@ -209,7 +207,7 @@ pub(crate) enum Timings<'w> {
     /// before they took phases: `volume info` heads a volume's latest
     /// session with its first row's operation, so an init's rows would
     /// head the write that follows it (`volume write --init`, `collection
-    /// run`, `volume rewrite`). Draining everything there would take that
+    /// run`). Draining everything there would take that
     /// command's own ended phases with them.
     DrainOwn,
 }
@@ -2671,7 +2669,6 @@ mod tests {
             "cli/catalog.rs",
             "volume/verify.rs",
             "volume/rebuild.rs",
-            "volume/rewrite.rs",
             "volume/restore/supply.rs",
         ] {
             assert!(

@@ -36,8 +36,8 @@ const SG: &str = "/nonexistent/tapectl-no-drive-test/sg7";
 
 /// A home with one drive whose nodes do not exist, and a catalog that lets
 /// each command get as far as the drive: a unit staged, a sealed volume
-/// `L6-0009` the catalog says holds it, on a recorded cartridge (a read, a
-/// rewrite), an initialized volume `L6-0005` (a write), and a collection
+/// `L6-0009` the catalog says holds it, on a recorded cartridge (a
+/// read), an initialized volume `L6-0005` (a write), and a collection
 /// with one unit never archived (a run). `sg`: the drive's `device_sg`, or
 /// none (what `setup` writes; tapectl derives it when the drive is
 /// attached).
@@ -226,25 +226,6 @@ fn commands_that_open_a_drive(home: &Path) -> Vec<(Vec<String>, i32, Reached)> {
             2,
             TheLine,
         ),
-        // One drive, two cartridges, and nobody at a terminal to swap them.
-        // Its consent given (the source's label), so that it reaches the
-        // drive: without it the consent is what it asks for first.
-        (
-            s(&[
-                "--yes",
-                "volume",
-                "rewrite",
-                "L6-0009",
-                "--label",
-                "L6-0004",
-                "--only-copy-on-staging",
-                "L6-0009",
-                "--device",
-                TAPE,
-            ]),
-            2,
-            TheLine,
-        ),
         (s(&["drive", "poll", "--device", TAPE]), 2, TheLine),
         (s(&["drive", "poll"]), 2, TheLine),
         (s(&["drive", "cleaned", "--device", TAPE]), 2, TheLine),
@@ -341,7 +322,7 @@ fn every_command_says_the_one_line(sg: Option<&str>) {
     );
     assert_eq!(contacts(h), 0, "the fixture starts with no contact");
     let commands = commands_that_open_a_drive(h);
-    assert!(commands.len() >= 21, "the matrix is whole");
+    assert!(commands.len() >= 20, "the matrix is whole");
     let (mut wrong, mut the_line) = (Vec::new(), 0);
     for (args, code, with_an_sg) in &commands {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -399,7 +380,7 @@ fn every_command_says_the_one_line(sg: Option<&str>) {
         wrong.join("\n")
     );
     // Positive control: the matrix is about the line, not its exceptions.
-    let want = if sg.is_some() { 20 } else { 21 };
+    let want = if sg.is_some() { 19 } else { 20 };
     assert!(
         the_line >= want,
         "{the_line} commands said the line; at least {want} reach the drive"
@@ -468,14 +449,6 @@ fn a_command_that_opens_no_drive_is_not_refused_for_a_drive_that_is_off() {
             "L6-0009",
             "--to",
             &out_dir,
-            "--dry-run",
-        ],
-        vec![
-            "volume",
-            "rewrite",
-            "L6-0009",
-            "--label",
-            "L6-0004",
             "--dry-run",
         ],
         vec![

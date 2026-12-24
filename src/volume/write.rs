@@ -1192,11 +1192,7 @@ fn check_loaded_generation(
 /// The scope (`req.scope`, a [`WriteScope`]; [`WriteRequest::new`] gives
 /// [`StagedScope::Every`] and [`WriteRequest::scoped`] another):
 /// [`StagedScope::Every`] for every ordinary write, the selection being
-/// every `staged` set in the catalog ([`find_staged_data`]). `volume
-/// rewrite` passes the stage sets it staged and holds
-/// ([`StagedScope::Rewrite`]; issue #483, ADR-0012 2026-10-19 item 106): its
-/// new volume carries those slices and nothing else that happens to be
-/// staged (its `--with-staged` is [`StagedScope::RewriteWithStaged`]).
+/// every `staged` set in the catalog ([`find_staged_data`]).
 /// `volume write --for-location X` passes [`StagedScope::ForLocation`]
 /// (#493, ADR-0012 item 151): the staged sets that still have need at X. The
 /// selection is narrowed everywhere the write looks at staging — the batch
@@ -1206,8 +1202,7 @@ fn check_loaded_generation(
 /// The scope also carries the location the tape is moved to once it is
 /// sealed and confirmed (`--for-location X`, `--move-to Y`): the
 /// copy-distinctness warning judges that place (#493, ADR-0012 2026-10-07
-/// item 26). A [`StagedScope`] or an `Option` converts to a scope that moves
-/// nothing, judged where the volume is.
+/// item 26). A [`StagedScope`] converts to a scope that moves nothing, judged where the volume is.
 pub fn volume_write<'c>(
     conn: &'c Connection,
     paths: &TapectlPaths,
@@ -1249,8 +1244,7 @@ fn volume_write_contacted<'c>(
     flags: WriteFlags,
     contact: &mut ContactSlot<'c>,
     store: ContactStore<'_>,
-    // `None` ([`StagedScope::Every`]): every staged set, moved nowhere. See
-    // [`volume_write`].
+    // See [`volume_write`].
     only_stage_sets: impl Into<WriteScope>,
 ) -> Result<()> {
     let WriteFlags {
@@ -1362,14 +1356,7 @@ fn volume_write_contacted<'c>(
     // consulted for it again. Reading `backends.lto[].nominal_capacity` here
     // is exactly how issue #141 planned an LTO-5 cartridge as 2.5 TB.
     let (nominal_capacity, volume_media_type) = volume_media(conn, volume_id, label)?;
-    let mut budget = write_budget(backend, nominal_capacity)?;
-    if !scope.may_plan_past_the_ceiling() {
-        // A rewrite plans under the fill ceiling and never past it (item
-        // 142's reason stands: it may hold a unit's only copy): its plan
-        // stops at the last slice that fits, and what the tape does not
-        // take stays staged and held (item 289, D20).
-        budget.plan_bound_bytes = None;
-    }
+    let budget = write_budget(backend, nominal_capacity)?;
     // ADR-0012 item 86 (X19): a run that continues a span goes only onto the
     // generation of the range it continues. From the catalog alone, before
     // the drive is touched.
@@ -1554,9 +1541,7 @@ fn volume_write_contacted<'c>(
     result.map(|_| ())
 }
 
-/// The figures a write's capacity gate is built from. One definition, for
-/// `volume write` and for `volume rewrite`'s capacity rehearsal (issue #483),
-/// so they cannot disagree.
+/// The figures a write's capacity gate is built from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WriteBudget {
     /// What the volume may take: its capacity times the drive's fill ceiling.
@@ -1870,7 +1855,7 @@ fn build_span_layout(
         // No plan bound: the tail is planned up to the fill ceiling. Its
         // slices are a prefix of the run it would take, short of the room by
         // what a rebuild of the files may drift.
-        let drift = capacity_numbers(&probe.layout).map_or(0, |n| n.margin);
+        let drift = build_drift_bytes(&probe.layout);
         let mut room = room.saturating_sub(drift);
         let all = last.slices.len();
         let mut keep = 0;
@@ -1966,8 +1951,7 @@ fn build_span_layout(
 /// decided at `volume init`).
 ///
 /// A compaction reaches the write only through here (its second step is an
-/// ordinary `volume write` of what `compact-read` staged), and `volume rewrite` asks
-/// it of its rehearsal ([`rehearse_write_capacity`]), before it erases.
+/// ordinary `volume write` of what `compact-read` staged).
 /// The ranges a run joins are [`coverage::sealed_ranges_adjoining`]'s
 /// (ADR-0012 item 343): `audit`'s `span_in_progress` asks the same.
 fn continuation_generation_refusal(
@@ -2046,8 +2030,7 @@ struct WriteBuild<'a> {
     usable_bytes: u64,
     enospc_buffer: u64,
     /// The plan bound frozen into the Layout's budget (ADR-0012 item 113):
-    /// `volume write` passes its drive's ([`WriteBudget::plan_bound_bytes`]),
-    /// `volume rewrite`'s rehearsal `None`.
+    /// `volume write` passes its drive's ([`WriteBudget::plan_bound_bytes`]).
     plan_bound_bytes: Option<u64>,
     nominal_capacity: i64,
     mam_capacity: i64,
@@ -2059,11 +2042,8 @@ struct WriteBuild<'a> {
 
 /// Build a write's Layout from the staged batch: the filtered `catalog.db`,
 /// the cross-volume index, every generated zone materialised into
-/// `session_dir`. THE one place a write's Layout is made: `volume write`
-/// (inside its contact) and `volume rewrite`'s capacity rehearsal
-/// ([`rehearse_write_capacity`], before it erases anything) both call it, so
-/// the rehearsal sizes exactly what the write will lay down. Returns the
-/// built Layout and the inputs it was built from (the plan step reads
+/// `session_dir`. THE one place a write's Layout is made. Returns the built
+/// Layout and the inputs it was built from (the plan step reads
 /// `inputs.units`).
 #[allow(clippy::too_many_arguments)]
 fn build_write_layout(
@@ -2184,7 +2164,7 @@ fn build_write_layout(
 /// tar pads each member to 512 bytes, so a dropped unit's text can shrink
 /// nothing, and every envelope gets a fresh random grease stanza in its age
 /// header (up to ~170 bytes). Its files can land up to one block each above
-/// the probe's, the drift [`CapacityNumbers::margin`] allows, and that is
+/// the probe's, the drift [`build_drift_bytes`] allows, and that is
 /// enough to move a unit near the fill ceiling or the bound. So when the
 /// placement on the built bytes is not the plan and the built files exceed
 /// the probe's by no more than that drift, the units are placed on the
@@ -2203,7 +2183,7 @@ fn read_back_span_plan(
         return Ok(own);
     };
     let built_fixed = built.layout.fixed_on_tape_bytes();
-    let drift = capacity_numbers(&built.layout).map_or(0, |n| n.margin);
+    let drift = build_drift_bytes(&built.layout);
     if built_fixed > planned_fixed && built_fixed - planned_fixed <= drift {
         let items: Vec<PlanItem> = units
             .iter()
@@ -2271,101 +2251,32 @@ fn index_ranges(units: &[BuildUnit]) -> Vec<coverage::IndexRange> {
         .collect()
 }
 
-/// What a write of a staged batch would put on a cartridge, and what that
-/// cartridge may take: the figures `volume rewrite` refuses on BEFORE it
-/// erases anything (issue #483), named in the refusal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CapacityNumbers {
-    /// The staged slices' block-padded footprint (the live ciphertext).
-    pub staged: u64,
-    /// Every other file of the volume, block-padded: File 0, the guide,
-    /// RESTORE.sh, the front index, both operator envelopes, each tenant's
-    /// envelope and its backup (catalogues, the cross-volume index, the
-    /// on-tape `catalog.db`) and the seal.
-    pub generated: u64,
-    /// One block per generated file: another build of the same batch does
-    /// not make these files to the byte. The identity of a volume that does
-    /// not exist yet (its uuid, its creation time, the chip's strings) moves
-    /// a file by a few bytes, and age writes a random "grease" stanza into
-    /// every header it makes (age-core's `grease_the_joint`), so each
-    /// encryption of the same envelope is up to ~170 bytes longer or shorter
-    /// than another (#491). Either can cross a block, and less than a block
-    /// can cross only one. Kept as a margin so the verdict bounds the real
-    /// write's.
-    pub margin: u64,
-    /// The end-of-tape reserve (`enospc_buffer`).
-    pub reserve: u64,
-    /// What the cartridge may take: its capacity times the fill ceiling.
-    pub available: u64,
+/// How far another build of the same batch may move a volume's files that
+/// are not slices: one block for each. The identity of a volume (its uuid,
+/// its creation time, the chip's strings) moves a file by a few bytes, and
+/// age writes a random "grease" stanza into every header it makes (age-core's
+/// `grease_the_joint`), so each encryption of the same envelope is up to ~170
+/// bytes longer or shorter than another (#491). Either can cross a block, and
+/// less than a block can cross only one. 0 for a Layout with an unsized file,
+/// of which nothing can be said.
+fn build_drift_bytes(layout: &Layout) -> u64 {
+    if layout
+        .entries
+        .iter()
+        .any(|e| e.on_tape_bytes(layout.block_size).is_none())
+    {
+        return 0;
+    }
+    let generated = layout
+        .entries
+        .iter()
+        .filter(|e| !matches!(e.source, ContentSource::Staged(_)))
+        .count() as u64;
+    generated * layout.block_size
 }
 
-impl CapacityNumbers {
-    /// The gate the write runs, with the margin added: on-tape total plus the
-    /// reserve against the budget.
-    ///
-    /// The fill ceiling's figures, never a plan bound (ADR-0012 item 113): a
-    /// rewrite may hold a unit's only copy.
-    pub fn fits(&self) -> bool {
-        self.staged + self.generated + self.margin + self.reserve <= self.available
-    }
-
-    /// The refusal, with the numbers.
-    pub fn refusal(&self, label: &str, capacity_bytes: i64, fill_ceiling: f64) -> String {
-        use crate::util::format_bytes_binary as fmt;
-        let total = self.staged + self.generated + self.margin + self.reserve;
-        format!(
-            "the new volume \"{label}\" would not fit its cartridge: the live slices take {} \
-             and the volume's own files (File 0, the guide, RESTORE.sh, the front index, the \
-             envelopes with the catalogues, the cross-volume index and catalog.db, their \
-             backups, the seal, block padding) take {}, plus {} of margin for what only the \
-             real volume decides and {} of end-of-tape reserve: {} in all, against the {} the \
-             cartridge may take ({}% of its {} capacity). A rewrite writes what it staged \
-             onto one cartridge, so there is no smaller write of this data; compact onto a larger generation, or raise the \
-             ceiling with --fill-ceiling if you know the cartridge takes it",
-            fmt(self.staged as i64),
-            fmt(self.generated as i64),
-            fmt(self.margin as i64),
-            fmt(self.reserve as i64),
-            fmt(total as i64),
-            fmt(self.available as i64),
-            crate::volume::layout_model::fill_ceiling_percent(fill_ceiling),
-            crate::util::format_bytes_decimal(capacity_bytes),
-        )
-    }
-}
-
-/// [`CapacityNumbers`] of a built Layout. `Err` when an entry is unsized.
-pub(crate) fn capacity_numbers(layout: &Layout) -> Result<CapacityNumbers> {
-    let mut staged = 0u64;
-    let mut generated = 0u64;
-    let mut generated_files = 0u64;
-    for e in &layout.entries {
-        let Some(bytes) = e.on_tape_bytes(layout.block_size) else {
-            return Err(TapectlError::Other(format!(
-                "the Layout has an unsized file at position {} ({}): its capacity cannot be known",
-                e.position,
-                e.kind.type_label()
-            )));
-        };
-        if matches!(e.source, ContentSource::Staged(_)) {
-            staged += bytes;
-        } else {
-            generated += bytes;
-            generated_files += 1;
-        }
-    }
-    Ok(CapacityNumbers {
-        staged,
-        generated,
-        margin: generated_files * layout.block_size,
-        reserve: layout.budget.reserve_bytes,
-        available: layout.budget.available_bytes,
-    })
-}
-
-/// Removes a session directory however the work that made it ends: a
-/// rehearsal's always, and a write's until [`Self::keep`] says rows now name
-/// it (W2, ADR-0012 item 347 Q14).
+/// Removes a write's session directory however the work that made it ends,
+/// until [`Self::keep`] says rows now name it (W2, ADR-0012 item 347 Q14).
 struct RemoveOnDrop(Option<PathBuf>);
 
 impl RemoveOnDrop {
@@ -2385,138 +2296,6 @@ impl Drop for RemoveOnDrop {
             let _ = fs::remove_dir_all(dir);
         }
     }
-}
-
-/// What the volume to be initialised is expected to be, for a rehearsal.
-pub(crate) struct RehearsedVolume<'a> {
-    pub label: &'a str,
-    pub media_type: &'a str,
-    /// The capacity `volume init` will decide for the cartridge.
-    pub capacity_bytes: i64,
-    /// The cartridge's chip serial.
-    pub cartridge_serial: &'a str,
-    pub manufacturer: &'a str,
-}
-
-/// Rehearse a write of the staged batch (`only`: just those stage sets) to a
-/// volume that does not exist yet: build its real Layout from the staged
-/// slices exactly as `volume write` will ([`build_write_layout`] — the same
-/// catalog.db, index, envelopes and keys), run the write's own pre-flight
-/// `validate` on it, and compare its on-tape total with the cartridge's
-/// budget, margin included (issue #483; ADR-0012 item 106).
-///
-/// `volume rewrite` asks this after its slices are staged and verified and
-/// BEFORE it retires anything. The write's capacity gate (envelopes, the
-/// cross-volume index, `catalog.db` and their backups, block padding, file
-/// marks) otherwise runs only after the erase, when the staged slices may be
-/// the only copy and a refusal would leave them with nowhere to go.
-/// Everything is built in a session directory under staging that is removed
-/// afterwards, and the catalog is not touched.
-///
-/// `Err` names the numbers and changes nothing. `Ok` carries them.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn rehearse_write_capacity(
-    conn: &Connection,
-    paths: &TapectlPaths,
-    config: &Config,
-    device: &str,
-    block_size: usize,
-    volume: &RehearsedVolume<'_>,
-    only: Option<&[i64]>,
-    allow_missing_escrow: bool,
-) -> Result<CapacityNumbers> {
-    let label = volume.label;
-    let backend = crate::config::resolve_lto_backend(config, Some(device))?;
-    let WriteBudget {
-        usable_bytes,
-        enospc_buffer,
-        ..
-    } = write_budget(backend, volume.capacity_bytes)?;
-    // A rewrite plans under the fill ceiling (ADR-0012 item 142): its
-    // rehearsal refuses a batch that does not fit it whole, before the erase.
-    let batch = checked_staged_units(conn, config, only)?;
-    // Item 300: a rewrite whose destination is of another generation than a
-    // range its run adjoins is refused here, before it erases anything; the
-    // write after the erase asks the same and must never be the first to.
-    if let Some(refusal) =
-        continuation_generation_refusal(conn, label, Some(volume.media_type), &batch)?
-    {
-        return Err(TapectlError::Other(refusal));
-    }
-    let units = batch.units;
-    let stage_set_ids: Vec<i64> = units.iter().map(|u| u.stage_set_id).collect();
-    let mut session = assemble_keys_for_units(conn, &units, &stage_set_ids)?;
-    // The write's own waiver, applied as the write applies it (W1, ADR-0012
-    // item 347 Q15): the write after the erase validates the same keys.
-    let _waived = session.waive_escrow_gaps(allow_missing_escrow);
-    let SessionKeys {
-        keys,
-        tenants,
-        operator_public_keys,
-        escrow_public_key,
-    } = session;
-
-    let session_dir = PathBuf::from(&config.staging.directory)
-        .join("sessions")
-        .join(format!("rehearsal-{label}-{}", Uuid::new_v4()));
-    let _cleanup = RemoveOnDrop::new(session_dir.clone());
-    let phase = progress::phase("rewrite-capacity-rehearsal", None);
-    let (built, _inputs) = build_write_layout(
-        conn,
-        paths,
-        WriteBuild {
-            label,
-            // The real volume's uuid is minted at its init; the same width.
-            volume_uuid: Uuid::new_v4().to_string(),
-            media_type: volume.media_type.to_string(),
-            created_at: chrono::Utc::now().to_rfc3339(),
-            block_size: block_size as u64,
-            usable_bytes,
-            enospc_buffer,
-            // Never past the fill ceiling (ADR-0012 item 113, the
-            // coordinator's ruling): the rewrite may hold a unit's only copy.
-            plan_bound_bytes: None,
-            nominal_capacity: volume.capacity_bytes,
-            mam_capacity: 0,
-            mam_manufacturer: volume.manufacturer.to_string(),
-            mam_length: 0,
-            mam_loads: 0,
-            cartridge_identity: CartridgeIdentity {
-                serial: volume.cartridge_serial.to_string(),
-                source: Some("mam".to_string()),
-            },
-        },
-        units,
-        &stage_set_ids,
-        tenants,
-        operator_public_keys,
-        escrow_public_key,
-        &session_dir,
-    )?;
-    phase.done();
-
-    let numbers = capacity_numbers(&built.layout)?;
-    if !numbers.fits() {
-        return Err(TapectlError::Other(numbers.refusal(
-            label,
-            volume.capacity_bytes,
-            backend.fill_ceiling,
-        )));
-    }
-    // The write's own pre-flight validate, on the same Layout: keys, the
-    // staged files whole, the generated zones parse. (Its capacity check is
-    // the unpadded-by-margin form of the one above, which already passed.)
-    if let Err(blocking) = built.validate(&keys, SliceCheck::Size) {
-        return Err(TapectlError::Other(format!(
-            "volume \"{label}\" would fail pre-write validation: {}",
-            blocking
-                .iter()
-                .map(|e| e.to_string())
-                .collect::<Vec<_>>()
-                .join("; ")
-        )));
-    }
-    Ok(numbers)
 }
 
 /// What `volume write` established BEFORE its contact opened — every
@@ -2648,10 +2427,8 @@ fn volume_write_in_contact<'c>(
         .join(format!("{label}-{}", Uuid::new_v4()));
 
     // The Layout is built by `build_write_layout`, the one place a write's
-    // Layout is made -- `volume rewrite`'s capacity rehearsal (issue #483)
-    // calls the same function before it erases anything. Every write is
-    // planned first by `build_span_layout`, the one planner (ADR-0012 items
-    // 288 and 289).
+    // Layout is made. Every write is planned first by `build_span_layout`,
+    // the one planner (ADR-0012 items 288 and 289).
     // W2 (ADR-0012 item 347 Q14): every refusal from here until `plan()`
     // commits the rows that name this directory removes it. No row names it
     // before then, so a directory a refused write left would be an orphan
@@ -2950,13 +2727,12 @@ fn volume_write_in_contact<'c>(
 /// `allow_missing_escrow` is `--allow-missing-escrow`, as on [`volume_write`]
 /// (W1, ADR-0012 item 347 Q15): the revalidation waives a stage set the
 /// escrow key cannot open when the interrupted write recorded the waiver
-/// ([`session::WriteIntent`]) or this resume was told it (`volume rewrite`
-/// passes its own; `volume resume` has no such flag).
+/// ([`session::WriteIntent`]) or this resume was told it (a library caller:
+/// `volume resume` has no such flag).
 ///
 /// The request also carries what `volume resume` was told on its own command
 /// line (`req.flags.full_confirm`, `req.move_to`, `req.keep_staging`;
-/// [`ResumeRequest::new`] tells it nothing but the flags, for a caller that
-/// moves and releases nothing after, `volume rewrite`). The write that began
+/// [`ResumeRequest::new`] tells it nothing but the flags). The write that began
 /// the session recorded what it asked for once its tape is sealed
 /// ([`session::WriteIntent`], ADR-0012 item 215), and the resume keeps that
 /// too ([`PostSeal::for_resume`]: a full confirm is never downgraded, a
@@ -3011,9 +2787,9 @@ fn volume_resume_contacted<'c>(
     let WriteFlags {
         // A resume has no `--force`.
         force: _,
-        // `--allow-missing-escrow` as this resume was told it (`volume
-        // rewrite` passes its own); the waiver the interrupted write
-        // recorded applies whatever this says (W1, ADR-0012 item 347 Q15).
+        // `--allow-missing-escrow` as this resume was told it; the waiver the
+        // interrupted write recorded applies whatever this says (W1,
+        // ADR-0012 item 347 Q15).
         allow_missing_escrow,
         prewrite_hash,
         // Arrives through `asked` ([`ResumeRequest::asked`]).
@@ -4128,8 +3904,7 @@ impl SessionKeys {
     /// stage_sets_lacking_escrow`]) is taken out of the keys, so every
     /// validation of this session that reads them waives it alike: the
     /// pre-flight, the check at contact (`into_validated`), a resume's
-    /// revalidation, `volume rewrite`'s rehearsal and `volume write
-    /// --init`'s catalog pre-flight. The list stays computed (`Some`, empty
+    /// revalidation and `volume write --init`'s catalog pre-flight. The list stays computed (`Some`, empty
     /// once waived). Returned are the gaps it waived, as the validation would
     /// have raised them, for the caller's warning; without the flag, none,
     /// and the keys are untouched.
@@ -6202,11 +5977,8 @@ pub(crate) fn write_catalog_preflight(
 /// the built Layout), so they stay in the write.
 ///
 /// It asks this of `scope`'s stage sets: every staged set
-/// ([`StagedScope::Every`]), a `volume rewrite`'s own (issue #483), or those
-/// `volume write --for-location` writes (#493). A rewrite asks
-/// it after its slices are staged and verified and BEFORE it retires
-/// anything: the write that follows the erase must not be able to refuse for
-/// a reason the catalog and the disk already knew.
+/// ([`StagedScope::Every`]), or those `volume write --for-location` writes
+/// (#493).
 ///
 /// The batch is planned as the write plans it ([`find_staged_data`]), so a
 /// refusal the plan raises from the catalog alone (a released slice the tape
@@ -6257,15 +6029,6 @@ pub(crate) fn write_catalog_preflight_in(
 pub enum StagedScope {
     /// Every `staged` set: an ordinary `volume write`.
     Every,
-    /// `volume rewrite`'s own stage sets (issue #483), and nothing else that
-    /// happens to be staged. A rewrite plans under the fill ceiling and never
-    /// past it (ADR-0012 items 142 and 289).
-    Rewrite(Vec<i64>),
-    /// `volume rewrite --with-staged`'s write (#580): every staged set, as
-    /// [`StagedScope::Every`] takes them, but planned as a rewrite plans:
-    /// under the fill ceiling and never past it, since the sets it carries
-    /// may be a unit's only copy (T5.3; ADR-0012 items 142 and 288).
-    RewriteWithStaged,
     /// `volume write --for-location X` (#493, ADR-0012 item 151): the staged
     /// sets that still have need at X, chosen by `for_location`. Planned by
     /// policy like any ordinary write, so a span in progress whose earlier
@@ -6277,40 +6040,9 @@ impl StagedScope {
     /// The stage sets the scope names; `None` is every staged set.
     pub(crate) fn only(&self) -> Option<&[i64]> {
         match self {
-            StagedScope::Every | StagedScope::RewriteWithStaged => None,
-            StagedScope::Rewrite(ids) | StagedScope::ForLocation(ids) => Some(ids),
+            StagedScope::Every => None,
+            StagedScope::ForLocation(ids) => Some(ids),
         }
-    }
-
-    /// Whether the write's plan may reach past the fill ceiling to the
-    /// cartridge's nominal capacity (D20): every write but a rewrite's, which
-    /// may hold a unit's only copy (ADR-0012 item 142).
-    pub(crate) fn may_plan_past_the_ceiling(&self) -> bool {
-        !matches!(
-            self,
-            StagedScope::Rewrite(_) | StagedScope::RewriteWithStaged
-        )
-    }
-}
-
-/// What a scope given as an `Option` meant before #493: `None` every staged
-/// set, `Some` a rewrite's own (`volume rewrite` and the callers that
-/// predate [`StagedScope::ForLocation`]).
-impl From<Option<&[i64]>> for StagedScope {
-    fn from(only: Option<&[i64]>) -> Self {
-        match only {
-            None => StagedScope::Every,
-            Some(ids) => StagedScope::Rewrite(ids.to_vec()),
-        }
-    }
-}
-
-/// The scope of the write after a rewrite's erase: `Some` the rewrite's own
-/// stage sets, `None` every staged set (`volume rewrite --with-staged`).
-pub(crate) fn rewrite_write_scope(only: Option<&[i64]>) -> StagedScope {
-    match only {
-        Some(ids) => StagedScope::Rewrite(ids.to_vec()),
-        None => StagedScope::RewriteWithStaged,
     }
 }
 
@@ -6351,14 +6083,6 @@ impl From<StagedScope> for WriteScope {
             keep_staging: false,
             keep_staging_for_locations: false,
         }
-    }
-}
-
-/// As [`StagedScope`]'s own `From<Option<&[i64]>>`, moving nothing: `volume
-/// write`'s `None`, `volume rewrite`'s own sets and the tests' callers.
-impl From<Option<&[i64]>> for WriteScope {
-    fn from(only: Option<&[i64]>) -> Self {
-        StagedScope::from(only).into()
     }
 }
 
@@ -6412,8 +6136,8 @@ pub(crate) mod shared_place_log {
 pub(crate) struct StagedBatch {
     pub units: Vec<BuildUnit>,
     pub classes: Vec<PlanClass>,
-    /// `carried[i]`: `units[i]` is carried from a source volume (a `volume
-    /// rewrite`'s, a compaction's), owed or queued. Every carried set keeps
+    /// `carried[i]`: `units[i]` is carried from a source volume (a
+    /// compaction's), owed or queued. Every carried set keeps
     /// the source's order (ADR-0012 item 305), ahead of the sets the write
     /// adds.
     pub carried: Vec<bool>,
@@ -6499,13 +6223,13 @@ fn plan_span_set(
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
-    // The volumes this write carries a run FROM (a `volume rewrite`'s source,
-    // a compaction's): the volumes whose `compact-LABEL` staging directory
+    // The volumes this write carries a run FROM (a compaction's source): the
+    // volumes whose `compact-LABEL` staging directory
     // holds this set's staged slices. A set is planned as if they hold
     // nothing, so the run they hold is owed and the one Owed branch plans it
-    // (T5.3; ADR-0012 items 106 and 288). The rewrite's rehearsal (source
-    // still sealed), its write after the erase (source retired) and
-    // a compaction's write (source still sealed) therefore plan the same slices.
+    // (T5.3; ADR-0012 item 288). A write onto another cartridge (source still
+    // sealed) and one onto the source's own (source retired and erased, the
+    // operator guide's "Compacting in place") therefore plan the same slices.
     let sources = carrying_sources(conn, &rows)?;
     let staged: std::collections::BTreeSet<i64> = rows
         .iter()
@@ -6561,7 +6285,7 @@ fn plan_span_set(
 /// Where a carried set sat on the volume it is carried from: `(label, the
 /// lowest file position of its slices there)`, for the first source (by
 /// label) that holds any; `None` for a set nothing carries. [`find_staged_data`]
-/// orders the carried sets by it, so a rewrite or compaction keeps the
+/// orders the carried sets by it, so a compaction keeps the
 /// stagings in the order the source held them (`volume-format-v3.md` §5.4;
 /// #598 8-3).
 fn carried_order_key(
@@ -6591,8 +6315,7 @@ fn carried_order_key(
 
 /// The volumes a staged set is being carried from: the label of each
 /// `compact-LABEL` directory that holds one of its staged slices (what
-/// `compact-read`, and so `volume rewrite`, stage into), as `(volume id,
-/// label)`, for the volumes that exist.
+/// `compact-read` stages into), as `(volume id, label)`, for the volumes that exist.
 fn carrying_sources(conn: &Connection, rows: &[SpanRow]) -> Result<Vec<(i64, String)>> {
     let mut labels = std::collections::BTreeSet::new();
     for row in rows {
@@ -6675,8 +6398,8 @@ fn released_slice_refusal(
 /// resolves each unit's policy (its copy floor), and a unit whose policy
 /// cannot be resolved refuses the write by name (issue #105's rule).
 ///
-/// `only` narrows the selection to those stage sets (`volume rewrite`, issue
-/// #483); `None` is every `staged` set. The order is the query's own either
+/// `only` narrows the selection to those stage sets (`volume write
+/// --for-location`, #493); `None` is every `staged` set. The order is the query's own either
 /// way: a scope drops sets from the list, it never reorders it.
 fn find_staged_data(
     conn: &Connection,
@@ -6757,7 +6480,7 @@ fn find_staged_data(
     }
     // A carried set goes where the source held it: the carried sets in the
     // source's order, ahead of the sets nothing carries, which keep the
-    // name order the query gave (a stable sort; only a rewrite or a
+    // name order the query gave (a stable sort; only a
     // compaction has carried sets). The plan order then lays every carried
     // set first, owed or queued alike ([`StagedBatch::plan_classes`], item
     // 305), and the sets added after them owed runs before the queue.
@@ -6808,9 +6531,8 @@ fn check_staged_slices(conn: &Connection, only: Option<&[i64]>) -> Result<()> {
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    // `volume rewrite` (issue #483) writes only its own sets: a staged set it
-    // does not write must not refuse a write that ran out of everything but
-    // the staging disk, hours after the erase.
+    // A staged set a scoped write does not take (`--for-location`, #493) must
+    // not refuse it.
     if let Some(only) = only {
         sets.retain(|(id, ..)| only.contains(id));
     }
@@ -7851,8 +7573,8 @@ mod tests {
         assert_eq!(units[0].slices[0].sha256_encrypted, "b");
     }
 
-    /// Issue #483: a `volume rewrite` writes only its own stage sets. The
-    /// scope drops sets from the selection and leaves the order the query
+    /// #493: a scoped write takes only its own stage sets. The scope drops
+    /// sets from the selection and leaves the order the query
     /// gives (alphabetical by unit), and `None` is every staged set.
     #[test]
     fn find_staged_data_with_a_scope_returns_only_those_sets_in_the_same_order() {
@@ -7911,13 +7633,10 @@ mod tests {
         );
     }
 
-    /// #493 (ADR-0012 items 142, 151 and 159): `volume write --for-location`
-    /// scopes the write as `volume rewrite` does, but plans it by policy, so
-    /// a set that may span is planned as one (its owed run first when a span
-    /// is in progress); a rewrite's scope never spans, and an ordinary write
-    /// spans by policy as before.
+    /// #493 (ADR-0012 items 151 and 159): `volume write --for-location` plans
+    /// its sets as any ordinary write does.
     #[test]
-    fn a_for_location_scope_spans_by_policy_and_a_rewrite_scope_never_does() {
+    fn a_for_location_scope_plans_like_an_ordinary_write() {
         let conn = crate::db::open_memory().unwrap();
         conn.execute(
             "INSERT INTO tenants (name, is_operator, status) VALUES ('t1', 0, 'active')",
@@ -7965,36 +7684,14 @@ mod tests {
             [PlanClass::Queued],
             "a write for a location plans a set like any ordinary write"
         );
-        assert_eq!(
-            classes(StagedScope::Rewrite(ids.to_vec())),
-            [PlanClass::Queued]
-        );
-        assert!(StagedScope::Every.may_plan_past_the_ceiling());
-        assert!(
-            !StagedScope::RewriteWithStaged.may_plan_past_the_ceiling(),
-            "#580: --with-staged plans under the ceiling too"
-        );
-        assert_eq!(StagedScope::RewriteWithStaged.only(), None);
-        assert!(
-            !StagedScope::Rewrite(ids.to_vec()).may_plan_past_the_ceiling(),
-            "a rewrite plans under the fill ceiling (item 142)"
-        );
         assert!(
             classes(StagedScope::ForLocation(Vec::new())).is_empty(),
             "an empty scope selects nothing"
         );
-        // The callers that predate #493 pass an `Option`: `None` is every
-        // staged set, `Some` a rewrite's.
-        assert_eq!(StagedScope::from(None), StagedScope::Every);
-        assert_eq!(
-            StagedScope::from(Some(&ids[..])),
-            StagedScope::Rewrite(ids.to_vec())
-        );
     }
 
-    /// Issue #483: a staged set outside the write's scope can neither be
-    /// written by it nor refuse it — the whole-on-disk check is scoped too,
-    /// so an unrelated broken set cannot stop a write hours after an erase.
+    /// #493: a staged set outside the write's scope can neither be written by
+    /// it nor refuse it: the whole-on-disk check is scoped too.
     #[test]
     fn check_staged_slices_with_a_scope_ignores_a_set_outside_it() {
         let conn = crate::db::open_memory().unwrap();
@@ -8283,8 +7980,7 @@ mod tests {
     }
 
     /// ADR-0012 items 336 and 337: the write paths' key assembly (which
-    /// `volume write`, `volume resume`, `volume rewrite` and the catalog
-    /// pre-flight reach before the drive) refuses an X25519 key of the home
+    /// `volume write`, `volume resume` and the catalog pre-flight reach before the drive) refuses an X25519 key of the home
     /// by name, whichever of the tenant's, the operator's or the escrow's it
     /// is, and never prints it whole.
     #[test]
@@ -13288,12 +12984,10 @@ mod tests {
         // ── issue #320: every read seam here takes ONE post-command health
         //    reading per contact; verify's seam takes none of its own ──
 
-        /// `volume identify`, `volume read-slices`, `volume compact-read`
-        /// and the read of `volume rewrite` — the read seams in this file —
-        /// each take exactly one sweep and one `restore` reading naming
-        /// their contact, journalled under the site's own command (so
-        /// `compact_read`'s two commands stay distinct), naming the volume
-        /// the contact names.
+        /// `volume identify`, `volume read-slices` and `volume compact-read`
+        /// — the read seams in this file — each take exactly one sweep and
+        /// one `restore` reading naming their contact, journalled under the
+        /// site's own command, naming the volume the contact names.
         #[test]
         fn every_read_seam_here_takes_exactly_one_health_reading_per_contact() {
             use crate::tape::log_pages::tests::{
@@ -13308,7 +13002,6 @@ mod tests {
                 Operation::VolumeIdentify,
                 Operation::VolumeReadSlices,
                 Operation::VolumeCompactRead,
-                Operation::VolumeRewrite,
             ] {
                 let conn = crate::db::open_memory().unwrap();
                 let tmp = tempfile::TempDir::new().unwrap();
@@ -14224,7 +13917,7 @@ mod tests {
         /// "contact-open" and "health-sweep" phases into the session log and
         /// records no phase_timings row, as before the fix: a row would give
         /// a bare init a "Phase timings" section in `volume info`, and after
-        /// `volume write --init` (or `collection run`, `volume rewrite`) the
+        /// `volume write --init` (or `collection run`) the
         /// write's section would be headed "volume init". Its phases are
         /// dropped at its end, and only its own: a phase the enclosing
         /// command ended before the init stays for that command to record.
@@ -17806,8 +17499,7 @@ mod tests {
             /// resume's revalidation applies the waiver the write applied.
             /// The control: the same stop with the waiver taken out of its
             /// record is refused at the revalidation, naming the escrow gap;
-            /// and a resume TOLD the waiver (`volume rewrite` passes its
-            /// own) honours it with nothing recorded.
+            /// and a resume TOLD the waiver honours it with nothing recorded.
             #[test]
             fn a_bare_resume_honours_the_writes_allow_missing_escrow() {
                 for (recorded, told) in [(true, false), (false, false), (false, true)] {
@@ -18318,8 +18010,7 @@ mod tests {
                                 full_confirm: true,
                                 assume_yes: true,
                             },
-                        )
-                        .scoped(WriteScope::from(None::<&[i64]>)),
+                        ),
                         WriteDrive::over(GENCHK_DEVICE, 512 * 1024, &mut store),
                     );
                     let err = r.expect_err("inconclusive");
@@ -19533,14 +19224,14 @@ mod tests {
             /// stanza in every envelope's header, so one encryption of the
             /// same envelope is up to ~170 bytes longer than another. Each of
             /// those files may land one block either side of the probe's, so
-            /// the drift is bounded by one block per file — the rehearsal's
-            /// margin ([`CapacityNumbers::margin`]), counted on the probe.
+            /// the drift is bounded by one block per file — the plan's own
+            /// drift ([`build_drift_bytes`]), counted on the probe.
             /// Every figure placed from this one is half a slice or more from
             /// the edge it is judged against, so this asserts the drift is
             /// less than half a slice.
             fn wide_fixed(f: &Fixture, label: &str) -> u64 {
                 let (probe, _dir) = built(f, label, u64::MAX / 4, None);
-                let drift = capacity_numbers(&probe.layout).unwrap().margin;
+                let drift = build_drift_bytes(&probe.layout);
                 assert!(
                     drift < WIDE_PADDED / 2,
                     "the fixture needs wider slices: half of one ({}) must exceed the {drift} \
@@ -19604,65 +19295,6 @@ mod tests {
                     pairs(&[("a", "completed"), ("b", "completed"), ("c", "completed")])
                 );
                 assert_eq!(volume_row(&f, "SE-P"), ("sealed".into(), true, None));
-            }
-
-            /// #580, ADR-0012 items 142 and 289, T5.3: the write after a
-            /// rewrite's erase plans under the fill ceiling even with
-            /// `--with-staged` (every staged set, `None`), on a drive that
-            /// declares `post_warning_bytes`. The same fixture and budget as
-            /// [`plans_past_the_ceiling_and_names_the_units`], through the
-            /// scope the rewrite's real write step builds
-            /// ([`rewrite_write_scope`]): there all three sets are written,
-            /// here the plan ends at the ceiling and `c` stays staged.
-            #[test]
-            fn a_with_staged_rewrites_write_plans_under_the_fill_ceiling_on_a_drive_with_post_warning_bytes(
-            ) {
-                for with_staged in [true, false] {
-                    let mut f = fixture(WIDE_ABC, &["SE-R"]);
-                    let fixed = wide_fixed(&f, "SE-R");
-                    let fill = fixed + 2 * WIDE_PADDED;
-                    let capacity = fixed + 5 * WIDE_PADDED;
-                    budget(&mut f, "SE-R", capacity, fill, true);
-                    let ids: Vec<i64> = checked_staged_units(&f.conn, &f.config, None)
-                        .unwrap()
-                        .units
-                        .iter()
-                        .map(|u| u.stage_set_id)
-                        .collect();
-                    let own = ids[..1].to_vec();
-                    let scope =
-                        rewrite_write_scope(if with_staged { None } else { Some(&own[..]) });
-                    let mut store = MemStore::new(SBS);
-                    volume_write(
-                        &f.conn,
-                        &f.paths,
-                        &f.config,
-                        WriteRequest::new(
-                            "SE-R",
-                            WriteFlags {
-                                force: false,
-                                allow_missing_escrow: false,
-                                prewrite_hash: false,
-                                full_confirm: false,
-                                assume_yes: true,
-                            },
-                        )
-                        .scoped(scope),
-                        WriteDrive::over(GENCHK_DEVICE, SBS, &mut store),
-                    )
-                    .expect("a plan under the ceiling is written");
-                    let rows = writes_of(&f, "SE-R");
-                    assert_eq!(
-                        rows[0],
-                        ("a".to_string(), "completed".to_string()),
-                        "with_staged={with_staged}: {rows:?}"
-                    );
-                    assert!(
-                        rows.iter().all(|(u, _)| u != "c"),
-                        "with_staged={with_staged}: nothing of c reached the tape: {rows:?}"
-                    );
-                    assert_eq!(stage_set_status(&f, "c"), "staged");
-                }
             }
 
             /// Without `post_warning_bytes` the plan ends at the fill ceiling
@@ -19859,41 +19491,6 @@ mod tests {
                         "{:?}",
                         writes_of(&f, "DW-5")
                     );
-                }
-
-                /// [`write`], scoped to `only` as `volume rewrite` scopes it
-                /// (`volume_write`'s `WriteRequest::scoped`).
-                fn write_scoped(
-                    f: &Fixture,
-                    label: &str,
-                    store: &mut dyn Store,
-                    only: Option<&[i64]>,
-                ) -> (Result<()>, i32) {
-                    let r = volume_write(
-                        &f.conn,
-                        &f.paths,
-                        &f.config,
-                        WriteRequest::new(
-                            label,
-                            WriteFlags {
-                                force: false,
-                                allow_missing_escrow: false,
-                                prewrite_hash: false,
-                                full_confirm: false,
-                                assume_yes: true,
-                            },
-                        )
-                        .scoped(only),
-                        WriteDrive::over(GENCHK_DEVICE, SBS, store),
-                    );
-                    let r = r.map(|_| ());
-                    let code = match &r {
-                        Ok(()) => crate::error::EXIT_SUCCESS,
-                        Err(e) => {
-                            crate::error::ErrorContract::Write.exit_code(&clone_error(e).into())
-                        }
-                    };
-                    (r, code)
                 }
 
                 /// `unit`'s snapshot status.
@@ -20215,36 +19812,6 @@ mod tests {
                         writes_of(&f2, "SN-2"),
                         pairs(&[("a", "completed"), ("b", "completed")])
                     );
-                }
-
-                /// Items 142 and 289: a write scoped as `volume rewrite` scopes it
-                /// plans under the fill ceiling and never past it, and when the
-                /// early warning comes in a unit the unit is a range, as for
-                /// any write (there is no `cut` unit), with File 0 stating
-                /// `requires = ["mlkem768x25519"]`. The rewrite's hold and close are
-                /// slice by slice (`rewrite::holds`).
-                #[test]
-                fn a_rewrite_scoped_write_leaves_a_range_when_the_warning_comes() {
-                    let f = fixture(B3, &["SR-1", "SR-2"]);
-                    let b = stage_set_of(&f, "b");
-
-                    let mut store = ArmedAt::new(9, warning);
-                    let (r, code) = write_scoped(&f, "SR-1", &mut store, Some(&[b]));
-                    r.expect("a short seal is a success");
-                    assert_eq!(code, 0);
-                    assert_eq!(writes_of(&f, "SR-1"), pairs(&[("b", "range")]));
-                    assert_eq!(
-                        requires_line(&store.inner.files),
-                        "requires = [\"mlkem768x25519\"]"
-                    );
-                    assert_eq!(
-                        recorded_ranges(&f.conn, "SR-1").unwrap(),
-                        [range("b", 1, 2)]
-                    );
-
-                    let mut store = ArmedAt::new(9, warning);
-                    write(&f, "SR-2", &mut store, false).0.expect("seals short");
-                    assert_eq!(writes_of(&f, "SR-2"), pairs(&[("b", "range")]));
                 }
 
                 /// #493 (ADR-0012 items 151 and 159): a write scoped as `volume
@@ -21987,7 +21554,6 @@ mod tests {
                     confirm_label: Some(serial),
                     dry_run: false,
                     block_size: BS,
-                    cartridge_serial: None,
                 },
                 &mut slot,
                 &mut chip_fn,
@@ -22023,7 +21589,6 @@ mod tests {
                     confirm_label: Some(serial),
                     dry_run: false,
                     block_size: BS,
-                    cartridge_serial: None,
                 },
                 &mut slot,
                 &mut chip_fn,
@@ -22720,7 +22285,6 @@ mod tests {
                         confirm_label: Some(SERIAL),
                         dry_run: false,
                         block_size: BS,
-                        cartridge_serial: None,
                     },
                     &mut slot,
                     &mut chip_fn,
@@ -23083,14 +22647,13 @@ mod tests {
         }
     }
 
-    // ---- issue #483: `volume rewrite`'s capacity rehearsal. The write's
-    // own capacity gate runs after the cartridge is erased; the rehearsal
-    // builds the real Layout from the staged slices first, through the same
-    // `build_write_layout`, and holds it to the budget with a margin.
-    mod capacity_rehearsal {
+    // ---- #491: what two builds of one batch may differ by. The planner
+    // counts it twice (`build_span_layout`, `read_back_span_plan`): a plan
+    // made on the probe's files holds for the build the tape gets.
+    mod build_drift {
         use super::*;
 
-        const DEVICE: &str = "/nonexistent/tapectl-rehearsal-nst";
+        const DEVICE: &str = "/nonexistent/tapectl-build-drift-nst";
         const BS: usize = 4096;
 
         struct Fixture {
@@ -23098,7 +22661,6 @@ mod tests {
             paths: TapectlPaths,
             config: Config,
             _tmp: tempfile::TempDir,
-            live_bytes: u64,
         }
 
         /// A catalog with the operator and one tenant keyed, an escrow
@@ -23109,7 +22671,6 @@ mod tests {
             let tmp = tempfile::TempDir::new().unwrap();
             let slices = tmp.path().join("slices");
             fs::create_dir_all(&slices).unwrap();
-            let mut live = 0u64;
             for (i, size) in sizes.iter().enumerate() {
                 let content = vec![(i + 1) as u8; *size];
                 conn.execute(
@@ -23134,7 +22695,6 @@ mod tests {
                     params![path.to_string_lossy(), id],
                 )
                 .unwrap();
-                live += size.div_ceil(BS) as u64 * BS as u64;
             }
             let home = tmp.path().join("home");
             fs::create_dir_all(&home).unwrap();
@@ -23147,7 +22707,7 @@ mod tests {
             config.backends.lto.push(crate::config::LtoBackendConfig {
                 name: "lto6".into(),
                 device_tape: DEVICE.into(),
-                device_sg: "/nonexistent/tapectl-rehearsal-sg".into(),
+                device_sg: "/nonexistent/tapectl-build-drift-sg".into(),
                 generation: "LTO-6".into(),
                 capacity_override: None,
                 fill_ceiling: 1.0,
@@ -23159,300 +22719,105 @@ mod tests {
                 paths,
                 config,
                 _tmp: tmp,
-                live_bytes: live,
             }
         }
 
-        fn rehearse(f: &Fixture, capacity: i64) -> Result<CapacityNumbers> {
-            rehearse_write_capacity(
-                &f.conn,
-                &f.paths,
-                &f.config,
-                DEVICE,
-                BS,
-                &RehearsedVolume {
-                    label: "NEW",
-                    media_type: "LTO-6",
-                    capacity_bytes: capacity,
-                    cartridge_serial: "CHIP-SERIAL-1",
-                    manufacturer: "HP",
-                },
-                None,
-                // The fixture's stage set was not encrypted to the escrow
-                // recipient it registers; that refusal is not under test.
-                true,
-            )
-        }
-
-        fn leftovers(f: &Fixture) -> Vec<String> {
-            let mut out = Vec::new();
-            for dir in [
-                Path::new(&f.config.staging.directory).join("sessions"),
-                f.paths.home.join("tmp"),
-            ] {
-                if let Ok(rd) = fs::read_dir(&dir) {
-                    for e in rd.flatten() {
-                        out.push(e.path().display().to_string());
-                    }
-                }
-            }
-            out
-        }
-
-        /// The write's own pre-flight on the layout the WRITE would build,
-        /// for a volume whose identity differs from the rehearsal's in every
-        /// way a not-yet-existing volume can: another uuid and time, other
-        /// chip strings, a real MAM length and load count.
-        fn real_write_layout_errors(f: &Fixture, usable_bytes: u64) -> Vec<String> {
+        /// The Layout a write of `f`'s staged batch builds, for a volume of
+        /// this uuid, time, chip strings and MAM.
+        fn layout_of(f: &Fixture, uuid: &str, created: &str, chip: &str, mam: i64) -> Layout {
             let units = checked_staged_units(&f.conn, &f.config, None)
                 .unwrap()
                 .units;
             let ids: Vec<i64> = units.iter().map(|u| u.stage_set_id).collect();
-            let SessionKeys {
-                keys,
-                tenants,
-                operator_public_keys,
-                escrow_public_key,
-            } = {
-                // The fixture's set lacks escrow; as the rehearsal, waived.
-                let mut session = assemble_keys_for_units(&f.conn, &units, &ids).unwrap();
-                session.waive_escrow_gaps(true);
-                session
-            };
+            let session = assemble_keys_for_units(&f.conn, &units, &ids).unwrap();
             let dir = tempfile::TempDir::new().unwrap();
             let (built, _) = build_write_layout(
                 &f.conn,
                 &f.paths,
                 WriteBuild {
                     label: "NEW",
-                    volume_uuid: "ffffffff-ffff-4fff-8fff-ffffffffffff".into(),
+                    volume_uuid: uuid.into(),
                     media_type: "LTO-6".into(),
-                    created_at: "2031-12-31T23:59:59.999999999+00:00".into(),
+                    created_at: created.into(),
                     block_size: BS as u64,
-                    usable_bytes,
+                    usable_bytes: 1_000_000_000,
                     enospc_buffer: 10 * 1024,
                     plan_bound_bytes: None,
-                    nominal_capacity: usable_bytes as i64,
-                    mam_capacity: 2_400_000_000_000,
-                    mam_manufacturer: "HEWLETT-PACKARD-SOMETHING-LONGER".into(),
-                    mam_length: 846,
-                    mam_loads: 12345,
+                    nominal_capacity: 1_000_000_000,
+                    mam_capacity: mam,
+                    mam_manufacturer: chip.into(),
+                    mam_length: mam,
+                    mam_loads: mam,
                     cartridge_identity: CartridgeIdentity {
-                        serial: "A-MUCH-LONGER-CHIP-SERIAL-NUMBER-0000001".into(),
+                        serial: chip.into(),
                         source: Some("mam".into()),
                     },
                 },
                 units,
                 &ids,
-                tenants,
-                operator_public_keys,
-                escrow_public_key,
+                session.tenants,
+                session.operator_public_keys,
+                session.escrow_public_key,
                 dir.path(),
             )
             .unwrap();
-            match built.validate(&keys, SliceCheck::Size) {
-                Ok(()) => Vec::new(),
-                Err(errs) => errs.iter().map(|e| e.to_string()).collect(),
+            built.layout
+        }
+
+        /// However heavy the envelopes are, so wherever their sizes fall
+        /// against a block ([`grow_envelopes`]), and with every detail of the
+        /// volume's identity different, the files that are not slices land
+        /// within [`build_drift_bytes`] of another build's, and the slices
+        /// not at all.
+        #[test]
+        fn another_build_of_a_batch_lands_within_the_drift() {
+            for bytes in [0, 512, 2048, 4096, 4608] {
+                let f = fixture(&[2 * BS + 1, BS, 7 * BS - 3]);
+                grow_envelopes(&f.conn, &f._tmp.path().join("catalogue"), bytes);
+                let one = layout_of(
+                    &f,
+                    &Uuid::new_v4().to_string(),
+                    "2026-01-01T00:00:00Z",
+                    "HP",
+                    0,
+                );
+                let other = layout_of(
+                    &f,
+                    "ffffffff-ffff-4fff-8fff-ffffffffffff",
+                    "2031-12-31T23:59:59.999999999+00:00",
+                    "A-MUCH-LONGER-CHIP-STRING-NUMBER-0000001",
+                    2_400_000_000_000,
+                );
+                let drift = build_drift_bytes(&one);
+                let files = one
+                    .entries
+                    .iter()
+                    .filter(|e| !matches!(e.source, ContentSource::Staged(_)))
+                    .count() as u64;
+                assert_eq!(drift, files * BS as u64);
+                assert_eq!(build_drift_bytes(&other), drift, "the same files");
+                let (a, b) = (one.fixed_on_tape_bytes(), other.fixed_on_tape_bytes());
+                assert!(
+                    a.abs_diff(b) <= drift,
+                    "{bytes}: {a} and {b}, drift {drift}"
+                );
+                let slices = |l: &Layout| -> Vec<Option<u64>> {
+                    l.entries
+                        .iter()
+                        .filter(|e| matches!(e.source, ContentSource::Staged(_)))
+                        .map(|e| e.on_tape_bytes(l.block_size))
+                        .collect()
+                };
+                assert_eq!(slices(&one), slices(&other));
+                assert_eq!(slices(&one).len(), 3);
             }
         }
 
-        /// Live data that fits is not a volume that fits: the envelopes, the
-        /// cross-volume index, catalog.db, their backups and the fixed files
-        /// are on the tape too. A cartridge that takes the live slices and
-        /// the reserve but not the rest is refused BEFORE the erase, with
-        /// every figure named.
+        /// There is ONE place a write's Layout is built, pinned in the
+        /// source: the plan's probe and the build that follows it are the
+        /// same function's.
         #[test]
-        fn live_data_that_fits_with_metadata_that_does_not_is_refused_naming_the_numbers() {
-            refused_naming_the_numbers(0);
-        }
-
-        /// #491's positive control: the refusal names its own numbers
-        /// however heavy the envelopes are, so wherever their sizes fall
-        /// against a block ([`grow_envelopes`]; 4 KiB was enough to break the
-        /// exact match against the probe this test used to make).
-        #[test]
-        fn the_refusal_names_its_numbers_however_heavy_the_envelopes() {
-            for bytes in [512, 2048, 4096, 4608] {
-                refused_naming_the_numbers(bytes);
-            }
-        }
-
-        /// The body of the two tests above, with the envelopes grown by a
-        /// catalogue of `catalogue_bytes`.
-        fn refused_naming_the_numbers(catalogue_bytes: usize) {
-            let f = fixture(&[3 * BS + 17, 5 * BS]);
-            grow_envelopes(&f.conn, &f._tmp.path().join("catalogue"), catalogue_bytes);
-            let roomy = rehearse(&f, 1_000_000_000).expect("a roomy cartridge passes");
-            assert_eq!(roomy.staged, f.live_bytes, "the live slices, block-padded");
-            assert!(
-                roomy.generated > 0 && roomy.margin > 0 && roomy.reserve == 10 * 1024,
-                "{roomy:?}"
-            );
-            // Room for the live slices and the reserve, and not for the rest.
-            let capacity = (roomy.staged + roomy.reserve + roomy.generated / 2) as i64;
-            assert!(
-                roomy.staged + roomy.reserve <= capacity as u64,
-                "positive control: the live data alone fits this cartridge"
-            );
-            let msg = rehearse(&f, capacity).unwrap_err().to_string();
-            assert!(msg.contains("would not fit its cartridge"), "{msg}");
-            let refused = refusing_numbers(&f, &msg, &roomy, capacity);
-            for figure in [
-                crate::util::format_bytes_binary(refused.staged as i64),
-                crate::util::format_bytes_binary(refused.generated as i64),
-                crate::util::format_bytes_binary(refused.margin as i64),
-                crate::util::format_bytes_binary(refused.reserve as i64),
-                crate::util::format_bytes_decimal(capacity),
-            ] {
-                assert!(msg.contains(&figure), "the refusal names {figure}: {msg}");
-            }
-            assert!(msg.contains("100% of its"), "{msg}");
-        }
-
-        /// The numbers a refusal at `capacity` was made of, as its own
-        /// rehearsal counted them: the probe's live slices, margin and
-        /// reserve (no volume identity moves those), and generated files a
-        /// whole number of blocks within the probe's margin of the probe's.
-        /// A rehearsal builds its Layout afresh (#491): another uuid and
-        /// time, and a random grease stanza in every envelope's age header,
-        /// up to ~170 bytes, so an envelope and its backup can land a block
-        /// above or below the probe's. The margin, one block per generated
-        /// file, is what bounds that drift. Panics unless the whole message
-        /// is the refusal of exactly such numbers.
-        fn refusing_numbers(
-            f: &Fixture,
-            msg: &str,
-            probe: &CapacityNumbers,
-            capacity: i64,
-        ) -> CapacityNumbers {
-            let backend = &f.config.backends.lto[0];
-            let blocks = probe.margin / BS as u64;
-            (0..=2 * blocks)
-                .filter_map(|k| (probe.generated + k * BS as u64).checked_sub(probe.margin))
-                .map(|generated| CapacityNumbers {
-                    generated,
-                    available: backend.fill_budget_bytes(capacity as u64),
-                    ..*probe
-                })
-                .find(|n| n.refusal("NEW", capacity, backend.fill_ceiling) == msg)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "the refusal is not of the probe's numbers {probe:?} with the generated \
-                         files within its margin: {msg}"
-                    )
-                })
-        }
-
-        /// The pin: a rehearsal that passes bounds the real write. At the
-        /// exact budget the rehearsal accepts (live + files + margin +
-        /// reserve), the write's own pre-flight validate on its own build,
-        /// for a volume with every identity detail different, finds no
-        /// capacity problem; one byte under, the rehearsal's rule refuses.
-        #[test]
-        fn a_passing_rehearsal_means_the_write_after_the_erase_cannot_refuse_on_capacity() {
-            a_passing_rehearsal_bounds_the_real_write(0);
-        }
-
-        /// #491's positive control: the pin holds however heavy the
-        /// envelopes are ([`grow_envelopes`]).
-        #[test]
-        fn a_passing_rehearsal_bounds_the_real_write_however_heavy_the_envelopes() {
-            for bytes in [512, 2048, 4096, 4608] {
-                a_passing_rehearsal_bounds_the_real_write(bytes);
-            }
-        }
-
-        /// The body of the two tests above, with the envelopes grown by a
-        /// catalogue of `catalogue_bytes`.
-        fn a_passing_rehearsal_bounds_the_real_write(catalogue_bytes: usize) {
-            let f = fixture(&[2 * BS + 1, BS, 7 * BS - 3]);
-            grow_envelopes(&f.conn, &f._tmp.path().join("catalogue"), catalogue_bytes);
-            let probe = rehearse(&f, 1_000_000_000).unwrap();
-            let threshold = probe.staged + probe.generated + probe.margin + probe.reserve;
-
-            // Exactly the threshold passes and one byte under refuses, as the
-            // rehearsal's RULE on the probe's own numbers
-            // ([`CapacityNumbers::fits`], which `rehearse_write_capacity`
-            // applies to the build it makes). Not a second rehearsal: every
-            // call builds afresh, with another uuid and time and a new random
-            // grease stanza in every envelope, so its threshold is not the
-            // probe's to the block (#491).
-            let backend = &f.config.backends.lto[0];
-            let at = |capacity: u64| CapacityNumbers {
-                available: backend.fill_budget_bytes(capacity),
-                ..probe
-            };
-            assert!(at(threshold).fits(), "exactly the threshold passes");
-            assert!(!at(threshold - 1).fits(), "one byte under refuses");
-
-            let errs = real_write_layout_errors(&f, threshold);
-            assert!(errs.is_empty(), "the real write refused: {errs:?}");
-            // Removed (#491): "even with the margin taken away, the real
-            // build fits: the margin is slack, not the fit". It asserted that
-            // the real write's build never needs more than the probe's, and
-            // a build can land up to one block per generated file above
-            // another: the drift the margin exists for.
-
-            // Control: the real write DOES refuse a budget below what it
-            // needs, so the empty answers above are not an empty check.
-            let errs = real_write_layout_errors(&f, probe.staged);
-            assert!(
-                errs.iter()
-                    .any(|e| e.contains("exceed") || e.contains("capacity")),
-                "positive control: {errs:?}"
-            );
-        }
-
-        /// A refusal, and a pass, change nothing: no session directory under
-        /// staging, nothing left in the home's work directory, no volume, no
-        /// write, no event.
-        #[test]
-        fn a_rehearsal_leaves_no_trace_whether_it_refuses_or_passes() {
-            let f = fixture(&[4 * BS]);
-            let rows = |c: &Connection| -> Vec<i64> {
-                [
-                    "volumes",
-                    "writes",
-                    "write_positions",
-                    "events",
-                    "stage_sets",
-                ]
-                .iter()
-                .map(|t| {
-                    c.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0))
-                        .unwrap()
-                })
-                .collect()
-            };
-            let before = rows(&f.conn);
-            rehearse(&f, 1_000_000_000).unwrap();
-            rehearse(&f, 1).unwrap_err();
-            assert_eq!(rows(&f.conn), before);
-            assert!(leftovers(&f).is_empty(), "{:?}", leftovers(&f));
-        }
-
-        /// The rehearsal runs the write's own pre-flight validate too: a
-        /// staged slice missing from disk is a refusal here, not after the erase.
-        #[test]
-        fn the_rehearsal_refuses_a_staged_slice_that_is_gone() {
-            let f = fixture(&[BS]);
-            let path: String = f
-                .conn
-                .query_row("SELECT staging_path FROM stage_slices LIMIT 1", [], |r| {
-                    r.get(0)
-                })
-                .unwrap();
-            fs::remove_file(&path).unwrap();
-            let msg = rehearse(&f, 1_000_000_000).unwrap_err().to_string();
-            assert!(msg.contains("not whole on disk"), "{msg}");
-        }
-
-        /// There is ONE place a write's Layout is built; the rehearsal and
-        /// the write both call it, so the rehearsal sizes what the write lays
-        /// down. Pinned in the source. Since 1.6.0 it builds with the plan
-        /// bound (ADR-0012 item 113), which the rehearsal passes as `None`.
-        #[test]
-        fn the_rehearsal_and_the_write_build_through_the_same_function() {
+        fn a_write_builds_its_layout_in_one_function() {
             const SRC: &str = include_str!("write.rs");
             let prod = crate::source_walk::production_text(SRC);
             assert_eq!(
@@ -23468,94 +22833,7 @@ mod tests {
             };
             assert!(body("fn volume_write_in_contact<'c>(").contains("build_span_layout("));
             assert!(body("fn build_span_layout(").contains("build_write_layout("));
-            assert!(body("pub(crate) fn rehearse_write_capacity(").contains("build_write_layout("));
             assert!(body("fn build_write_layout(").contains("build::build_with_plan_bound("));
-        }
-
-        /// ADR-0012 item 113, the coordinator's ruling: a rewrite NEVER
-        /// plans past the fill ceiling — it may hold a unit's only copy, and
-        /// a cut there would leave it none. With the drive declaring
-        /// `post_warning_bytes` (a plan bound at the whole capacity) and a
-        /// fill ceiling of half of it, the rehearsal's rule refuses one byte
-        /// short of the ceiling; a rehearsal past the ceiling refuses exactly
-        /// as it does without the key, though the plan would fit under the
-        /// bound; and one within the ceiling passes.
-        #[test]
-        fn a_rewrite_never_plans_past_the_fill_ceiling_even_when_the_drive_declares_post_warning_bytes(
-        ) {
-            a_rewrite_never_plans_past_the_fill_ceiling(0);
-        }
-
-        /// #491's positive control: the same however heavy the envelopes
-        /// are ([`grow_envelopes`]).
-        #[test]
-        fn a_rewrite_never_plans_past_the_fill_ceiling_however_heavy_the_envelopes() {
-            for bytes in [512, 2048, 4096, 4608] {
-                a_rewrite_never_plans_past_the_fill_ceiling(bytes);
-            }
-        }
-
-        /// The body of the two tests above, with the envelopes grown by a
-        /// catalogue of `catalogue_bytes`.
-        ///
-        /// The one-byte edge is the rehearsal's rule on the probe's own
-        /// numbers ([`CapacityNumbers::fits`]): every rehearsal builds
-        /// afresh, so another's threshold is the probe's only within the
-        /// margin, one block per generated file (#491). The rehearsals past
-        /// and within the ceiling sit that margin beyond the edge, where
-        /// every build of the batch lands on the same side of it.
-        fn a_rewrite_never_plans_past_the_fill_ceiling(catalogue_bytes: usize) {
-            let mut f = fixture(&[3 * BS + 17, 5 * BS]);
-            grow_envelopes(&f.conn, &f._tmp.path().join("catalogue"), catalogue_bytes);
-            f.config.backends.lto[0].fill_ceiling = 0.5;
-            let probe = rehearse(&f, 1_000_000_000).unwrap();
-            let threshold = probe.staged + probe.generated + probe.margin + probe.reserve;
-            let at = |f: &Fixture, capacity: u64| CapacityNumbers {
-                available: f.config.backends.lto[0].fill_budget_bytes(capacity),
-                ..probe
-            };
-            // At the 50% ceiling the rule refuses one byte short of the
-            // threshold and passes at it.
-            assert!(
-                !at(&f, 2 * (threshold - 1)).fits(),
-                "one byte short refuses"
-            );
-            assert!(at(&f, 2 * threshold).fits(), "at the ceiling it fits");
-
-            // Past the ceiling for every build of the batch, and a capacity
-            // whose whole (the bound) holds any of them.
-            let short = 2 * (threshold - probe.margin - 1);
-            assert!(
-                threshold + probe.margin <= short,
-                "positive control: the bound holds the heaviest build of the batch"
-            );
-            let without = rehearse(&f, short as i64).unwrap_err().to_string();
-            assert!(without.contains("would not fit its cartridge"), "{without}");
-            let without = refusing_numbers(&f, &without, &probe, short as i64);
-
-            f.config.backends.lto[0].post_warning_bytes = Some("1G".into());
-            assert_eq!(
-                f.config.backends.lto[0].plan_bound_bytes(short).unwrap(),
-                Some(short),
-                "positive control: the drive WOULD plan to the whole capacity"
-            );
-            let with = rehearse(&f, short as i64).unwrap_err().to_string();
-            // Each refusal is of its own build's numbers against the fill
-            // budget, never the bound (`refusing_numbers` puts the fill budget
-            // in `available`), and the key changes none of them but the
-            // build's own generated files.
-            let with = refusing_numbers(&f, &with, &probe, short as i64);
-            assert_eq!(with.available, short / 2, "the fill budget, not the bound");
-            assert_eq!(
-                with,
-                CapacityNumbers {
-                    generated: with.generated,
-                    ..without
-                },
-                "post_warning_bytes changes nothing for a rewrite"
-            );
-            rehearse(&f, 2 * (threshold + probe.margin) as i64)
-                .expect("within the ceiling it fits");
         }
     }
 }
