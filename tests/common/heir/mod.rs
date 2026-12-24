@@ -205,6 +205,15 @@ pub const LIST_OWN_PATHS: &str = "gone/before.bin\nolder/file.bin\n";
 /// The FIFO a `late_links` shape adds.
 pub const LATE_PIPE: &str = "inner/zz-pipe";
 
+/// What every unit's snapshot leaves out, `(pattern, the file it matches)`:
+/// so each tape's MANIFEST has 2.5.0's `[[units.left_out]]` tables before its
+/// slices, one pattern reading as a slice's key would. No restore gives the
+/// files, and no truth lists them.
+pub const LEFT_OUT: [(&str, &str); 2] = [
+    ("*.left-out", "inner/kept-at-home.left-out"),
+    ("number = 9*", "number = 9.txt"),
+];
+
 /// The links a `late_links` shape adds, each with its target: one holding
 /// `..`, its second name, and an absolute one no host has.
 pub const LATE_LINKS: [(&str, &str); 3] = [
@@ -460,6 +469,9 @@ fn make_unit(
     for (path, bytes) in &files {
         fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
         fs::write(dir.join(path), bytes).unwrap();
+    }
+    for (_, path) in LEFT_OUT {
+        fs::write(dir.join(path), text(300, seed + 80)).unwrap();
     }
     if big && links > 0 {
         let first = format!("zz-links/0-first-{}", "f".repeat(200));
@@ -823,6 +835,7 @@ impl Tape {
         config.staging.directory = staging.to_string_lossy().into_owned();
         config.defaults.slice_size = SLICE.to_string();
         config.defaults.compression = shape.compression.to_string();
+        config.defaults.global_excludes = LEFT_OUT.iter().map(|(p, _)| p.to_string()).collect();
         if let Some(sp) = &shape.span {
             config.defaults.min_copies = sp.min_copies;
         }
@@ -852,6 +865,10 @@ impl Tape {
         };
         let all =
             write::staged_build_units(&h.conn, &Config::default()).expect("the staged selection");
+        for u in &all {
+            let left = u.recorded.left_out.as_ref().expect("recorded whole");
+            assert_eq!((left.files, left.by.len()), (2, 2), "{left:?}");
+        }
         let mut tapes = Vec::new();
         match shape.restage {
             Restage::None => {

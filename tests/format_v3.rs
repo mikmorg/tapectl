@@ -92,6 +92,8 @@ struct UnitTruth {
     stage_set_id: i64,
     files: Vec<(String, Vec<u8>)>,
     acl_id: u32,
+    /// The pattern its snapshot left a file out by, and that file's path.
+    left_out: (String, String),
 }
 
 /// A tapectl home with its operator, two tenants and the escrow recipient.
@@ -134,8 +136,9 @@ fn home() -> Home {
 impl Home {
     /// `unit init` of a made tree, then `snapshot create` and `stage
     /// create`. The tree: a nested folder, a file larger than a slice (a
-    /// long member's run), small files, a symbolic link, a hard link, and an
-    /// ACL entry naming `acl_id`, an id no host names.
+    /// long member's run), small files, a symbolic link, a hard link, an
+    /// ACL entry naming `acl_id`, an id no host names, and a file a pattern
+    /// of the unit's own leaves out.
     fn unit(&self, tenant: &'static str, name: &'static str, acl_id: u32, seed: u32) -> UnitTruth {
         let dir = self.sources.join(name);
         fs::create_dir_all(dir.join("inner")).unwrap();
@@ -147,6 +150,13 @@ impl Home {
         for (path, bytes) in &files {
             fs::write(dir.join(path), bytes).unwrap();
         }
+        let left_out = (
+            format!("{name}-skipped-*"),
+            format!("inner/{name}-skipped-guava.tmp"),
+        );
+        fs::write(dir.join(&left_out.1), noise(77, seed + 3)).unwrap();
+        let mut config = self.config.clone();
+        config.defaults.global_excludes = vec![left_out.0.clone()];
         std::os::unix::fs::symlink(format!("{name}-small.txt"), dir.join("a-symlink")).unwrap();
         fs::hard_link(
             dir.join(format!("{name}-small.txt")),
@@ -170,9 +180,9 @@ impl Home {
             None,
         )
         .unwrap();
-        let snapshot = tapectl::staging::snapshot_create(&self.conn, name, &self.config).unwrap();
+        let snapshot = tapectl::staging::snapshot_create(&self.conn, name, &config).unwrap();
         let stage_set_id =
-            tapectl::staging::stage_create(&self.conn, &self.paths, &self.config, snapshot, true)
+            tapectl::staging::stage_create(&self.conn, &self.paths, &config, snapshot, true)
                 .unwrap_or_else(|e| panic!("stage create {name}: {e}"));
         UnitTruth {
             name,
@@ -180,6 +190,7 @@ impl Home {
             stage_set_id,
             files,
             acl_id,
+            left_out,
         }
     }
 
@@ -771,6 +782,27 @@ fn each_tenant_envelope_carries_its_own_tables_and_none_of_another_tenants() {
                 block.snapshot_version,
                 block.stage_set_id,
             );
+            // What the snapshot left out, by its pattern: the owner's to
+            // read. The path is in the operator's `catalog.db` alone.
+            let left = block.recorded.left_out.as_ref().expect("recorded whole");
+            assert_eq!((left.files, left.bytes), (1, 77));
+            assert_eq!(
+                left.by[0].pattern.as_deref(),
+                Some(unit.left_out.0.as_str())
+            );
+            assert_eq!(
+                block.recorded.staged_by_tapectl.as_deref(),
+                Some(env!("CARGO_PKG_VERSION"))
+            );
+            assert!(block.recorded.snapshot_taken_at.is_some());
+            for (name, bytes) in members {
+                let path = unit.left_out.1.as_bytes();
+                assert!(
+                    !bytes.windows(path.len()).any(|w| w == path),
+                    "{name} of {}'s envelope names a path left out",
+                    unit.tenant
+                );
+            }
             assert_eq!(block.file_table.as_deref(), Some(table_name.as_str()));
             assert_eq!(block.id_map.as_deref(), Some(map_name.as_str()));
             let slices: Vec<(i64, bool)> = db_slices(&t.home().conn, unit.stage_set_id);
@@ -856,6 +888,9 @@ fn each_tenant_envelope_carries_its_own_tables_and_none_of_another_tenants() {
             .find(|s| s.id == unit.stage_set_id)
             .unwrap();
         assert!(set.stream_bytes.is_some_and(|b| b > 0));
+        let left = db::ontape_catalog::left_out(&conn, set.snapshot_id).unwrap();
+        assert_eq!(left.len(), 1, "one path, in the operator's catalog.db");
+        assert_eq!(left[0].path, unit.left_out.1);
         assert!(cat
             .slices
             .iter()
@@ -1132,6 +1167,10 @@ fn needles(t: &Tape) -> Vec<String> {
             needles.push(path.rsplit('/').next().unwrap().to_string());
             needles.push(sha256_hex(bytes));
         }
+        // What it left out: the pattern and the file (their positive control
+        // is `each_tenant_envelope_carries_its_own_tables...`).
+        needles.push(unit.left_out.0.clone());
+        needles.push(unit.left_out.1.rsplit('/').next().unwrap().to_string());
         for row in db::stage_files::load(conn, unit.stage_set_id).unwrap() {
             if let Some(h) = &row.sha256 {
                 needles.push(db::files::sha256_to_hex(h));

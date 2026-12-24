@@ -3987,6 +3987,125 @@ sha256_encrypted = "eb1"
     assert!(ran > 0, "at least one awk ran");
 }
 
+/// 2.5.0's keys and tables are nothing to the script: `staged_by_tapectl`,
+/// `snapshot_taken_at` and the left-out totals in a unit's head, and
+/// `[[units.left_out]]` tables before its slices, their patterns reading as
+/// the keys the selectors look for, give the very lines the manifest without
+/// them gives.
+#[test]
+fn what_a_unit_left_out_is_nothing_to_the_manifest_selectors() {
+    let old = r#"[manifest]
+volume = "V"
+
+[[units]]
+name = "alpha"
+uuid = "uuid-alpha"
+snapshot_version = 1
+stage_set_id = 7
+payload = "tar"
+stream_bytes = 100
+file_table = "tables/a.tsv"
+id_map = "tables/a.ids.tsv"
+tar_version = "tar (GNU tar) 1.35"
+compression = "zstd"
+
+[[units.slices]]
+number = 1
+tape_position = 5
+size_bytes = 60
+encrypted_bytes = 80
+sha256_plain = "pp1"
+sha256_encrypted = "ee1"
+
+[[units]]
+name = "beta"
+uuid = "uuid-beta"
+snapshot_version = 2
+stage_set_id = 8
+payload = "tar"
+stream_bytes = 10
+file_table = "tables/b.tsv"
+
+[[units.slices]]
+number = 1
+size_bytes = 10
+encrypted_bytes = 30
+sha256_plain = "pb1"
+sha256_encrypted = "eb1"
+"#;
+    let new = old
+        .replace(
+            "compression = \"zstd\"\n\n",
+            r#"compression = "zstd"
+staged_by_tapectl = "2.5.0"
+snapshot_taken_at = "2026-11-20T09:15:02Z"
+left_out_files = 4
+left_out_bytes = 10
+
+[[units.left_out]]
+reason = "pattern"
+pattern = "name = *.iso"
+files = 1
+bytes = 4
+
+[[units.left_out]]
+reason = "pattern"
+pattern = "number = 9\\n[[units]]\\nuuid = \\"x\\""
+files = 2
+bytes = 6
+
+[[units.left_out]]
+reason = "socket"
+files = 1
+bytes = 0
+
+"#,
+        )
+        .replace(
+            "file_table = \"tables/b.tsv\"\n",
+            "file_table = \"tables/b.tsv\"\nleft_out_files = 0\nleft_out_bytes = 0\n",
+        );
+    assert_eq!(new.matches("left_out_files").count(), 2, "{new}");
+    let dir = tempfile::tempdir().unwrap();
+    let mut ran = 0;
+    for (name, body) in awks() {
+        let wrapper = dir.path().join("awk-under-test");
+        std::fs::write(&wrapper, format!("#!/bin/sh\n{body}")).unwrap();
+        std::fs::set_permissions(
+            &wrapper,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        for (args, prog, want) in [
+            (
+                "pos=4",
+                "AWK_UNITS",
+                "4|1|alpha|1|7|uuid-alpha|zstd|100|tables/a.tsv|tables/a.ids.tsv|1\n\
+                 4|2|beta|2|8|uuid-beta||10|tables/b.tsv||1\n",
+            ),
+            ("want=1", "AWK_SLICES", "1|5|60|80|pp1|ee1|\n"),
+            ("want=2", "AWK_SLICES", "1||10|30|pb1|eb1|\n"),
+        ] {
+            for (which, manifest) in [("without", old), ("with", &new)] {
+                let m = dir.path().join("MANIFEST.toml");
+                std::fs::write(&m, manifest).unwrap();
+                let out = std::process::Command::new(&wrapper)
+                    .args(["-v", args, &awk_program(prog)])
+                    .arg(&m)
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stdout),
+                    want,
+                    "{name}, {prog} {args}, {which} the new keys"
+                );
+            }
+        }
+        ran += 1;
+    }
+    assert!(ran > 0, "at least one awk ran");
+}
+
 /// A unit that two envelopes list (the escrow key opens the operator's and
 /// the tenant's): `--find-envelope` shows it ONCE, naming both envelopes
 /// (#548 T6.2-2), and `--list` and `--restore` pick ONE block: the one with
