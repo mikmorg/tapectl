@@ -9,6 +9,7 @@ pub mod models;
 pub mod ontape_catalog;
 pub mod phase_timings;
 pub mod queries;
+pub mod search_index;
 pub mod snapshot_left_out;
 pub mod stage_files;
 pub mod stage_ids;
@@ -548,7 +549,7 @@ fn check_import_conn(
                 .collect::<rusqlite::Result<Vec<_>>>()
         })
         .map_err(|e| refuse(format!("it does not read as an SQLite database ({e})")))?;
-    if !(integrity.len() == 1 && integrity[0] == "ok") {
+    if search_index::integrity(&integrity) == search_index::Integrity::Damaged {
         let shown: Vec<&str> = integrity.iter().take(3).map(String::as_str).collect();
         let more = if integrity.len() > shown.len() {
             format!(" (and {} more)", integrity.len() - shown.len())

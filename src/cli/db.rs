@@ -232,6 +232,9 @@ pub fn run(
             // is already covered.
             let schema_pending = !crate::db::schema_is_current(conn)?;
             if json_output {
+                for note in &report.notes {
+                    crate::progress::say(&format!("note: {note}"));
+                }
                 let mut obj = serde_json::json!({
                     "integrity_ok": report.integrity_ok,
                     "issues": report.issues,
@@ -252,6 +255,9 @@ pub fn run(
                 for issue in &report.issues {
                     println!("  {issue}");
                 }
+                for note in &report.notes {
+                    println!("note: {note}");
+                }
             } else {
                 println!(
                     "fsck: integrity={}, issues={}, repaired={}",
@@ -265,6 +271,9 @@ pub fn run(
                 // Issue #530: each row deleted, as the event records it.
                 for row in &report.deleted {
                     println!("  deleted {row}");
+                }
+                for note in &report.notes {
+                    println!("note: {note}");
                 }
                 if schema_pending {
                     println!(
@@ -670,6 +679,7 @@ mod tests {
             repaired: 0,
             deleted: vec![],
             dry_run: false,
+            notes: vec![],
         };
         assert_eq!(fsck_exit_code(&report), crate::error::EXIT_SUCCESS);
     }
@@ -682,6 +692,7 @@ mod tests {
             repaired: 0,
             deleted: vec![],
             dry_run: false,
+            notes: vec![],
         };
         assert_eq!(fsck_exit_code(&report), crate::error::EXIT_ERROR);
     }
@@ -696,6 +707,7 @@ mod tests {
             repaired: 1,
             deleted: vec![],
             dry_run: false,
+            notes: vec![],
         };
         assert_eq!(fsck_exit_code(&report), crate::error::EXIT_ERROR);
     }
@@ -708,6 +720,7 @@ mod tests {
             repaired: 1,
             deleted: vec![],
             dry_run: false,
+            notes: vec![],
         };
         assert_eq!(fsck_exit_code(&report), crate::error::EXIT_WARNING);
     }
@@ -722,6 +735,7 @@ mod tests {
             repaired: 0,
             deleted: vec![],
             dry_run: false,
+            notes: vec![],
         };
         assert_eq!(fsck_exit_code(&report), crate::error::EXIT_WARNING);
     }

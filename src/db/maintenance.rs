@@ -11,7 +11,7 @@ use rusqlite::{params, Connection};
 use tracing::{info, warn};
 
 use crate::config::TapectlPaths;
-use crate::db::events;
+use crate::db::{events, search_index};
 use crate::error::{Result, TapectlError};
 pub use crate::policy::coverage::ReturnedToService;
 
@@ -281,7 +281,8 @@ fn backup_check_failure(file: &Path) -> Option<String> {
         Ok(rows)
     });
     match rows {
-        Ok(rows) if rows.len() == 1 && rows[0] == "ok" => None,
+        // An index that differs is made again from the copy's own tables.
+        Ok(rows) if search_index::integrity(&rows) != search_index::Integrity::Damaged => None,
         Ok(rows) => Some(rows.into_iter().take(3).collect::<Vec<_>>().join("; ")),
         Err(e) => Some(e.to_string()),
     }
@@ -1220,6 +1221,11 @@ fn copy_database_in_one_step(
 /// `repaired` counts deleted **rows**, not categories (it is rendered as
 /// "repaired=N", where a category count is close to meaningless).
 ///
+/// The file search index is compared with the paths it indexes
+/// ([`crate::db::search_index`]), which SQLite's integrity check does not do;
+/// `repair` makes it again, and since that loses nothing it is not counted in
+/// `repaired`.
+///
 /// `dry_run` (issue #247) only changes anything when `repair` is also true:
 /// the violation report above is computed either way (it is itself the
 /// "genuinely useful preview" issue #247 asks for), and a dry run simply
@@ -1237,7 +1243,10 @@ pub fn db_fsck(conn: &Connection, repair: bool, dry_run: bool) -> Result<FsckRep
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         rows.collect::<std::result::Result<_, _>>()?
     };
-    report.integrity_ok = integrity.len() == 1 && integrity[0] == "ok";
+    // What it says of the file search index is no damage to the catalog's own
+    // tables: that is one finding of its own, below.
+    let integrity_said = search_index::integrity(&integrity);
+    report.integrity_ok = integrity_said != search_index::Integrity::Damaged;
     if !report.integrity_ok {
         for line in &integrity {
             report.issues.push(format!("integrity_check: {line}"));
@@ -1247,6 +1256,34 @@ pub fn db_fsck(conn: &Connection, repair: bool, dry_run: bool) -> Result<FsckRep
     // Foreign-key check — schema-derived, covers every declared edge (issue
     // #177). Run regardless of the integrity_check outcome above.
     report.issues.extend(foreign_key_check_issues(conn)?);
+
+    // A catalog SQLite calls damaged is not asked more: a damaged page can
+    // answer anything.
+    let mut index_differs = None;
+    if report.integrity_ok {
+        index_differs = if integrity_said == search_index::Integrity::Ok {
+            match search_index::check(conn)? {
+                search_index::Answer::Agrees => None,
+                search_index::Answer::Differs(counts) => Some(counts),
+                search_index::Answer::CountsAgreeOnly => {
+                    report
+                        .notes
+                        .push("search index: not checked in full, the catalog is busy".into());
+                    None
+                }
+            }
+        } else {
+            Some(search_index::counts(conn)?)
+        };
+        if let Some(counts) = index_differs {
+            report.issues.push(search_index::finding(counts));
+        }
+    } else {
+        report.notes.push(
+            "the file search index was not checked: the catalog fails SQLite's integrity check"
+                .into(),
+        );
+    }
 
     // Issue #530 (ADR-0012 item 249): a repair deletes every row
     // `pragma_foreign_key_check` names, and on a catalog SQLite itself calls
@@ -1278,37 +1315,68 @@ pub fn db_fsck(conn: &Connection, repair: bool, dry_run: bool) -> Result<FsckRep
     if repair && dry_run {
         report.dry_run = true;
     } else if repair {
+        // First, and with no question: it loses nothing.
+        if let Some(counts) = index_differs {
+            rebuild_search_index(conn, counts).map_err(|e| repair_failed(&e, &report.issues))?;
+            report
+                .notes
+                .push("the file search index was rebuilt from the catalog's paths".into());
+        }
         match repair_foreign_key_violations(conn) {
             Ok((repaired, deleted)) => {
                 report.repaired = repaired;
                 report.deleted = deleted;
             }
-            Err(e) => {
-                // The pre-repair findings are already in `report.issues` —
-                // attach them so a failed repair never surfaces a bare
-                // "FOREIGN KEY constraint failed" with no context (issue
-                // #177 Defect 3). After the fix above this path should be
-                // unreachable for FK reasons; it stays as the belt.
-                let issues_text = if report.issues.is_empty() {
-                    "(none)".to_string()
-                } else {
-                    report.issues.join("; ")
-                };
-                let text =
-                    format!("db fsck --repair failed: {e}. pre-repair issues: {issues_text}");
-                // Finding T6, `db::busy` rule 4: a busy catalog is not a
-                // verdict, and `main` exits 75 ("run it again") for it only
-                // when it stays a busy error. The repair rolled back.
-                return Err(if crate::db::busy::is_busy_error(&e) {
-                    TapectlError::CatalogBusy(text)
-                } else {
-                    TapectlError::Other(text)
-                });
-            }
+            Err(e) => return Err(repair_failed(&e, &report.issues)),
         }
     }
 
     Ok(report)
+}
+
+/// The error of a repair that could not be made. The pre-repair findings go
+/// with it, so a failed repair never surfaces a bare "FOREIGN KEY constraint
+/// failed" with no context (issue #177 Defect 3). That path should be
+/// unreachable for foreign-key reasons; it stays as the belt.
+fn repair_failed(e: &TapectlError, issues: &[String]) -> TapectlError {
+    let issues_text = if issues.is_empty() {
+        "(none)".to_string()
+    } else {
+        issues.join("; ")
+    };
+    let text = format!("db fsck --repair failed: {e}. pre-repair issues: {issues_text}");
+    // Finding T6, `db::busy` rule 4: a busy catalog is not a verdict, and
+    // `main` exits 75 ("run it again") for it only when it stays a busy
+    // error. The repair rolled back.
+    if crate::db::busy::is_busy_error(e) {
+        TapectlError::CatalogBusy(text)
+    } else {
+        TapectlError::Other(text)
+    }
+}
+
+/// Make the file search index again, with its `db_fsck_repair` event.
+fn rebuild_search_index(conn: &Connection, counts: search_index::Counts) -> Result<()> {
+    let tx = crate::db::busy::immediate_tx(conn)?;
+    search_index::rebuild(&tx)?;
+    events::log_event(
+        &tx,
+        "system",
+        0,
+        None,
+        "db_fsck_repair",
+        None,
+        None,
+        None,
+        Some(&format!(
+            "rebuilt the file search index ({}, {} were indexed)",
+            crate::render::plural(counts.paths, "path", "paths"),
+            counts.indexed
+        )),
+        None,
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Read `pragma_foreign_key_check` and render one `issues` line per
@@ -1564,6 +1632,10 @@ pub struct FsckReport {
     /// `--repair` at all, so this is the one field that tells `cli::db::run`
     /// which of those two zero-repair cases it is looking at.
     pub dry_run: bool,
+    /// What the operator is told beside the findings: a check not made in
+    /// full, or what a repair did that deleted nothing. Not findings: they
+    /// change no exit code, and `--json` puts them on stderr.
+    pub notes: Vec<String>,
 }
 
 /// Recursively copy `src` into `dst`, creating `dst` and every directory
@@ -3869,5 +3941,156 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM writes", [], |r| r.get(0))
             .unwrap();
         assert_eq!(left, 2, "nothing was deleted");
+    }
+
+    /// A catalog in a file with the unit `photos` and three paths in its
+    /// search index.
+    fn indexed_catalog(dir: &TempDir) -> std::path::PathBuf {
+        let path = dir.path().join("tapectl.db");
+        let conn = crate::db::open(&path).unwrap();
+        conn.execute_batch(
+            "INSERT INTO tenants (id, name) VALUES (1, 'acme');
+             INSERT INTO units (id, uuid, name, tenant_id) VALUES (1, 'u-1', 'photos', 1);
+             INSERT INTO paths (unit_id, path) VALUES (1, 'a/cat.jpg'), (1, 'a/dog.jpg'),
+                                                      (1, 'b/bird.jpg');",
+        )
+        .unwrap();
+        path
+    }
+
+    fn found_by_search(conn: &Connection, word: &str) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM paths_fts WHERE paths_fts MATCH ?1",
+            [word],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// The search index emptied, wrong in one word with the right count, and
+    /// damaged in itself: each is one finding in the operator's words, no
+    /// integrity failure, and mended by `--repair`, which deletes nothing.
+    #[test]
+    fn fsck_finds_an_emptied_search_index() {
+        for (spoil, indexed) in [
+            ("INSERT INTO paths_fts(paths_fts) VALUES('delete-all')", 0),
+            (
+                "INSERT INTO paths_fts(paths_fts, rowid, path) VALUES('delete', 1, 'a/cat.jpg');
+                 INSERT INTO paths_fts(rowid, path) VALUES (1, 'a/cow.jpg')",
+                3,
+            ),
+            (
+                "DELETE FROM paths_fts_idx; DELETE FROM paths_fts_data WHERE id > 10",
+                3,
+            ),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let conn = crate::db::open(&indexed_catalog(&dir)).unwrap();
+            assert!(db_fsck(&conn, false, false).unwrap().issues.is_empty());
+            conn.execute_batch(spoil).unwrap();
+
+            let report = db_fsck(&conn, false, false).unwrap();
+            assert!(report.integrity_ok, "{spoil}: {:?}", report.issues);
+            assert_eq!(
+                report.issues,
+                vec![format!(
+                    "the file search index does not match the catalog's paths (3 paths, {indexed} \
+                     indexed): searches miss files. `tapectl db fsck --repair` rebuilds it; \
+                     nothing is lost"
+                )],
+                "{spoil}"
+            );
+
+            let previewed = db_fsck(&conn, true, true).unwrap();
+            assert_eq!(
+                previewed.issues.len(),
+                1,
+                "{spoil}: a dry run mends nothing"
+            );
+            let repaired = db_fsck(&conn, true, false).unwrap();
+            assert_eq!(
+                (repaired.repaired, repaired.deleted.len()),
+                (0, 0),
+                "{spoil}"
+            );
+            assert!(repaired.notes.iter().any(|n| n.contains("was rebuilt")));
+            assert!(db_fsck(&conn, false, false).unwrap().issues.is_empty());
+            assert_eq!(found_by_search(&conn, "cat"), 1, "{spoil}");
+            let events: Vec<String> = conn
+                .prepare("SELECT details FROM events WHERE action = 'db_fsck_repair'")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap();
+            assert_eq!(events.len(), 1, "{spoil}: {events:?}");
+            assert!(
+                events[0].contains("rebuilt the file search index"),
+                "{events:?}"
+            );
+        }
+    }
+
+    /// FTS5 and SQLite both say "malformed" of an index that can be made
+    /// again: nothing that reaches the operator does.
+    #[test]
+    fn the_word_malformed_never_reaches_the_operator() {
+        let dir = TempDir::new().unwrap();
+        let conn = crate::db::open(&indexed_catalog(&dir)).unwrap();
+        conn.execute_batch("DELETE FROM paths_fts_idx; DELETE FROM paths_fts_data WHERE id > 10")
+            .unwrap();
+        // The control: SQLite itself says it, or "corruption", of the index.
+        let raw: String = conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            raw.contains("malformed") || raw.contains("corruption"),
+            "{raw}"
+        );
+        // A copy of it is whole but for the index, and goes back in: an
+        // older one in its place would lose records for nothing.
+        let copy = dir.path().join("copy.db");
+        conn.execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+            .unwrap();
+        assert_eq!(backup_check_failure(&copy), None);
+        assert!(crate::db::check_import_source(&copy).is_ok());
+        for (repair, dry_run) in [(false, false), (true, true), (true, false)] {
+            let report = db_fsck(&conn, repair, dry_run).unwrap();
+            assert!(!report.issues.is_empty());
+            for line in report.issues.iter().chain(&report.notes) {
+                assert!(!line.contains("malformed"), "{line}");
+                assert!(!line.contains("corruption"), "{line}");
+            }
+        }
+    }
+
+    /// Beside a command that is writing, the full comparison is left out and
+    /// said so, at once; the counts are compared all the same.
+    #[test]
+    fn fsck_beside_a_writer_does_not_wait() {
+        let dir = TempDir::new().unwrap();
+        let path = indexed_catalog(&dir);
+        let conn = crate::db::open(&path).unwrap();
+        let writer = crate::db::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let started = std::time::Instant::now();
+        let report = db_fsck(&conn, false, false).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert_eq!(
+            report.notes,
+            vec!["search index: not checked in full, the catalog is busy"]
+        );
+        writer.execute_batch("ROLLBACK").unwrap();
+        let wait: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(wait, 5000, "the connection waits for a lock again");
+        conn.execute_batch("INSERT INTO paths_fts(paths_fts) VALUES('delete-all')")
+            .unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let report = db_fsck(&conn, false, false).unwrap();
+        assert_eq!(report.issues.len(), 1, "{:?}", report.issues);
+        writer.execute_batch("ROLLBACK").unwrap();
     }
 }
