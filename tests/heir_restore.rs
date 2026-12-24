@@ -3996,6 +3996,8 @@ sha256_encrypted = "eb1"
 fn what_a_unit_left_out_is_nothing_to_the_manifest_selectors() {
     let old = r#"[manifest]
 volume = "V"
+tenant = "t"
+created_at = "2026-11-20T09:15:02Z"
 
 [[units]]
 name = "alpha"
