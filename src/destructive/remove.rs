@@ -59,6 +59,73 @@ pub(crate) struct Removed {
     pub(crate) stranded: Vec<PathBuf>,
 }
 
+/// One thing that keeps a unit from being removed.
+pub(crate) struct Holder {
+    /// The phrase the refusal says.
+    what: String,
+    /// A write that put none of the unit's slices on tape, which `snapshot
+    /// delete` takes with its version.
+    nothing_on_tape: Option<NothingOnTape>,
+}
+
+struct NothingOnTape {
+    version: i64,
+    /// The volume whose session is still open: `volume abort` ends it, and
+    /// `snapshot delete` refuses before that. `None` for an aborted one.
+    open_on: Option<String>,
+}
+
+impl Holder {
+    fn on_record(what: String) -> Self {
+        Holder {
+            what,
+            nothing_on_tape: None,
+        }
+    }
+}
+
+/// The way on for a unit only such writes hold ([`NothingOnTape`]), the
+/// commands in order; empty when anything else holds it, and no command here
+/// may end that.
+fn way_on(conn: &Connection, unit: &Unit, held: &[Holder]) -> Result<String> {
+    let Some(writes) = held
+        .iter()
+        .map(|h| h.nothing_on_tape.as_ref())
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(String::new());
+    };
+    let name = crate::unit::shell_word(&unit.name);
+    let mut steps: Vec<String> = Vec::new();
+    for label in writes.iter().filter_map(|w| w.open_on.as_deref()) {
+        steps.push(format!(
+            "tapectl volume abort {}",
+            crate::unit::shell_word(label)
+        ));
+    }
+    for w in &writes {
+        let staged: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM stage_sets ss JOIN snapshots s ON s.id = ss.snapshot_id
+                             WHERE s.unit_id = ?1 AND s.version = ?2 AND ss.status = 'staged')",
+            params![unit.id, w.version],
+            |r| r.get(0),
+        )?;
+        steps.push(format!(
+            "tapectl snapshot delete {name} --version {}{}",
+            w.version,
+            if staged { " --force" } else { "" }
+        ));
+    }
+    steps.push(format!("tapectl unit remove {name}"));
+    let mut seen = std::collections::HashSet::new();
+    steps.retain(|s| seen.insert(s.clone()));
+    Ok(format!(
+        "\nNone of these writes put a slice of it on tape, so the way on is to give each up with \
+         its version (an abort ends the whole session, every unit in it), then this again:\n  {}",
+        steps.join("\n  ")
+    ))
+}
+
 /// Each thing that keeps unit `unit_id` from being removed, one phrase each;
 /// empty when `unit remove` takes it. The one predicate: `audit` names the
 /// command only where this is empty.
@@ -74,7 +141,7 @@ pub(crate) struct Removed {
 /// `writes` row for it. That mark ends when a rebuild of the tape finds the
 /// version the same, whose `writes` row then holds the unit, or when the
 /// volume is given up.
-pub(crate) fn holders(conn: &Connection, unit_id: i64) -> Result<Vec<String>> {
+pub(crate) fn holders(conn: &Connection, unit_id: i64) -> Result<Vec<Holder>> {
     let writes: Vec<(i64, String, String, bool)> = conn
         .prepare(
             "SELECT s.version, v.label, w.status,
@@ -90,10 +157,10 @@ pub(crate) fn holders(conn: &Connection, unit_id: i64) -> Result<Vec<String>> {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })?
         .collect::<std::result::Result<_, _>>()?;
-    let mut held: Vec<String> = writes
+    let mut held: Vec<Holder> = writes
         .into_iter()
         .filter(|(_, _, status, touched)| status != "failed" || *touched)
-        .map(|(version, label, status, _)| {
+        .map(|(version, label, status, touched)| {
             let what = match status.as_str() {
                 "completed" => "written to volume",
                 "range" => "a range of its slices written to volume",
@@ -103,7 +170,16 @@ pub(crate) fn holders(conn: &Connection, unit_id: i64) -> Result<Vec<String>> {
                 "aborted" => "an aborted write on volume",
                 _ => "a failed write that reached volume",
             };
-            format!("v{version}: {what} \"{label}\"")
+            let open = matches!(status.as_str(), "planned" | "interrupted");
+            Holder {
+                what: format!("v{version}: {what} \"{label}\""),
+                nothing_on_tape: (!touched && (open || status == "aborted")).then(|| {
+                    NothingOnTape {
+                        version,
+                        open_on: open.then(|| label.clone()),
+                    }
+                }),
+            }
         })
         .collect();
 
@@ -115,11 +191,11 @@ pub(crate) fn holders(conn: &Connection, unit_id: i64) -> Result<Vec<String>> {
             .into_iter()
             .filter(|c| c.unit_uuid == uuid)
             .map(|c| {
-                format!(
+                Holder::on_record(format!(
                     "v{}: volume \"{}\" holds a version of that number that is not the \
                      catalog's; `tapectl audit` says how to read it and how that ends",
                     c.version, c.volume
-                )
+                ))
             }),
     );
 
@@ -133,7 +209,9 @@ pub(crate) fn holders(conn: &Connection, unit_id: i64) -> Result<Vec<String>> {
         .collect::<std::result::Result<_, _>>()?;
     for (set, version, status) in sets {
         if status == "staging" && crate::staging::lock::stage_live(conn, set) {
-            held.push(format!("v{version}: a stage of it is running now"));
+            held.push(Holder::on_record(format!(
+                "v{version}: a stage of it is running now"
+            )));
         }
     }
     Ok(held)
@@ -174,8 +252,12 @@ pub(crate) fn plan_remove(
         return Err(TapectlError::Other(format!(
             "cannot remove unit \"{unit_name}\": this is only for a unit the catalog has no \
              record of on any tape, and the catalog is the record of what a tape holds. No flag overrides it, \
-             and nothing was changed. What holds it:\n  {}",
-            held.join("\n  ")
+             and nothing was changed. What holds it:\n  {}{}",
+            held.iter()
+                .map(|h| h.what.as_str())
+                .collect::<Vec<_>>()
+                .join("\n  "),
+            way_on(conn, &unit, &held)?
         )));
     }
 
@@ -583,6 +665,53 @@ mod tests {
             plan_remove(&conn, &config, "nobody"),
             Err(TapectlError::UnitNotFound(_))
         ));
+    }
+
+    /// A write that put nothing on tape is refused like any other, and the
+    /// refusal names the commands that end it, which do: the session given up
+    /// where it is still open, its version deleted, then the removal. A write
+    /// that reached the tape, or anything else beside it, has none.
+    #[test]
+    fn a_write_that_put_nothing_on_tape_names_the_way_on() {
+        const ABORT: &str = "\n  tapectl volume abort L-1";
+        const DELETE: &str = "\n  tapectl snapshot delete unit1 --version 2 --force\n  \
+                              tapectl unit remove unit1";
+        let dir = tempfile::tempdir().unwrap();
+        let (conn, config) = (catalog(), config(dir.path()));
+        seed(&conn, dir.path(), 1);
+        conn.execute_batch("UPDATE write_positions SET status = 'pending'")
+            .unwrap();
+        for (status, abort) in [("planned", true), ("interrupted", true), ("aborted", false)] {
+            conn.execute("UPDATE writes SET status = ?1", [status])
+                .unwrap();
+            let said = refusal(&conn, &config, "unit1");
+            assert!(said.ends_with(DELETE), "{status}: {said}");
+            assert_eq!(said.contains(ABORT), abort, "{status}: {said}");
+        }
+        for (status, slice) in [("aborted", "written"), ("completed", "written")] {
+            conn.execute("UPDATE writes SET status = ?1", [status])
+                .unwrap();
+            conn.execute("UPDATE write_positions SET status = ?1", [slice])
+                .unwrap();
+            let said = refusal(&conn, &config, "unit1");
+            assert!(!said.contains("way on"), "{status}: {said}");
+        }
+
+        // As it says.
+        conn.execute_batch(
+            "UPDATE writes SET status = 'planned'; UPDATE write_positions SET status = 'pending'",
+        )
+        .unwrap();
+        crate::volume::write::volume_abort(&conn, "L-1", true).unwrap();
+        let delete = super::super::snapshot::plan_delete(&conn, "unit1", 2, true).unwrap();
+        super::super::snapshot::apply_delete(&conn, delete).unwrap();
+        let plan = plan_remove(&conn, &config, "unit1").unwrap();
+        done(apply_remove(&conn, &config, &plan).unwrap());
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM units", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
     }
 
     /// A volume a rebuild marked as holding other content under the unit's
