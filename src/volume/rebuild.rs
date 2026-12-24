@@ -501,7 +501,7 @@ pub struct RebuildReport {
     /// rebuild from. Sorted by label.
     pub index_volumes_missing: Vec<IndexedVolume>,
     /// The versions on this tape this run did not record as the catalog's
-    /// (r33): each is marked ([`VERSION_CONFLICT_EVENT`]) and said on every
+    /// (r33): each is marked ([`crate::db::marks`]) and said on every
     /// run. A refused unit is in `refused_units` and marked too.
     pub version_conflicts: Vec<VersionConflict>,
     /// The marks this run answered: the tape's version is the catalog's now.
@@ -511,7 +511,7 @@ pub struct RebuildReport {
 /// A version a tape holds that the catalog does not hold as that tape's (r33,
 /// the CTO's ruling of 2026-12-22): the catalog holds the unit's version of
 /// that number with other content, or cannot tell, or refused the unit. One
-/// per [`VERSION_CONFLICT_EVENT`] row.
+/// per mark ([`crate::db::marks::Kind::VersionConflict`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VersionConflict {
     /// The volume's label.
@@ -2240,68 +2240,45 @@ pub fn seal_unreadable_recorded(conn: &Connection, volume_id: i64) -> Result<boo
     )?)
 }
 
-/// The `events.action` a rebuild records on a volume for a version of the
-/// tape it did not record as the catalog's (r33, the CTO's ruling of
-/// 2026-12-22). `field` is the tape's unit uuid, a space and the tape's name
-/// for the unit; `old_value` the version; `new_value` the verdict
-/// ([`VersionConflict::verdict`]); `details` what was found.
+/// The `events.action` a rebuild logs on a volume for a version of the tape
+/// it did not record as the catalog's (r33, the CTO's ruling of 2026-12-22).
+/// `field` is the tape's unit uuid, a space and the tape's name for the unit;
+/// `old_value` the version; `new_value` the verdict
+/// ([`VersionConflict::verdict`]); `details` what was found. The log alone:
+/// what is still open is a mark ([`crate::db::marks`]).
 pub const VERSION_CONFLICT_EVENT: &str = "version_conflict";
 
-/// The `events.action` of the rebuild that answers a [`VERSION_CONFLICT_EVENT`]
-/// of the same `field` and `old_value`: it found the tape's version the same
-/// as the catalog's, and recorded it.
+/// The `events.action` of the rebuild that settles that mark: it found the
+/// tape's version the same as the catalog's, and recorded it.
 pub const VERSION_CONFLICT_SETTLED_EVENT: &str = "version_conflict_settled";
 
-/// The marks still open: every volume's when `volume_id` is `None`. A mark is
-/// open while it is the newest row of its volume, unit and version among the
-/// two actions, and the volume is not given up
-/// ([`crate::policy::coverage::given_up`]). Giving the volume up writes
-/// nothing here, so a volume `volume unretire` returns to service has its
-/// marks open again. The one reader of these rows: no command reads `events`
-/// for them itself.
+impl VersionConflict {
+    /// The conflict `mark` is, or `None` for a mark of another kind and for
+    /// one on a volume given up ([`crate::policy::coverage::given_up`]).
+    /// Giving the volume up writes nothing to the mark, so a volume `volume
+    /// unretire` returns to service has its marks again.
+    pub(crate) fn of(mark: &crate::db::marks::OpenMark) -> Option<VersionConflict> {
+        if mark.kind != crate::db::marks::Kind::VersionConflict || mark.given_up {
+            return None;
+        }
+        Some(VersionConflict {
+            volume: mark.label.clone()?,
+            unit: mark.subject_name.clone(),
+            unit_uuid: mark.subject.clone(),
+            version: mark.version?,
+            verdict: mark.verdict.clone(),
+            details: mark.detail.clone(),
+        })
+    }
+}
+
+/// The conflicts still open: every volume's when `volume_id` is `None`.
 pub fn version_conflicts_pending(
     conn: &Connection,
     volume_id: Option<i64>,
 ) -> Result<Vec<VersionConflict>> {
-    // Every volume's marks are found by the action's index, one volume's by
-    // the entity's: never a walk of every volume's events.
-    let (by, scope) = match volume_id {
-        None => ("INDEXED BY idx_events_action_timestamp", "?1 IS NULL"),
-        Some(_) => ("", "e.entity_id = ?1"),
-    };
-    let sql = format!(
-        "SELECT v.label, e.field, e.old_value, e.new_value, COALESCE(e.details, '')
-           FROM events e {by} JOIN volumes v ON v.id = e.entity_id
-          WHERE e.entity_type = 'volume' AND e.action = ?2
-            AND {scope} AND NOT ({})
-            AND NOT EXISTS(SELECT 1 FROM events p
-                            WHERE p.entity_type = 'volume' AND p.entity_id = e.entity_id
-                              AND p.action IN (?2, ?3) AND p.field = e.field
-                              AND p.old_value = e.old_value AND p.id > e.id)
-          ORDER BY v.label, e.id",
-        crate::policy::coverage::given_up("v")
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(
-        params![
-            volume_id,
-            VERSION_CONFLICT_EVENT,
-            VERSION_CONFLICT_SETTLED_EVENT
-        ],
-        |r| {
-            let (field, version): (String, String) = (r.get(1)?, r.get(2)?);
-            let (uuid, unit) = field.split_once(' ').unwrap_or((field.as_str(), ""));
-            Ok(VersionConflict {
-                volume: r.get(0)?,
-                unit: unit.to_string(),
-                unit_uuid: uuid.to_string(),
-                version: version.parse().unwrap_or(0),
-                verdict: r.get(3)?,
-                details: r.get(4)?,
-            })
-        },
-    )?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let marks = crate::db::marks::open(conn, volume_id)?;
+    Ok(marks.iter().filter_map(VersionConflict::of).collect())
 }
 
 /// A mark as a rebuild leaves it, on the volume `label`, for the tests of
@@ -2313,25 +2290,26 @@ pub(crate) fn mark_for_test(conn: &Connection, label: &str, verdict: &str) {
             r.get(0)
         })
         .unwrap();
-    crate::db::events::log_event(
+    crate::db::marks::raise(
         conn,
-        "volume",
-        id,
-        Some(label),
-        VERSION_CONFLICT_EVENT,
-        Some("uuid-other photos"),
-        Some("3"),
-        Some(verdict),
-        Some("1 path differs in size"),
-        None,
+        &crate::db::marks::Raise {
+            kind: crate::db::marks::Kind::VersionConflict,
+            volume_id: Some(id),
+            subject: "uuid-other",
+            subject_name: "photos",
+            version: Some(3),
+            verdict,
+            detail: "1 path differs in size",
+            by: "catalog rebuild",
+        },
     )
     .unwrap();
 }
 
-/// Record `found` on its volume, or, with `None`, answer the open mark of
-/// that unit and version. Nothing is written when the newest row already
-/// says the same: a second rebuild of the tape does not double its mark.
-/// Returns whether a row was written.
+/// Mark `found` on its volume, or, with `None`, settle the open mark of that
+/// unit and version; either way log it. Nothing is written when the mark is
+/// open with that verdict already: a second rebuild of the tape does not
+/// double its mark, nor its event. Returns whether anything was written.
 fn mark_version(
     tx: &Connection,
     volume_id: i64,
@@ -2339,45 +2317,53 @@ fn mark_version(
     unit: &envelope::ManifestUnit,
     found: Option<(&str, &str)>,
 ) -> Result<bool> {
-    let field = format!("{} {}", unit.uuid, unit.name);
-    let version = unit.snapshot_version.to_string();
-    let newest: Option<(String, String)> = tx
-        .query_row(
-            "SELECT action, COALESCE(new_value, '') FROM events
-              WHERE entity_type = 'volume' AND entity_id = ?1 AND action IN (?2, ?3)
-                AND field = ?4 AND old_value = ?5
-              ORDER BY id DESC LIMIT 1",
-            params![
+    use crate::db::marks;
+    const BY: &str = "catalog rebuild";
+    let version = i64::from(unit.snapshot_version);
+    let (written, action, verdict, details) = match found {
+        Some((verdict, detail)) => (
+            marks::raise(
+                tx,
+                &marks::Raise {
+                    kind: marks::Kind::VersionConflict,
+                    volume_id: Some(volume_id),
+                    subject: &unit.uuid,
+                    subject_name: &unit.name,
+                    version: Some(version),
+                    verdict,
+                    detail,
+                    by: BY,
+                },
+            )?,
+            VERSION_CONFLICT_EVENT,
+            verdict,
+            detail,
+        ),
+        None => (
+            marks::settle(
+                tx,
+                marks::Kind::VersionConflict,
                 volume_id,
-                VERSION_CONFLICT_EVENT,
-                VERSION_CONFLICT_SETTLED_EVENT,
-                field,
-                version
-            ],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let open = newest
-        .as_ref()
-        .filter(|(action, _)| action == VERSION_CONFLICT_EVENT);
-    let (action, verdict, details) = match (found, open) {
-        (Some((verdict, _)), Some((_, marked))) if marked == verdict => return Ok(false),
-        (Some((verdict, details)), _) => (VERSION_CONFLICT_EVENT, verdict, details),
-        (None, None) => return Ok(false),
-        (None, Some(_)) => (
+                &unit.uuid,
+                version,
+                BY,
+            )?,
             VERSION_CONFLICT_SETTLED_EVENT,
             "same",
             "a rebuild of this tape found the version the same as the catalog's and recorded it",
         ),
     };
+    if !written {
+        return Ok(false);
+    }
     crate::db::events::log_event(
         tx,
         "volume",
         volume_id,
         Some(label),
         action,
-        Some(&field),
-        Some(&version),
+        Some(&format!("{} {}", unit.uuid, unit.name)),
+        Some(&version.to_string()),
         Some(verdict),
         Some(details),
         None,

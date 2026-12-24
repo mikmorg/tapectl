@@ -4,6 +4,7 @@ pub mod events;
 pub mod export;
 pub mod files;
 pub mod maintenance;
+pub mod marks;
 pub mod models;
 pub mod ontape_catalog;
 pub mod phase_timings;
