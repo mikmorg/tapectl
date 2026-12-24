@@ -163,7 +163,8 @@ pub const EXIT_CODE_TABLE: &[ExitCodeRow] = &[
          life); `unit check-integrity` (a damaged or missing file); `unit discover` (a folder \
          refused or failed); `restore raw-volume` (a \
          damaged tape, every file named dumped and checked); `catalog rebuild` (a unit's \
-         name or owner disagrees with the catalog's, left as it is)",
+         name or owner disagrees with the catalog's, left as it is, or a version on the tape \
+         is not the catalog's version of that number)",
     ),
     exit_row(
         EXIT_ERROR,

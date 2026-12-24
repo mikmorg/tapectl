@@ -774,9 +774,9 @@ copy made with `TAPECTL_BACKUP_INCLUDE_KEYS=1` has a `tapectl-<stamp>.keys/`
 directory beside it; copy its files into `keys/` (owner `tapectl`, mode 0600)
 if the home's own `keys/` is what was lost.
 
-**An older backup forgets what happened after it, and the import does not ask.**
-A volume retired, erased or quarantined since the backup counts as a live copy
-again, and a tape written since is unknown to the catalog, so a snapshot made
+**An older backup forgets what happened after it.** A volume retired, erased or
+quarantined since the backup counts as a live copy again: the import lists those
+it can see before it asks, and `audit` names them until `db settle-import`. And a tape written since is unknown to the catalog, so a snapshot made
 before that tape is rebuilt can take a version number the tape already holds for
 other content. Before any `snapshot create`, `stage create`, `collection run`,
 `unit remove`, `volume retire` or `cartridge erase` (hold any scheduled `collection run`

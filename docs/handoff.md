@@ -25,8 +25,8 @@ work needs a person, and which does not?** What 2.0.0 changes is in
 [releases/2.1.1.md](releases/2.1.1.md), what 2.2.0 changes after that (post-quantum keys) in
 [releases/2.2.0.md](releases/2.2.0.md), what 2.3.0 changes after that (the review's fixes) in
 [releases/2.3.0.md](releases/2.3.0.md), what 2.4.0 changes after that (the second review's
-fixes) in [releases/2.4.0.md](releases/2.4.0.md), and what 2.5.0 changes last in its release
-notes, written when it is tagged; what each step creates on the host is in
+fixes) in [releases/2.4.0.md](releases/2.4.0.md), and what 2.5.0 changes last in
+[releases/2.5.0.md](releases/2.5.0.md); what each step creates on the host is in
 [install.md](install.md).
 
 ## History: the 1.x steps
@@ -459,7 +459,7 @@ Send the coordinator the session's output (step 7's excepted) for the run record
 | What 2.2.0 changes after that (post-quantum keys) | [releases/2.2.0.md](releases/2.2.0.md) |
 | What 2.3.0 changes after that (the review's fixes) | [releases/2.3.0.md](releases/2.3.0.md) |
 | What 2.4.0 changes after that (the second review's fixes) | [releases/2.4.0.md](releases/2.4.0.md) |
-| What 2.5.0 changes last (the deepenings and the review loop's fixes; the production release) | its release notes, `docs/releases/2.5.0.md`, written at the tag |
+| What 2.5.0 changes last (the deepenings and the review loop's fixes; the production release) | [releases/2.5.0.md](releases/2.5.0.md) |
 | The format, byte by byte | `docs/design/volume-format-v3.md` |
 | The build, task by task, and the acceptance run | `docs/design/v3-implementation-plan.md` (Stage 7) |
 | The coordinator's own entry | `docs/coordinator-handoff.md` |

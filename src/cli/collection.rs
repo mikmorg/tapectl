@@ -220,7 +220,8 @@ pub enum CollectionCommands {
     /// the order 6 > 5 > 4 > 3 > 2 > 0 (6 quarantined, 5 aborted, 4
     /// interrupted, 3 confirm inconclusive, 2 nothing written, 0 sealed and
     /// confirmed); 1 when every copy sealed but a unit was refused (its
-    /// dotfile or a folder of its source cannot be read); 75 when the catalog was busy before
+    /// dotfile or a folder of its source cannot be read, or it is too large
+    /// to stage); 75 when the catalog was busy before
     /// anything was written.
     #[command(after_long_help = COLLECTION_RUN_EXAMPLES)]
     Run {

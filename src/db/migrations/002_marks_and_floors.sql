@@ -213,9 +213,10 @@ ALTER TABLE snapshots ADD COLUMN left_out_recorded INTEGER NOT NULL DEFAULT 0
 ALTER TABLE stage_sets ADD COLUMN tapectl_version TEXT;
 
 -- ---------------------------------------------------------------------------
--- The proof that a staging's slices were decrypted as they were staged. No
--- code fills it yet; a tape carries what is here. NULL: not recorded. A JSON array: every slice
--- was, and the array lists the public keys whose key file opened them all.
+-- The proof that a staging's slices were decrypted as they were staged, which
+-- `stage create` records and a tape carries. NULL: not recorded. A JSON array:
+-- every slice was, and the array lists the public keys whose key file opened
+-- them all.
 -- ---------------------------------------------------------------------------
 
 ALTER TABLE stage_sets ADD COLUMN decrypt_proof TEXT
