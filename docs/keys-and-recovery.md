@@ -285,7 +285,7 @@ file:
 | Tape file | Encrypted to | Contains |
 |---|---|---|
 | File 0 ID thunk, File 1 guide, File 2 `RESTORE.sh`, File 3 front index, last-file seal marker | nobody (plaintext) | label, layout, sizes and ciphertext hashes. No names, no content |
-| Tenant envelope, one per tenant on the tape | that tenant's active keys **+** operator's active keys **+** escrow (keys active when the volume was written) | `MANIFEST.toml` (units, slice positions, plain and encrypted hashes), `RECOVERY.md`, each unit's file table (every file's path, slice and sha256) and id map, and the index of the archive |
+| Tenant envelope, one per tenant on the tape | that tenant's active keys **+** operator's active keys **+** escrow (keys active when the volume was written) | `MANIFEST.toml` (units, slice positions, plain and encrypted hashes; from 2.5.0, when each version was taken and what it left out), `RECOVERY.md`, each unit's file table (every file's path, slice and sha256) and id map, and the index of the archive |
 | Operator envelope and its backup | operator's active keys **+** escrow | the same for *every* tenant on the tape, plus `PLAN.toml` and `catalog.db` (ownership and escrow receipts, used by `catalog rebuild`) |
 | Tenant envelope backup, one per tenant envelope (tapes from 1.1.0) | as the tenant envelope | the same bytes as the tenant envelope it copies; `RESTORE.sh` and `catalog rebuild` read it only when that envelope is damaged or will not read; a tenant envelope unreadable in both copies does not stop a rebuild when the operator envelope's catalog.db names each unit's owner |
 | Data slice | owning tenant's active keys **+** operator's active keys **+** escrow (keys active when the unit was staged) | one slice: whole members of a unit's tar stream, compressed first if the unit is |
@@ -890,6 +890,28 @@ Else Fails".
    **Who owns the files.** Files come back by number, as the stream recorded them; as a
    non-root user `tar` makes them yours. The id map in the envelope (`tables/*.ids.tsv`)
    says which name the writing host gave each id; a restore shows it and never acts on it.
+
+   **How old is it, and is it the whole folder?** The envelope's `MANIFEST.toml` says, on a
+   tape written by 2.5.0 or later (it is the file `--find-envelope` reads; File 1 on the tape
+   shows how to open an envelope by hand). In the unit's block, `snapshot_taken_at` is when the
+   version was taken (UTC), `staged_by_tapectl` the tapectl that made its slices, and
+   `left_out_files` and `left_out_bytes` what the snapshot did not archive, with one
+   `[[units.left_out]]` table for each exclusion pattern. `left_out_files = 0` means that nothing
+   was left out. **A line that is not there means the tape does not say**, never that nothing was
+   left out: an older tape has none of them, and neither has a version that was archived before
+   2.5.0 and copied to a new tape since.
+
+   **Do two tapes hold the same version?** Two copies of one staging have the same
+   `sha256_encrypted` lines in that block. Two stagings do not, even of the same files. To
+   compare what is in them, open both envelopes and run this on each unit's file table
+   (`tables/`, the file named by `file_table`):
+
+   ```bash
+   grep -v '^#' env/tables/NAME.tsv | cut -f1,5,6,7,8 | LC_ALL=C sort | sha256sum
+   ```
+
+   It takes each entry's kind, size, sha256, path and link target, and leaves out where the
+   entry lies on the tape. The same sum is the same content, on a tape of any age.
 
 The same steps work with the operator key or the escrow secret, which open every
 tenant's envelope. `--unit` then picks the right one, or `--list` first and

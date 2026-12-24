@@ -684,7 +684,7 @@ What changes during the run, and what does not:
   living source after the snapshot was taken is not the stage's business.
 - Every path tapectl **records** stays the real one: `units.current_path`,
   `snapshots.source_path`, the file lists, and the directory in the stage set's `tar_command`,
-  which MANIFEST.toml carries to tape. The tar create report keeps the command exactly as
+  which the operator envelope's `catalog.db` carries to tape. The tar create report keeps the command exactly as
   tar ran it, so it shows the snapshot's path.
 - `release_command` needs `snapshot_command`; the key alone is refused. It runs when the
   run's staging is over, whether the staging worked or not, and **before any tape is
@@ -4671,6 +4671,7 @@ What comes back, and from where:
 | volume identity, media, capacity | the ID thunk (tape file 0) |
 | units, snapshots, slice map, plaintext hashes | each envelope's `MANIFEST.toml` |
 | tenant ownership, escrow receipts, the per-file index | the operator envelope's `catalog.db` (tapes written after 2026-09-11); older tapes give ownership from the tenant envelopes and no receipt. Tapes written by 1.1.0 and later also record each file's kind and a symlink's target; on an older tape every non-directory comes back as a regular file |
+| when each version was taken, what its snapshot left out, when and by which tapectl it was staged | the same `catalog.db`, on tapes written by 2.5.0 and later, for a version staged by a catalog that recorded it. Any other comes back "not recorded": `snapshot list` and `report age` say so with the day of the rebuild beside it, and give null under `--json`. A later tape of the same staging that does say fills it in; nothing the catalog already has is changed |
 | which cartridge this is, and the volume bound to it | File 0's `[media]` table — the chip serial when `cartridge_identity_source = "mam"`, the barcode you typed when `"operator"` |
 
 **Cartridge identity comes back too, but only as far as the tape can prove it.**

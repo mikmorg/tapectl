@@ -289,13 +289,30 @@ and id maps only as these rows; it has no `tables/` member (§1.6). So a rebuild
 after a rebuild carries both. `catalog rebuild` takes the file table and the id map from
 this file and from nowhere else (T4.9, determined).
 
-**Its tables are exactly those `catalog rebuild` reads, plus `stage_files` and
-`stage_ids`, and nothing else** (ADR-0012 item 294): `tenants`, `units`, `snapshots`,
-`stage_sets`, `stage_slices`, `paths`, `file_versions`, `stage_files`, `stage_ids`.
-Appendix A lists their columns.
+**Its tables are exactly those `catalog rebuild` reads, plus `stage_files`, `stage_ids` and
+`snapshot_left_out`, and nothing else** (ADR-0012 item 294): `tenants`, `units`, `snapshots`,
+`stage_sets`, `stage_slices`, `paths`, `file_versions`, `stage_files`, `stage_ids`, and from
+2.5.0 `snapshot_left_out`. Appendix A lists their columns.
+
+**What 2.5.0 added, a tape states only when its writer's catalog recorded it**: when each
+version was taken (`snapshots.taken_at`); every path its snapshot left out
+(`snapshot_left_out`, whole when `snapshots.left_out_recorded` is 1); when, by which tapectl
+and with which tar command its staging was made (`stage_sets.staged_at`, `tapectl_version`,
+`tar_command`); and the keys proved to open every slice of it (`decrypt_proof`). NULL, or 0 for
+`left_out_recorded`, is "not recorded", and never a fact. So a version snapshotted before 2.5.0
+or rebuilt from an older tape states none it does not have, and neither does any later copy of
+it. A writer never fills one in with the day of the write or its own release. Two rules follow
+for it: rows of `snapshot_left_out` are written only for a version whose list is recorded whole;
+and `staged_at` and `tar_command` only beside a `tapectl_version`, because a rebuild before 2.5.0
+put its own day in `staged_at`.
+
+**A reader takes a column or a table this file gained after 2.0.0 as "not recorded" when the
+file lacks it, and never refuses the file for it.** The tapes 2.0.0 to 2.4.0 wrote have none of
+them, and are sound.
 
 A reader refuses, naming the row, a value outside a column's allowed set; it does not
-guess.
+guess. (Text in `taken_at` or `staged_at` that is no `YYYY-MM-DD HH:MM:SS` is "not recorded",
+as an unreadable date is anywhere on a tape: no reason to refuse it.)
 
 ### 1.5 The cross-volume index (normative)
 
@@ -534,6 +551,16 @@ file_table = "tables/{uuid8}_v{version}_s{stage_set_id}.tsv"
 id_map = "tables/{uuid8}_v{version}_s{stage_set_id}.ids.tsv"
 tar_version = "{the writer's tar --version first line}"
 compression = "{gzip|xz|zstd}"      # only for a compressed staging
+staged_by_tapectl = "{version}"     # each line from here to the slices: from 2.5.0,
+snapshot_taken_at = "{RFC 3339, Z}" # and only when the writing catalog recorded it
+left_out_files = {files}
+left_out_bytes = {bytes}
+
+[[units.left_out]]                   # one for each reason and pattern
+reason = "{pattern|socket}"
+pattern = "{the exclusion pattern}" # not for a socket
+files = {files}
+bytes = {bytes}
 
 [[units.slices]]
 number = 1
@@ -553,6 +580,23 @@ The `#` notes above are for this document; they are not in the file.
   and `id_map`, the names of the staging's two texts in the envelope (§1.6); `tar_version`,
   the writer's `tar --version` first line, for a reader's diagnosis only; and
   `compression`, named only when the staging is compressed (§3.5).
+- **What the writing catalog recorded of the version** (2.5.0), after those and in this order.
+  Each is stated **only when the writing catalog recorded it**, on its own; a line that is
+  absent says nothing. A tape tapectl 2.4.0 or earlier wrote states none, and neither does a
+  version rebuilt from one, on any later copy. Such a block is byte for byte what 2.4.0 wrote.
+  - `staged_by_tapectl`: the release of the tapectl that ran tar, cut, packed and encrypted
+    these slices. File 0's `tapectl_version` is the tape writer's, which can be a later one.
+  - `snapshot_taken_at`: when `snapshot create` took the version, by the clock of the host that
+    took it, in the form of the seal's `sealed_at` (`2026-11-20T09:15:02Z`).
+  - `left_out_files` and `left_out_bytes`: how many files, and bytes of content, the snapshot
+    left out (§3.1). They are written together, and only when the whole list is recorded, so
+    `left_out_files = 0` says that the unit is the whole folder. A folder left out counts the
+    files under it; one that could not be read counts for nothing.
+  - `[[units.left_out]]`: what makes up those two totals, one table for each pattern, in the
+    patterns' bytewise order, then one for the sockets. `pattern` is the text of the exclusion
+    as it was written. They name no path: the paths are in the operator's `catalog.db` (§1.4).
+    They come before the unit's `[[units.slices]]`, and none of their keys is ever named as a
+    unit's or a slice's key is, because the shipped guides read this file by its lines.
 - **The slice list lists every slice of the staging**, 1 to N, in slice order, each with
   `size_bytes` (the plaintext length of the slice's cut, before compression, §3.4),
   `encrypted_bytes` (the tape file's length), `sha256_plain` (of the cut) and
@@ -645,7 +689,9 @@ and withholds a third:
 2. **Catalog.** With the operator or escrow key, `catalog rebuild --from-volume`
    reconstructs everything the catalog knew about this write at staging time: volume
    identity, units, snapshots, the slice map and plaintext hashes, tenant ownership, each
-   stage set's recorded recipient list, the per-file index, the file tables and the id
+   stage set's recorded recipient list, when each version was taken, what its snapshot left
+   out and which tapectl staged it (tapes written by 2.5.0 or later, for a version that has
+   them recorded), the per-file index, the file tables and the id
    maps (§1.4). A rebuild from one tape of a span records what that tape shows: every
    slice of the staging, and positions only for its own.
 3. **Never on the tape:** where the cartridge is, whether it has been verified and when,
@@ -726,7 +772,9 @@ the list it reads the names against the wrong directory and exits 2 (measured).
 
 **What the snapshot leaves out** (D14; items 252, 270). tapectl's matcher is the only one:
 tar is given the exact list. A snapshot records and reports what each exclusion pattern
-left out, and `init` writes an empty list. **Sockets are left out of every unit** and
+left out, and `init` writes an empty list. From 2.5.0 the tape says it too: the count and size
+for each pattern in the unit's MANIFEST block (§1.9), every path in the operator's `catalog.db`
+(§1.4). **Sockets are left out of every unit** and
 reported with the reason "socket": tar skips a socket at exit 0, so a listed socket would
 have no member. FIFOs and device nodes are kept.
 
@@ -1709,14 +1757,17 @@ fields and the one insert that still writes them.
 ### A.4 The on-tape `catalog.db` (§1.4; item 294)
 
 Exactly the tables `catalog rebuild` reads (`db::ontape_catalog`, generation 3), plus
-`stage_files` and `stage_ids`, and nothing else:
+`stage_files`, `stage_ids` and `snapshot_left_out`, and nothing else. The columns and the table
+marked 2.5.0 are absent from every tape written before it; a reader takes one the file lacks as
+"not recorded" (§1.4):
 
 | Table | Columns |
 |---|---|
 | `tenants` | `id`, `name` |
 | `units` | `id`, `uuid`, `name`, `tenant_id`, `status` |
-| `snapshots` | `id`, `unit_id`, `version`, `snapshot_type`, `source_path`, `total_size`, `file_count` |
-| `stage_sets` | `id`, `snapshot_id`, `slice_size`, `num_slices`, `stream_bytes` (1.x `total_dar_size`, renamed by D11), `total_encrypted_size`, `key_fingerprints`, `compression`, `compression_level`, `tar_version` |
+| `snapshots` | `id`, `unit_id`, `version`, `snapshot_type`, `source_path`, `total_size`, `file_count`; 2.5.0: `taken_at`, `left_out_recorded` (0 or 1) |
+| `snapshot_left_out` (2.5.0) | as A.3, for the versions here whose `left_out_recorded` is 1 |
+| `stage_sets` | `id`, `snapshot_id`, `slice_size`, `num_slices`, `stream_bytes` (1.x `total_dar_size`, renamed by D11), `total_encrypted_size`, `key_fingerprints`, `compression`, `compression_level`, `tar_version`; 2.5.0: `staged_at`, `tapectl_version`, `tar_command`, `decrypt_proof` (a JSON array of public keys) |
 | `stage_slices` | `id`, `stage_set_id`, `slice_number`, `size_bytes`, `encrypted_bytes`, `sha256_plain`, `sha256_encrypted`, `continues` |
 | `paths` | `id`, `unit_id`, `path` |
 | `file_versions` | `snapshot_id`, `path_id`, `kind` (0 dir, 1 regular, 2 symlink, 3 special), `size_bytes`, `mtime_ns`, `sha256` (32 bytes or NULL), `link_target`; primary key `(snapshot_id, path_id)`, `WITHOUT ROWID` |
@@ -1739,7 +1790,8 @@ every fact of a staging from this one file (ADR-0012 item 295). The MANIFEST sti
 
 The first numbered migration. A.1 to A.3 describe the baseline, which stays as it is; 002
 (`src/db/migrations/002_marks_and_floors.sql`) then changes the main catalog so. It rebuilds no
-table and changes no kept row. It adds no table or column to the on-tape `catalog.db` (A.4).
+table and changes no kept row. The on-tape `catalog.db` carries the `snapshots` and `stage_sets`
+columns below from the same release (A.4).
 
 | | |
 |---|---|
