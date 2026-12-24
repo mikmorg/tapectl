@@ -462,6 +462,7 @@ mod tests {
             file_table: tables.then_some(t),
             id_map: tables.then_some(m),
             tar_version: Some("tar (GNU tar) 1.35".to_string()),
+            recorded: Default::default(),
             compression: None,
             slices: vec![GenSlice {
                 number: 1,

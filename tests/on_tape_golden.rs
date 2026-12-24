@@ -406,7 +406,9 @@ use tapectl::volume::layout::{
     generate_recovery_guide_for_media, generate_recovery_md_at, generate_seal_marker_requiring_at,
     generate_short_seal_marker_requiring_at, File0Params, FrontIndexFile, REQUIRES,
 };
-use tapectl::volume::manifest::{ManifestSlice, ManifestUnit};
+use tapectl::volume::manifest::{
+    LeftOutGroup, LeftOutSummary, ManifestSlice, ManifestUnit, Recorded,
+};
 
 /// Compare a generated document with its pinned text. On a difference the generated text
 /// is written under the target directory and the failure names the file.
@@ -609,6 +611,16 @@ fn layout3_manifest_whole_units() {
             file_table: Some("tables/11111111_v7_s42.tsv".to_string()),
             id_map: Some("tables/11111111_v7_s42.ids.tsv".to_string()),
             tar_version: Some("tar (GNU tar) 1.35".to_string()),
+            recorded: Recorded {
+                staged_by_tapectl: Some("2.5.0".to_string()),
+                snapshot_taken_at: Some("2026-11-20T09:15:02Z".to_string()),
+                left_out: Some(LeftOutSummary::of(vec![LeftOutGroup {
+                    reason: "pattern".to_string(),
+                    pattern: Some("*.iso".to_string()),
+                    files: 1,
+                    bytes: 4,
+                }])),
+            },
             compression: None,
             slices: vec![
                 slice(1, Some(9), (20_480, 20_512), ("a", "b"), false),
@@ -625,6 +637,7 @@ fn layout3_manifest_whole_units() {
             file_table: Some("tables/66666666_v1_s43.tsv".to_string()),
             id_map: Some("tables/66666666_v1_s43.ids.tsv".to_string()),
             tar_version: Some("tar (GNU tar) 1.35".to_string()),
+            recorded: Default::default(),
             compression: Some("zstd".to_string()),
             slices: vec![
                 slice(1, Some(11), (20_480, 4_100), ("e", "f"), false),
@@ -694,6 +707,7 @@ fn layout3_manifest_range_block() {
         file_table: Some("tables/11111111_v7_s42.tsv".to_string()),
         id_map: Some("tables/11111111_v7_s42.ids.tsv".to_string()),
         tar_version: Some("tar (GNU tar) 1.35".to_string()),
+        recorded: Default::default(),
         compression: Some("xz".to_string()),
         slices: vec![
             slice(1, None, (20_480, 9_000), ("1", "4"), false),
@@ -769,6 +783,7 @@ fn layout3_manifest_operator_envelope() {
             file_table: None,
             id_map: None,
             tar_version: Some("tar (GNU tar) 1.35".to_string()),
+            recorded: Default::default(),
             compression: None,
             slices: vec![
                 slice(1, Some(9), (20_480, 20_512), ("a", "b"), false),
@@ -785,6 +800,7 @@ fn layout3_manifest_operator_envelope() {
             file_table: None,
             id_map: None,
             tar_version: None,
+            recorded: Default::default(),
             compression: None,
             slices: vec![slice(1, Some(11), (10_240, 10_272), ("e", "f"), false)],
         },
@@ -5897,6 +5913,7 @@ fn layout3_recovery_md_tenant_envelope() {
             file_table: Some(format!("tables/{short}_v{version}_s{set}.tsv")),
             id_map: Some(format!("tables/{short}_v{version}_s{set}.ids.tsv")),
             tar_version: Some("tar (GNU tar) 1.35".to_string()),
+            recorded: Default::default(),
             compression: comp.map(str::to_string),
             slices: Vec::new(),
         }
@@ -6275,6 +6292,7 @@ fn layout3_recovery_md_operator_envelope() {
             file_table: None,
             id_map: None,
             tar_version: Some("tar (GNU tar) 1.35".to_string()),
+            recorded: Default::default(),
             compression: None,
             slices: vec![
                 slice(1, Some(9), (20_480, 20_512), ("a", "b"), false),
@@ -6291,6 +6309,7 @@ fn layout3_recovery_md_operator_envelope() {
             file_table: None,
             id_map: None,
             tar_version: None,
+            recorded: Default::default(),
             compression: Some("zstd".to_string()),
             slices: vec![slice(1, Some(11), (10_240, 4_100), ("e", "f"), false)],
         },

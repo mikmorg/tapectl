@@ -5394,6 +5394,7 @@ mod tests {
                 unit_uuid: name.into(),
                 tenant_id: 1,
                 tar_version: None,
+                recorded: Default::default(),
                 stream_bytes: 0,
                 compression: None,
                 snapshot_version: 1,

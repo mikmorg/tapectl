@@ -37,6 +37,7 @@ use super::layout_model::{
     PlanClass, PlanItem, SliceCheck, ZoneKind,
 };
 use super::loaded;
+use super::manifest::{LeftOutGroup, LeftOutSummary, Recorded};
 use super::quarantine::{describe_file0_identity, quarantine_error};
 use super::recorded::{copy_summary, keep_together};
 use super::session::{
@@ -6406,70 +6407,107 @@ fn find_staged_data(
     config: &Config,
     only: Option<&[i64]>,
 ) -> Result<StagedBatch> {
+    struct Row {
+        stage_set_id: i64,
+        snapshot_id: i64,
+        name: String,
+        uuid: String,
+        tenant_id: i64,
+        tar_version: Option<String>,
+        stream_bytes: Option<i64>,
+        compression: Option<String>,
+        version: i64,
+        tapectl_version: Option<String>,
+        taken_at: Option<String>,
+        left_out_recorded: bool,
+    }
     let mut stmt = conn.prepare(
         "SELECT ss.id, ss.snapshot_id, u.name, u.uuid, u.tenant_id,
-                ss.tar_version, ss.stream_bytes, ss.compression, s.version
+                ss.tar_version, ss.stream_bytes, ss.compression, s.version,
+                ss.tapectl_version, s.taken_at, s.left_out_recorded
          FROM stage_sets ss
          JOIN snapshots s ON s.id = ss.snapshot_id
          JOIN units u ON u.id = s.unit_id
          WHERE ss.status = 'staged'
          ORDER BY u.name",
     )?;
-
-    type Row = (
-        i64,
-        i64,
-        String,
-        String,
-        i64,
-        Option<String>,
-        Option<i64>,
-        Option<String>,
-        i64,
-    );
     let mut rows: Vec<Row> = stmt
         .query_map([], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-                row.get(7)?,
-                row.get(8)?,
-            ))
+            Ok(Row {
+                stage_set_id: row.get(0)?,
+                snapshot_id: row.get(1)?,
+                name: row.get(2)?,
+                uuid: row.get(3)?,
+                tenant_id: row.get(4)?,
+                tar_version: row.get(5)?,
+                stream_bytes: row.get(6)?,
+                compression: row.get(7)?,
+                version: row.get(8)?,
+                tapectl_version: row.get(9)?,
+                taken_at: row.get(10)?,
+                left_out_recorded: row.get(11)?,
+            })
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     if let Some(only) = only {
-        rows.retain(|r| only.contains(&r.0));
+        rows.retain(|r| only.contains(&r.stage_set_id));
     }
+    // What each version whose list is recorded whole left out: one statement
+    // for the batch.
+    let recorded_whole: Vec<i64> = rows
+        .iter()
+        .filter(|r| r.left_out_recorded)
+        .map(|r| r.snapshot_id)
+        .collect();
+    let left_out = crate::db::snapshot_left_out::groups(conn, &recorded_whole)?;
 
     let mut batch = StagedBatch::default();
     let mut order_keys: Vec<Option<(String, i64)>> = Vec::new();
-    for (ss_id, snap_id, name, uuid, tenant_id, tar_version, stream_bytes, compression, snap_ver) in
-        rows
-    {
+    for row in rows {
         // §3.5: only a compressed staging names its algorithm.
-        let compression = compression.filter(|c| c != "none");
-        let stream_bytes = stream_bytes.unwrap_or(0);
-        let unit = queries::get_unit_by_uuid(conn, &uuid)?
-            .ok_or_else(|| TapectlError::UnitNotFound(name.clone()))?;
+        let compression = row.compression.filter(|c| c != "none");
+        let stream_bytes = row.stream_bytes.unwrap_or(0);
+        // §1.9: a fact goes on the tape only as this catalog recorded it; a
+        // NULL, a flag of 0 or a text that is no time states nothing.
+        let recorded = Recorded {
+            staged_by_tapectl: row.tapectl_version,
+            snapshot_taken_at: row
+                .taken_at
+                .map(|t| super::index::rfc3339_from_catalog(&t))
+                .filter(|t| !t.is_empty()),
+            left_out: row.left_out_recorded.then(|| {
+                // Two stagings of one version state the same list.
+                let groups = left_out.get(&row.snapshot_id).cloned().unwrap_or_default();
+                LeftOutSummary::of(
+                    groups
+                        .into_iter()
+                        .map(|g| LeftOutGroup {
+                            reason: g.reason,
+                            pattern: g.pattern,
+                            files: g.files,
+                            bytes: g.bytes,
+                        })
+                        .collect(),
+                )
+            }),
+        };
+        let unit = queries::get_unit_by_uuid(conn, &row.uuid)?
+            .ok_or_else(|| TapectlError::UnitNotFound(row.name.clone()))?;
         let policy = crate::policy::resolve(conn, config, &unit)?;
         let (slices, span, class, source_order) =
-            plan_span_set(conn, config, ss_id, &unit, &policy, snap_ver)?;
+            plan_span_set(conn, config, row.stage_set_id, &unit, &policy, row.version)?;
         if !slices.is_empty() {
             batch.units.push(BuildUnit {
-                stage_set_id: ss_id,
-                snapshot_id: snap_id,
-                unit_name: name,
-                unit_uuid: uuid,
-                tenant_id,
-                tar_version,
+                stage_set_id: row.stage_set_id,
+                snapshot_id: row.snapshot_id,
+                unit_name: row.name,
+                unit_uuid: row.uuid,
+                tenant_id: row.tenant_id,
+                tar_version: row.tar_version,
+                recorded,
                 stream_bytes,
                 compression,
-                snapshot_version: snap_ver,
+                snapshot_version: row.version,
                 slices,
                 span: Some(span),
             });
@@ -9275,6 +9313,7 @@ mod tests {
                 unit_uuid: "u1".to_string(),
                 tenant_id: 1,
                 tar_version: None,
+                recorded: Default::default(),
                 stream_bytes: 0,
                 compression: None,
                 snapshot_version: 3,
@@ -9309,6 +9348,7 @@ mod tests {
                 unit_uuid: "u2".to_string(),
                 tenant_id: 1,
                 tar_version: None,
+                recorded: Default::default(),
                 stream_bytes: 0,
                 compression: None,
                 snapshot_version: 1,
@@ -9353,6 +9393,7 @@ mod tests {
             unit_uuid: "u1".to_string(),
             tenant_id: 1,
             tar_version: None,
+            recorded: Default::default(),
             stream_bytes: 0,
             compression: None,
             snapshot_version: 1,
@@ -20560,6 +20601,7 @@ mod tests {
                         unit_uuid: name.into(),
                         tenant_id: 1,
                         tar_version: None,
+                        recorded: Default::default(),
                         stream_bytes: 0,
                         compression: None,
                         snapshot_version: 1,

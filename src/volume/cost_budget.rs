@@ -143,6 +143,7 @@ fn stage_unit(
         unit_uuid: format!("uuid-{name}"),
         tenant_id,
         tar_version: None,
+        recorded: Default::default(),
         stream_bytes: 0,
         compression: None,
         snapshot_version: 1,

@@ -4891,6 +4891,7 @@ mod tests {
             id_map: None,
             tar_version: None,
             compression: None,
+            recorded: Default::default(),
             slices: vec![slice_at(position)],
         };
         let manifest = EnvelopeManifest {

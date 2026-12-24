@@ -162,6 +162,7 @@ fn staged() -> Staged {
         unit_uuid: "pass-unit".to_string(),
         tenant_id: 2,
         tar_version: None,
+        recorded: Default::default(),
         stream_bytes: 0,
         compression: None,
         snapshot_version: 1,

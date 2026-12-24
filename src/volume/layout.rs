@@ -3635,6 +3635,7 @@ mod tests {
                     unit_uuid: "cccccccc-1111-4222-8333-444444444444".into(),
                     tenant_id: 1,
                     tar_version: None,
+                    recorded: Default::default(),
                     stream_bytes: 0,
                     compression: None,
                     snapshot_version: 1,
@@ -3746,6 +3747,7 @@ mod tests {
                 file_table: None,
                 id_map: None,
                 tar_version: None,
+                recorded: Default::default(),
                 compression: None,
                 slices: vec![],
             }],
@@ -4307,6 +4309,7 @@ verify any entry by hashing the file it describes.
             file_table: None,
             id_map: None,
             tar_version: None,
+            recorded: Default::default(),
             compression: None,
             slices: vec![ManifestSlice {
                 continues: false,
@@ -4379,6 +4382,7 @@ verify any entry by hashing the file it describes.
             file_table: None,
             id_map: None,
             tar_version: None,
+            recorded: Default::default(),
             compression: None,
             slices: vec![ManifestSlice {
                 continues: false,
@@ -4454,6 +4458,7 @@ verify any entry by hashing the file it describes.
             file_table: None,
             id_map: None,
             tar_version: None,
+            recorded: Default::default(),
             compression: None,
             slices: vec![ManifestSlice {
                 continues: false,
@@ -5977,6 +5982,7 @@ verify any entry by hashing the file it describes.
             file_table: None,
             id_map: None,
             tar_version: None,
+            recorded: Default::default(),
             compression: None,
             slices: vec![],
         };
@@ -6364,6 +6370,7 @@ verify any entry by hashing the file it describes.
             file_table: Some("tables/11111111_v1_s7.tsv".to_string()),
             id_map: Some("tables/11111111_v1_s7.ids.tsv".to_string()),
             tar_version: None,
+            recorded: Default::default(),
             compression: compression.map(str::to_string),
             slices: slices
                 .iter()
@@ -6763,6 +6770,7 @@ verify any entry by hashing the file it describes.
             file_table: None,
             id_map: None,
             tar_version: None,
+            recorded: Default::default(),
             compression: None,
             slices: vec![ManifestSlice {
                 continues: false,
