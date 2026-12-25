@@ -363,8 +363,7 @@ fn budget(command: Command) -> (usize, usize, &'static [&'static str]) {
         Command::Ls => (3, 0, &[]),
         // The FTS5 index answers the match (`VIRTUAL TABLE INDEX`).
         Command::Search => (1, 0, &[]),
-        // `encryption_keys` is a handful of rows.
-        Command::Locate => (4, 0, &["encryption_keys"]),
+        Command::Locate => (4, 0, &[]),
         // Totals over every version: one pass over `snapshots` is the job.
         Command::Stats => (4, 0, &["snapshots"]),
         Command::RestoreSelect => (3, 0, &[]),
