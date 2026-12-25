@@ -282,6 +282,7 @@ rather than assuming consent (re-run with --yes to proceed)
 insufficient copies: 1 < 4 required by unit "<unit>"'s policy (tape-only 2x)
 insufficient locations: 1 < 2 required ([defaults] location floor)
 coverage for unit "<unit>" rests on <label>, last verified <d> days ago
+no command marks "<unit>" active again, and `audit` no longer says when its folder changes
 (`--force` or `--yes` confirms this in advance)
 ```
 

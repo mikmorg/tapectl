@@ -160,6 +160,8 @@ Mark a unit tape-only: its tapes are all there is, its source may go
 
 Refused while the unit is short of its copies or locations, or dirty, unless confirmed (--force, --yes, or a terminal's prompt). A unit that no tape holds is refused whatever the flags, and so is one whose every copy is on tapes a `db import` brought back, until `tapectl db settle-import`.
 
+No command marks the unit active again, and `audit` and `report dirty` no longer say when its folder changes.
+
 ```text
 tapectl unit mark-tape-only [OPTIONS] <NAME>
 ```

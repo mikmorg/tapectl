@@ -55,4 +55,5 @@ tapectl unit mark-tape-only UNIT
 
 The second asks before it goes on when the unit is short of its copies or places, when its
 folder changed since the snapshot, or when its newest version is on no tape yet; answer no
-then. [Mark Tape-Only](operator-guide.md#mark-tape-only) says what it checks.
+then. No command marks a unit active again, and `audit` and `report dirty` no longer say when its
+folder changes, so mark only what you have finished with. [Mark Tape-Only](operator-guide.md#mark-tape-only) says what it checks.

@@ -2164,7 +2164,9 @@ A shortfall is a risk you may knowingly accept (ADR-0008 Tier 2), so it is
 asked about rather than refused: a terminal shows each shortfall and asks
 `mark unit "…" tape-only — proceed? [y/N]`, `--force` or the global `--yes`
 confirms in advance, and a session with no terminal and neither flag refuses,
-naming each one:
+naming each one. No command marks a unit active again: `snapshot create` and `stage
+create` still take it by name, but `audit` and `report dirty` no longer say when its
+folder changes:
 
 ```text
 $ tapectl unit mark-tape-only family/letters < /dev/null
@@ -2172,6 +2174,7 @@ error: mark unit "family/letters" tape-only refused: non-interactive session wit
 insufficient copies: 1 < 4 required by unit "family/letters"'s policy (tape-only 2x)
 insufficient locations: 1 < 2 required ([defaults] location floor)
 coverage for unit "family/letters" rests on L8-0001, last verified 0 days ago
+no command marks "family/letters" active again, and `audit` no longer says when its folder changes
 (`--force` or `--yes` confirms this in advance)
 ```
 

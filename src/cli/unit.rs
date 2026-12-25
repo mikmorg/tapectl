@@ -130,6 +130,9 @@ pub enum UnitCommands {
     /// that no tape holds is refused whatever the flags, and so is one whose
     /// every copy is on tapes a `db import` brought back, until `tapectl db
     /// settle-import`.
+    ///
+    /// No command marks the unit active again, and `audit` and `report dirty`
+    /// no longer say when its folder changes.
     MarkTapeOnly {
         /// The unit
         name: String,
@@ -1462,6 +1465,10 @@ pub fn unit_mark_tape_only(
         if let Some(line) = &evidence_summary {
             facts.push(line.clone());
         }
+        facts.push(format!(
+            "no command marks \"{unit_name}\" active again, and `audit` no longer says when its \
+             folder changes"
+        ));
         // `force` is the caller's OR of `--force` and the global `--yes`
         // (`cli::unit::run`, issue #348), so the line names both.
         facts.push("(`--force` or `--yes` confirms this in advance)".to_string());
@@ -2383,6 +2390,11 @@ mod mark_tape_only_consent_tests {
         assert!(
             msg.contains("`--force` or `--yes` confirms this in advance"),
             "the refusal names both flags that now reach the handler: {msg}"
+        );
+        // Review 18 UX-3: said while the answer can still be no.
+        assert!(
+            msg.contains("\nno command marks \"photos\" active again, and `audit` no longer says when its folder changes\n"),
+            "{msg}"
         );
         assert_eq!(status(&conn), "active");
     }
