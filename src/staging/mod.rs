@@ -3851,13 +3851,10 @@ fn walk_directory_reporting(path: &str, global_excludes: &[String]) -> Result<Wa
             // Never followed: the target may not exist (a broken symlink
             // is still recorded, not an error) and reading the link
             // itself — unlike opening a FIFO — never risks blocking.
-            let target = fs::read_link(entry.path()).map_err(|e| {
+            let target = validate::link_target(entry.path()).map_err(|e| {
                 TapectlError::Other(format!("cannot read symlink target: {rel_path} ({e})"))
             })?;
-            (
-                "symlink",
-                Some(crate::volume::index::escape_os(target.as_os_str()).into_owned()),
-            )
+            ("symlink", Some(target))
         } else if ft.is_file() {
             ("regular", None)
         } else {

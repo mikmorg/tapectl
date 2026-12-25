@@ -235,6 +235,12 @@ pub(crate) fn plan(
     Ok(SourcePlan { files })
 }
 
+/// Where the symbolic link at `path` leads, never followed, in the escaped
+/// form a snapshot records.
+pub(crate) fn link_target(path: &Path) -> std::io::Result<String> {
+    Ok(crate::volume::index::escape_os(std::fs::read_link(path)?.as_os_str()).into_owned())
+}
+
 /// The first entry of version `snapshot_id` that is not at `source_path` as
 /// the version recorded it, by metadata alone, and how; `None` where all are.
 /// What [`plan`] and the baselines would refuse, for a caller that only
@@ -247,7 +253,7 @@ pub(crate) fn first_change(
 ) -> Result<Option<String>> {
     let base = Path::new(source_path);
     let mut stmt = conn.prepare(&format!(
-        "SELECT p.path, fv.size_bytes, fv.kind, fv.mtime_ns FROM {}
+        "SELECT p.path, fv.size_bytes, fv.kind, fv.mtime_ns, fv.link_target FROM {}
          WHERE fv.snapshot_id = ?1 AND fv.kind <> 0
          ORDER BY fv.path_id",
         crate::db::files::VERSION_FILES
@@ -260,13 +266,21 @@ pub(crate) fn first_change(
         }
         let (size, kind): (i64, FileKind) = (row.get(1)?, row.get(2)?);
         let mtime: Option<i64> = row.get(3)?;
-        let meta = match std::fs::symlink_metadata(base.join(on_disk(&path))) {
+        let full = base.join(on_disk(&path));
+        let meta = match std::fs::symlink_metadata(&full) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Some(format!("{path} is not there")));
             }
             Err(e) => return Ok(Some(format!("{path} cannot be looked at: {e}"))),
         };
+        // A link by its target alone, where the version recorded one.
+        let recorded_target: Option<String> = row.get(4)?;
+        if kind == FileKind::Symlink
+            && recorded_target.is_some_and(|was| link_target(&full).ok() != Some(was))
+        {
+            return Ok(Some(format!("{path} is not a link to where it led")));
+        }
         if kind != FileKind::Regular {
             continue;
         }

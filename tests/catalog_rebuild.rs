@@ -180,8 +180,9 @@ thread_local! {
     static WITH_LINK_AND_SPECIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// A symlink and a FIFO in `unit_name`, as the walk records them: the kind,
-/// lstat's size, no hash, and the symlink's target.
+/// Two symlinks (one whose target is not UTF-8) and a FIFO in `unit_name`, as
+/// the walk records them: the kind, lstat's size, no hash, and the symlink's
+/// target in the escaped form.
 fn link_and_special(unit_name: &str) -> Vec<db::files::FileEntry> {
     use db::files::{FileEntry, FileKind};
     vec![
@@ -192,6 +193,14 @@ fn link_and_special(unit_name: &str) -> Vec<db::files::FileEntry> {
             mtime_ns: Some(1_788_264_000_000_000_000),
             sha256: None,
             link_target: Some("file0.bin".into()),
+        },
+        FileEntry {
+            path: format!("{unit_name}/odd"),
+            kind: FileKind::Symlink,
+            size_bytes: 7,
+            mtime_ns: Some(1_788_264_000_000_000_000),
+            sha256: None,
+            link_target: Some("\\xfe\\xfdthere".into()),
         },
         FileEntry {
             path: format!("{unit_name}/pipe"),
@@ -1576,7 +1585,7 @@ fn a_rebuilt_catalog_keeps_each_kind_and_link_target() {
         let scratch = tempfile::tempdir().unwrap();
         let secret = vol.operator_secret.clone();
         let report = rebuild(&conn, &mut vol, &secret, scratch.path()).unwrap();
-        assert_eq!(report.files, UNITS.len() * 2 + 2, "every row came back");
+        assert_eq!(report.files, UNITS.len() * 2 + 3, "every row came back");
 
         let rows: Vec<(String, FileKind, Option<String>, bool)> = conn
             .prepare(
@@ -1602,6 +1611,12 @@ fn a_rebuilt_catalog_keeps_each_kind_and_link_target() {
                     Some("file0.bin".to_string()),
                     false
                 ),
+                (
+                    format!("{unit}/odd"),
+                    FileKind::Symlink,
+                    Some("\\xfe\\xfdthere".to_string()),
+                    false
+                ),
                 (format!("{unit}/pipe"), FileKind::Special, None, false),
             ]
         );
@@ -1616,94 +1631,139 @@ fn a_rebuilt_catalog_keeps_each_kind_and_link_target() {
 /// `stage_create` itself, so the check is the one an operator runs.
 #[test]
 fn a_rebuilt_version_restaged_from_source_validates_its_regular_files() {
-    {
-        let mut vol = build_sealed_volume_with(CatalogDb::New);
-        let home = tempfile::tempdir().unwrap();
-        let paths = tapectl::config::TapectlPaths::new(home.path().join("home"));
-        paths.ensure_dirs().unwrap();
-        let conn = db::open(&paths.db_file).unwrap();
-        let scratch = tempfile::tempdir().unwrap();
-        let secret = vol.operator_secret.clone();
-        rebuild(&conn, &mut vol, &secret, scratch.path()).unwrap();
+    let err = restage_a_rebuilt_version(|_| ());
+    assert!(
+        err.contains("BITROT") && err.contains(&format!("{}/file", UNITS[0].0)),
+        "the refusal names the file whose bytes changed: {err}"
+    );
+}
 
-        let unit = UNITS[0].0;
-        let (snapshot_id, tenant_id): (i64, i64) = conn
-            .query_row(
-                "SELECT s.id, u.tenant_id FROM snapshots s JOIN units u ON u.id = s.unit_id
+/// Review 18 F2 on a rebuilt version: the target the tape's catalog gave back
+/// is what a link is compared with. A link that leads where it did, one that
+/// is not UTF-8 among them, passes the scan (the files' own bytes are refused
+/// after it, as above); one that leads elsewhere is refused.
+#[test]
+fn a_rebuilt_version_restaged_from_source_holds_a_link_to_its_target() {
+    use std::os::unix::ffi::OsStrExt;
+    let unit = UNITS[0].0;
+    let with = |latest: &str| {
+        WITH_LINK_AND_SPECIAL.with(|w| w.set(true));
+        let err = restage_a_rebuilt_version(|src| {
+            let at = |name: &str| src.join(format!("{unit}/{name}"));
+            let odd = std::ffi::OsStr::from_bytes(b"\xfe\xfdthere");
+            std::os::unix::fs::symlink(latest, at("latest")).unwrap();
+            std::os::unix::fs::symlink(odd, at("odd")).unwrap();
+            assert!(std::process::Command::new("mkfifo")
+                .arg(at("pipe"))
+                .status()
+                .unwrap()
+                .success());
+        });
+        WITH_LINK_AND_SPECIAL.with(|w| w.set(false));
+        err
+    };
+    let same = with("file0.bin");
+    assert!(same.contains("BITROT"), "{same}");
+    let moved = with("file1.bin");
+    assert!(
+        moved.contains(&format!(
+            "DIRTY: symbolic link changed since the snapshot: {unit}/latest leads to file1.bin, \
+             and led to file0.bin"
+        )),
+        "{moved}"
+    );
+}
+
+/// The refusal of `stage create` for a version rebuilt from a tape alone,
+/// staged from a source whose files have the recorded sizes and other bytes,
+/// and what `more` puts there.
+fn restage_a_rebuilt_version(more: impl Fn(&std::path::Path)) -> String {
+    let mut vol = build_sealed_volume_with(CatalogDb::New);
+    let home = tempfile::tempdir().unwrap();
+    let paths = tapectl::config::TapectlPaths::new(home.path().join("home"));
+    paths.ensure_dirs().unwrap();
+    let conn = db::open(&paths.db_file).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let secret = vol.operator_secret.clone();
+    rebuild(&conn, &mut vol, &secret, scratch.path()).unwrap();
+
+    let unit = UNITS[0].0;
+    let (snapshot_id, tenant_id): (i64, i64) = conn
+        .query_row(
+            "SELECT s.id, u.tenant_id FROM snapshots s JOIN units u ON u.id = s.unit_id
                  WHERE u.name = ?1",
-                rusqlite::params![unit],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
+            rusqlite::params![unit],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
 
-        // The source, at the recorded paths and sizes, holding other bytes
-        // than the tape's baseline hashes describe.
-        let src = tempfile::tempdir().unwrap();
-        for n in 0..2u8 {
-            let p = src.path().join(format!("{unit}/file{n}.bin"));
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(&p, vec![b'x'; 100 + n as usize]).unwrap();
-        }
+    // The source, at the recorded paths and sizes, holding other bytes
+    // than the tape's baseline hashes describe.
+    let src = tempfile::tempdir().unwrap();
+    for n in 0..2u8 {
+        let p = src.path().join(format!("{unit}/file{n}.bin"));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, vec![b'x'; 100 + n as usize]).unwrap();
+    }
+    more(src.path());
 
-        // What a rebuild cannot give back and a stage needs (#137: no tape
-        // records a recipient list): the tenant's key, an operator and the
-        // escrow recipient, as the operator registers them again. The
-        // version's source is where the operator put it back.
-        let key = |tenant: i64, alias: &str| {
-            let kp = generate_keypair();
-            conn.execute(
-                "INSERT INTO encryption_keys (tenant_id, alias, fingerprint, public_key,
+    // What a rebuild cannot give back and a stage needs (#137: no tape
+    // records a recipient list): the tenant's key, an operator and the
+    // escrow recipient, as the operator registers them again. The
+    // version's source is where the operator put it back.
+    let key = |tenant: i64, alias: &str| {
+        let kp = generate_keypair();
+        conn.execute(
+            "INSERT INTO encryption_keys (tenant_id, alias, fingerprint, public_key,
                                               key_type, is_active)
                  VALUES (?1, ?2, ?3, ?4, 'primary', 1)",
-                rusqlite::params![tenant, alias, kp.fingerprint, kp.public_key],
-            )
-            .unwrap();
-        };
-        key(tenant_id, "tenant-again");
-        conn.execute(
-            "INSERT INTO tenants (name, is_operator, status) VALUES ('op-again', 1, 'active')",
-            [],
+            rusqlite::params![tenant, alias, kp.fingerprint, kp.public_key],
         )
         .unwrap();
-        key(conn.last_insert_rowid(), "op-again");
-        conn.execute(
-            "INSERT INTO tenants (name, is_operator, status) VALUES ('escrow-again', 0, 'active')",
-            [],
-        )
-        .unwrap();
-        let escrow = generate_keypair();
-        db::queries::insert_escrow_key(
-            &conn,
-            conn.last_insert_rowid(),
-            "escrow-again",
-            &escrow.fingerprint,
-            &escrow.public_key,
-            None,
-        )
-        .unwrap();
-        conn.execute(
-            "UPDATE snapshots SET source_path = ?1 WHERE id = ?2",
-            rusqlite::params![src.path().to_str().unwrap(), snapshot_id],
-        )
-        .unwrap();
-        let mut config = tapectl::config::Config::default();
-        config.staging.directory = home.path().join("staging").to_string_lossy().into_owned();
-        std::fs::create_dir_all(&config.staging.directory).unwrap();
+    };
+    key(tenant_id, "tenant-again");
+    conn.execute(
+        "INSERT INTO tenants (name, is_operator, status) VALUES ('op-again', 1, 'active')",
+        [],
+    )
+    .unwrap();
+    key(conn.last_insert_rowid(), "op-again");
+    conn.execute(
+        "INSERT INTO tenants (name, is_operator, status) VALUES ('escrow-again', 0, 'active')",
+        [],
+    )
+    .unwrap();
+    let escrow = generate_keypair();
+    db::queries::insert_escrow_key(
+        &conn,
+        conn.last_insert_rowid(),
+        "escrow-again",
+        &escrow.fingerprint,
+        &escrow.public_key,
+        None,
+    )
+    .unwrap();
+    // The fixture's tape counts its two files whatever else it lists.
+    conn.execute(
+        "UPDATE snapshots SET source_path = ?1,
+                file_count = (SELECT COUNT(*) FROM file_versions WHERE snapshot_id = ?2)
+          WHERE id = ?2",
+        rusqlite::params![src.path().to_str().unwrap(), snapshot_id],
+    )
+    .unwrap();
+    let mut config = tapectl::config::Config::default();
+    config.staging.directory = home.path().join("staging").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&config.staging.directory).unwrap();
 
-        let err = staging::stage_create(&conn, &paths, &config, snapshot_id, true)
-            .err()
-            .unwrap_or_else(|| {
-                panic!(
-                    "a rebuilt version must be content-validated against the tape's \
+    staging::stage_create(&conn, &paths, &config, snapshot_id, true)
+        .err()
+        .unwrap_or_else(|| {
+            panic!(
+                "a rebuilt version must be content-validated against the tape's \
                      sha256 baseline, so changed bytes are refused"
-                )
-            })
-            .to_string();
-        assert!(
-            err.contains("BITROT") && err.contains(&format!("{unit}/file")),
-            "the refusal names the file whose bytes changed: {err}"
-        );
-    }
+            )
+        })
+        .to_string()
 }
 
 /// ADR-0012 item 258(d): every operator envelope this tapectl writes carries

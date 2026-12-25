@@ -1274,6 +1274,8 @@ error: source file missing: <path>
 error: DIRTY: source file edited since the snapshot: <path> — its sha256 differs at the same size (<n> bytes)
 and its mtime moved, as an edit moves it. Take a new snapshot (`tapectl snapshot create <unit>`) and stage
 that instead.
+error: DIRTY: symbolic link changed since the snapshot: <path> leads to <target>, and led to <target>. Take
+a new snapshot (`tapectl snapshot create <unit>`) and stage that instead.
 error: BITROT suspected: <path> — sha256 differs at an unchanged size (<n> bytes): baseline=<sha>,
 current=<sha>. Refusing to stage; investigate before re-staging (`tapectl unit check-integrity <unit>` checks
 every file against its recorded baseline).
