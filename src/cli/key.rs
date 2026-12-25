@@ -486,9 +486,10 @@ pub fn run(
             } else {
                 println!("rotated keys for \"{tenant}\": {deactivated} deactivated, 2 new keys generated");
                 for line in crate::policy::tenancy::staged_sets_lines(
+                    conn,
                     &affected,
                     "encrypted to the keys just retired",
-                ) {
+                )? {
                     println!("  {line}");
                 }
             }

@@ -291,19 +291,70 @@ pub fn staged_sets_json(sets: &[StagedSet]) -> serde_json::Value {
     )
 }
 
-/// The text lines naming [`StagedSet`]s and how to re-stage each to the
-/// recipients a write would use now: `why` says what the old recipients are.
-/// One still being staged is said apart: it has to finish first.
-pub fn staged_sets_lines(sets: &[StagedSet], why: &str) -> Vec<String> {
-    let (running, staged): (Vec<&StagedSet>, Vec<&StagedSet>) =
-        sets.iter().partition(|s| s.running);
-    let them = |sets: &[&StagedSet]| if sets.len() == 1 { "it" } else { "them" };
-    let count = |sets: &[&StagedSet]| crate::render::plural(sets.len() as i64, "set", "sets");
-    let restage = |s: &&StagedSet| {
+/// Why the version of a staged set may not be staged again, or `None` where
+/// its source is as `stage create` would want it: looked at in the folder the
+/// version records, by metadata alone. A folder or a file that cannot be
+/// looked at is a reason too, since what hangs on the answer is deleting the
+/// slices there are.
+fn why_not_staged_again(conn: &Connection, set: &StagedSet) -> Result<Option<String>> {
+    let (status, snapshot_id, source): (String, i64, String) = conn.query_row(
+        "SELECT u.status, sn.id, sn.source_path
+         FROM stage_sets ss
+         JOIN snapshots sn ON sn.id = ss.snapshot_id
+         JOIN units u ON u.id = sn.unit_id
+         WHERE ss.id = ?1",
+        params![set.stage_set_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    if status == "tape_only" {
+        return Ok(Some(
+            "the unit is tape-only, so its source may be gone".to_string(),
+        ));
+    }
+    if !Path::new(&source).is_dir() {
+        return Ok(Some(format!(
+            "its source folder is not there to read: {source}"
+        )));
+    }
+    if status != "active" {
+        return Ok(Some(format!("the unit is marked {status}")));
+    }
+    let word = crate::unit::shell_word(&set.unit);
+    let changed = crate::staging::validate::first_change(conn, snapshot_id, &source)?;
+    Ok(changed.map(|what| {
         format!(
-            "  {} v{}: `tapectl stage clean --unit {} --version {} --force`, then `tapectl \
-             stage create {} --version {}`",
-            s.unit, s.version, s.unit, s.version, s.unit, s.version
+            "its source is no longer as v{} recorded it ({what}). `tapectl snapshot create \
+             {word}`, then `tapectl stage create {word}`, stages what is there now",
+            set.version
+        )
+    }))
+}
+
+/// The text lines naming [`StagedSet`]s and what to do about each: `why`
+/// says what the old recipients are. Where the version can be staged again,
+/// the two commands that seal it to the recipients a write would use now.
+/// Where it may not be, its slices may be the only copy: they are to be
+/// written as they are, never cleaned. One still being staged is said apart:
+/// it has to finish first. It reads the sources, so call it outside any
+/// transaction.
+pub fn staged_sets_lines(conn: &Connection, sets: &[StagedSet], why: &str) -> Result<Vec<String>> {
+    let mut again: [Vec<&StagedSet>; 2] = Default::default();
+    let mut keep: [Vec<(&StagedSet, String)>; 2] = Default::default();
+    for s in sets {
+        match why_not_staged_again(conn, s)? {
+            None => again[usize::from(s.running)].push(s),
+            Some(reason) => keep[usize::from(s.running)].push((s, reason)),
+        }
+    }
+    let [staged, running] = again;
+    let them = |sets: &[&StagedSet]| if sets.len() == 1 { "it" } else { "them" };
+    let count = |n: usize| crate::render::plural(n as i64, "set", "sets");
+    let restage = |s: &&StagedSet| {
+        let (word, v) = (crate::unit::shell_word(&s.unit), s.version);
+        format!(
+            "  {} v{v}: `tapectl stage clean --unit {word} --version {v} --force`, then \
+             `tapectl stage create {word} --version {v}`",
+            s.unit
         )
     };
     let mut lines = Vec::new();
@@ -311,7 +362,7 @@ pub fn staged_sets_lines(sets: &[StagedSet], why: &str) -> Vec<String> {
         lines.push(format!(
             "{} still staged {why}; a write puts {} on tape as staged. To re-stage one to the \
              recipients a write would use now:",
-            count(&staged),
+            count(staged.len()),
             them(&staged)
         ));
         lines.extend(staged.iter().map(restage));
@@ -320,12 +371,38 @@ pub fn staged_sets_lines(sets: &[StagedSet], why: &str) -> Vec<String> {
         lines.push(format!(
             "{} being staged now, {why}; a write puts {} on tape as staged. Let the staging \
              finish, then re-stage one to the recipients a write would use now:",
-            count(&running),
+            count(running.len()),
             them(&running)
         ));
         lines.extend(running.iter().map(restage));
     }
-    lines
+    for (kept, state, first) in [
+        (&keep[0], "still staged", ""),
+        (
+            &keep[1],
+            "being staged now,",
+            "let the staging finish, then ",
+        ),
+    ] {
+        if kept.is_empty() {
+            continue;
+        }
+        let (its, version, it, was) = match kept.len() {
+            1 => ("its", "version", "it", "it was"),
+            _ => ("their", "versions", "them", "they were"),
+        };
+        lines.push(format!(
+            "{} {state} {why}, and {its} {version} may not be stageable again, so {its} slices \
+             may be the only copy. Do not clean {it}: {first}write {it} to tape as staged \
+             (`tapectl volume write <LABEL>`); the keys {was} staged for still open {it}:",
+            count(kept.len())
+        ));
+        lines.extend(
+            kept.iter()
+                .map(|(s, reason)| format!("  {} v{}: {reason}", s.unit, s.version)),
+        );
+    }
+    Ok(lines)
 }
 
 /// The tenant the unit's dotfile names, with the dotfile's path, when the

@@ -235,6 +235,52 @@ pub(crate) fn plan(
     Ok(SourcePlan { files })
 }
 
+/// The first entry of version `snapshot_id` that is not at `source_path` as
+/// the version recorded it, by metadata alone, and how; `None` where all are.
+/// What [`plan`] and the baselines would refuse, for a caller that only
+/// advises: a moved modified time is a change here, whether or not the
+/// content is the same.
+pub(crate) fn first_change(
+    conn: &Connection,
+    snapshot_id: i64,
+    source_path: &str,
+) -> Result<Option<String>> {
+    let base = Path::new(source_path);
+    let mut stmt = conn.prepare(&format!(
+        "SELECT p.path, fv.size_bytes, fv.kind, fv.mtime_ns FROM {}
+         WHERE fv.snapshot_id = ?1 AND fv.kind <> 0
+         ORDER BY fv.path_id",
+        crate::db::files::VERSION_FILES
+    ))?;
+    let mut rows = stmt.query(params![snapshot_id])?;
+    while let Some(row) = rows.next()? {
+        let path: String = row.get(0)?;
+        if crate::unit::dotfile::is_unit_dotfile(&path) {
+            continue;
+        }
+        let (size, kind): (i64, FileKind) = (row.get(1)?, row.get(2)?);
+        let mtime: Option<i64> = row.get(3)?;
+        let meta = match std::fs::symlink_metadata(base.join(on_disk(&path))) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Some(format!("{path} is not there")));
+            }
+            Err(e) => return Ok(Some(format!("{path} cannot be looked at: {e}"))),
+        };
+        if kind != FileKind::Regular {
+            continue;
+        }
+        if !meta.is_file() || i64::try_from(meta.len()).ok() != Some(size) {
+            return Ok(Some(format!("{path} has another size")));
+        }
+        let now = crate::db::files::mtime_ns_of(&meta);
+        if mtime.is_some() && !crate::db::files::mtime_agrees(mtime, now) {
+            return Ok(Some(format!("{path} has another modified time")));
+        }
+    }
+    Ok(None)
+}
+
 /// `1 file`, `3 files`.
 fn count_of_files(n: usize) -> String {
     format!("{n} file{}", if n == 1 { "" } else { "s" })

@@ -5857,17 +5857,96 @@ mod tests {
             // As it is before its first slice is recorded.
             other.execute("DELETE FROM stage_slices", []).unwrap();
             let sets = crate::policy::tenancy::staged_sets_sealed_to(&other, &keys).unwrap();
-            say.borrow_mut()
-                .extend(crate::policy::tenancy::staged_sets_lines(
+            say.borrow_mut().extend(
+                crate::policy::tenancy::staged_sets_lines(
+                    &other,
                     &sets,
                     "encrypted to the keys just retired",
-                ));
+                )
+                .unwrap(),
+            );
         });
         let _ = stage_create_reporting(&conn, &paths, &config, snap_id, false, &mut Vec::new());
         let text = seen.borrow().join("\n");
         assert!(text.contains("1 set being staged now"), "{text}");
         assert!(text.contains("unit1 v1"), "{text}");
         assert!(!text.contains("still staged"), "{text}");
+    }
+
+    /// `key rotate` and `tenant reassign` name `stage clean` for a staged set
+    /// only while its version can be staged again: the unit active, its
+    /// folder there and its files as recorded. Otherwise the slices may be
+    /// the only copy, and the words are to write them as they are. A running
+    /// staging the same. Nothing is changed by the look.
+    #[test]
+    fn a_staged_set_whose_source_is_gone_is_to_be_written_never_cleaned() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        fs::create_dir_all(src.join("empty")).unwrap();
+        std::os::unix::fs::symlink("nowhere", src.join("link")).unwrap();
+        write_dense_file(&src.join("a.bin"), 64 * 1024);
+        let snap_id = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        stage_create_reporting(&conn, &paths, &config, snap_id, false, &mut Vec::new()).unwrap();
+        let keys = active_keys_of_alice(&conn);
+        let said = || {
+            let sets = crate::policy::tenancy::staged_sets_sealed_to(&conn, &keys).unwrap();
+            assert_eq!(sets.len(), 1);
+            crate::policy::tenancy::staged_sets_lines(
+                &conn,
+                &sets,
+                "encrypted to the keys just retired",
+            )
+            .unwrap()
+            .join("\n")
+        };
+        let again = |what: &str| {
+            let text = said();
+            assert!(
+                text.contains("`tapectl stage clean --unit unit1 --version 1 --force`")
+                    && text.contains("`tapectl stage create unit1 --version 1`")
+                    && !text.contains("Do not clean"),
+                "{what}: {text}"
+            );
+        };
+        let keep = |what: &str, reason: &str| {
+            let text = said();
+            assert!(
+                text.contains("may be the only copy. Do not clean it: ")
+                    && text.contains("write it to tape as staged (`tapectl volume write <LABEL>`)")
+                    && text.contains("the keys it was staged for still open it")
+                    && text.contains(&format!("  unit1 v1: {reason}"))
+                    && !text.contains("stage clean"),
+                "{what}: {text}"
+            );
+        };
+        let status = |sql: &str| conn.execute(sql, []).unwrap();
+
+        again("as recorded");
+        let away = tmp.path().join("away");
+        fs::rename(&src, &away).unwrap();
+        keep("no folder", "its source folder is not there to read: ");
+        status("UPDATE stage_sets SET status = 'staging'");
+        keep("running", "its source folder is not there to read: ");
+        assert!(said().contains("let the staging finish, then write it"));
+        status("UPDATE stage_sets SET status = 'staged'");
+        fs::rename(&away, &src).unwrap();
+        again("put back");
+
+        status("UPDATE units SET status = 'tape_only'");
+        keep("tape-only", "the unit is tape-only");
+        status("UPDATE units SET status = 'active'");
+        again("active");
+
+        fs::remove_file(src.join("a.bin")).unwrap();
+        keep(
+            "a file gone",
+            "its source is no longer as v1 recorded it (a.bin is not there)",
+        );
+        write_dense_file(&src.join("a.bin"), 32 * 1024);
+        keep(
+            "edited",
+            "its source is no longer as v1 recorded it (a.bin has another size)",
+        );
     }
 
     /// C-3: the keys rotated while the stage runs: it keeps the keys it began

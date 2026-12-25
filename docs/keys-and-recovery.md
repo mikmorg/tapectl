@@ -144,12 +144,18 @@ set (and `--json` lists them as `affected_staged_sets`, each with its `unit`,
 `version` and `stage_set_id`); it does not refuse. A `stage create` still running
 is named too, as one being staged now: it finishes with the keys it began with, and
 says so when it ends, on the terminal and in its stage report. If the rotation was
-because a key leaked, re-stage each one before it is written:
+because a key leaked, re-stage each one that can be, before it is written:
 
 ```bash
 tapectl stage clean --unit photos --version 3 --force
 tapectl stage create photos --version 3
 ```
+
+It names those two commands only for a version that can be staged again: the unit
+is active, its folder is there and its files have the sizes and times the snapshot
+recorded (from 2.5.0). For any other its slices may be the only copy, and it says so,
+with why. Do not clean that one: write it to tape as it is. The old keys, whose files
+stay in `keys/`, still open it.
 
 `tenant reassign` names the same way the staged sets none of the new tenant's
 keys opens, with the same JSON key.
