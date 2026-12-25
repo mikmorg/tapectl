@@ -327,6 +327,37 @@ fn staged_files(conn: &Connection, config: &Config, unit: &Unit) -> Result<Vec<(
     )))
 }
 
+/// Delete the paths of unit `unit_id`. Three columns point at `paths`, and no
+/// index of the schema leads with one, so SQLite would read every file record
+/// of the catalog once and again for each path it deletes, hours for a big
+/// folder, with every other writer refused meanwhile. Indexed for this delete
+/// alone, inside `tx`: nothing of it is left by a commit or a rollback.
+fn delete_paths(tx: &Connection, unit_id: i64) -> Result<()> {
+    const POINT_AT_PATHS: [(&str, &str); 3] = [
+        ("file_versions", "path_id"),
+        ("stage_files", "path_id"),
+        ("stage_files", "link_path_id"),
+    ];
+    let any: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM paths WHERE unit_id = ?1)",
+        params![unit_id],
+        |r| r.get(0),
+    )?;
+    if !any {
+        return Ok(());
+    }
+    for (table, column) in POINT_AT_PATHS {
+        tx.execute_batch(&format!(
+            "CREATE INDEX unit_remove_{table}_{column} ON {table}({column})"
+        ))?;
+    }
+    tx.execute("DELETE FROM paths WHERE unit_id = ?1", params![unit_id])?;
+    for (table, column) in POINT_AT_PATHS {
+        tx.execute_batch(&format!("DROP INDEX unit_remove_{table}_{column}"))?;
+    }
+    Ok(())
+}
+
 /// Commit `unit remove`: every row that names the unit, and its audit row,
 /// in one IMMEDIATE transaction; then, after the commit, its staged files
 /// and the write session directories no other row names.
@@ -379,7 +410,8 @@ pub(crate) fn apply_remove(
         "UPDATE restores SET unit_id = NULL WHERE unit_id = ?1",
         params![unit.id],
     )?;
-    for table in ["paths", "unit_tags", "unit_path_history"] {
+    delete_paths(&tx, unit.id)?;
+    for table in ["unit_tags", "unit_path_history"] {
         tx.execute(
             &format!("DELETE FROM {table} WHERE unit_id = ?1"),
             params![unit.id],
