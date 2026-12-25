@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # record-recorded-tape.sh -- record a tape for tests/fixtures/recorded-<version>/ (#552, plan T6.4;
-# recorded-2.0.0 by tapectl 2.0.0, recorded-2.2.0 by tapectl 2.2.0, ADR-0012 item 336).
+# recorded-2.0.0 by tapectl 2.0.0, recorded-2.2.0 by tapectl 2.2.0, ADR-0012 item 336;
+# recorded-2.5.0, the first of two tapes, by tapectl 2.5.0, item 370).
 #
 # WHAT IT MAKES. A small tape written by the tapectl binary it is given, through the real
 # staging path (GNU tar, the cut at member starts, each slice compressed alone when asked and
@@ -24,7 +25,13 @@
 #                            with a non-ASCII letter, a hard link, a symbolic link)
 #   rec-bravo:  bravo-zstd, bravo-gzip (one small slice each; each compressed alone; xz is left
 #               out: each unit costs a tape file of 512 KiB in the fixture)
-# A short-sealed second tape is NOT made. mhvtl gives no real early warning: scripts/
+#   rec-alpha:  charlie-span (four slices, uncompressed, and one file a [defaults] global_excludes
+#               pattern leaves out): it starts on this tape and ends on the next one
+# THE SECOND TAPE. The first drive is given so small a capacity_override that its plan stops inside
+# charlie-span (item 289, D20: no post_warning_bytes, so the plan ends at the fill ceiling), and the
+# second drive's tape, REC-0002, takes the rest. Its files go to tape-2/ in the fixture. So a build
+# is held to a range on each of two tapes, under full seals.
+# A short-sealed tape is NOT made. mhvtl gives no real early warning: scripts/
 # short-seal-acceptance.sh --mhvtl reaches one with the TAPECTL_TEST_EARLY_WARNING_AT hook, after
 # filling the cartridge with examples/short_seal_filler (a binary built beside tapectl) up to a
 # warning set inside the filler. That is machinery and drive time this fixture does not carry,
@@ -35,11 +42,12 @@
 # a byte pin's change is. Re-running this script makes a NEW tape: it is for the day the CTO
 # rules a new recorded tape, not for a red test.
 #
-# SAFETY. The only device it opens is an mhvtl drive (a by-id name scsi-XYZZY_*-nst). It
-# OVERWRITES the cartridge in that drive (erases it first, as the gate does). Every tapectl call
+# SAFETY. The only devices it opens are mhvtl drives (a by-id name scsi-XYZZY_*-nst). It
+# OVERWRITES the cartridge in each (erases it first, as the gate does). Every tapectl call
 # is made with --home pointing at a scratch directory made here; never ~/.tapectl.
 #
 # usage: scripts/record-recorded-tape.sh --device /dev/tape/by-id/scsi-XYZZY_A2-nst \
+#            --second-device /dev/tape/by-id/scsi-XYZZY_A1-nst \
 #            --bin <tapectl> --work <empty or absent scratch dir> --out <.../recorded-X.Y.Z>
 set -euo pipefail
 
@@ -49,18 +57,20 @@ REPO="$(dirname "$SCRIPT_DIR")"
 die() { echo "record-recorded-tape: $*" >&2; exit 2; }
 
 ARGS="$*"
-DEVICE=""; BIN=""; WORK=""; OUT=""
+DEVICE=""; DEVICE2=""; BIN=""; WORK=""; OUT=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --device) DEVICE="${2:-}"; shift 2 ;;
+        --second-device) DEVICE2="${2:-}"; shift 2 ;;
         --bin) BIN="${2:-}"; shift 2 ;;
         --work) WORK="${2:-}"; shift 2 ;;
         --out) OUT="${2:-}"; shift 2 ;;
-        -h|--help) sed -n '2,43p' "$0"; exit 0 ;;
+        -h|--help) sed -n '/^# record-/,/^set /{/^set /d;p}' "$0"; exit 0 ;;
         *) die "unknown argument: $1" ;;
     esac
 done
 [ -n "$DEVICE" ] || die "--device is required (no default)"
+[ -n "$DEVICE2" ] || die "--second-device is required (no default)"
 [ -n "$BIN" ] || die "--bin is required"
 [ -n "$WORK" ] || die "--work is required"
 [ -n "$OUT" ] || die "--out is required (no default: it names the fixture, recorded-<version>)"
@@ -72,12 +82,19 @@ esac
 [ -x "$BIN" ] || die "--bin $BIN is not executable"
 
 # Only an mhvtl drive, named by its by-id link: the real drive's serial is HUJ808A5L4.
-case "$DEVICE" in
-    /dev/tape/by-id/scsi-XYZZY_*-nst) ;;
-    *) die "refused: $DEVICE is not an mhvtl by-id drive (/dev/tape/by-id/scsi-XYZZY_*-nst)" ;;
-esac
-TAPE_DEV="$(readlink -f "$DEVICE")"
-case "$TAPE_DEV" in /dev/nst*) ;; *) die "refused: $DEVICE does not resolve to a /dev/nstN node" ;; esac
+node_of() {
+    local node
+    case "$1" in
+        /dev/tape/by-id/scsi-XYZZY_*-nst) ;;
+        *) die "refused: $1 is not an mhvtl by-id drive (/dev/tape/by-id/scsi-XYZZY_*-nst)" ;;
+    esac
+    node="$(readlink -f "$1")"
+    case "$node" in /dev/nst*) ;; *) die "refused: $1 does not resolve to a /dev/nstN node" ;; esac
+    echo "$node"
+}
+TAPE_DEV="$(node_of "$DEVICE")"
+TAPE_DEV2="$(node_of "$DEVICE2")"
+[ "$TAPE_DEV" != "$TAPE_DEV2" ] || die "--device and --second-device are the same drive"
 case "$WORK" in "$HOME/.tapectl"*|/etc/tapectl*) die "refused: --work is a production home" ;; esac
 if [ -e "$WORK" ] && [ -n "$(ls -A "$WORK" 2>/dev/null)" ]; then die "--work $WORK is not empty"; fi
 mkdir -p "$WORK"
@@ -91,7 +108,7 @@ SRC="$WORK/src"; STAGING="$WORK/staging"; LOG="$WORK/record.log"
 mkdir -p "$HOME_DIR" "$SRC" "$STAGING" "$OUT"
 TCTL() { "$BIN" --home "$HOME_DIR" --config "$CFG" "$@"; }
 step() { echo "== $*" | tee -a "$LOG" >&2; }
-LABEL="REC-0001"
+LABEL="REC-0001"; LABEL2="REC-0002"
 OPERATOR="rec-operator"; ALPHA="rec-alpha"; BRAVO="rec-bravo"
 
 # ---- the home, the config, the keys ----
@@ -103,9 +120,12 @@ TCTL init --operator "$OPERATOR" >"$WORK/init.out" 2>&1
 # go before the match.
 ESCROW_SECRET="$(tr -d ' \n' <"$WORK/init.out" | grep -oE 'AGE-SECRET-KEY-PQ-1[A-Z0-9]{58}' | head -n 1)"
 [ -n "$ESCROW_SECRET" ] || die "init printed no escrow secret"
-python3 - "$CFG" "$STAGING" "$TAPE_DEV" "$TAR_BIN" <<'PY'
+# The first tape's capacity in bytes: File 0 to the seal with the three whole units and two of
+# charlie-span's four slices, and no room for the third. The dump below checks that it did so.
+FIRST_CAPACITY="${RECORD_FIRST_CAPACITY:-17400000}"
+python3 - "$CFG" "$STAGING" "$TAPE_DEV" "$TAR_BIN" "$TAPE_DEV2" "$FIRST_CAPACITY" <<'PY'
 import re, sys
-cfg, staging, tape, tar = sys.argv[1:5]
+cfg, staging, tape, tar, tape2, first_capacity = sys.argv[1:7]
 t = open(cfg).read()
 t = re.sub(r'(?m)^binary *=.*$', f'binary = "{tar}"', t, count=1)
 t = re.sub(r'(?m)^slice_size *=.*$', 'slice_size = "64K"', t, count=1)
@@ -114,18 +134,24 @@ t = re.sub(r'(?m)^directory *=.*$', f'directory = "{staging}"', t, count=1)
 t = re.sub(r'(?m)^device_tape *=.*$', f'device_tape = "{tape}"', t)
 if not re.search(r"(?m)^\[\[backends\.lto\]\]", t):
     t = re.sub(r'(?m)^lto *= *\[\] *\n', '', t)
-    t += f'''
+    for name, dev, capacity, reserve in (
+        ("rec-first", tape, first_capacity, "1M"),
+        ("rec-second", tape2, "2748779069440", "2G"),
+    ):
+        t += f'''
 [[backends.lto]]
-name = "rec-mhvtl"
-device_tape = "{tape}"
+name = "{name}"
+device_tape = "{dev}"
 generation = "LTO-8"
-capacity_override = "2748779069440"
+capacity_override = "{capacity}"
 fill_ceiling = 0.95
-enospc_buffer = "2G"
+enospc_buffer = "{reserve}"
 '''
+t = re.sub(r'(?m)^global_excludes *=.*$', 'global_excludes = ["*.partial"]', t, count=1)
 open(cfg, "w").write(t)
 PY
 grep -E '^slice_size = "64K"' "$CFG" >/dev/null || die "the config has no slice_size = 64K"
+grep -F 'global_excludes = ["*.partial"]' "$CFG" >/dev/null || die "the config has no global_excludes"
 grep -E '^min_copies = 1' "$CFG" >/dev/null || die "the config has no min_copies = 1"
 TCTL config check >>"$LOG" 2>&1
 
@@ -181,7 +207,11 @@ UNITS = [
     ("alpha-main", alpha, None, 0o750),
     ("bravo-zstd", bravo, "rec-zstd", 0o755),
     ("bravo-gzip", bravo, "rec-gzip", 0o755),
+    ("charlie-span", alpha, None, 0o755),
 ]
+# The unit that starts on the first tape and ends on the second, and the pattern that leaves a
+# file of it out.
+SPANNING, LEFT_OUT = "charlie-span", ".partial"
 if mode == "make":
     # alpha-main: several slices at 64K; the special entries.
     r = os.path.join(src, "alpha-main")
@@ -212,6 +242,15 @@ if mode == "make":
         put(r, "tiny.txt", f"{name}\n".encode())
         for d, _, _ in os.walk(r):
             os.chmod(d, 0o755)
+
+    r = os.path.join(src, SPANNING)
+    os.makedirs(r)
+    for i in range(6):
+        put(r, f"part-{i + 1}.bin", noise(30_000, 200 + i))
+    put(r, "zz/last.txt", b"the last file of the unit, on the second tape\n")
+    put(r, "copying.partial", b"left out by the pattern *.partial\n")
+    for d, _, _ in os.walk(r):
+        os.chmod(d, 0o755)
     sys.exit(0)
 units = [(n, t, a, m, os.path.join(src, n)) for n, t, a, m in UNITS]
 
@@ -236,7 +275,7 @@ lines = [
 for name, tenant, aset, mode, root in sorted(units):
     comp = {None: "none", "rec-zstd": "zstd", "rec-gzip": "gzip"}[aset]
     lines += [
-        "[[unit]]",
+        "[[spanning_unit]]" if name == SPANNING else "[[unit]]",
         f"name = {toml_str(name)}",
         f"tenant = {toml_str(tenant)}",
         "version = 1",
@@ -268,7 +307,10 @@ for name, tenant, aset, mode, root in sorted(units):
                     extra = f"hardlink_of = {toml_str(inodes[key])}"
                 else:
                     inodes[key] = rel
-        lines += ["[[unit.path]]", f"path = {toml_str(rel)}", f'kind = "{kind}"', f"size = {size}"]
+        if rel.endswith(LEFT_OUT):
+            continue
+        table = "spanning_unit" if name == SPANNING else "unit"
+        lines += [f"[[{table}.path]]", f"path = {toml_str(rel)}", f'kind = "{kind}"', f"size = {size}"]
         if sha:
             lines.append(f'sha256 = "{sha}"')
         if extra:
@@ -282,53 +324,72 @@ step "units"
 TCTL unit init "$SRC/alpha-main" --tenant "$ALPHA" --name alpha-main >>"$LOG" 2>&1
 TCTL unit init "$SRC/bravo-zstd" --tenant "$BRAVO" --name bravo-zstd --archive-set rec-zstd >>"$LOG" 2>&1
 TCTL unit init "$SRC/bravo-gzip" --tenant "$BRAVO" --name bravo-gzip --archive-set rec-gzip >>"$LOG" 2>&1
+TCTL unit init "$SRC/charlie-span" --tenant "$ALPHA" --name charlie-span >>"$LOG" 2>&1
 # A file written within two seconds of its hash is hashed twice (git's racy case): let the
 # trees age so the staging is the ordinary one.
 sleep 3
 step "snapshot, stage (the real path: GNU tar, cut, pack, age)"
-TCTL snapshot create alpha-main bravo-zstd bravo-gzip >>"$LOG" 2>&1
-TCTL stage create alpha-main bravo-zstd bravo-gzip >>"$LOG" 2>&1
+TCTL snapshot create alpha-main bravo-zstd bravo-gzip charlie-span >>"$LOG" 2>&1
+TCTL stage create alpha-main bravo-zstd bravo-gzip charlie-span >>"$LOG" 2>&1
 # EXPECTED.toml, from the source trees as they are now: the unit dotfiles are on the tape.
 python3 "$GEN" expect "$SRC" "$OUT/EXPECTED.toml" "$LABEL" "$OPERATOR" "$ALPHA" "$BRAVO" "$FIXTURE"
 
-# ---- the tape: a freshly erased cartridge, one volume ----
-step "erase the cartridge, volume init, volume write"
-mt -f "$TAPE_DEV" rewind
-mt -f "$TAPE_DEV" erase
-TCTL volume init "$LABEL" --device "$TAPE_DEV" >>"$LOG" 2>&1
-TCTL volume write "$LABEL" --device "$TAPE_DEV" --yes >>"$LOG" 2>&1
-TCTL volume verify "$LABEL" --device "$TAPE_DEV" >>"$LOG" 2>&1
+# ---- the tapes: a freshly erased cartridge in each drive, one volume on each ----
+write_tape() { # <label> <node>
+    step "$1: erase the cartridge, volume init, write, verify"
+    mt -f "$2" rewind
+    mt -f "$2" erase
+    TCTL volume init "$1" --device "$2" >>"$LOG" 2>&1
+    TCTL volume write "$1" --device "$2" --yes >>"$LOG" 2>&1
+    TCTL volume verify "$1" --device "$2" >>"$LOG" 2>&1
+}
 
 # ---- dump every tape file as the heir reads it ----
-step "dump the tape (mt setblk 524288; dd bs=512k, one call per tape file)"
-mt -f "$TAPE_DEV" setblk 524288
-mt -f "$TAPE_DEV" rewind
-n=0; empty=0
-while [ "$n" -lt 64 ]; do
-    f="$OUT/file-$(printf '%03d' "$n")"
-    if ! dd if="$TAPE_DEV" bs=512k of="$f" conv=sparse 2>/dev/null; then
-        # The one read that may fail is the one at end of data (a blank check): nothing
-        # was read, and the drive says it is at EOD. Anything else is a failed dump.
-        [ "$(stat -c %s "$f")" -eq 0 ] && mt -f "$TAPE_DEV" status 2>/dev/null | grep -w EOD >/dev/null \
-            || die "reading tape file $n failed"
-        rm -f "$f"
-        break
-    fi
-    if [ "$(stat -c %s "$f")" -eq 0 ]; then
-        rm -f "$f"
-        empty=$((empty + 1))
-        [ "$empty" -ge 2 ] && break
-    else
-        empty=0
-        # The padding is zeros: keep it a hole on this disk (git compresses it either way).
-        cp --sparse=always "$f" "$f.sparse" && mv "$f.sparse" "$f"
-    fi
-    n=$((n + 1))
-done
-[ "$n" -lt 64 ] || die "no end of data within 64 files"
-mt -f "$TAPE_DEV" rewind
-FILES="$(find "$OUT" -maxdepth 1 -name 'file-*' | wc -l)"
-[ "$FILES" -ge 5 ] || die "the dump holds only $FILES files"
+dump_tape() { # <node> <directory>
+    local dev="$1" out="$2" n=0 empty=0 f
+    step "dump $dev (mt setblk 524288; dd bs=512k, one call per tape file)"
+    mkdir -p "$out"
+    mt -f "$dev" setblk 524288
+    mt -f "$dev" rewind
+    while [ "$n" -lt 64 ]; do
+        f="$out/file-$(printf '%03d' "$n")"
+        if ! dd if="$dev" bs=512k of="$f" conv=sparse 2>/dev/null; then
+            # The one read that may fail is the one at end of data (a blank check): nothing
+            # was read, and the drive says it is at EOD. Anything else is a failed dump.
+            [ "$(stat -c %s "$f")" -eq 0 ] && mt -f "$dev" status 2>/dev/null | grep -w EOD >/dev/null \
+                || die "reading tape file $n of $dev failed"
+            rm -f "$f"
+            break
+        fi
+        if [ "$(stat -c %s "$f")" -eq 0 ]; then
+            rm -f "$f"
+            empty=$((empty + 1))
+            [ "$empty" -ge 2 ] && break
+        else
+            empty=0
+            # The padding is zeros: keep it a hole on this disk (git compresses it either way).
+            cp --sparse=always "$f" "$f.sparse" && mv "$f.sparse" "$f"
+        fi
+        n=$((n + 1))
+    done
+    [ "$n" -lt 64 ] || die "no end of data within 64 files on $dev"
+    mt -f "$dev" rewind
+}
+count_of() { find "$1" -maxdepth 1 -name 'file-*' | wc -l; }
+
+write_tape "$LABEL" "$TAPE_DEV"
+# The plan must have stopped inside charlie-span: two of its slices on this tape, two owed.
+TCTL stage list --owing >"$WORK/owing.txt" 2>&1
+cat "$WORK/owing.txt" >>"$LOG"
+grep -F charlie-span "$WORK/owing.txt" >/dev/null \
+    || die "the first tape owes nothing of charlie-span: change FIRST_CAPACITY (see $LOG)"
+write_tape "$LABEL2" "$TAPE_DEV2"
+TCTL stage list --owing >"$WORK/owing-after.txt" 2>&1
+if grep -F charlie-span "$WORK/owing-after.txt" >/dev/null; then die "charlie-span is still owed after the second tape"; fi
+dump_tape "$TAPE_DEV" "$OUT"
+dump_tape "$TAPE_DEV2" "$OUT/tape-2"
+FILES="$(count_of "$OUT")"; FILES2="$(count_of "$OUT/tape-2")"
+[ "$FILES" -ge 5 ] && [ "$FILES2" -ge 5 ] || die "the dumps hold only $FILES and $FILES2 files"
 
 # ---- the keys: test keys, made for this fixture alone ----
 step "keys"
@@ -354,8 +415,11 @@ DRIVE_LINE="$(lsscsi 2>/dev/null | grep -F "$(basename "$TAPE_DEV" | sed 's/^n//
     echo "- date (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "- drive: $DEVICE ($TAPE_DEV), mhvtl: ${DRIVE_LINE:-not reported by lsscsi}"
     echo "- age: the tape is encrypted by the age crate inside tapectl; no age CLI was used to write it"
+    echo "- second drive: $DEVICE2 ($TAPE_DEV2)"
+    echo "- second volume: $LABEL2; tape files: $FILES2 (tape-2/file-000 to file-$(printf '%03d' $((FILES2 - 1))))"
+    echo "- the first tape's capacity_override: $FIRST_CAPACITY bytes, so its plan stops inside charlie-span"
     echo "- volume label: $LABEL; tape files: $FILES (file-000 to file-$(printf '%03d' $((FILES - 1)))), each as the heir reads it"
     echo "- command line: \`scripts/record-recorded-tape.sh $ARGS\`"
     echo "- keys: test keys, generated by that run for this fixture alone (keys/)"
 } >"$OUT/RECORDED.md"
-echo "recorded $FILES tape files into $OUT" >&2
+echo "recorded $FILES and $FILES2 tape files into $OUT" >&2
