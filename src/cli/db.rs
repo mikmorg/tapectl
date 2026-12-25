@@ -590,21 +590,22 @@ fn settle_import(conn: &Connection, globals: Globals) -> Result<()> {
         }
         doc
     };
-    let mut facts: Vec<String> = open
-        .each
-        .iter()
-        .map(|(at, file, compared, detail)| {
-            format!(
-                "imported {} from {file}; {detail}{}",
-                crate::render::table_time(at),
-                if *compared {
-                    ""
-                } else {
-                    "; what it brought back into service may be no copy any more"
-                }
-            )
-        })
-        .collect();
+    let mut facts = vec![format!(
+        "settle it last. First {}: a version made before that can take a number such a tape \
+         already holds",
+        marks::REBUILD_FIRST
+    )];
+    facts.extend(open.each.iter().map(|(at, file, compared, detail)| {
+        format!(
+            "imported {} from {file}; {detail}{}",
+            crate::render::table_time(at),
+            if *compared {
+                ""
+            } else {
+                "; what it brought back into service may be no copy any more"
+            }
+        )
+    }));
     facts.extend(open.in_doubt.iter().map(|(label, was)| {
         format!(
             "volume \"{label}\" was {was} in the catalog replaced, and counts as a copy here: \

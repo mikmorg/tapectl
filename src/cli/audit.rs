@@ -6653,7 +6653,9 @@ mod tests {
     /// judges the unit alone.
     #[test]
     fn audit_warns_of_an_unsettled_import() {
-        use crate::db::marks::{record_import, settle_imports, ImportRecord, ReturnedVolume};
+        use crate::db::marks::{
+            record_import, settle_imports, ImportRecord, ReturnedVolume, REBUILD_FIRST,
+        };
         let conn = crate::db::open_memory().unwrap();
         let config = Config::default();
         conn.execute_batch(
@@ -6701,6 +6703,11 @@ mod tests {
             ] {
                 assert!(found[0].action.contains(part), "{}", found[0].action);
             }
+            assert!(
+                found[0].action.starts_with(REBUILD_FIRST),
+                "{}",
+                found[0].action
+            );
         }
         assert!(run(&conn, &config, NO_KEYS.as_ref(), None, false, true).unwrap() >= 1);
         let (_, of_a_unit) = collect_findings(&conn, &config, Some("no-such")).unwrap_or_default();
@@ -6715,8 +6722,15 @@ mod tests {
         );
         conn.execute("UPDATE volumes SET status = 'retired'", [])
             .unwrap();
-        let message = named(&conn)[0].message.clone();
+        let found = named(&conn);
+        let message = &found[0].message;
         assert!(message.contains("no volume it brought back"), "{message}");
+        // No volume came back; the tapes written since are missing all the
+        // same (review 18 DES-1).
+        assert_eq!(
+            found[0].action,
+            format!("{REBUILD_FIRST}, then: tapectl db settle-import")
+        );
 
         record.compared = false;
         record.returned.clear();

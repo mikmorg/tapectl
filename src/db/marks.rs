@@ -391,6 +391,10 @@ pub fn brought_back(volume_id_expr: &str) -> String {
     )
 }
 
+/// What comes before anything else once a backup is the catalog.
+pub const REBUILD_FIRST: &str = "rebuild from each tape written since the backup was made \
+     (`tapectl catalog rebuild --from-volume --device <DEVICE> --key <KEY>`)";
+
 /// The imports not settled, and what they leave in doubt now: the words of
 /// `audit`, `status` and the commands that give a tape up.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -454,7 +458,10 @@ impl UnsettledImports {
             .join(", ")
     }
 
-    /// How to settle it.
+    /// How to settle it. The rebuilds come first, also where no volume came
+    /// back: until the tapes written since are in the catalog, the next
+    /// `snapshot create` of a unit on one takes a version number that tape
+    /// already holds.
     pub fn way_on(&self) -> String {
         let first = match self.in_doubt.first() {
             Some((label, _)) => format!(
@@ -463,18 +470,20 @@ impl UnsettledImports {
                 match self.not_compared() {
                     true =>
                         "look for what else was retired, erased or quarantined since the backup \
-                         was made, in your own record, and say it again (`tapectl volume retire \
-                         <LABEL>`), ",
+                         was made, or removed from a warehouse, in your own record, and say it \
+                         again (`tapectl volume retire <LABEL>`, `tapectl volume deposit remove \
+                         <LABEL> --from <PLACE>`), ",
                     false => "",
                 }
             ),
             None if self.not_compared() => "look for what was retired, erased or quarantined \
-                since the backup was made, in your own record, and say it again (`tapectl \
-                volume retire <LABEL>`), then: "
+                since the backup was made, or removed from a warehouse, in your own record, and \
+                say it again (`tapectl volume retire <LABEL>`, `tapectl volume deposit remove \
+                <LABEL> --from <PLACE>`), then: "
                 .to_string(),
-            None => String::new(),
+            None => "then: ".to_string(),
         };
-        format!("{first}tapectl db settle-import")
+        format!("{REBUILD_FIRST}, {first}tapectl db settle-import")
     }
 
     /// What stands, in one sentence with no end mark.

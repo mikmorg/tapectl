@@ -4466,6 +4466,13 @@ fn settle_needs_the_operators_word() {
         dry.starts_with("would settle, with no changes made:") && dry.contains("BACK"),
         "{dry}"
     );
+    // The first thing it says: the tapes written since the backup.
+    assert!(
+        dry.lines().nth(1).is_some_and(|l| {
+            l.contains("First rebuild from each tape written since the backup was made (`tapectl catalog rebuild --from-volume --device <DEVICE> --key <KEY>`)")
+        }),
+        "{dry}"
+    );
     assert!(warned() >= 1, "nothing above settled it");
 
     let doc: serde_json::Value =
