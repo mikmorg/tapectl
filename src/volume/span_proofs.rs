@@ -1888,6 +1888,115 @@ fn a_short_seal_leaves_a_range_and_a_set_planned_and_not_written() {
     assert_eq!(snapshot_status(c, B0), "current");
 }
 
+// ── the recorded 2.5.0 tapes (ADR-0012 item 371) ──
+
+/// `charlie-span` starts on the first recorded 2.5.0 tape and ends on the
+/// second (`tests/recorded_tape_2_5_0.rs`): from a catalog rebuilt from both,
+/// `restore unit` from the first asks for the second once, by label, and
+/// gives every file with its recorded hash, and not the file left out.
+#[test]
+fn the_recorded_2_5_0_unit_restores_across_its_two_tapes() {
+    const BLOCK: usize = 524_288;
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recorded-2.5.0");
+    let tape = |dir: &Path| -> MemStore {
+        let mut store = MemStore::new(BLOCK);
+        store.files = (0..)
+            .map(|n| dir.join(format!("file-{n:03}")))
+            .take_while(|p| p.exists())
+            .map(|p| fs::read(p).unwrap())
+            .collect();
+        assert!(store.files.len() >= 5, "{}", dir.display());
+        store.syncs = vec![true; store.files.len()];
+        store
+    };
+    let key =
+        |name: &str| crate::crypto::keys::KeyFile::read(&dir.join(format!("keys/{name}.key")));
+    let tapes = [("REC-0001", dir.clone()), ("REC-0002", dir.join("tape-2"))];
+
+    let home = TempDir::new().unwrap();
+    let paths = TapectlPaths::new(home.path().to_path_buf());
+    paths.ensure_dirs().unwrap();
+    let conn = crate::db::open(&paths.db_file).unwrap();
+    let config = Config::default();
+    let identities = crate::crypto::keys::KeyFile::all_identities(&[key("operator").unwrap()]);
+    for (label, dir) in &tapes {
+        let scratch = TempDir::new().unwrap();
+        crate::volume::rebuild::rebuild_from_store(
+            &conn,
+            &mut tape(dir),
+            &identities,
+            Some(label),
+            "recovered",
+            Some("recorded"),
+            scratch.path(),
+            "recorded",
+            ContactSite::new(
+                &config,
+                Operation::CatalogRebuild,
+                "recorded",
+                Medium::NoBackend,
+            ),
+        )
+        .unwrap_or_else(|e| panic!("rebuild of {label}: {e}"));
+    }
+
+    let mut b = TestBay {
+        carts: tapes
+            .iter()
+            .map(|(l, d)| (l.to_string(), Box::new(tape(d)) as Box<dyn Store>))
+            .collect(),
+        open: Some("REC-0001".into()),
+        physical: Some("REC-0001".into()),
+        attended: true,
+        script: [Reply::Load("REC-0002")].into_iter().collect(),
+        asked: Vec::new(),
+        releases: 0,
+    };
+    let dest = TempDir::new().unwrap();
+    let to = dest.path().to_string_lossy().into_owned();
+    let options = RestoreOptions {
+        keys: vec![key("tenant-alpha").unwrap()],
+        ..RestoreOptions::default()
+    };
+    let report = crate::volume::restore::restore_unit_from_bay(
+        &conn,
+        &paths,
+        &config,
+        "charlie-span",
+        "REC-0001",
+        1,
+        RestoreTarget::Unit { dest_dir: &to },
+        &options,
+        &mut b,
+        ContactSite::new(
+            &config,
+            Operation::RestoreUnit,
+            "recorded",
+            Medium::NoBackend,
+        ),
+    )
+    .unwrap_or_else(|e| panic!("restore across the two: {e}"));
+    assert!(report.success);
+    assert_eq!(b.asked_labels(), ["REC-0002"]);
+
+    let expected: toml::Value =
+        toml::from_str(&fs::read_to_string(dir.join("EXPECTED.toml")).unwrap()).unwrap();
+    let paths = expected["spanning_unit"][0]["path"].as_array().unwrap();
+    let mut files = 0;
+    for p in paths.iter().filter(|p| p["kind"].as_str() == Some("file")) {
+        let name = p["path"].as_str().unwrap();
+        let bytes = fs::read(dest.path().join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(
+            Some(format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&bytes)).as_str()),
+            p["sha256"].as_str(),
+            "{name}"
+        );
+        files += 1;
+    }
+    assert!(files >= 7, "{files} files compared");
+    assert!(!dest.path().join("copying.partial").exists());
+}
+
 // T5.3: a range carried by compaction, onto another cartridge or its own.
 #[path = "range_carry_proofs.rs"]
 mod range_carry_proofs;

@@ -47,10 +47,11 @@ Rules that outlived the history:
   format to home2's older tools (item 273). Weigh a format choice by what one slice gives
   the stock tools alone, with no file table.
 - **The recorded tapes** (`tests/fixtures/recorded-2.0.0/` and, from 2.2.0, `recorded-2.2.0/`,
-  read by `tests/recorded_tape.rs` and `tests/recorded_tape_2_2_0.rs` in plain `cargo test`;
-  #552, ADR-0012 item 336): tapes 2.0.0 (X25519) and 2.2.0 (post-quantum) wrote on mhvtl,
+  and from 2.5.0 `recorded-2.5.0/`, two tapes with one unit across them, item 371; read by
+  `tests/recorded_tape.rs`, `recorded_tape_2_2_0.rs` and `recorded_tape_2_5_0.rs` in plain `cargo test`;
+  #552, ADR-0012 item 336): tapes 2.0.0 (X25519), 2.2.0 and 2.5.0 (post-quantum) wrote on mhvtl,
   restored, rebuilt and verified by every later build, each one's own RESTORE.sh included. A
-  build that cannot read one is a format break, the CTO's decision; neither is ever re-recorded
+  build that cannot read one is a format break, the CTO's decision; none is ever re-recorded
   to make a test pass.
 - **Prove a RESTORE.sh change** in the `tapectl-u26` container (`/scratch/tapectl-u26`) as
   uid 1000, and in a PR's CI: Ubuntu 26.04's uutils hang on `tail -c 1 <fifo` and enlarge
@@ -198,7 +199,7 @@ TAPECTL_MHVTL=1 bash scripts/upgrade-mhvtl.sh \
 **Layout 3's on-tape bytes are held twice in plain `cargo test`:** `tests/on_tape_golden.rs`
 pins every plaintext file and envelope text a build generates (File 0, File 1, RESTORE.sh by
 sha256, MANIFEST, the front index, the seal, RECOVERY.md, the file table and id map), and
-`tests/recorded_tape.rs` and `tests/recorded_tape_2_2_0.rs` read the tapes 2.0.0 and 2.2.0 wrote
+`tests/recorded_tape.rs`, `recorded_tape_2_2_0.rs` and `recorded_tape_2_5_0.rs` read the tapes 2.0.0, 2.2.0 and 2.5.0 wrote
 (rebuild, restores, verify, and each tape's own RESTORE.sh under the heir harness).
 
 **The heir path's only test with real tools is the mhvtl gate** (ADR-0012 item 70,

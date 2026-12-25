@@ -45,7 +45,8 @@ This page is the entry. Everything it names holds the detail, and is not repeate
   to write from it. Its chain is green (`docs/runs/2026-12-08-2.2.0-chain-be6ebfd4.md`, with
   the first-run fix `5f34d10e`): the real age v1.3.2 decrypted tapectl's files in the gate and
   in the Ubuntu 26.04 container, as item 336 asks. A second recorded tape,
-  `tests/fixtures/recorded-2.2.0`, sits beside 2.0.0's under the same rule. The CTO ruled
+  `tests/fixtures/recorded-2.2.0`, sits beside 2.0.0's under the same rule, and from 2.5.0 `recorded-2.5.0`, two tapes with one unit
+  across them (item 371). The CTO ruled
   the fence's pins inside item 336 (item 338): `pq` lands on `master` (PR #630) and is tagged
   `v2.2.0`. The review of 2.2.0 (#631) put its fixes ahead of home2 (item 339): 2.3.0
   carries them, its chain is green (`docs/runs/2026-12-09-2.3.0-chain-02474db5.md`), and
