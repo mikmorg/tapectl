@@ -401,3 +401,96 @@ fn a_whole_staging_beside_a_range_of_another_rebuilds() {
         assert_eq!(picked.positions.len(), whole, "{order:?}: the whole one");
     }
 }
+
+/// `snapshot purge` takes a version's file list, by design. A rebuild of a
+/// sound tape of it is no conflict, puts no file row back and leaves the
+/// version purged: where the catalog has the tape's staging, and where it has
+/// not, which it then records as it does any other's.
+#[test]
+fn a_tape_of_a_purged_version_is_no_conflict_and_brings_no_list_back() {
+    for staging_known in [true, false] {
+        let mut h = Home::new("256K", None, 1);
+        h.unit(
+            super::restore::fixture::TENANT,
+            UNIT,
+            &files("alpha", 12, 60_000, 1),
+        );
+        h.stage(UNIT);
+        h.volume(BOTH);
+        h.write(BOTH);
+        let tape = on_tape(&h.conn, BOTH);
+        h.conn
+            .execute("UPDATE snapshots SET status = 'reclaimable'", [])
+            .unwrap();
+        crate::cli::snapshot::snapshot_purge(&h.conn, UNIT, 1, false).unwrap();
+        let listed = "SELECT COUNT(*) FROM file_versions";
+        assert_eq!(count(&h.conn, listed), 0, "purged");
+        if !staging_known {
+            h.conn
+                .execute_batch(
+                    "PRAGMA foreign_keys = OFF;
+                     DELETE FROM write_positions; DELETE FROM writes;
+                     DELETE FROM stage_slices; DELETE FROM stage_files; DELETE FROM stage_ids;
+                     DELETE FROM stage_sets;
+                     PRAGMA foreign_keys = ON;",
+                )
+                .unwrap();
+        }
+        let check = |report: &RebuildReport| {
+            assert!(
+                report.version_conflicts.is_empty(),
+                "{staging_known}: {report:?}"
+            );
+            assert_eq!(report.files, 0, "{staging_known}");
+            assert_eq!(count(&h.conn, listed), 0, "{staging_known}");
+            assert_eq!(count(&h.conn, "SELECT COUNT(*) FROM pending_marks"), 0);
+            assert_eq!(on_tape(&h.conn, BOTH), tape, "{staging_known}: the copy");
+            let purged = "SELECT COUNT(*) FROM snapshots WHERE status = 'purged'";
+            assert_eq!(count(&h.conn, purged), 1, "{staging_known}");
+        };
+        check(&rebuild_into(&h.conn, &h, BOTH).unwrap());
+        let again = rebuild_into(&h.conn, &h, BOTH).unwrap();
+        check(&again);
+        assert!(again.is_noop(), "{staging_known}: {again:?}");
+
+        // The figures apart: a count is other content; a size alone cannot
+        // be told, and with the tape's staging known that is no mark.
+        for (figures, verdict) in [
+            (
+                "file_count = file_count + 1",
+                if staging_known { "merged" } else { "differ" },
+            ),
+            (
+                "file_count = file_count - 1, total_size = total_size + 1",
+                if staging_known { "" } else { "unknown" },
+            ),
+        ] {
+            h.conn
+                .execute(&format!("UPDATE snapshots SET {figures}"), [])
+                .unwrap();
+            if !staging_known {
+                h.conn
+                    .execute_batch(
+                        "PRAGMA foreign_keys = OFF;
+                         DELETE FROM write_positions; DELETE FROM writes;
+                         DELETE FROM stage_slices; DELETE FROM stage_files; DELETE FROM stage_ids;
+                         DELETE FROM stage_sets;
+                         PRAGMA foreign_keys = ON;",
+                    )
+                    .unwrap();
+            }
+            let report = rebuild_into(&h.conn, &h, BOTH).unwrap();
+            let said: Vec<&str> = report
+                .version_conflicts
+                .iter()
+                .map(|c| c.verdict.as_str())
+                .collect();
+            let expected: Vec<&str> = Some(verdict)
+                .filter(|v| !v.is_empty())
+                .into_iter()
+                .collect();
+            assert_eq!(said, expected, "{staging_known}: {figures}: {report:?}");
+            assert_eq!(count(&h.conn, listed), 0, "{staging_known}: {figures}");
+        }
+    }
+}

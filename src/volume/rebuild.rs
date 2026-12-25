@@ -591,9 +591,10 @@ impl VersionConflict {
         );
         match self.verdict.as_str() {
             "merged" => format!(
-                "{read}; nothing was changed, and the count stands: this warning ends only \
-                 when the volume is given up (`tapectl volume retire {volume}`, which says first \
-                 what that would lose)"
+                "{read}; the catalog's v{} was left as it is, and the count stands: this \
+                 warning ends only when the volume is given up (`tapectl volume retire \
+                 {volume}`, which says first what that would lose)",
+                self.version
             ),
             "refused" => format!(
                 "{read}; to record it, rename the catalog's unit (`tapectl unit rename {} <new \
@@ -2410,7 +2411,8 @@ enum Verdict {
 /// agreeing, the rule `stage create` trusts, #364, it is the same). A version
 /// with no entry at all has no list to have: where the tape lists no file,
 /// the catalog's version has no file row and both snapshot rows state
-/// `file_count` 0, it is the same (review of r33, F1).
+/// `file_count` 0, it is the same (review of r33, F1). A `purged` version of
+/// the catalog has no list by design ([`judge_purged_version`]).
 fn judge_version(
     tx: &Connection,
     unit: &envelope::ManifestUnit,
@@ -2418,12 +2420,16 @@ fn judge_version(
     supplement: &Supplement,
 ) -> Result<Verdict> {
     let key = (unit.uuid.clone(), unit.snapshot_version);
-    let (count, size): (Option<i64>, Option<i64>) = tx.query_row(
-        "SELECT file_count, total_size FROM snapshots WHERE id = ?1",
+    let (count, size, purged): (Option<i64>, Option<i64>, bool) = tx.query_row(
+        "SELECT file_count, total_size, status = 'purged' FROM snapshots WHERE id = ?1",
         params![snapshot_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     let tape = supplement.snapshots.get(&key);
+    if purged {
+        let on_tape = tape.map_or((None, None), |f| (f.file_count, f.total_size));
+        return Ok(judge_purged_version((count, size), on_tape));
+    }
     let list = match (supplement.db.as_ref(), supplement.file_snapshot.get(&key)) {
         (Some((db, spans)), Some(&ontape)) => Some(spans.stream(db, ontape, |entries| {
             files_db::compare_version(tx, snapshot_id, entries)
@@ -2494,6 +2500,31 @@ fn judge_version(
         )),
         Some(_) => Verdict::Same,
     })
+}
+
+/// [`judge_version`] of a version `snapshot purge` took the file list of: by
+/// `(file_count, total_size)` alone, the catalog's and the tape's. Another
+/// count is other content. Both the same is the same version. A size apart
+/// at one count may be the unit's dotfile, which tapectl rewrites, and there
+/// is no list to say so: that, or a figure not stated, cannot be told.
+fn judge_purged_version(
+    (count, size): (Option<i64>, Option<i64>),
+    (tape_count, tape_size): (Option<i64>, Option<i64>),
+) -> Verdict {
+    let purged = "the catalog's version is purged and has no file list";
+    match (count, tape_count, size, tape_size) {
+        (Some(c), Some(t), ..) if c != t => Verdict::Differ(format!(
+            "the catalog's version has {c} entries, this tape's {t}"
+        )),
+        (Some(_), Some(_), Some(c), Some(t)) if c == t => Verdict::Same,
+        (Some(_), Some(_), Some(c), Some(t)) => Verdict::Unknown(format!(
+            "{purged}, and it is {c} bytes, this tape's {t}: the unit's dotfile alone may be \
+             the difference"
+        )),
+        _ => Verdict::Unknown(format!(
+            "{purged}, and the file count or the size is not stated on both sides"
+        )),
+    }
 }
 
 /// ADR-0012 item 302 (#582): whether a found volume row is still exactly what
@@ -2990,7 +3021,9 @@ fn insert_all(
             &mut promoted,
         )?;
 
-        ensure_files(tx, unit, snapshot_id, supplement, report)?;
+        if version != TapesVersion::Merged {
+            ensure_files(tx, unit, snapshot_id, supplement, report)?;
+        }
         // The staging's file table and id map, from the operator envelope's
         // `catalog.db` and from nowhere else (T4.9; #557, #564). After
         // `ensure_files`, so that the version's paths keep the order the
@@ -3029,7 +3062,7 @@ fn insert_all(
 /// ([`mark_version`]) and reported, and [`TapesVersion::Refused`] says to
 /// record nothing of it. A staging an earlier build already attached whose
 /// content differs is marked and reported `merged`, and stays as it is:
-/// [`TapesVersion::NotKnown`], no repair.
+/// [`TapesVersion::Merged`], no repair.
 #[allow(clippy::too_many_arguments)]
 fn version_is_the_catalogs(
     tx: &Connection,
@@ -3105,7 +3138,7 @@ fn version_is_the_catalogs(
         report.version_conflicts.push(conflict);
     }
     Ok(if attached {
-        TapesVersion::NotKnown
+        TapesVersion::Merged
     } else {
         TapesVersion::Refused
     })
@@ -3118,9 +3151,13 @@ enum TapesVersion {
     /// also give what the catalog does not have of the version itself.
     Same,
     /// The catalog holds this tape's staging of it, but its content is not
-    /// known to be the version's, or is known not to be: the tape's rows are
-    /// recorded, and nothing it says of the version is.
+    /// known to be the version's: the tape's rows are recorded, and its list
+    /// where the catalog has none, and nothing else it says of the version.
     NotKnown,
+    /// The catalog holds this tape's staging of it, and its content is known
+    /// not to be the version's: the tape's rows are recorded, and nothing it
+    /// says of the version is.
+    Merged,
     /// Another version: nothing of it is recorded.
     Refused,
 }
@@ -4134,6 +4171,15 @@ fn ensure_files(
     ) else {
         return Ok(());
     };
+    // `snapshot purge` took the version's list, and it stays taken.
+    let purged: bool = tx.query_row(
+        "SELECT status = 'purged' FROM snapshots WHERE id = ?1",
+        params![snapshot_id],
+        |r| r.get(0),
+    )?;
+    if purged {
+        return Ok(());
+    }
     // `db::ontape_catalog` maps every generation's rows into the catalog's
     // own shape (migration 030), refusing, by row, a value it would have to
     // guess at; its `FileSpans::stream` doc lists what it refuses and the

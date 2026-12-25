@@ -3788,15 +3788,17 @@ one of four words:
 - `differ`: the lists disagree (a path, kind, size, link target or sha256; a
   file count or total size both state).
 - `unknown` ("cannot be told"): a file has no sha256 on one side and an mtime
-  moved, or one side has no file list. Handled as `differ`, and judged again
+  moved, or one side has no file list. (A purged version has none by design: its
+  file count and total size are compared instead, and it stays purged with no
+  file list.) Handled as `differ`, and judged again
   each time the tape is rebuilt: once the catalog's version has been staged
   (its hashes recorded), the same rebuild may find it the same and record it.
 - `refused`: the whole unit was refused as another unit of a name the catalog
   gives (exit 2, the `refused:` lines; rename the catalog's unit and rebuild
   again to record it).
 - `merged`: a build before 2.5.0 already attached this tape under that
-  version. It is reported and marked, nothing is changed, and **the count
-  stands**: `catalog locate` still shows this tape as a copy of v`<N>`, though
+  version. It is reported and marked, the catalog's version is left as it is,
+  and **the count stands**: `catalog locate` still shows this tape as a copy of v`<N>`, though
   its content is not what the catalog lists.
 
 The mark stays open until a later rebuild of the tape finds the version the

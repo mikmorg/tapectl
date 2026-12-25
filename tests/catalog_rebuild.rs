@@ -8608,6 +8608,14 @@ fn a_catalog_an_earlier_build_merged_is_reported_and_left_as_it_is() {
     // As the earlier build left it: both stagings under v7, and the list
     // the other tape's, which won each path.
     conn.execute_batch(ONE_FILE_LONGER).unwrap();
+    // A path of the tape's list the catalog's version has not: `merged` says
+    // the catalog's version is left as it is, so the rebuild does not add it.
+    conn.execute(
+        "DELETE FROM file_versions WHERE path_id IN
+           (SELECT id FROM paths WHERE path = 'photos/2019/file1.bin')",
+        [],
+    )
+    .unwrap();
     let before = row_counts(&conn);
 
     let report = rebuild(&conn, &mut b, &secret, scratch.path()).expect("tape B again");
