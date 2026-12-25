@@ -142,7 +142,7 @@ A unit that spans cartridges is released slice by slice, each slice once it has 
 
 With --init the destination is initialized first, on the blank cartridge in the drive, as `volume write --init` initializes it, and the batch is packed against the capacity the init records. With --move-to the tape is moved there once it is sealed and confirmed, as `volume write --move-to` moves it; a `volume resume` of an interrupted run keeps the move.
 
-Exit status: `volume write`'s, the worst outcome among its copies in the order 6 > 5 > 4 > 3 > 2 > 0 (6 quarantined, 5 aborted, 4 interrupted, 3 confirm inconclusive, 2 nothing written, 0 sealed and confirmed); 1 when every copy sealed but a unit was refused (its dotfile or a folder of its source cannot be read); 75 when the catalog was busy before anything was written.
+Exit status: `volume write`'s, the worst outcome among its copies in the order 6 > 5 > 4 > 3 > 2 > 0 (6 quarantined, 5 aborted, 4 interrupted, 3 confirm inconclusive, 2 nothing written, 0 sealed and confirmed); 1 when every copy sealed but a unit was refused (its dotfile or a folder of its source cannot be read, or it is too large to stage); 75 when the catalog was busy before anything was written.
 
 ```text
 tapectl collection run [OPTIONS] --label <LABEL> [NAME]
