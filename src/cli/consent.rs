@@ -39,7 +39,7 @@ use crate::error::{Result, TapectlError};
 /// Behavior:
 /// - `assume_yes`: proceeds without touching stdin at all.
 /// - stdin is a terminal: prints `facts`, then prompts; proceeds only on
-///   an explicit "y"/"yes".
+///   an explicit "y"/"yes", and on none given after a signal ([`answer`]).
 /// - stdin is NOT a terminal and `!assume_yes`: refuses immediately, with
 ///   `facts` folded into the refusal message. This is the half of the
 ///   contract that matters most (issue #33's class of bug: a read that
@@ -70,6 +70,21 @@ pub fn confirm(action: &str, facts: &[String], assume_yes: bool) -> Result<()> {
         std::io::stdin().read_line(&mut input)?;
         Ok(input)
     })
+}
+
+/// The operator's answer to the question about `action`, unless a signal
+/// (Ctrl-C) came first: whoever pressed it wants out, and the `y` or the
+/// label typed after it is not consent (review 18 UX-8). A stop as any other
+/// (`crate::signal::check`), taken when the read returns.
+fn answer(action: &str, read_answer: impl FnOnce() -> Result<String>) -> Result<String> {
+    let input = read_answer()?;
+    crate::signal::check(|| {
+        format!(
+            "{action}: not confirmed, since an answer given after the signal is not taken, and \
+             not done"
+        )
+    })?;
+    Ok(input)
 }
 
 /// [`confirm`] with the TTY check and the stdin read both injected, so
@@ -106,7 +121,7 @@ pub(crate) fn confirm_with(
     eprint!("{action} — proceed? [y/N] ");
     let _ = std::io::stderr().flush();
 
-    let input = read_answer()?;
+    let input = answer(action, read_answer)?;
     match input.trim().to_ascii_lowercase().as_str() {
         "y" | "yes" => Ok(()),
         _ => Err(TapectlError::Other(format!(
@@ -222,7 +237,7 @@ pub(crate) fn confirm_typed_with(
     }
     eprint!("{action} — type {expected} to erase it: ");
     let _ = std::io::stderr().flush();
-    let input = read_answer()?;
+    let input = answer(action, read_answer)?;
     if input.trim() == expected {
         Ok(())
     } else {
@@ -316,6 +331,59 @@ mod tests {
     fn tty_confirmed_with_yes_proceeds() {
         let result = confirm_with("test op", &[], false, true, || Ok("yes\n".to_string()));
         assert!(result.is_ok());
+    }
+
+    /// Review 18 UX-8: a Ctrl-C at the question, then the `y` or the very
+    /// label it asks for, is no consent; without the signal the same
+    /// answers are. `--yes` and `--confirm-label`, given before any
+    /// question, are as they were.
+    #[test]
+    fn an_answer_given_after_a_signal_is_not_consent() {
+        let y = |signalled: bool| {
+            confirm_with("test op", &[], false, true, || {
+                crate::signal::interrupt_this_thread(signalled);
+                Ok("y\n".to_string())
+            })
+        };
+        let label = |signalled: bool| {
+            confirm_typed_with(
+                "erase",
+                &[],
+                "L6-0001",
+                None,
+                ExpectedWord::Label,
+                true,
+                || {
+                    crate::signal::interrupt_this_thread(signalled);
+                    Ok("L6-0001\n".to_string())
+                },
+            )
+        };
+        let after = [y(true), label(true)];
+        let flags = [
+            confirm_with("test op", &[], true, true, || unreachable!()),
+            confirm_typed_with(
+                "erase",
+                &[],
+                "L6-0001",
+                Some("L6-0001"),
+                ExpectedWord::Label,
+                true,
+                || unreachable!(),
+            ),
+        ];
+        crate::signal::interrupt_this_thread(false);
+        for refused in after {
+            let err = refused.expect_err("an answer after the signal");
+            assert!(matches!(err, TapectlError::Interrupted(_)), "{err:?}");
+            assert!(
+                err.to_string().starts_with("stopped by a signal: "),
+                "{err}"
+            );
+        }
+        assert!(flags.iter().all(Result::is_ok));
+        y(false).unwrap();
+        label(false).unwrap();
     }
 
     #[test]

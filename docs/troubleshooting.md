@@ -2233,7 +2233,8 @@ Ctrl-C, a SIGTERM (a shutdown) and a SIGHUP (a dropped ssh session) all stop
 any long operation the same way: at the next slice, file or tape entry, with an
 `error: stopped by a signal: …` line saying where it stopped and what to run
 next — `volume resume` after a write or confirm, the same command again after a
-stage, verify, read-slices or restore. A second signal stops at once (exit
+stage, verify, read-slices or restore. At a question, press Enter after it: nothing
+typed after a signal is taken as consent, a `y` or a label no more than Enter. A second signal stops at once (exit
 130); the next command's startup recovers the session as after a crash.
 
 A **full readback** stopped this way (a write's `--full-confirm`, or a full

@@ -986,10 +986,21 @@ pub(crate) fn stage_create_admitting(
                         |r| Ok((r.get(0)?, r.get::<_, i64>(1)?.to_string())),
                     )
                     .unwrap_or_else(|_| ("<unit>".to_string(), "<N>".to_string()));
-                return Err(TapectlError::Interrupted(format!(
-                    "stage create {unit}: {at}. The unfinished stage set was discarded; run \
-                     `tapectl stage create {unit} --version {version}` to stage it again."
-                )));
+                // At the staging-space question there is no stage set yet.
+                return Err(TapectlError::Interrupted(
+                    if stage_set_id_holder.get().is_some() {
+                        format!(
+                            "stage create {unit}: {at}. The unfinished stage set was discarded; \
+                             run `tapectl stage create {unit} --version {version}` to stage it \
+                             again."
+                        )
+                    } else {
+                        format!(
+                            "stage create {unit}: {at}. Nothing was staged; run `tapectl stage \
+                             create {unit} --version {version}` to stage it."
+                        )
+                    },
+                ));
             }
             Err(older_snapshot_note(conn, snapshot_id, e))
         }
