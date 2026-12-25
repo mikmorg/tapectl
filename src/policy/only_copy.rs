@@ -5,8 +5,10 @@
 //! that unlinks a staged slice, and every text that names one which does,
 //! asks [`staged_only_copies`] and prints [`OnlyCopy::sentence`].
 //!
-//! It says; it does not refuse. The commands that delete keep their own
-//! consent.
+//! It says; it does not refuse. The commands that delete ask with it:
+//! `unit remove` and `volume abort` have their own question, and `stage clean
+//! --force` and `snapshot delete --force` ask where there is one (the owner's
+//! ruling of 2026-12-25).
 
 use rusqlite::{params, Connection};
 

@@ -1051,7 +1051,7 @@ give_up_previous
 PREV=""; rm -f "$STATE/last-label"
 if [ "$CLEANUP" = 1 ]; then
     CLEAN_ARGS=(); for u in $UNITS; do CLEAN_ARGS+=(--unit "$u"); done
-    run release 0 tctl stage clean "${CLEAN_ARGS[@]}" --force
+    run release 0 tctl stage clean "${CLEAN_ARGS[@]}" --force --yes
     rm -f "$LOAD_FILE"; log "  --cleanup: the staged unit released and $LOAD_FILE removed"
 fi
 end_step

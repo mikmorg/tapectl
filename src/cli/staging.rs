@@ -18,7 +18,8 @@ pub struct CleanArgs {
     /// multiplier for a tape-only unit). It never releases a set a live
     /// write session is using. Without `--unit` it also keeps a set an
     /// interrupted write session or a span in progress still needs; name its
-    /// unit (and version) to release it.
+    /// unit (and version) to release it. It asks before it deletes slices
+    /// that may be the only copy of their data; `--yes` answers.
     #[arg(long)]
     pub force: bool,
 
@@ -332,7 +333,7 @@ pub fn clean(
     let Globals {
         json: json_output,
         dry_run,
-        ..
+        yes: assume_yes,
     } = globals;
     let CleanArgs {
         force,
@@ -410,8 +411,9 @@ pub fn clean(
     // needs; `--unit` naming them releases them. Read before the release.
     let mut kept_resumable: Vec<clean::KeptResumable> = Vec::new();
     // The staged slices in scope that may be the only copy of their data,
-    // read before the release: `--force` says so of each it deletes, and the
-    // lines for what is kept say so beside every `--force` they name.
+    // read before the release: `--force` asks when it deletes one (the owner's
+    // ruling of 2026-12-25), and the lines for what is kept say so beside
+    // every `--force` they name.
     let only_copies = only_copies_in(conn, &named_ids, *version)?;
     let (mut report, retained): (clean::CleanReport, Vec<UnderCopiedUnit>) = if *force {
         let scope = match unit_scope {
@@ -422,12 +424,22 @@ pub fn clean(
             }
         };
         let kept: Vec<i64> = kept_resumable.iter().map(|k| k.stage_set_id).collect();
+        let mut goes = Vec::new();
         for only in &only_copies {
             let mut stays = false;
             for set in &only.stage_sets {
                 stays |= kept.contains(set) || !clean::live_session_labels(conn, *set)?.is_empty();
             }
             if !stays {
+                goes.push(only);
+            }
+        }
+        if !goes.is_empty() {
+            let facts: Vec<String> = goes.iter().map(|o| format!("{}.", o.sentence())).collect();
+            crate::cli::consent::confirm("delete these staged slices", &facts, assume_yes)?;
+        }
+        if assume_yes {
+            for only in goes {
                 eprintln!("warning: {}. Deleting them now", only.fact());
             }
         }

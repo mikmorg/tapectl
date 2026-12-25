@@ -103,7 +103,7 @@ tapectl stage clean [OPTIONS]
 
 - `--force` — Release unwritten sets and units below their copy floor too
   
-    Releases every staged set in scope, not just those with completed writes, and a unit's staged data that a bare `stage clean` would retain for being below its copy floor (the larger of its policy's min_copies and the sum of its copies_at targets, times the tape-only multiplier for a tape-only unit). It never releases a set a live write session is using. Without `--unit` it also keeps a set an interrupted write session or a span in progress still needs; name its unit (and version) to release it.
+    Releases every staged set in scope, not just those with completed writes, and a unit's staged data that a bare `stage clean` would retain for being below its copy floor (the larger of its policy's min_copies and the sum of its copies_at targets, times the tape-only multiplier for a tape-only unit). It never releases a set a live write session is using. Without `--unit` it also keeps a set an interrupted write session or a span in progress still needs; name its unit (and version) to release it. It asks before it deletes slices that may be the only copy of their data; `--yes` answers.
 - `--unit <UNIT>` — Only this unit's staged sets (repeat it for several)
   
     Without `--force`, the same copy-floor split still applies within the named units: one below its own copy floor keeps its staged bytes (pass `--force` to release it too, exactly as for the whole-archive form). A failed stage set is always swept, whatever the scope. An unknown unit name is an error, not a silent no-op.

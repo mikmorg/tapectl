@@ -101,7 +101,7 @@ tapectl snapshot delete [OPTIONS] --version <VERSION> <NAME>
 - `--version <VERSION>` *(required)* — The version to delete
 - `--force` — Delete it though it is staged: its staged data goes too
   
-    Never deletes a version on tape, nor one a write session holds.
+    Never deletes a version on tape, nor one a write session holds. It asks before it deletes staged slices that may be the only copy of their data; `--yes` answers.
 
 ### tapectl snapshot purge
 

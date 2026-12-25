@@ -1446,7 +1446,7 @@ fn delete_is_refused_while_an_aborted_write_can_be_reconfirmed() {
         "the fixture is a re-confirmable aborted session"
     );
 
-    let msg = snapshot_delete(&conn, "unit1", 1, true, false)
+    let msg = snapshot_delete(&conn, "unit1", 1, true, true, false)
         .expect_err("a re-confirmable write's slices must not be deleted")
         .to_string();
     assert!(
@@ -1476,7 +1476,7 @@ fn delete_is_refused_while_an_aborted_write_can_be_reconfirmed() {
         },
     )
     .unwrap();
-    snapshot_delete(&conn, "unit1", 1, true, false)
+    snapshot_delete(&conn, "unit1", 1, true, true, false)
         .expect("once that tape is given up, the delete goes through");
     assert_eq!(snapshot_rows(&conn, snap_id), 0);
 }

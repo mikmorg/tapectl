@@ -134,7 +134,16 @@ fn every_command_that_deletes_or_names_a_deletion_says_it() {
     let out = ok(home, &[&["--dry-run"], &forced[..]].concat());
     assert!(stderr(&out).contains(ONLY), "{}", shown(&out));
     assert_eq!(slices(home), 1);
-    let out = ok(home, &forced);
+    // `--force` alone is not the word for it.
+    let out = run(home, &forced);
+    assert_eq!(out.status.code(), Some(2), "{}", shown(&out));
+    assert!(
+        stderr(&out).contains(ONLY) && stderr(&out).contains("re-run with --yes"),
+        "{}",
+        shown(&out)
+    );
+    assert_eq!(slices(home), 1);
+    let out = ok(home, &[&["--yes"], &forced[..]].concat());
     assert!(
         stderr(&out).contains(ONLY) && stderr(&out).contains("Deleting them now"),
         "{}",
@@ -143,7 +152,8 @@ fn every_command_that_deletes_or_names_a_deletion_says_it() {
     assert_eq!(slices(home), 0);
 }
 
-/// `stage clean --force`, by unit and over all: it says so, and does it.
+/// `stage clean --force`, by unit and over all: with the only copy in its
+/// scope it asks, and `--yes` answers; else it just releases.
 #[test]
 fn stage_clean_force_says_what_it_deletes() {
     for args in [
@@ -157,13 +167,16 @@ fn stage_clean_force_says_what_it_deletes() {
             if !folder {
                 std::fs::remove_dir_all(&dir).unwrap();
             }
-            let out = ok(home, args);
-            assert_eq!(
-                stderr(&out).contains(ONLY),
-                !folder,
-                "{args:?}: {}",
-                shown(&out)
-            );
+            let out = run(home, args);
+            let said = stderr(&out);
+            assert_eq!(said.contains(ONLY), !folder, "{args:?}: {}", shown(&out));
+            if !folder {
+                assert_eq!(out.status.code(), Some(2), "{args:?}: {said}");
+                assert!(said.contains("re-run with --yes"), "{args:?}: {said}");
+                assert_eq!(slices(home), 1, "{args:?}: refused, and all there");
+                let out = ok(home, &[&["--yes"], args].concat());
+                assert!(stderr(&out).contains(ONLY), "{args:?}: {}", shown(&out));
+            }
             assert_eq!(slices(home), 0, "{args:?}");
         }
     }

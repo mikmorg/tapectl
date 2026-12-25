@@ -187,12 +187,13 @@ fn a_unit_whose_staging_disk_is_away_is_not_removed() {
     let out = ok(home, &["--dry-run", "unit", "remove", "solo"]);
     assert!(stdout(&out).contains("1 staged file ("), "{}", shown(&out));
 
-    // Gone for good: the command the refusal names, then the removal.
+    // Gone for good: the command the refusal names, answered with --yes, then
+    // the removal.
     std::fs::remove_dir_all(&staging).unwrap();
     let said = stderr(&run(home, &["unit", "remove", "solo"]));
     let named = "tapectl stage clean --unit solo --version 1 --force";
     assert!(said.contains(named), "{said}");
-    let args: Vec<&str> = named.split(' ').skip(1).collect();
+    let args: Vec<&str> = named.split(' ').skip(1).chain(["--yes"]).collect();
     ok(home, &args);
     ok(home, &["--yes", "unit", "remove", "solo"]);
     assert_eq!(held_rows(home), [0, 0, 0, 0, 0, 0]);

@@ -2219,7 +2219,7 @@ print(sum(1 for r in rows if isinstance(r, dict)
     # see is how this suite produced five greens for the wrong reason.
     echo "the retention notice, verbatim:"
     echo "$out" | sed 's/^/    /'
-    TCTL stage clean --force
+    TCTL stage clean --force --yes
 }
 tor_report_copies() { TCTL report copies; }
 
@@ -2337,7 +2337,7 @@ cp_write_photos_v2_on_volf() {
 # The refusal itself is asserted by `tor.staging_clean`
 # (tape-only-and-reclaim), which owns that rule and fails if the gate ever
 # stops holding. This is a setup step; it does not re-assert it.
-cp_release_staging() { TCTL stage clean --force; }
+cp_release_staging() { TCTL stage clean --force --yes; }
 
 # A second COPY of photos v2 — not a new version, and the reason this
 # scenario was RED on master (issue #198).
@@ -2496,7 +2496,7 @@ ip_supersede_big() {
     mutate_source "$SRC/big" "$SEED" modify || return 1
     TCTL snapshot create big \
         && TCTL snapshot mark-reclaimable --version 1 big --force \
-        && TCTL stage clean --force
+        && TCTL stage clean --force --yes
 }
 
 ip_compact_read() {
@@ -3628,7 +3628,7 @@ pm_op_audit()           { local rc; TCTL audit; rc=$?; [ "$rc" -le 2 ]; }
 # #244's gate (`tor.staging_clean` is); it is testing that a long random
 # sequence of operations leaves the archive restorable, and "release
 # whatever is staged" is the operator intent at this step.
-pm_op_staging_clean()   { TCTL stage clean --force; }
+pm_op_staging_clean()   { TCTL stage clean --force --yes; }
 pm_op_db_fsck()         { TCTL db fsck; }
 pm_op_report_random() {
     case "$1" in

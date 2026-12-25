@@ -8726,7 +8726,7 @@ mod tests {
             &[],
             &["tapectl snapshot delete unit1 --version 1"],
         );
-        crate::cli::snapshot::snapshot_delete(&conn, "unit1", 1, false, true).unwrap();
+        crate::cli::snapshot::snapshot_delete(&conn, "unit1", 1, false, true, true).unwrap();
         let after = bare(&conn, &config).unwrap_err().to_string();
         assert!(
             after.contains("no unstaged snapshot"),
@@ -8760,7 +8760,7 @@ mod tests {
             ],
         );
         assert!(msg.contains("then goes by v4"), "{msg}");
-        crate::cli::snapshot::snapshot_delete(&conn, "unit1", 3, false, true).unwrap();
+        crate::cli::snapshot::snapshot_delete(&conn, "unit1", 3, false, true, true).unwrap();
         config.tar.binary = real_tar;
         let next = bare(&conn, &config).unwrap();
         assert_eq!(next, v4, "`stage create` goes by v4");
@@ -8854,7 +8854,7 @@ mod tests {
             &[],
             &["tapectl snapshot delete unit1 --version 1"],
         );
-        crate::cli::snapshot::snapshot_delete(&conn, "unit1", 1, false, true)
+        crate::cli::snapshot::snapshot_delete(&conn, "unit1", 1, false, true, true)
             .expect("the delete the refusal names goes through");
 
         // Positive control: the newest version, whose recorded mtimes the

@@ -85,6 +85,8 @@ pub enum SnapshotCommands {
         /// Delete it though it is staged: its staged data goes too
         ///
         /// Never deletes a version on tape, nor one a write session holds.
+        /// It asks before it deletes staged slices that may be the only copy
+        /// of their data; `--yes` answers.
         #[arg(long)]
         force: bool,
     },
@@ -609,7 +611,7 @@ pub fn run(
                 }
                 return Ok(());
             }
-            snapshot_delete(conn, name, *version, *force, json_output)?;
+            snapshot_delete(conn, name, *version, *force, globals.yes, json_output)?;
         }
 
         SnapshotCommands::Purge { name, version } => {
@@ -739,12 +741,22 @@ pub fn snapshot_delete(
     unit_name: &str,
     version: i64,
     force: bool,
+    assume_yes: bool,
     json_output: bool,
 ) -> Result<()> {
     if let Some(only_copy) =
         crate::destructive::snapshot::delete_refusal(conn, unit_name, version, force)?
     {
-        eprintln!("warning: {}. Deleting them now", only_copy.fact());
+        // The owner's ruling of 2026-12-25: `--force` alone does not give up
+        // what may be the only copy.
+        crate::cli::consent::confirm(
+            &format!("delete snapshot \"{unit_name}\" v{version}"),
+            &[format!("{}.", only_copy.sentence())],
+            assume_yes,
+        )?;
+        if assume_yes {
+            eprintln!("warning: {}. Deleting them now", only_copy.fact());
+        }
     }
     let delete = crate::destructive::snapshot::plan_delete(conn, unit_name, version, force)?;
     let status = crate::destructive::snapshot::apply_delete(conn, delete)?;
@@ -2125,7 +2137,7 @@ pub(crate) mod command_tests {
             assert!(f.exists(), "fixture slice should exist before delete");
         }
 
-        snapshot_delete(&conn, "unit1", 1, true, false).unwrap();
+        snapshot_delete(&conn, "unit1", 1, true, true, false).unwrap();
 
         for f in &slice_files {
             assert!(
@@ -2174,7 +2186,7 @@ pub(crate) mod command_tests {
                 seen.set(matches!(wrote, Ok(1)));
             }));
         });
-        let run = snapshot_delete(&conn, "unit1", 1, true, false);
+        let run = snapshot_delete(&conn, "unit1", 1, true, true, false);
         BEFORE_THE_COMMIT.with(|hook| hook.borrow_mut().take());
 
         let snapshot_there: bool = conn
@@ -2207,7 +2219,7 @@ pub(crate) mod command_tests {
         )
         .unwrap();
 
-        let err = snapshot_delete(&conn, "unit1", 1, true, false).unwrap_err();
+        let err = snapshot_delete(&conn, "unit1", 1, true, true, false).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("v1 has 1 range write:"), "{msg}");
         assert!(msg.contains("cannot delete"), "{msg}");
@@ -2250,7 +2262,7 @@ pub(crate) mod command_tests {
         .unwrap();
         conn.execute("DELETE FROM writes WHERE id = ?1", params![write_id])
             .unwrap();
-        snapshot_delete(&conn, "unit1", 1, true, false).unwrap();
+        snapshot_delete(&conn, "unit1", 1, true, true, false).unwrap();
     }
 
     /// The cascade must be all-or-nothing. Driven by a trigger that rejects
@@ -2274,7 +2286,7 @@ pub(crate) mod command_tests {
         )
         .unwrap();
 
-        let err = snapshot_delete(&conn, "unit1", 1, true, false).unwrap_err();
+        let err = snapshot_delete(&conn, "unit1", 1, true, true, false).unwrap_err();
         assert!(
             err.to_string().contains("reject for test"),
             "expected the trigger's abort, got: {err}"
@@ -2342,7 +2354,7 @@ pub(crate) mod command_tests {
             let volume_id = insert_volume(&conn, &format!("VOL-{status}"));
             insert_write(&conn, snap_id, volume_id, status, None);
 
-            snapshot_delete(&conn, "unit1", 1, true, false)
+            snapshot_delete(&conn, "unit1", 1, true, true, false)
                 .unwrap_or_else(|e| panic!("status '{status}' must not block delete: {e}"));
 
             let writes: i64 = conn
@@ -2406,7 +2418,7 @@ pub(crate) mod command_tests {
         )
         .unwrap();
 
-        snapshot_delete(&conn, "unit1", 1, true, false).unwrap();
+        snapshot_delete(&conn, "unit1", 1, true, true, false).unwrap();
 
         let vr: i64 = conn
             .query_row("SELECT COUNT(*) FROM verification_results", [], |row| {
@@ -2482,7 +2494,7 @@ pub(crate) mod command_tests {
 
         // Delete unit1's snapshot: unit2's sibling row and the shared
         // directory must both survive.
-        snapshot_delete(&conn, "unit1", 1, true, false).unwrap();
+        snapshot_delete(&conn, "unit1", 1, true, true, false).unwrap();
 
         assert!(
             session_dir.exists(),
@@ -2518,7 +2530,7 @@ pub(crate) mod command_tests {
 
         // Delete unit2's snapshot too: nothing references the directory
         // any more, so it goes.
-        snapshot_delete(&conn, "unit2", 1, true, false).unwrap();
+        snapshot_delete(&conn, "unit2", 1, true, true, false).unwrap();
         assert!(
             !session_dir.exists(),
             "session dir must be removed once no writes row references it"
@@ -2569,7 +2581,7 @@ pub(crate) mod command_tests {
         .unwrap();
         insert_write(&conn, snap_id, volume_id, "interrupted", None);
 
-        let msg = snapshot_delete(&conn, "unit1", 1, true, false)
+        let msg = snapshot_delete(&conn, "unit1", 1, true, true, false)
             .expect_err("a resumable write's slices must not be deleted")
             .to_string();
         assert!(
@@ -2591,7 +2603,7 @@ pub(crate) mod command_tests {
         assert!(slices.iter().all(|f| f.exists()));
 
         crate::volume::write::volume_abort(&conn, "VOL-INT", true).unwrap();
-        snapshot_delete(&conn, "unit1", 1, true, false)
+        snapshot_delete(&conn, "unit1", 1, true, true, false)
             .expect("once the write is given up, the delete goes through");
         assert_eq!(snapshot_rows(&conn, snap_id), 0);
     }
@@ -2617,7 +2629,7 @@ pub(crate) mod command_tests {
         let holder =
             crate::staging::lock::acquire_volume(&holder_conn, volume_id, "VOL-LIVE").unwrap();
 
-        let msg = snapshot_delete(&conn, "unit1", 1, true, false)
+        let msg = snapshot_delete(&conn, "unit1", 1, true, true, false)
             .expect_err("a live session's slices must not be deleted")
             .to_string();
         assert!(
@@ -2631,7 +2643,7 @@ pub(crate) mod command_tests {
         assert!(slices.iter().all(|f| f.exists()));
 
         drop(holder);
-        snapshot_delete(&conn, "unit1", 1, true, false)
+        snapshot_delete(&conn, "unit1", 1, true, true, false)
             .expect("with no session running, a planned row holds nothing");
         assert_eq!(snapshot_rows(&conn, snap_id), 0);
     }
@@ -2659,7 +2671,7 @@ pub(crate) mod command_tests {
         let running = crate::staging::lock::acquire(&db_file, set).unwrap();
 
         for force in [false, true] {
-            let msg = snapshot_delete(&conn, "unit1", 1, force, false)
+            let msg = snapshot_delete(&conn, "unit1", 1, force, true, false)
                 .expect_err("its stage is running")
                 .to_string();
             assert_eq!(
@@ -2672,7 +2684,8 @@ pub(crate) mod command_tests {
         assert!(dry.contains("a stage of it is running now"), "{dry}");
 
         drop(running);
-        snapshot_delete(&conn, "unit1", 1, false, false).expect("a crashed stage holds nothing");
+        snapshot_delete(&conn, "unit1", 1, false, true, false)
+            .expect("a crashed stage holds nothing");
         assert_eq!(snapshot_rows(&conn, snap_id), 0);
     }
 
@@ -2686,7 +2699,7 @@ pub(crate) mod command_tests {
         let volume_id = insert_volume(&conn, "VOL-DONE");
         insert_write(&conn, snap_id, volume_id, "completed", None);
 
-        let err = snapshot_delete(&conn, "unit1", 1, true, false).unwrap_err();
+        let err = snapshot_delete(&conn, "unit1", 1, true, true, false).unwrap_err();
         assert!(
             err.to_string().contains("completed write"),
             "expected the existing completed-write refusal, got: {err}"
