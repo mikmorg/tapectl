@@ -546,10 +546,11 @@ pub struct HomeScreen {
     /// The first thing `setup` makes that this home lacks, when it lacks
     /// one (UX-5, ADR-0012 item 339): its command comes before the ladder.
     pub setup_gap: Option<SetupGap>,
-    /// The import not settled (`db::marks`): its date, and how many volumes
-    /// it brought back into service, `None` when that is not known. Text
-    /// only: `--json` has no key for it, `audit --json` names it.
-    pub import: Option<(String, Option<usize>)>,
+    /// The import not settled (`db::marks`): its date, how many volumes it
+    /// is known to have brought back into service, and whether those are all
+    /// of them. Text only: `--json` has no key for it, `audit --json` names
+    /// it.
+    pub import: Option<(String, usize, bool)>,
 }
 
 /// What a home lacks before the write ladder can mean anything (UX-5): the
@@ -696,10 +697,10 @@ pub fn gather(conn: &Connection, config: &Config) -> Result<HomeScreen> {
     let mut screen = HomeScreen {
         import: crate::db::marks::UnsettledImports::of(&crate::db::marks::open(conn, None)?).map(
             |i| {
-                let known = !i.not_compared() || !i.in_doubt.is_empty();
                 (
                     i.at.get(..10).unwrap_or(&i.at).to_string(),
-                    known.then_some(i.in_doubt.len()),
+                    i.in_doubt.len(),
+                    !i.not_compared(),
                 )
             },
         ),
@@ -1036,13 +1037,17 @@ pub fn render_overview(overview: &Overview) -> String {
             .collect();
         out.push_str(&indent(&crate::render::table(&["volume", "why"], rows)));
     }
-    if let Some((date, volumes)) = &screen.import {
-        let came_back = match volumes {
-            Some(n) => format!(
-                "{} brought back into service",
-                plural(*n as i64, "volume", "volumes")
+    if let Some((date, volumes, all)) = &screen.import {
+        let came_back = match (volumes, all) {
+            (0, false) => "which volumes came back into service is not known".to_string(),
+            (n, all) => format!(
+                "{} brought back into service{}",
+                plural(*n as i64, "volume", "volumes"),
+                match all {
+                    true => "",
+                    false => ", and which others is not known",
+                }
             ),
-            None => "which volumes came back into service is not known".to_string(),
         };
         out.push_str(&format!(
             "catalog: imported {date}, not settled ({came_back}): tapectl audit\n"

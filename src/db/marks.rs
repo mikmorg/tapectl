@@ -51,7 +51,8 @@ impl Kind {
 /// An [`Kind::Import`]'s verdict: what the import brought back was worked out
 /// against the catalog it replaced.
 pub const COMPARED: &str = "compared";
-/// Nothing could be compared, so which volumes came back is not known.
+/// Nothing could be compared, or the catalog replaced could not judge every
+/// volume: which volumes came back is not known in full.
 pub const NOT_COMPARED: &str = "not_compared";
 
 /// One open mark, with its volume as the catalog has it now.
@@ -187,8 +188,9 @@ pub fn settle(
 /// schema 1 backup, which has no table to mark.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ImportRecord {
-    /// The import was compared with the catalog it replaced, so `returned`
-    /// is every volume it is known to have brought back.
+    /// The catalog it replaced could say of every volume whether it had been
+    /// given up, so `returned` is all of what came back. Where it could not,
+    /// `returned` is what was found all the same.
     pub compared: bool,
     /// One sentence for the operator: where the replaced catalog is.
     pub detail: String,
@@ -297,7 +299,7 @@ pub struct ImportDoubt {
     /// The volumes brought back, given up since or not: the row's id and
     /// what the replaced catalog said of it.
     pub returned: Vec<(i64, String)>,
-    /// One of them was not compared with the catalog it replaced.
+    /// One of them was not compared in full with the catalog it replaced.
     pub not_compared: bool,
 }
 
@@ -453,7 +455,14 @@ impl UnsettledImports {
         let first = match self.in_doubt.first() {
             Some((label, _)) => format!(
                 "read each tape that came back (`tapectl volume verify {label} --device \
-                 <DEVICE>`) or give it up again (`tapectl volume retire {label}`), then: "
+                 <DEVICE>`) or give it up again (`tapectl volume retire {label}`), {}then: ",
+                match self.not_compared() {
+                    true =>
+                        "look for what else was retired, erased or quarantined since the backup \
+                         was made, in your own record, and say it again (`tapectl volume retire \
+                         <LABEL>`), ",
+                    false => "",
+                }
             ),
             None if self.not_compared() => "look for what was retired, erased or quarantined \
                 since the backup was made, in your own record, and say it again (`tapectl \
@@ -492,10 +501,16 @@ impl UnsettledImports {
             ));
         }
         if self.not_compared() {
-            said.push_str(
-                ": it was not compared with the catalog it replaced, so tapectl cannot say \
-                 which volumes came back into service with it",
-            );
+            said.push_str(match self.in_doubt.is_empty() {
+                true => {
+                    ": it was not compared in full with the catalog it replaced, so tapectl \
+                     cannot say which volumes came back into service with it"
+                }
+                false => {
+                    "; and it was not compared in full with the catalog it replaced, so there \
+                     may be others tapectl cannot name"
+                }
+            });
         }
         if self.in_doubt.is_empty() && !self.not_compared() {
             said.push_str(": no volume it brought back into service counts as a copy now");

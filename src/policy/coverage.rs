@@ -585,11 +585,23 @@ pub struct ReturnedToService {
     pub cartridge_unretired: bool,
 }
 
+/// The volumes a backup holds as a copy, held against the catalog it is about
+/// to replace ([`returned_to_service_by`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldAgainst {
+    /// Those the import would return to service.
+    pub returned: Vec<ReturnedToService>,
+    /// The labels of those the catalog it replaces has no row for, in order:
+    /// whether they were given up since is not in it.
+    pub unrecorded: Vec<String>,
+}
+
 /// The volumes `older` (a backup about to replace `live`) holds as a copy
 /// ([`eligible`]: sealed and ok) that `live` has since given up
 /// ([`given_up`]) or quarantined ([`quarantined`]): `db import` would make
 /// each count as a copy again, of a tape that was retired, erased or proven
-/// bad. In label order.
+/// bad. In label order. And those `live` has no row for at all, of which it
+/// can say nothing.
 ///
 /// A volume is matched by its uuid when both catalogs record one, else by
 /// its label. A volume the two agree on, one only `live` holds and one
@@ -599,7 +611,7 @@ pub struct ReturnedToService {
 pub fn returned_to_service_by(
     live: &Connection,
     older: &Connection,
-) -> crate::error::Result<Vec<ReturnedToService>> {
+) -> crate::error::Result<HeldAgainst> {
     // A volume has one mount row in its life (`UNIQUE(volume_id)`), so the
     // cartridge it is, or was, on is one row, in either catalog.
     type Counted = (String, Option<String>, Option<String>, Option<String>, i64);
@@ -635,14 +647,17 @@ pub fn returned_to_service_by(
         given_up = given_up("volumes"),
         quarantined = quarantined("volumes"),
     ))?;
-    type Gone = (Option<String>, Option<String>, ReturnedToService);
-    let gone: Vec<Option<Gone>> = stmt
+    // A row of `live`: its label and uuid, and, where the import returns it
+    // to service, its cartridge's status and what is said of it.
+    type Gone = (Option<String>, ReturnedToService);
+    let here: Vec<(String, Option<String>, Option<Gone>)> = stmt
         .query_map([], |r| {
+            let (label, uuid): (String, Option<String>) = (r.get(0)?, r.get(1)?);
             let out_of_service: bool = r.get(7)?;
             let said = match (out_of_service, doubted.get(&r.get(6)?)) {
                 (true, _) => r.get(4)?,
                 (false, Some(was)) => was.clone(),
-                (false, None) => return Ok(None),
+                (false, None) => return Ok((label, uuid, None)),
             };
             let (mut status, mut condition): (String, String) = (r.get(2)?, r.get(3)?);
             if !out_of_service {
@@ -651,31 +666,40 @@ pub fn returned_to_service_by(
                     _ => status = said.clone(),
                 }
             }
-            Ok(Some((
-                r.get(1)?,
-                r.get(5)?,
-                ReturnedToService {
-                    label: r.get(0)?,
-                    volume_id: 0,
-                    status,
-                    condition,
-                    now: said,
-                    carried: !out_of_service,
-                    cartridge: None,
-                    cartridge_unretired: false,
-                },
-            )))
+            let gone = ReturnedToService {
+                label: label.clone(),
+                volume_id: 0,
+                status,
+                condition,
+                now: said,
+                carried: !out_of_service,
+                cartridge: None,
+                cartridge_unretired: false,
+            };
+            Ok((label, uuid, Some((r.get(5)?, gone))))
         })?
         .collect::<std::result::Result<_, _>>()?;
-    let mut returned = Vec::new();
-    for (uuid, retired_here, mut v) in gone.into_iter().flatten() {
-        let Some((_, _, barcode, status, id)) =
-            counted
+    let the_same = |here: (&String, &Option<String>), theirs: &Counted| match (here.1, &theirs.1) {
+        (Some(a), Some(b)) => a == b,
+        _ => *here.0 == theirs.0,
+    };
+    let mut unrecorded: Vec<String> = counted
+        .iter()
+        .filter(|v| {
+            !here
                 .iter()
-                .find(|(label, theirs, _, _, _)| match (&uuid, theirs) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => *label == v.label,
-                })
+                .any(|(label, uuid, _)| the_same((label, uuid), v))
+        })
+        .map(|(label, ..)| label.clone())
+        .collect();
+    unrecorded.sort();
+    let mut returned = Vec::new();
+    for (label, uuid, gone) in here {
+        let Some((retired_here, mut v)) = gone else {
+            continue;
+        };
+        let Some((_, _, barcode, status, id)) =
+            counted.iter().find(|c| the_same((&label, &uuid), c))
         else {
             continue;
         };
@@ -687,7 +711,10 @@ pub fn returned_to_service_by(
                 .is_some_and(|there| there != "retired_permanent");
         returned.push(v);
     }
-    Ok(returned)
+    Ok(HeldAgainst {
+        returned,
+        unrecorded,
+    })
 }
 
 /// True when `volume_label` counts as a Copy RIGHT NOW (issue #280) —

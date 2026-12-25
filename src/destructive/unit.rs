@@ -241,7 +241,7 @@ pub(crate) struct MarkTapeOnly {
 pub(crate) enum RestsOnAnImport {
     /// On no volume an import not settled brought back.
     No,
-    /// The import was compared with nothing: which volumes came back, so
+    /// The import was not compared in full: which volumes came back, so
     /// whether a copy of this unit is on one, is not known.
     NotKnown { import: String },
     /// Some copies are on volumes it brought back; every version in service

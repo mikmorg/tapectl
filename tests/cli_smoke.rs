@@ -4480,6 +4480,85 @@ fn settle_needs_the_operators_word() {
     ok(&["--yes", "volume", "retire", "HERE"]);
 }
 
+/// Runbook C's import, through the binary: over the catalog `init` has just
+/// made, every reader says that which volumes came back is not known, and
+/// none that no volume did: the dry run, the question, the closing lines,
+/// `--json`, `status`, `audit` and `db settle-import`.
+#[test]
+fn an_import_into_a_home_made_anew_never_says_nothing_came_back() {
+    let run = |home: &TempDir, args: &[&str]| -> (i32, String, String) {
+        let out = run_tapectl(home.path(), args);
+        (
+            out.status.code().expect("an exit code"),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    };
+    let lost = TempDir::new().expect("tempdir");
+    assert_eq!(run(&lost, &["init"]).0, 0);
+    rusqlite::Connection::open(lost.path().join(".tapectl").join("tapectl.db"))
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO volumes (label, uuid, backend_type, backend_name, capacity_bytes, status)
+                 VALUES ('GONE', 'uuid-g', 'lto', 'lto0', 1000, 'sealed'),
+                        ('HERE', 'uuid-h', 'lto', 'lto0', 1000, 'sealed');",
+        )
+        .unwrap();
+    let kit = lost.path().join("catalog.db");
+    let kit = kit.to_str().unwrap();
+    assert_eq!(run(&lost, &["db", "backup", kit]).0, 0);
+
+    let home = TempDir::new().expect("tempdir");
+    assert_eq!(run(&home, &["init"]).0, 0);
+    let named = "no record of volumes \"GONE\", \"HERE\"";
+    let (code, dry, _) = run(&home, &["--dry-run", "db", "import", kit]);
+    assert!(code == 0 && dry.contains(named), "{dry}");
+    let (code, dry, stderr) = run(&home, &["--json", "--dry-run", "db", "import", kit]);
+    let doc: serde_json::Value = serde_json::from_str(dry.trim()).unwrap();
+    assert!(code == 0 && doc["returned_to_service"].is_null(), "{doc}");
+    assert!(stderr.contains(named), "{stderr}");
+    let (code, _, stderr) = run(&home, &["db", "import", kit]);
+    assert!(code == 2 && stderr.contains(named), "{stderr}");
+
+    let (code, said, _) = run(&home, &["--yes", "db", "import", kit]);
+    assert!(code == 0 && said.contains(named), "{said}");
+    assert!(
+        said.contains("from your own record")
+            && said.contains("a command that gives a copy up says so before it asks"),
+        "{said}"
+    );
+    assert!(!said.contains("be compared"), "{said}");
+
+    let (_, status, _) = run(&home, &["status"]);
+    assert!(
+        status.contains("not settled (which volumes came back into service is not known)"),
+        "{status}"
+    );
+    let (_, audit, _) = run(&home, &["--json", "audit"]);
+    assert!(
+        audit.contains("cannot say which volumes came back into service"),
+        "{audit}"
+    );
+    let (_, settle, _) = run(&home, &["--dry-run", "db", "settle-import"]);
+    assert!(
+        settle.contains(named) && settle.contains("is not known in full"),
+        "{settle}"
+    );
+    for said in [&audit, &settle] {
+        assert!(!said.contains("no volume it brought back"), "{said}");
+    }
+
+    // Again, over what the first one left: still not known, and said.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let (code, again, stderr) = run(&home, &["--json", "--yes", "db", "import", kit]);
+    let doc: serde_json::Value = serde_json::from_str(again.trim()).unwrap();
+    assert!(code == 0 && doc["returned_to_service"].is_null(), "{doc}");
+    assert!(stderr.contains("stays unknown after this one"), "{stderr}");
+    assert_eq!(run(&home, &["--yes", "db", "settle-import"]).0, 0);
+    let (_, audit, _) = run(&home, &["--json", "audit"]);
+    assert!(!audit.contains("catalog_imported"), "{audit}");
+}
+
 /// Review 16 TC-3: `volume import` holds a label to the rule every other
 /// label passes (`volume init`, `collection`): an empty label, a path, a
 /// padded one are refused with exit 2 and no row. And the capacity it prints

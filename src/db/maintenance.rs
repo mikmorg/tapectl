@@ -433,6 +433,8 @@ pub enum Import {
         /// ([`returned_to_service`]); `None` when there is no catalog to
         /// compare the source with, or the two could not be compared.
         returned_to_service: Option<Vec<ReturnedToService>>,
+        /// What the comparison leaves unknown.
+        untold: Untold,
         /// Said when the live catalog has changes still only in its `-wal`
         /// that this dry run could not read ([`previewed_return`]): the list
         /// above may miss what they hold.
@@ -450,12 +452,54 @@ pub enum Import {
         /// listed them; `None` when there was no catalog to compare the
         /// source with, or the two could not be compared.
         returned_to_service: Option<Vec<ReturnedToService>>,
+        /// What the comparison leaves unknown, as the consent said it.
+        untold: Untold,
         /// What `db fsck` finds in it ([`faults_of`]).
         faults: Vec<String>,
         /// Its keys whose files are not under this home's `keys/`, or are
         /// other keys: what a host that was lost shows here first.
         keys: Vec<crate::crypto::keys::KeyFileFinding>,
     },
+}
+
+/// What an import cannot say of the volumes it brings back into service,
+/// where the backup and the catalog it replaces were compared: with any of
+/// it, the import is recorded as not compared, beside what was found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Untold {
+    /// The volumes the backup counts as copies and the catalog it replaces
+    /// has no row for: in a home made anew for the import, every one.
+    pub unrecorded: Vec<String>,
+    /// The catalog it replaces is itself an import not settled and not
+    /// compared in full, so what came back with that one stays unknown.
+    pub doubt_kept: bool,
+}
+
+impl Untold {
+    pub fn is_nothing(&self) -> bool {
+        self.unrecorded.is_empty() && !self.doubt_kept
+    }
+
+    /// `volume "A"`, or `volumes "A", "B", "C" and 4 more`.
+    fn named(&self) -> String {
+        const SHOWN: usize = 3;
+        let shown = self
+            .unrecorded
+            .iter()
+            .take(SHOWN)
+            .map(|label| format!("\"{label}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = match self.unrecorded.len().saturating_sub(SHOWN) {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        let volumes = match self.unrecorded.len() {
+            1 => "volume",
+            _ => "volumes",
+        };
+        format!("{volumes} {shown}{more}")
+    }
 }
 
 /// DB import: restore a backup file over the live database.
@@ -622,14 +666,16 @@ fn db_import_stepping(
     };
 
     if dry_run {
-        let (returned, later_changes_unread) = previewed_return(live, source, live_exists);
+        let (compared, later_changes_unread) = previewed_return(live, source, live_exists);
+        let (returned_to_service, untold) = told(compared);
         return Ok(Import::Previewed {
             destination: dest_display,
             source_schema_version: checked.schema_version,
             version_fact,
             kept_fact,
             kept: live_exists.then_some(kept_display),
-            returned_to_service: returned,
+            returned_to_service,
+            untold,
             later_changes_unread,
             faults,
         });
@@ -648,9 +694,11 @@ fn db_import_stepping(
     // nothing is recording into the live catalog while it is read.
     let compared = returned_to_service(live, source, live_exists, LiveRead::UnderTheLocks);
 
+    let replaced_newest_record = compared.as_ref().and_then(|c| c.newest_record.clone());
+    let (returned_to_service, untold) = told(compared);
+    let returned = returned_to_service.as_deref();
+
     let action = format!("import \"{import_path}\" over the live database");
-    let doubt_kept = compared.as_ref().is_some_and(|c| c.doubt_kept);
-    let returned = compared.as_ref().map(|c| c.returned.as_slice());
     let mut facts = vec![
         format!(
             "this OVERWRITES the entire live database at {dest_display} with the contents of {import_path}"
@@ -659,15 +707,8 @@ fn db_import_stepping(
         kept_fact,
     ];
     facts.extend(db_import_returned_facts(import_path, returned));
+    facts.extend(db_import_untold_facts(import_path, &untold));
     facts.extend(db_import_fault_facts(import_path, &faults));
-    if doubt_kept {
-        facts.push(
-            "the catalog here was itself put back by an import that was compared with \
-             nothing and is not settled: which volumes that one brought back into service \
-             stays unknown after this one"
-                .to_string(),
-        );
-    }
 
     consent(&action, &facts)?;
 
@@ -703,14 +744,24 @@ fn db_import_stepping(
         // catalog before it is the live one, so no catalog is ever an
         // import that does not say so.
         let record = crate::db::marks::ImportRecord {
-            compared: compared.is_some() && !doubt_kept,
+            compared: returned.is_some() && untold.is_nothing(),
             detail: if live_exists {
-                format!("the catalog it replaced is kept at {kept_display}")
+                let mut detail = format!("the catalog it replaced is kept at {kept_display}");
+                if returned.is_none() {
+                    detail.push_str(", and the two could not be compared");
+                }
+                if !untold.unrecorded.is_empty() {
+                    detail.push_str(&format!(", and held no record of {}", untold.named()));
+                }
+                if untold.doubt_kept {
+                    detail.push_str(", and was itself put back by an import that was not settled");
+                }
+                detail
             } else {
                 "there was no catalog here to replace".to_string()
             },
             newest_record: newest_record(src_conn)?,
-            replaced_newest_record: compared.as_ref().and_then(|c| c.newest_record.clone()),
+            replaced_newest_record,
             returned: returned
                 .unwrap_or_default()
                 .iter()
@@ -753,7 +804,8 @@ fn db_import_stepping(
     Ok(Import::Imported {
         source_schema_version: checked.schema_version,
         kept: live_exists.then_some(kept_display),
-        returned_to_service: compared.map(|c| c.returned),
+        returned_to_service,
+        untold,
         faults,
         keys,
     })
@@ -867,11 +919,18 @@ fn newest_record(conn: &Connection) -> Result<Option<String>> {
 struct Compared {
     /// The volumes the import brings back into service.
     returned: Vec<ReturnedToService>,
-    /// The live catalog is itself an import not settled and compared with
-    /// nothing, so what came back with it stays unknown.
-    doubt_kept: bool,
+    untold: Untold,
     /// The live catalog's newest event.
     newest_record: Option<String>,
+}
+
+/// What was compared as the caller is told it: the list, `None` where nothing
+/// was compared, and what stays unknown beside it.
+fn told(compared: Option<Compared>) -> (Option<Vec<ReturnedToService>>, Untold) {
+    match compared {
+        Some(c) => (Some(c.returned), c.untold),
+        None => (None, Untold::default()),
+    }
 }
 
 /// How [`returned_to_service`] opens the live catalog.
@@ -898,8 +957,8 @@ enum LiveRead {
 /// no live catalog (one that was lost, the state `db import` is for, as much
 /// as a home that never held one: nothing here can tell them apart), or the
 /// live catalog will not read, or the backup is of a schema too old to hold
-/// the columns. An empty list is a comparison that found no such volume,
-/// and nothing else.
+/// the columns. An empty list is a comparison that found no such volume; what
+/// it could not judge is beside it ([`Untold`]).
 fn returned_to_service(
     live: &Path,
     source: &Path,
@@ -921,9 +980,13 @@ fn returned_to_service(
 fn compare_with_the_live_catalog(live: &Path, source: &Path, read: LiveRead) -> Result<Compared> {
     let compare = |live_conn: &Connection| {
         crate::db::with_read_only(source, |older| {
+            let held = crate::policy::coverage::returned_to_service_by(live_conn, older)?;
             Ok(Compared {
-                returned: crate::policy::coverage::returned_to_service_by(live_conn, older)?,
-                doubt_kept: crate::db::marks::import_doubt(live_conn)?.not_compared,
+                returned: held.returned,
+                untold: Untold {
+                    unrecorded: held.unrecorded,
+                    doubt_kept: crate::db::marks::import_doubt(live_conn)?.not_compared,
+                },
                 newest_record: newest_record(live_conn)?,
             })
         })
@@ -963,26 +1026,29 @@ fn previewed_return(
     live: &Path,
     source: &Path,
     live_exists: bool,
-) -> (Option<Vec<ReturnedToService>>, Option<String>) {
+) -> (Option<Compared>, Option<String>) {
     let wal = with_sidecar(live, "-wal");
     let later_changes = live_exists && fs::metadata(&wal).is_ok_and(|m| m.len() > 0);
     if !later_changes {
-        let compared = returned_to_service(live, source, live_exists, LiveRead::Immutable);
-        return (compared.map(|c| c.returned), None);
+        return (
+            returned_to_service(live, source, live_exists, LiveRead::Immutable),
+            None,
+        );
     }
     if with_sidecar(live, "-shm").symlink_metadata().is_ok() {
         if let Ok(compared) =
             compare_with_the_live_catalog(live, source, LiveRead::BesideItsSidecars)
         {
-            return (Some(compared.returned), None);
+            return (Some(compared), None);
         }
     }
     (
-        returned_to_service(live, source, live_exists, LiveRead::Immutable).map(|c| c.returned),
+        returned_to_service(live, source, live_exists, LiveRead::Immutable),
         Some(format!(
             "the live catalog may have changes that are not yet in its main file ({} is not \
-             empty), and this dry run read the main file alone: a volume retired, erased or \
-             quarantined in such a change is missing here. The import itself reads them",
+             empty), and this dry run read the main file alone: a volume recorded, retired, \
+             erased or quarantined in such a change is missing here. The import itself reads \
+             them",
             wal.display()
         )),
     )
@@ -1022,6 +1088,32 @@ pub fn db_import_returned_facts(
             })
             .collect(),
     }
+}
+
+/// The consent facts for what the comparison leaves unknown ([`Untold`]).
+pub fn db_import_untold_facts(import_path: &str, untold: &Untold) -> Vec<String> {
+    let mut facts = Vec::new();
+    if !untold.unrecorded.is_empty() {
+        let (it, was, counts) = match untold.unrecorded.len() {
+            1 => ("it", "was", "it counts as a copy"),
+            _ => ("they", "were", "each counts as a copy"),
+        };
+        facts.push(format!(
+            "the catalog it replaces holds no record of {}, sealed in {import_path}, so it \
+             cannot say whether {it} {was} given up since that backup was made: {counts} after \
+             the import",
+            untold.named()
+        ));
+    }
+    if untold.doubt_kept {
+        facts.push(
+            "the catalog here was itself put back by an import that is not settled and could \
+             not say of every volume whether it had been given up: which volumes that one \
+             brought back into service stays unknown after this one"
+                .to_string(),
+        );
+    }
+    facts
 }
 
 /// The live catalog at `live` opened as an IMMUTABLE file (`immutable=1`):
@@ -1113,6 +1205,7 @@ pub fn db_import_closing_lines(
     import_path: &str,
     kept: Option<&str>,
     returned: Option<&[ReturnedToService]>,
+    untold: &Untold,
 ) -> Vec<String> {
     let mut lines = vec![format!("database imported from {import_path}")];
     if let Some(kept) = kept {
@@ -1220,16 +1313,43 @@ pub fn db_import_closing_lines(
             }
         }
     }
+    if !untold.unrecorded.is_empty() {
+        let (it, was, counts) = match untold.unrecorded.len() {
+            1 => ("it", "was", "it counts as a copy here"),
+            _ => ("they", "were", "each counts as a copy here"),
+        };
+        lines.push(format!(
+            "the catalog it replaced held no record of {}, so it could not say whether {it} \
+             {was} given up since the backup was made: {counts}, whatever became of its tape. \
+             {FROM_YOUR_RECORD}",
+            untold.named()
+        ));
+    }
+    if untold.doubt_kept {
+        lines.push(
+            "the catalog it replaced was itself put back by an import that was not settled and \
+             could not say of every volume whether it had been given up: which volumes that \
+             one brought back into service is still not known"
+                .to_string(),
+        );
+    }
     // Last, since it comes last: after the rebuilds, and after each volume
     // above was read or given up again.
-    let until = match returned {
-        Some([]) => "`tapectl audit` says so on every run".to_string(),
-        Some(_) => "`tapectl audit` says so on every run, and no command gives up a copy \
-                    whose only others are on the volumes above"
-            .to_string(),
-        None => "`tapectl audit` says so on every run, and a command that gives a copy up says \
-                 so before it asks"
-            .to_string(),
+    let until = match (returned, untold.is_nothing()) {
+        (Some([]), true) => "`tapectl audit` says so on every run",
+        (Some([_, ..]), true) => {
+            "`tapectl audit` says so on every run, and no command gives up a copy whose only \
+             others are on the volumes above"
+        }
+        (Some([_, ..]), false) => {
+            "`tapectl audit` says so on every run, a command that gives a copy up says so \
+             before it asks, and none gives up a copy whose only others are on volumes the \
+             replaced catalog had out of service"
+        }
+        (None, _) | (Some([]), false) => {
+            "`tapectl audit` says so on every run, and a command that gives a copy up says so \
+             before it asks"
+        }
     };
     lines.push(format!(
         "this import is not settled: until it is, {until}. When you have looked at each of \
@@ -2133,7 +2253,8 @@ mod tests {
                 "the status and the condition are the replaced catalog's own"
             );
 
-            let lines = db_import_closing_lines(source, None, returned.as_deref());
+            let lines =
+                db_import_closing_lines(source, None, returned.as_deref(), &Untold::default());
             for (label, command) in [
                 ("A2", "`tapectl volume retire A2`"),
                 ("E2", "`tapectl cartridge mark-erased <CARTRIDGE>`"),
@@ -2362,7 +2483,12 @@ mod tests {
                 };
             assert_eq!(returned, None);
             assert_eq!(not_compared(&asked).len(), 1, "{asked:?}");
-            let lines = db_import_closing_lines(source, Some(&kept), returned.as_deref());
+            let lines = db_import_closing_lines(
+                source,
+                Some(&kept),
+                returned.as_deref(),
+                &Untold::default(),
+            );
             let said = not_compared(&lines);
             assert_eq!(said.len(), 1, "{lines:?}");
             assert!(said[0].contains("does not read either"), "{}", said[0]);
@@ -2387,7 +2513,7 @@ mod tests {
         fn a_kept_catalog_that_reads_is_named_when_nothing_was_compared() {
             let ((_dt, dest), (_st, _src)) = an_older_backup_and_a_live_catalog();
             let kept = dest.db_file.to_str().unwrap();
-            let lines = db_import_closing_lines("backup.db", Some(kept), None);
+            let lines = db_import_closing_lines("backup.db", Some(kept), None, &Untold::default());
             let said = not_compared(&lines);
             assert_eq!(said.len(), 1, "{lines:?}");
             assert!(
@@ -2454,12 +2580,168 @@ mod tests {
             assert_eq!(fact.len(), 1, "{asked:?}");
             assert!(fact[0].contains("there is none"), "{}", fact[0]);
             assert!(fact[0].contains("never held a catalog"), "{}", fact[0]);
-            let lines = db_import_closing_lines(source, kept.as_deref(), returned.as_deref());
+            let lines = db_import_closing_lines(
+                source,
+                kept.as_deref(),
+                returned.as_deref(),
+                &Untold::default(),
+            );
             let said = not_compared(&lines);
             assert_eq!(said.len(), 1, "{lines:?}");
             assert!(said[0].contains("If one was lost"), "{}", said[0]);
             assert!(said[0].contains("never held a catalog"), "{}", said[0]);
             assert!(!lines.join("\n").contains("volume list"), "{lines:?}");
+        }
+
+        /// What one real import of `src` over `dest` asked, and the verdict
+        /// of its open mark: `compared` or `not_compared`.
+        fn asked_and_verdict(
+            dest: &crate::config::TapectlPaths,
+            src: &crate::config::TapectlPaths,
+        ) -> (Vec<String>, String) {
+            // The kept copy is named to the second.
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            let mut asked: Vec<String> = Vec::new();
+            let mut consent = |_: &str, facts: &[String]| -> Result<()> {
+                asked = facts.to_vec();
+                Ok(())
+            };
+            db_import(dest, src.db_file.to_str().unwrap(), false, &mut consent)
+                .expect("the import");
+            let conn = crate::db::open(&dest.db_file).unwrap();
+            let marks = crate::db::marks::open(&conn, None).unwrap();
+            let verdict = marks
+                .iter()
+                .filter(|m| m.kind == crate::db::marks::Kind::Import)
+                .max_by_key(|m| m.subject.clone())
+                .expect("the import is open")
+                .verdict
+                .clone();
+            (asked, verdict)
+        }
+
+        fn no_record(facts: &[String]) -> Vec<&String> {
+            facts
+                .iter()
+                .filter(|f| f.contains("holds no record of"))
+                .collect()
+        }
+
+        /// Runbook C imports the kit's catalog into the home `init` has just
+        /// made: a catalog that reads and knows none of the kit's volumes.
+        /// It cannot say whether one was given up since, so the import is
+        /// not compared, and says why; with one unrelated volume in it, the
+        /// same. A catalog that has every volume of the backup is compared.
+        #[test]
+        fn a_catalog_that_never_held_the_volumes_is_not_compared() {
+            use crate::db::marks::{COMPARED, NOT_COMPARED};
+            for unrelated in [false, true] {
+                let ((_dt, _), (_st, src)) = an_older_backup_and_a_live_catalog();
+                let (_nt, anew) = temp_home_with_marker_tenant("made-anew");
+                if unrelated {
+                    add_volume(&anew, "Z1", "sealed", "ok");
+                }
+                let (asked, verdict) = asked_and_verdict(&anew, &src);
+                assert_eq!(verdict, NOT_COMPARED, "unrelated volume: {unrelated}");
+                let said = no_record(&asked);
+                assert_eq!(said.len(), 1, "{asked:?}");
+                // R0 is retired in the backup: no copy, and no question.
+                assert!(
+                    said[0].contains("volumes \"A2\", \"B2\", \"E2\" and 1 more"),
+                    "{}",
+                    said[0]
+                );
+                assert!(not_compared(&asked).is_empty(), "{asked:?}");
+            }
+
+            let ((_dt, dest), (_st, src)) = an_older_backup_and_a_live_catalog();
+            let (asked, verdict) = asked_and_verdict(&dest, &src);
+            assert_eq!(verdict, COMPARED);
+            assert!(no_record(&asked).is_empty(), "{asked:?}");
+        }
+
+        /// A volume is the same one by its uuid, or by its label where one
+        /// catalog has no uuid for it: a label used again is another volume.
+        #[test]
+        fn a_volume_is_on_record_by_its_uuid_else_its_label() {
+            use crate::db::marks::{COMPARED, NOT_COMPARED};
+            for (uuid, expected) in [
+                (Some("uuid-of-A2"), COMPARED),
+                (None, COMPARED),
+                (Some("uuid-of-another"), NOT_COMPARED),
+            ] {
+                let (_st, src) = temp_home_with_marker_tenant("source-marker");
+                let (_dt, dest) = temp_home_with_marker_tenant("dest-original");
+                add_volume(&src, "A2", "sealed", "ok");
+                add_volume(&dest, "A2", "retired", "ok");
+                let conn = crate::db::open(&dest.db_file).unwrap();
+                conn.execute("UPDATE volumes SET uuid = ?1", [uuid])
+                    .unwrap();
+                drop(conn);
+                let (asked, verdict) = asked_and_verdict(&dest, &src);
+                assert_eq!(verdict, expected, "{uuid:?}: {asked:?}");
+                assert_eq!(
+                    naming(&asked, "A2").len(),
+                    1,
+                    "found given up, or not on record: {uuid:?} {asked:?}"
+                );
+            }
+        }
+
+        /// What was found given up is listed all the same, beside what is
+        /// not on record; importing again over that answers neither; and one
+        /// `db settle-import` clears all of it.
+        #[test]
+        fn what_is_found_and_what_is_not_on_record_stand_side_by_side_until_settled() {
+            use crate::db::marks::{self, UnsettledImports, COMPARED, NOT_COMPARED};
+            let ((_dt, _), (_st, src)) = an_older_backup_and_a_live_catalog();
+            let (_nt, dest) = temp_home_with_marker_tenant("made-anew");
+            add_volume(&dest, "A2", "retired", "ok");
+            let open = || {
+                let conn = crate::db::open(&dest.db_file).unwrap();
+                UnsettledImports::of(&marks::open(&conn, None).unwrap())
+            };
+            let found = [("A2".to_string(), "retired".to_string())];
+
+            let (asked, verdict) = asked_and_verdict(&dest, &src);
+            assert_eq!(verdict, NOT_COMPARED);
+            assert_eq!(naming(&asked, "A2").len(), 1, "{asked:?}");
+            assert_eq!(no_record(&asked).len(), 1, "{asked:?}");
+            assert_eq!(open().unwrap().in_doubt, found);
+
+            // Every volume is on record now, and the doubt is kept.
+            let (asked, verdict) = asked_and_verdict(&dest, &src);
+            assert_eq!(verdict, NOT_COMPARED);
+            assert!(no_record(&asked).is_empty(), "{asked:?}");
+            let kept = asked
+                .iter()
+                .filter(|f| f.contains("stays unknown after this one"))
+                .count();
+            assert_eq!(kept, 1, "{asked:?}");
+            let still = open().unwrap();
+            assert_eq!(still.in_doubt, found);
+            assert!(still.not_compared());
+
+            let settle = || {
+                let conn = crate::db::open(&dest.db_file).unwrap();
+                marks::settle_imports(&conn).unwrap()
+            };
+            assert_eq!(settle(), 1);
+            assert_eq!(open(), None, "settled");
+
+            // A newer backup over an older catalog: it knows a tape this one
+            // does not.
+            add_volume(&src, "N9", "sealed", "ok");
+            let (asked, verdict) = asked_and_verdict(&dest, &src);
+            assert_eq!(verdict, NOT_COMPARED);
+            assert!(
+                no_record(&asked)[0].contains("no record of volume \"N9\", sealed in"),
+                "{asked:?}"
+            );
+            assert_eq!(settle(), 1);
+            assert_eq!(open(), None, "settled");
+            let (_, verdict) = asked_and_verdict(&dest, &src);
+            assert_eq!(verdict, COMPARED, "every volume on record, none in doubt");
         }
 
         /// The names in `home`, sorted, with each file's length.
@@ -2649,7 +2931,7 @@ mod tests {
                 (Some("CQ"), false)
             );
 
-            let lines = db_import_closing_lines(source, None, Some(&returned));
+            let lines = db_import_closing_lines(source, None, Some(&returned), &Untold::default());
             let e2 = naming(&lines, "E2")[0];
             assert!(
                 e2.contains("Only if its cartridge was not written again"),
@@ -2714,7 +2996,7 @@ mod tests {
                 (e2.cartridge.as_deref(), e2.cartridge_unretired),
                 (Some("OLD-E"), true)
             );
-            let lines = db_import_closing_lines(source, None, Some(&returned));
+            let lines = db_import_closing_lines(source, None, Some(&returned), &Untold::default());
             let said = naming(&lines, "E2")[0];
             assert!(
                 said.contains("`tapectl cartridge mark-erased OLD-E`"),
@@ -3048,8 +3330,12 @@ mod tests {
         /// --from-volume`, for the tapes written after the imported backup.
         #[test]
         fn the_closing_lines_name_catalog_rebuild_for_later_tapes() {
-            let lines =
-                db_import_closing_lines("old.db", Some("/h/tapectl-replaced-x.db"), Some(&[]));
+            let lines = db_import_closing_lines(
+                "old.db",
+                Some("/h/tapectl-replaced-x.db"),
+                Some(&[]),
+                &Untold::default(),
+            );
             let text = lines.join("\n");
             assert!(text.contains("database imported from old.db"), "{text}");
             assert!(text.contains("/h/tapectl-replaced-x.db"), "{text}");
@@ -3058,7 +3344,7 @@ mod tests {
                 "{text}"
             );
             assert!(text.contains("written after"), "{text}");
-            let lines = db_import_closing_lines("old.db", None, Some(&[]));
+            let lines = db_import_closing_lines("old.db", None, Some(&[]), &Untold::default());
             assert!(
                 lines.join("\n").contains("catalog rebuild --from-volume"),
                 "{lines:?}"

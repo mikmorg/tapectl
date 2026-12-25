@@ -1082,8 +1082,61 @@ mod while_an_import_is_not_settled {
         };
         record_import(&conn, "S1", "/b/older.db", &record).unwrap();
         let said = mark(&conn, false).expect_err("not known").to_string();
-        assert!(said.contains("it was not compared with"), "{said}");
+        assert!(said.contains("it was not compared in full with"), "{said}");
         mark(&conn, true).unwrap();
+    }
+
+    /// Runbook C to its end: the kit's catalog imported into the home `init`
+    /// has just made, which cannot say whether a volume of the kit was given
+    /// up since. `unit mark-tape-only` and `volume retire` of what may be the
+    /// last real copy, at a floor of 1, both ask; once the import is settled
+    /// neither does.
+    #[test]
+    fn after_runbook_c_giving_up_the_last_real_copy_asks() {
+        let mut met = Config::default();
+        met.defaults.min_copies = 1;
+        met.defaults.min_locations = 0;
+        met.compaction.tape_only_safety_multiplier = 1;
+        let tmp = tempfile::tempdir().unwrap();
+        let kit = tmp.path().join("catalog.db");
+        let (conn, _, _) = cartridge_retire::setup(true);
+        conn.execute("UPDATE volumes SET status = 'sealed'", [])
+            .unwrap();
+        conn.execute("VACUUM INTO ?1", [kit.to_str().unwrap()])
+            .unwrap();
+        for settled in [false, true] {
+            let paths = crate::config::TapectlPaths::new(tmp.path().join(format!("h-{settled}")));
+            paths.ensure_dirs().unwrap();
+            drop(crate::db::open(&paths.db_file).unwrap());
+            crate::db::maintenance::db_import(
+                &paths,
+                kit.to_str().unwrap(),
+                false,
+                &mut |_: &str, _: &[String]| Ok(()),
+            )
+            .unwrap();
+            let conn = crate::db::open(&paths.db_file).unwrap();
+            if settled {
+                settle_imports(&conn).unwrap();
+                unit_mark_tape_only(&conn, &met, "unitA", false, false).expect("nothing to ask");
+                volume_retire(&conn, &met, "L6-CART", Globals::default()).expect("nor here");
+                continue;
+            }
+            let marking = unit_mark_tape_only(&conn, &met, "unitA", false, false);
+            let retiring = volume_retire(&conn, &met, "L6-CART", Globals::default());
+            for (what, asked) in [("mark-tape-only", marking), ("retire", retiring)] {
+                let said = asked.expect_err(what).to_string();
+                for part in [
+                    "refused: non-interactive session",
+                    "the import is not settled",
+                    "cannot say which volumes came back into service",
+                ] {
+                    assert!(said.contains(part), "{what}: {part}\n{said}");
+                }
+            }
+            // It asks, and does not refuse.
+            volume_retire(&conn, &met, "L6-CART", yes()).unwrap();
+        }
     }
 }
 

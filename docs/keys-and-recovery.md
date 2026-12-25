@@ -1027,6 +1027,15 @@ is the same procedure for a service-user host.
    step 3 made) beside it as `tapectl-replaced-<UTC stamp>.db`; runbook D says
    what it refuses.
 
+   Step 3's catalog holds no record of the kit's volumes, so it cannot say which
+   of them were retired, erased or quarantined since the kit was made: the import
+   says so, with the first labels and how many more, before it asks and after it
+   is done (from 2.5.0). Every one of them counts as a copy (`tapectl volume list`
+   shows them all). Your own record of what left the shelf is what knows;
+   say each again with `tapectl volume retire <label>`, once step 7 is done. Until
+   you settle the import (step 8) `audit` warns, and a command that gives a copy
+   up, or marks a unit tape-only, says so and asks.
+
    The kit's catalog is as old as the kit. Until step 7 is done for every tape
    written since, and every volume retired, erased or quarantined since has
    been given up again, run no `snapshot create`, `stage create`, `collection
@@ -1116,6 +1125,13 @@ is the same procedure for a service-user host.
    exits 3 when it could not decide (no cartridge loaded, the wrong tape, a drive
    or read error): the volume is left as it was, so check the drive and verify
    again.
+
+   After an import (step 6), when every tape written since is rebuilt and every
+   volume that is gone is given up again, say that you have looked; `audit` warns
+   until you do (`catalog_imported`):
+   ```bash
+   tapectl db settle-import
+   ```
 
    `audit` reports what is actually true. One rebuilt cartridge is one copy, and
    if your policy asks for two, `audit` exiting 2 is the correct answer.
@@ -1325,8 +1341,10 @@ tapectl audit
   `collection run`, `unit remove`, `volume retire`, `cartridge retire`, `cartridge erase` or
   `cartridge mark-erased`.** From 2.5.0 the import lists what it brings back (item 2),
   before it asks and after it is done, and the catalog it puts in place says that it was
-  imported until you settle it (item 3). What it cannot list is item 1: no catalog here
-  knows a tape written since.
+  imported until you settle it (item 3). What it cannot list is item 1, since no catalog here
+  knows a tape written since, and any volume of the backup that the catalog it replaces has no
+  record of (a home made anew, or a backup newer than the catalog): it names those apart, as
+  volumes it cannot judge.
   1. *Tapes written since the backup are missing from it.* Rebuild each one
      (next bullet). Until that is done the catalog is also behind on version
      numbers: a unit snapshotted and written to tape after the backup has, on
@@ -1368,6 +1386,8 @@ tapectl audit
      and `volume retire`, `volume compact-finish`, `cartridge retire` and `cartridge
      mark-erased` refuse to give up a copy when every other copy of a version is on such
      a volume: its tape may be gone, and the one you are giving up the last real copy.
+     Where the catalog that was replaced could not judge every volume, or there was none,
+     they say that before they ask instead.
      When each is rebuilt, read or given up again:
 
      ```bash

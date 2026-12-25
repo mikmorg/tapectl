@@ -4292,7 +4292,10 @@ quarantined since then reads `sealed` and `ok` again and counts as a live copy. 
 the imported catalog says so until you settle it: `audit` warns (`catalog_imported`),
 `status` has a line, and no command gives up a volume whose version's only other copies are
 on volumes that came back (ADR-0008 Tier 3, no `--force`): read those tapes, or give them up
-first. When you have looked at each, `tapectl db settle-import` records that; it asks, and
+first. The catalog it replaces can say that only of volumes it has a record of. A home made
+anew has none of the backup's, and a catalog older than the backup lacks the later ones: the
+import names such volumes as ones it cannot judge, before it asks and after, and until it is
+settled a command that gives a copy up says so before it asks. When you have looked at each, `tapectl db settle-import` records that; it asks, and
 reads no tape. A unit snapshotted and written to tape since then is
 behind its own tape: a `snapshot create` made before that tape is rebuilt reuses a version
 number the tape already holds for other content. So rebuild from every tape written since

@@ -465,23 +465,26 @@ pub fn import(paths: &TapectlPaths, import_path: &str, globals: Globals) -> Resu
             kept_fact,
             kept,
             returned_to_service,
+            untold,
             later_changes_unread,
             faults,
         } => {
             let faults = crate::db::maintenance::db_import_fault_facts(import_path, &faults);
+            let unknown = crate::db::maintenance::db_import_untold_facts(import_path, &untold);
             if json_output {
                 // No key says it: said beside the document, on stderr.
                 if let Some(unread) = &later_changes_unread {
                     crate::progress::say(&format!("warning: {unread}"));
                 }
-                for fault in &faults {
+                for fault in unknown.iter().chain(&faults) {
                     crate::progress::say(&format!("warning: {fault}"));
                 }
                 crate::render::print_json(&serde_json::json!({
                     "source": import_path, "destination": destination, "dry_run": true,
                     "source_schema_version": source_schema_version,
                     "kept": kept,
-                    "returned_to_service": returned_json(returned_to_service.as_deref()),
+                    "returned_to_service":
+                        returned_json(returned_to_service.as_deref(), &untold),
                 }));
             } else {
                 println!(
@@ -496,6 +499,9 @@ pub fn import(paths: &TapectlPaths, import_path: &str, globals: Globals) -> Resu
                 ) {
                     println!("  {}", fact.replacen("returns it", "would return it", 1));
                 }
+                for fact in &unknown {
+                    println!("  {fact}");
+                }
                 if let Some(unread) = &later_changes_unread {
                     println!("  {unread}");
                 }
@@ -508,6 +514,7 @@ pub fn import(paths: &TapectlPaths, import_path: &str, globals: Globals) -> Resu
             source_schema_version,
             kept,
             returned_to_service,
+            untold,
             faults,
             keys,
         } => {
@@ -515,6 +522,9 @@ pub fn import(paths: &TapectlPaths, import_path: &str, globals: Globals) -> Resu
             faults.extend(crate::db::maintenance::db_import_key_lines(&keys));
             if json_output {
                 // No key says it: said beside the document, on stderr.
+                for fact in crate::db::maintenance::db_import_untold_facts(import_path, &untold) {
+                    crate::progress::say(&format!("warning: {fact}"));
+                }
                 for line in &faults {
                     crate::progress::say(line);
                 }
@@ -522,13 +532,15 @@ pub fn import(paths: &TapectlPaths, import_path: &str, globals: Globals) -> Resu
                     "source": import_path, "status": "imported",
                     "source_schema_version": source_schema_version,
                     "kept": kept,
-                    "returned_to_service": returned_json(returned_to_service.as_deref()),
+                    "returned_to_service":
+                        returned_json(returned_to_service.as_deref(), &untold),
                 }));
             } else {
                 for line in crate::db::maintenance::db_import_closing_lines(
                     import_path,
                     kept.as_deref(),
                     returned_to_service.as_deref(),
+                    &untold,
                 ) {
                     println!("{line}");
                 }
@@ -588,8 +600,7 @@ fn settle_import(conn: &Connection, globals: Globals) -> Result<()> {
                 if *compared {
                     ""
                 } else {
-                    "; compared with nothing, so which volumes came back into service is \
-                     not known"
+                    "; which volumes came back into service with it is not known in full"
                 }
             )
         })
@@ -650,13 +661,16 @@ fn settle_import(conn: &Connection, globals: Globals) -> Result<()> {
 /// the backup holds sealed that the replaced catalog had retired, erased or
 /// quarantined, each with what that catalog said of it (the one an earlier
 /// import replaced, for a volume only that import brought back); `null` when nothing
-/// was compared (no catalog was here, or the one here did not read), which
-/// is not an empty list: that is a comparison that found none.
+/// was compared (no catalog was here, or the one here did not read), or when
+/// what was compared found none and could not judge every volume. That is not
+/// an empty list, which is a comparison that found none.
 fn returned_json(
     returned: Option<&[crate::db::maintenance::ReturnedToService]>,
+    untold: &crate::db::maintenance::Untold,
 ) -> serde_json::Value {
     match returned {
         None => serde_json::Value::Null,
+        Some([]) if !untold.is_nothing() => serde_json::Value::Null,
         Some(list) => list
             .iter()
             .map(|v| serde_json::json!({"label": v.label, "status": v.status, "condition": v.condition}))

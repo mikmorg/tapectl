@@ -826,6 +826,12 @@ hand-written secret) and the kit's `catalog.db.age`. In this order:
    sudo rm /var/lib/tapectl/catalog-import.db
    shred -u catalog.db                                          # the whole catalog, in the clear
    ```
+   The import names the kit's volumes as ones it cannot judge: the catalog step 1
+   made has no record of them, so whether one was retired, erased or quarantined
+   since the kit was made only your own record says. Each counts as a copy. After
+   step 4, give up again what is gone (`tapectl volume retire <label>`), then say
+   that you have looked: `sudo -u tapectl -H tapectl db settle-import`. `audit`
+   warns until then.
 4. Rebuild the tapes sealed after the kit was made. The imported catalog has
    no row for them, so neither `volume list` nor `audit` can name them; the
    shelf is the list. The simplest route is `catalog rebuild --from-volume

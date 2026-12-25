@@ -808,7 +808,9 @@ Examples:
     /// retired, erased or quarantined after the backup was made is sealed in
     /// it, and counts as a copy again: before it asks, the import lists each
     /// volume it would return to service, and lists them again when it is
-    /// done (`returned_to_service` under `--json`). And a version made
+    /// done (`returned_to_service` under `--json`). It can judge only the
+    /// volumes the catalog it replaces has on record: the others, all of
+    /// them after a fresh `init`, it names as not known. And a version made
     /// before the newer tapes are rebuilt can take a number a tape already
     /// holds. So rebuild from every tape written or changed since the backup
     /// BEFORE any `snapshot create`, `stage create`, `unit remove`,
