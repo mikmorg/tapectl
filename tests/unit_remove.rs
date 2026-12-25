@@ -222,7 +222,7 @@ fn an_older_versions_staged_slices_are_the_only_copy() {
     ok(home, &["stage", "create", "solo"]);
     std::fs::write(dir.join("g.txt"), "y").unwrap();
     ok(home, &["snapshot", "create", "solo"]);
-    const ONLY: &str = "THE STAGED FILES MAY BE THE ONLY COPY of its data (v1)";
+    const ONLY: &str = "THE STAGED FILES MAY BE THE ONLY COPY of solo v1: ";
     let out = ok(home, &["--dry-run", "unit", "remove", "solo"]);
     assert!(!stdout(&out).contains(ONLY), "control: {}", shown(&out));
     std::fs::remove_dir_all(&dir).unwrap();

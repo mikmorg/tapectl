@@ -1962,8 +1962,8 @@ fn check_dirty(ctx: &Ctx<'_>, unit: &Unit, _policy: Option<&ResolvedPolicy>) -> 
                 ),
             });
         } else if row.state == "clean" {
-            if let Some(version) = released_unwritten(ctx.conn, unit)? {
-                f.warnings.push(AuditFinding {
+            match newest_unwritten(ctx.conn, unit)? {
+                Some(NewestUnwritten::Released { version }) => f.warnings.push(AuditFinding {
                     unit: unit.name.clone(),
                     check: "released_unwritten".into(),
                     message: format!(
@@ -1976,7 +1976,20 @@ fn check_dirty(ctx: &Ctx<'_>, unit: &Unit, _policy: Option<&ResolvedPolicy>) -> 
                         unit.name,
                         Dest::ANYWHERE.write_new()
                     ),
-                });
+                }),
+                Some(NewestUnwritten::Staged {
+                    version,
+                    interrupted_on,
+                }) => f.warnings.push(AuditFinding {
+                    unit: unit.name.clone(),
+                    check: "dirty".into(),
+                    message: format!(
+                        "v{version}, the newest version, is staged and on no tape: what is \
+                         staged is not a copy"
+                    ),
+                    action: write_what_is_staged(interrupted_on.as_deref()),
+                }),
+                None => {}
             }
         } else if row.state == "unreadable" {
             // Issue #263: the dirty scan itself failed for this unit — a
@@ -2004,51 +2017,83 @@ fn check_dirty(ctx: &Ctx<'_>, unit: &Unit, _policy: Option<&ResolvedPolicy>) -> 
     Ok(f)
 }
 
-/// Review 15 Q5 (B7-1, ADR-0012 item 365): the version of `unit`'s newest
-/// live snapshot when it is `staged`, no stage set of it holds live slices,
-/// no write of it holds slices on any tape, and an older version is
-/// `current` (with none current, it is the first copy's: `copy_count` or
-/// `no_archive` names it through [`Unwritten::StagingReleased`]). `stage
-/// clean --force` is how a staged set is released unwritten. `None` when the
-/// source folder is gone (`source_missing`'s; a re-stage reads the source).
-/// Asked only for a unit the dirty scan calls clean, so a changed unit costs
-/// no statement here.
-fn released_unwritten(conn: &Connection, unit: &Unit) -> Result<Option<i64>> {
+/// The write of what is staged: the interrupted write's own continuation, or
+/// the one-command copy, which writes every staged set.
+fn write_what_is_staged(interrupted_on: Option<&str>) -> String {
+    match interrupted_on {
+        Some(label) => format!("tapectl volume resume {}", crate::unit::shell_word(label)),
+        None => Dest::ANYWHERE.write_new(),
+    }
+}
+
+/// `unit`'s newest live version, `staged`, while an older one is on tape and
+/// no write of the newest holds slices on any tape ([`newest_unwritten`]).
+enum NewestUnwritten {
+    /// Its slices are staged and wait for a write, `interrupted_on` that
+    /// volume when one began.
+    Staged {
+        version: i64,
+        interrupted_on: Option<String>,
+    },
+    /// Its staging was released (`stage clean --force`) before any write.
+    Released { version: i64 },
+}
+
+/// Review 15 Q5 (B7-1, ADR-0012 item 365), and its staged half: what the
+/// newest live version waits for when it is on no tape and an older version
+/// is `current` (with none current, it is the first copy's: `copy_count` or
+/// `no_archive` names it through [`Unwritten`]). A version a range of which
+/// is on a tape is `span_in_progress`'s, and one being written now needs
+/// nothing. A released one is `None` when the source folder is gone
+/// (`source_missing`'s; a re-stage reads the source); a staged one is said
+/// all the same. Asked only for a unit the dirty scan calls clean, so a
+/// changed unit costs no statement here: its fix writes the staged one too.
+fn newest_unwritten(conn: &Connection, unit: &Unit) -> Result<Option<NewestUnwritten>> {
     let Some((snapshot_id, version, status)) =
         crate::unit::content_match::latest_live_snapshot(conn, unit.id)?
     else {
         return Ok(None);
     };
-    if status != "staged" {
+    if status != "staged" || Unwritten::of(conn, unit)?.is_some() {
         return Ok(None);
     }
-    let source_there = unit.current_path.as_deref().is_some_and(|p| {
-        crate::collection::fingerprint::unit_dir_present(std::path::Path::new(p)).unwrap_or(true)
-    });
-    if !source_there || Unwritten::of(conn, unit)?.is_some() {
-        return Ok(None);
-    }
-    let statuses: Vec<String> = conn
-        .prepare("SELECT status FROM stage_sets WHERE snapshot_id = ?1")?
-        .query_map(params![snapshot_id], |row| row.get(0))?
+    let sets: Vec<(i64, String)> = conn
+        .prepare("SELECT id, status FROM stage_sets WHERE snapshot_id = ?1 ORDER BY id")?
+        .query_map(params![snapshot_id], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    if statuses
+    let live: Vec<i64> = sets
         .iter()
-        .any(|s| crate::staging::stage_set_has_live_slices(s))
-    {
-        return Ok(None);
-    }
-    let on_tape: bool = conn.query_row(
+        .filter(|(_, s)| crate::staging::stage_set_has_live_slices(s))
+        .map(|(id, _)| *id)
+        .collect();
+    let (on_tape, being_written): (bool, bool) = conn.query_row(
         &format!(
-            "SELECT EXISTS (SELECT 1 FROM writes w
-                 JOIN stage_sets ss ON ss.id = w.stage_set_id
-                 WHERE ss.snapshot_id = ?1 AND {})",
+            "SELECT COALESCE(MAX({}), 0), COALESCE(MAX(w.status = 'in_progress'), 0)
+               FROM writes w JOIN stage_sets ss ON ss.id = w.stage_set_id
+              WHERE ss.snapshot_id = ?1",
             crate::policy::coverage::holds_slices("w")
         ),
         params![snapshot_id],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    Ok((!on_tape).then_some(version))
+    if on_tape || being_written || sets.iter().any(|(_, s)| s == "staging") {
+        return Ok(None);
+    }
+    if live.is_empty() {
+        let source_there = unit.current_path.as_deref().is_some_and(|p| {
+            crate::collection::fingerprint::unit_dir_present(std::path::Path::new(p))
+                .unwrap_or(true)
+        });
+        return Ok(source_there.then_some(NewestUnwritten::Released { version }));
+    }
+    let mut interrupted_on = None;
+    for set in live {
+        interrupted_on = interrupted_on.or(crate::policy::only_copy::interrupted_on(conn, set)?);
+    }
+    Ok(Some(NewestUnwritten::Staged {
+        version,
+        interrupted_on,
+    }))
 }
 
 /// Whether `unit`'s source folder is gone. A `missing` unit (`collection
@@ -2080,7 +2125,7 @@ fn put_source_back(conn: &Connection, unit: &Unit) -> Result<String> {
         Some(p) => format!("the folder {p}"),
         None => "its folder".to_string(),
     };
-    let staged = crate::destructive::remove::staged_unwritten(conn, unit.id)?;
+    let staged = crate::policy::only_copy::staged_unwritten(conn, unit.id)?;
     if !staged.is_empty() {
         let write = if matches!(Unwritten::of(conn, unit)?, Some(Unwritten::Staged { .. })) {
             String::new()
@@ -2117,7 +2162,8 @@ fn put_source_back(conn: &Connection, unit: &Unit) -> Result<String> {
 // Review 15 Q5 (B7-3, ADR-0012 item 365): the source folder is gone
 // ([`source_gone`]), which the dirty scan reads as clean. A warning: where a
 // tape holds the unit, its copies are all there is, and `unit
-// mark-tape-only` is the way out if the folder is gone for good. Where none
+// mark-tape-only` is the way out if the folder is gone for good; but not
+// while a version of it is only in staging, whose write comes first. Where none
 // does (that command's own predicate, so the fix never names it where it
 // refuses), the folder is all there is.
 fn check_source_missing(
@@ -2135,17 +2181,34 @@ fn check_source_missing(
         .unwrap_or("its recorded folder");
     let (message, action) =
         if policy::coverage::has_a_copy_of_a_version_in_service(ctx.conn, unit.id)? {
-            (
-                format!(
-                    "the source folder {path} is not there: the copies on tape are all there is \
-                     of this unit, and nothing new can be staged from it"
+            let staged =
+                crate::policy::only_copy::staged_only_copies(ctx.conn, Some(unit.id), None)?;
+            match staged.first() {
+                Some(first) => (
+                    format!(
+                        "the source folder {path} is not there, and {} {} only in staging: what \
+                         is staged may be all there is of that data, so write it first. The \
+                         copies on tape are all there is of the unit's other versions",
+                        crate::cli::unit::version_list(
+                            &staged.iter().map(|o| o.version).collect::<Vec<_>>()
+                        ),
+                        if staged.len() == 1 { "is" } else { "are" },
+                    ),
+                    write_what_is_staged(first.interrupted_on()),
                 ),
-                format!(
-                    "put the folder back (or mount its disk) and run tapectl collection sync if \
-                     it is a collection's; if it is gone for good, tapectl unit mark-tape-only {}",
-                    unit.name
+                None => (
+                    format!(
+                        "the source folder {path} is not there: the copies on tape are all there \
+                         is of this unit, and nothing new can be staged from it"
+                    ),
+                    format!(
+                        "put the folder back (or mount its disk) and run tapectl collection sync \
+                         if it is a collection's; if it is gone for good, tapectl unit \
+                         mark-tape-only {}",
+                        unit.name
+                    ),
                 ),
-            )
+            }
         } else {
             let instead = Unwritten::of(ctx.conn, unit)?
                 .map(|u| format!(" ({})", u.describe()))

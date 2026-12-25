@@ -1200,7 +1200,14 @@ pub(crate) fn snapshot_to_stage(
                         )
                     }
                 };
-                return Err(TapectlError::Other(msg));
+                // Every one of these names a command that releases the
+                // slices.
+                let only =
+                    crate::policy::only_copy::staged_only_copies(conn, Some(unit.id), Some(v))?;
+                let only = crate::policy::only_copy::sentences(&only)
+                    .map(|said| format!(". {said}"))
+                    .unwrap_or_default();
+                return Err(TapectlError::Other(format!("{msg}{only}")));
             }
 
             snapshot_id

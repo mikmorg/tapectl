@@ -594,7 +594,11 @@ pub fn run(
             // checks `plan_delete` makes in its transaction, read here
             // without one, touching no row and no staged file.
             if dry_run {
-                crate::destructive::snapshot::delete_refusal(conn, name, *version, *force)?;
+                let only_copy =
+                    crate::destructive::snapshot::delete_refusal(conn, name, *version, *force)?;
+                if let Some(only_copy) = only_copy {
+                    eprintln!("warning: {}", only_copy.sentence());
+                }
                 if json_output {
                     crate::render::print_json(
                         &serde_json::json!({"unit": name, "version": version, "dry_run": true}),
@@ -736,6 +740,11 @@ pub fn snapshot_delete(
     force: bool,
     json_output: bool,
 ) -> Result<()> {
+    if let Some(only_copy) =
+        crate::destructive::snapshot::delete_refusal(conn, unit_name, version, force)?
+    {
+        eprintln!("warning: {}. Deleting them now", only_copy.fact());
+    }
     let delete = crate::destructive::snapshot::plan_delete(conn, unit_name, version, force)?;
     let status = crate::destructive::snapshot::apply_delete(conn, delete)?;
 

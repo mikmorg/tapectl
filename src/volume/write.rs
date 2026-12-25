@@ -3385,7 +3385,12 @@ pub fn volume_abort(conn: &Connection, label: &str, assume_yes: bool) -> Result<
         dry_run.rollback()?;
         seal
     };
-    let facts = abort_consent_facts(label, &statuses, slice_count, &seal, &pinned);
+    let only_copy = only_copy_of(conn, &pinned)?;
+    let mut facts = abort_consent_facts(label, &statuses, slice_count, &seal, &pinned);
+    facts.extend(crate::policy::only_copy::sentences(&only_copy));
+    // Once aborted, this session is no longer the way on.
+    let only_copy: Vec<_> = only_copy.into_iter().map(|o| o.not_resumable()).collect();
+    let only_copy = crate::policy::only_copy::sentences(&only_copy);
     crate::cli::consent::confirm(
         &format!("abandon the unfinished write session on volume \"{label}\""),
         &facts,
@@ -3402,7 +3407,30 @@ pub fn volume_abort(conn: &Connection, label: &str, assume_yes: bool) -> Result<
         sessions = write_ids.len(),
         "operator aborted unfinished write session"
     );
-    Ok(AbortOutcome { seal, pinned })
+    Ok(AbortOutcome {
+        seal,
+        pinned,
+        only_copy,
+    })
+}
+
+/// Those of `pinned` whose slices may be the only copy of their data, which
+/// is said wherever the abort's texts name the command that releases them.
+fn only_copy_of(
+    conn: &Connection,
+    pinned: &[PinnedSet],
+) -> Result<Vec<crate::policy::only_copy::OnlyCopy>> {
+    let mut only = Vec::new();
+    for p in pinned {
+        if let Some(unit) = queries::get_unit_by_name(conn, &p.unit)? {
+            only.extend(crate::policy::only_copy::staged_only_copies(
+                conn,
+                Some(unit.id),
+                Some(p.version),
+            )?);
+        }
+    }
+    Ok(only)
 }
 
 /// What `volume abort` did: the volume's seal shape, and the stage sets its
@@ -3411,6 +3439,9 @@ pub fn volume_abort(conn: &Connection, label: &str, assume_yes: bool) -> Result<
 pub struct AbortOutcome {
     pub seal: AbortSeal,
     pub pinned: Vec<PinnedSet>,
+    /// What to say when the staged slices may be the only copy of their data
+    /// ([`crate::policy::only_copy`]).
+    pub only_copy: Option<String>,
 }
 
 /// A stage set an aborted session pins: its unit and version, the scope of
@@ -3564,7 +3595,7 @@ fn staging_pinned_by_the_abort(pinned: &[PinnedSet]) -> String {
 /// the same thing [`abort_consent_facts`] does.
 pub fn abort_done_message(label: &str, outcome: &AbortOutcome) -> String {
     let force = scoped_force(&outcome.pinned);
-    match &outcome.seal {
+    let done = match &outcome.seal {
         AbortSeal::SealedReconfirmable => format!(
             "volume \"{label}\" write session aborted. Its seal is recorded, so the cartridge \
              stays sealed and unharmed: after a clean full verify (`tapectl volume verify \
@@ -3592,6 +3623,10 @@ pub fn abort_done_message(label: &str, outcome: &AbortOutcome) -> String {
              beginning, replacing the aborted attempt. The \
              staged slices stay pinned until that write or {force}."
         ),
+    };
+    match &outcome.only_copy {
+        Some(said) => format!("{done}\n{said}."),
+        None => done,
     }
 }
 
@@ -20797,6 +20832,7 @@ mod tests {
         AbortOutcome {
             seal: seal.clone(),
             pinned: pinned().to_vec(),
+            only_copy: None,
         }
     }
 

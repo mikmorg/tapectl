@@ -1274,7 +1274,9 @@ select a subset: if the list is not what you want, stop and read
 `stage list --owing`. Everything on it still owes a copy, since a write
 releases each unit it brings to its copy floor; `stage clean --unit <UNIT>
 --force` drops a unit's staged data you do not mean to write, and then start
-again. (`volume write` may
+again. It says so first when that data may be the only copy: no tape in service
+holds the version, and its folder is gone or no longer matches. (`stage create`
+makes the slices again only from a folder that does.) (`volume write` may
 still ask one question — the quiet-host check below — which `--yes` answers.)
 
 **Integrity while writing.** Every staged slice is hashed as it streams to the
@@ -1426,7 +1428,11 @@ discard the cheap route to a copy your own policy requires — while everything
 already safely on tape is freed. `--unit` (and `--version`) narrow what is
 considered. `--force` releases the retained ones too, and is wider than the
 gate it overrides: it also drops staged data for sets never written to any
-tape. Without `--unit`, `--force` keeps a set an interrupted write session
+tape. Before it deletes slices that may be the only copy of their data (no tape
+in service holds the version, and it may not be stageable again) it warns, `THE
+STAGED FILES MAY BE THE ONLY COPY of <unit> v<n>`, with the reason; it does not
+ask. A bare `stage clean` names each set it kept, why, and the write that
+releases it, and says the same beside any `--force` it prints. Without `--unit`, `--force` keeps a set an interrupted write session
 still needs (`volume resume` continues from it) and one a span in progress
 continues from, and names each with the scoped command that releases it
 (`tapectl stage clean --unit <UNIT> --version <N> --force`).
@@ -2390,7 +2396,9 @@ Two warnings name content no tape holds yet. `dirty` also fires for a unit
 whose newest version was never staged (`stage create` failed or never ran,
 so the source matches the snapshot but nothing holds it) while an older
 version is on tape; the fix is `tapectl stage create UNIT` and the copy
-loop. `status` counts such a unit as pending (`unstaged`), and so does
+loop. And it fires for one whose newest version is staged and not yet written,
+from `stage create` until the write: what is staged is not a copy. The fix is
+that write. `status` counts a never-staged one as pending (`unstaged`), and so does
 `unit mark-tape-only`, which lists it among the facts it asks about.
 `collection_unsynced` names the folders under a `[[collections]]` root that
 are not units, so a new folder cannot sit unnoticed between runs of

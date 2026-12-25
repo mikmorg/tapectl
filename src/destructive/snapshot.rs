@@ -131,16 +131,23 @@ pub(crate) fn snapshot_write_hold_refusal(
 /// takes: `snapshot delete --dry-run`'s check (issue #241: a dry run refuses
 /// exactly what the real delete would). The same reads, in the same order,
 /// as [`plan_delete`] makes inside its transaction ([`delete_checks`]), so
-/// the two cannot drift apart. A refusal is the `Err`.
+/// the two cannot drift apart. A refusal is the `Err`. For a version it takes,
+/// what is to be said first, if so: that the staged slices it deletes may be
+/// the only copy (it looks at the source, so never inside the transaction).
 pub(crate) fn delete_refusal(
     conn: &Connection,
     unit_name: &str,
     version: i64,
     force: bool,
-) -> Result<()> {
+) -> Result<Option<crate::policy::only_copy::OnlyCopy>> {
     let unit = queries::get_unit_by_name(conn, unit_name)?
         .ok_or_else(|| TapectlError::UnitNotFound(unit_name.to_string()))?;
-    delete_checks(conn, unit.id, unit_name, version, force).map(|_| ())
+    delete_checks(conn, unit.id, unit_name, version, force)?;
+    Ok(
+        crate::policy::only_copy::staged_only_copies(conn, Some(unit.id), Some(version))?
+            .into_iter()
+            .next(),
+    )
 }
 
 /// `snapshot delete`'s checks on unit `unit_id`'s version `version`, over
@@ -184,8 +191,13 @@ fn delete_checks(
         |row| row.get(0),
     )?;
     if staged_count > 0 && !force {
+        let only =
+            crate::policy::only_copy::staged_only_copies(conn, Some(unit_id), Some(version))?;
+        let only = crate::policy::only_copy::sentences(&only)
+            .map(|said| format!(". {said}"))
+            .unwrap_or_default();
         return Err(TapectlError::Other(format!(
-            "snapshot v{version} has staged data — use --force to delete anyway"
+            "snapshot v{version} has staged data — use --force to delete anyway{only}"
         )));
     }
     Ok((snap_id, status))

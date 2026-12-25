@@ -295,8 +295,9 @@ pub fn staged_sets_json(sets: &[StagedSet]) -> serde_json::Value {
 /// its source is as `stage create` would want it: looked at in the folder the
 /// version records, by metadata alone. A folder or a file that cannot be
 /// looked at is a reason too, since what hangs on the answer is deleting the
-/// slices there are.
-fn why_not_staged_again(conn: &Connection, set: &StagedSet) -> Result<Option<String>> {
+/// slices there are. [`super::only_copy`] asks it of every other command that
+/// deletes a staged slice.
+pub(crate) fn why_not_staged_again(conn: &Connection, set: &StagedSet) -> Result<Option<String>> {
     let (status, snapshot_id, source): (String, i64, String) = conn.query_row(
         "SELECT u.status, sn.id, sn.source_path
          FROM stage_sets ss

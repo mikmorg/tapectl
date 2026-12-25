@@ -33,9 +33,6 @@ pub(crate) struct UnitRemove {
     pub(crate) versions: Vec<(i64, String)>,
     /// The unit's staged files that are there, each with its size.
     pub(crate) staged: Vec<(PathBuf, u64)>,
-    /// [`staged_unwritten`]: the versions whose staged slices are their only
-    /// copy when the source folder is gone.
-    pub(crate) unwritten: Vec<i64>,
     /// `versions`' snapshot ids, in the same order.
     snapshot_ids: Vec<i64>,
 }
@@ -86,7 +83,9 @@ impl Holder {
 
 /// The way on for a unit only such writes hold ([`NothingOnTape`]), the
 /// commands in order; empty when anything else holds it, and no command here
-/// may end that.
+/// may end that. The commands delete the unit's staged slices, so where those
+/// may be the only copy of its data that comes first, with the command that
+/// writes them ([`crate::policy::only_copy`]).
 fn way_on(conn: &Connection, unit: &Unit, held: &[Holder]) -> Result<String> {
     let Some(writes) = held
         .iter()
@@ -119,11 +118,17 @@ fn way_on(conn: &Connection, unit: &Unit, held: &[Holder]) -> Result<String> {
     steps.push(format!("tapectl unit remove {name}"));
     let mut seen = std::collections::HashSet::new();
     steps.retain(|s| seen.insert(s.clone()));
-    Ok(format!(
-        "\nNone of these writes put a slice of it on tape, so the way on is to give each up with \
-         its version (an abort ends the whole session, every unit in it), then this again:\n  {}",
-        steps.join("\n  ")
-    ))
+    let only = crate::policy::only_copy::staged_only_copies(conn, Some(unit.id), None)?;
+    let nothing = "\nNone of these writes put a slice of it on tape";
+    let give_up = "give each up with its version (an abort ends the whole session, every unit in \
+                   it), then this again:";
+    let steps = steps.join("\n  ");
+    Ok(match crate::policy::only_copy::sentences(&only) {
+        Some(first) => {
+            format!("{nothing}. {first}.\nOnly if that data is not wanted: {give_up}\n  {steps}")
+        }
+        None => format!("{nothing}, so the way on is to {give_up}\n  {steps}"),
+    })
 }
 
 /// Each thing that keeps unit `unit_id` from being removed, one phrase each;
@@ -217,27 +222,6 @@ pub(crate) fn holders(conn: &Connection, unit_id: i64) -> Result<Vec<Holder>> {
     Ok(held)
 }
 
-/// The versions of unit `unit_id`, oldest first, that are staged and have no
-/// copy in service: with the source folder gone their slices are all there is
-/// of that data, whatever a newer version's state is. A set stays `staged`
-/// until `stage clean` releases it, and `volume write` writes every such set,
-/// not the newest version's alone. `audit` and `unit remove` both ask this.
-pub(crate) fn staged_unwritten(conn: &Connection, unit_id: i64) -> Result<Vec<i64>> {
-    let copies =
-        crate::policy::coverage::copy_count_expr(&crate::policy::coverage::CoverageQuery {
-            scope: crate::policy::coverage::CoverageScope::Snapshot { id_expr: "s.id" },
-            exclude_volume: None,
-        });
-    Ok(conn
-        .prepare(&format!(
-            "SELECT DISTINCT s.version FROM stage_sets ss JOIN snapshots s ON s.id = ss.snapshot_id
-              WHERE s.unit_id = ?1 AND ss.status = 'staged' AND {copies} = 0
-              ORDER BY s.version"
-        ))?
-        .query_map(params![unit_id], |r| r.get(0))?
-        .collect::<std::result::Result<_, _>>()?)
-}
-
 /// Read what `unit remove` drops. Writes nothing. A unit something holds
 /// ([`holders`]) is the `Err`, naming it.
 pub(crate) fn plan_remove(
@@ -266,7 +250,6 @@ pub(crate) fn plan_remove(
         .query_map(params![unit.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<std::result::Result<_, _>>()?;
     let staged = staged_files(conn, config, &unit)?;
-    let unwritten = staged_unwritten(conn, unit.id)?;
     let (mut snapshot_ids, mut versions) = (Vec::new(), Vec::new());
     for (id, version, status) in snapshots {
         snapshot_ids.push(id);
@@ -276,7 +259,6 @@ pub(crate) fn plan_remove(
         unit,
         versions,
         staged,
-        unwritten,
         snapshot_ids,
     })
 }

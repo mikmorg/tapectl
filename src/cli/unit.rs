@@ -1169,7 +1169,10 @@ fn unit_remove(conn: &Connection, config: &Config, name: &str, globals: Globals)
         yes: assume_yes,
     } = globals;
     let remove = crate::destructive::remove::plan_remove(conn, config, name)?;
-    let facts = unit_remove_facts(config, &remove);
+    let only_copy = crate::policy::only_copy::staged_only_copies(conn, Some(remove.unit.id), None)?;
+    let only_copy = crate::policy::only_copy::sentences(&only_copy);
+    let mut facts = unit_remove_facts(config, &remove);
+    facts.extend(only_copy.clone());
     let json = |more: serde_json::Value| {
         let mut out = serde_json::json!({
             "unit": name,
@@ -1193,7 +1196,7 @@ fn unit_remove(conn: &Connection, config: &Config, name: &str, globals: Globals)
         return Ok(());
     }
     // `--yes` shows no facts; this one is said all the same.
-    if let Some(only_copy) = unit_remove_only_copy(&remove).filter(|_| assume_yes) {
+    if let Some(only_copy) = only_copy.filter(|_| assume_yes) {
         eprintln!("warning: {only_copy}");
     }
     crate::cli::consent::confirm(&remove.action(), &facts, assume_yes)?;
@@ -1263,7 +1266,7 @@ fn unit_remove_facts(
             config.staging.directory
         )
     };
-    let mut facts = vec![
+    vec![
         format!(
             "drops from the catalog: unit \"{}\" ({}), {versions}",
             remove.unit.name, remove.unit.status
@@ -1271,22 +1274,7 @@ fn unit_remove_facts(
         format!("removes from disk: {staged}"),
         format!("{NO_TAPE_ON_RECORD} (`tapectl catalog rebuild --from-volume`)"),
         unit_remove_folder_fact(config, &remove.unit),
-    ];
-    facts.extend(unit_remove_only_copy(remove));
-    facts
-}
-
-/// That the staged slices may be the unit's only copy: a version of it is
-/// staged, no copy of that version is in service, and its folder is gone.
-fn unit_remove_only_copy(remove: &crate::destructive::remove::UnitRemove) -> Option<String> {
-    if remove.unwritten.is_empty() || folder_is_there(&remove.unit) {
-        return None;
-    }
-    Some(format!(
-        "its folder is not there, so THE STAGED FILES MAY BE THE ONLY COPY of its data ({}): \
-         `tapectl volume write` puts them on a tape instead",
-        version_list(&remove.unwritten)
-    ))
+    ]
 }
 
 /// `v1, v3`.
