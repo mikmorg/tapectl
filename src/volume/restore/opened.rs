@@ -154,6 +154,14 @@ impl Opened {
         }
     }
 
+    /// [`Self::forget`] each of `dirs`.
+    pub(super) fn forget_all(&mut self, dirs: &std::collections::BTreeSet<PathBuf>) {
+        self.dirs.retain(|(d, _)| !dirs.contains(d));
+        if let Some(times) = &mut self.times {
+            times.retain(|(d, _)| !dirs.contains(d));
+        }
+    }
+
     /// Give every folder its kept time back, then every folder opened its
     /// mode, the last opened first.
     pub(super) fn close(&mut self) {

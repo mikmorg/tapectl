@@ -35,7 +35,7 @@
 //!   restore is judged by that and by what was left out, never by tar's
 //!   exit status (invariant 6): tar's own complaints are kept and repeated.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -168,7 +168,8 @@ struct Reading<'j, 'a> {
     root: Option<Vec<u8>>,
     /// Folders an earlier run sealed (a recorded mode without owner write),
     /// opened for the next run and a cut member's removal, given their mode
-    /// back when the read ends (review 15 B4a-2).
+    /// back when the read ends (review 15 B4a-2); and under `--overwrite` the
+    /// destination's own, before the first ([`Self::open_named_folders`]).
     opened: super::opened::Opened,
     /// The folders the runs that ended gave their recorded time, with that
     /// time as it was when the run in progress began: put back when it ends
@@ -355,6 +356,8 @@ impl<'j, 'a> Reading<'j, 'a> {
             if !self.runs.is_empty() {
                 self.opened.open_tree(self.job.dest);
                 self.keep_set_folder_times();
+            } else if self.job.overwrite {
+                self.open_named_folders();
             }
             self.tar = Some(TarRun::spawn(self.job)?);
             self.run_from = self.fed.len();
@@ -385,18 +388,44 @@ impl<'j, 'a> Reading<'j, 'a> {
         }
     }
 
+    /// Under `--overwrite`, before the first run: the folders already in the
+    /// destination that a member goes into are opened, or a user who is not
+    /// root can neither replace nor make a file in one without owner write
+    /// (review 18 T-1). Only those: a folder the unit does not name is not
+    /// looked at, and none is reached through a symbolic link, which tar
+    /// replaces. [`Self::ended`] lets go of each that tar then sets.
+    fn open_named_folders(&mut self) {
+        let mut seen = BTreeSet::new();
+        for m in self.members() {
+            let at = self.job.dest.join(crate::volume::index::on_disk(&m.path));
+            let Some(folder) = at.parent() else { continue };
+            if seen.insert(folder.to_path_buf()) && !under_a_link(self.job.dest, &at) {
+                self.opened.open_parents(self.job.dest, &at);
+            }
+        }
+    }
+
     /// Record a tar run that ended. One that was killed set no folder it was
     /// given (tar does that as it ends, and not before): each is lost, or
     /// the check on disk, which can only see that it is a folder, would let
-    /// the restore succeed over folders left at 0700.
+    /// the restore succeed over folders left at 0700. Any other run gave each
+    /// its recorded mode, which the one it had before must not replace.
     fn ended(&mut self, report: TarReport) {
+        let folders: Vec<&Row> = self.fed[self.run_from..]
+            .iter()
+            .map(|k| self.members()[*k])
+            .filter(|m| m.kind == Kind::Folder)
+            .collect();
         if was_killed(&report) {
-            for k in self.run_from..self.fed.len() {
-                let m = self.members()[self.fed[k]];
-                if m.kind == Kind::Folder {
-                    self.lose(m, FOLDER_NOT_SET);
-                }
+            for m in folders {
+                self.lose(m, FOLDER_NOT_SET);
             }
+        } else {
+            let set = folders
+                .iter()
+                .map(|m| self.job.dest.join(crate::volume::index::on_disk(&m.path)))
+                .collect();
+            self.opened.forget_all(&set);
         }
         self.runs.push(report);
         for (folder, time) in self.set_folder_times.drain(..) {
@@ -955,8 +984,8 @@ fn cut_says_only_the_cut(report: &TarReport) -> bool {
 /// `--keep-old-files` makes GNU tar skip a member whose name exists, and the
 /// destination exists (tapectl made it, or it was empty), so the first run
 /// leaves the root as `mkdir` made it, with exit 0 and no message. The
-/// member's bytes, as they were fed, go to a second tar with `--overwrite`
-/// and the same flags otherwise: it holds that one member, so nothing else
+/// member's bytes, as they were fed, go to a second tar without that word
+/// and with the same flags otherwise: it holds that one member, so nothing else
 /// is touched, and tar itself decides what it can set (a non-root run
 /// changes no owner), as it did for every other member. Returns what tar
 /// said, for the operator; never the verdict.
@@ -1116,7 +1145,11 @@ impl TarRun {
     /// tar's command line for an extract (§7.1, determined): the numeric
     /// owners, the permissions, the extended attributes and ACLs as the
     /// stream has them, each folder's mode and time set as tar ends, and old
-    /// files kept (or overwritten when the restore was given `--overwrite`).
+    /// files kept. When the restore was given `--overwrite` tar gets no word
+    /// for it: its own way, as RESTORE.sh's, is to remove the old name and
+    /// make the file. Never tar's `--overwrite`, which writes INTO the old
+    /// file: another name of it (a hard link), outside the destination too,
+    /// then holds the new bytes (review 18 T-1).
     /// The stream is in byte order, so a sibling can stand between a folder
     /// and what is in it (`z`, `z.txt`, `z/h`): without
     /// `--delay-directory-restore` GNU tar is done with `z` at `z.txt`, and
@@ -1124,7 +1157,7 @@ impl TarRun {
     /// without owner write, an ordinary user). Never `--ignore-zeros`, never
     /// `--absolute-names`.
     fn args(dest: &Path, overwrite: bool) -> Vec<String> {
-        vec![
+        let mut args: Vec<String> = vec![
             "--extract".into(),
             "--file=-".into(),
             format!("--directory={}", dest.display()),
@@ -1133,12 +1166,11 @@ impl TarRun {
             "--xattrs".into(),
             "--acls".into(),
             "--delay-directory-restore".into(),
-            if overwrite {
-                "--overwrite".into()
-            } else {
-                "--keep-old-files".into()
-            },
-        ]
+        ];
+        if !overwrite {
+            args.push("--keep-old-files".into());
+        }
+        args
     }
 
     fn spawn(job: &Job<'_>) -> Result<Self> {

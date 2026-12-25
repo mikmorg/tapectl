@@ -861,7 +861,7 @@ fn what_tar_says_is_repeated_and_recorded() {
             .as_deref()
             .is_some_and(|a| a.contains("--extract")
                 && a.contains("--numeric-owner")
-                && a.contains("--overwrite")
+                && !a.contains("overwrite")
                 && !a.contains("--ignore-zeros")),
         "{:?}",
         row.tar_argv
@@ -1233,6 +1233,83 @@ fn a_folder_with_a_sibling_sorted_before_its_contents_restores_whole() {
             );
         }
     }
+}
+
+/// Review 18 T-1: `--overwrite` replaces what is there and writes into
+/// nothing. A file outside that shares a name's inode keeps its bytes, two
+/// names that were one old file end as the two files recorded, and a user who
+/// is not root replaces a read-only file, and makes and replaces one in a
+/// folder without owner write. Each folder of the unit ends with its recorded
+/// mode, and one it does not name with its own.
+#[test]
+fn an_overwrite_replaces_files_and_writes_into_none() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = Home::new("64K", None, 1);
+    let text = |path: &str| Item::file(path, format!("recorded {path}\n").into_bytes());
+    let paths = [
+        "a.txt",
+        "b.txt",
+        "in/new.txt",
+        "in/old.txt",
+        "kept.txt",
+        "shut/x.txt",
+    ];
+    h.unit(TENANT, "beta", &paths.map(text));
+    let shut = h.source("beta").join("shut");
+    let mode = |at: &Path, mode| fs::set_permissions(at, fs::Permissions::from_mode(mode)).unwrap();
+    mode(&shut, 0o555);
+    h.stage("beta");
+    mode(&shut, 0o755);
+    h.volume("RDR-A");
+    h.write("RDR-A");
+
+    let dest = tempfile::TempDir::new().unwrap();
+    let at = |p: &str| dest.path().join(p);
+    let outside = tempfile::TempDir::new().unwrap();
+    for folder in ["in", "shut", "mine"] {
+        fs::create_dir(at(folder)).unwrap();
+    }
+    for old in [
+        "a.txt",
+        "in/old.txt",
+        "kept.txt",
+        "shut/x.txt",
+        "mine/m.txt",
+    ] {
+        fs::write(at(old), "my edit").unwrap();
+    }
+    // Two names of one old file, and a third outside the destination.
+    fs::hard_link(at("a.txt"), at("b.txt")).unwrap();
+    fs::hard_link(at("a.txt"), outside.path().join("safe")).unwrap();
+    mode(&at("kept.txt"), 0o444);
+    mode(&at("in"), 0o555);
+    mode(&at("mine"), 0o555);
+
+    let options = RestoreOptions {
+        overwrite: true,
+        ..RestoreOptions::default()
+    };
+    let mut bay = h.bay("RDR-A", &[]);
+    let to = dest.path().to_string_lossy().into_owned();
+    let r = h.restore_into("beta", What::Unit, "RDR-A", &options, &mut bay, &to);
+    let modes = ["in", "shut", "mine"].map(|d| mode_and_time(&at(d)).0);
+    for folder in ["in", "shut", "mine"] {
+        mode(&at(folder), 0o755);
+    }
+    r.unwrap();
+    assert_eq!(
+        fs::read(outside.path().join("safe")).unwrap(),
+        b"my edit",
+        "outside the destination"
+    );
+    for p in paths {
+        let want = format!("recorded {p}\n");
+        assert_eq!(fs::read_to_string(at(p)).unwrap(), want, "{p}");
+    }
+    assert_eq!(fs::read(at("mine/m.txt")).unwrap(), b"my edit");
+    let recorded = mode_and_time(&h.source("beta").join("in")).0;
+    assert_ne!(recorded, 0o555, "control");
+    assert_eq!(modes, [recorded, 0o555, 0o555], "in, shut, mine");
 }
 
 /// The folder `d` recorded 0755 with an old time, a file in it, and one file

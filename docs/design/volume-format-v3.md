@@ -1404,8 +1404,13 @@ reader zero-fills a lost slice, and none passes `--ignore-zeros`** (item 264).
   `--no-file-check` (D16).
 - **tar's command line** (T4.8, determined): `--extract --file=- --directory=<destination>
   --numeric-owner --preserve-permissions --xattrs --acls --delay-directory-restore`, and
-  `--keep-old-files`, or `--overwrite` when the restore was given `--overwrite`; never `--ignore-zeros`, never
-  `--absolute-names`; with `LC_ALL=C` and without `TAR_OPTIONS` or `POSIXLY_CORRECT`. What
+  `--keep-old-files` unless the restore was given `--overwrite`; never `--ignore-zeros`, never
+  `--absolute-names`, and never tar's own `--overwrite`, which writes into the old file and so
+  changes every other name of it, outside the destination too (the owner's ruling of 2026-12-25,
+  ADR-0012 item 370). GNU tar's default, RESTORE.sh's as well, removes the old name and makes the
+  file. For a restore given `--overwrite` tapectl first opens the folders of the destination that
+  a member goes into and that lack owner write; tar gives each its recorded mode as it ends, and
+  one the unit does not name gets its own back; with `LC_ALL=C` and without `TAR_OPTIONS` or `POSIXLY_CORRECT`. What
   tar could not set it says, and tapectl repeats it. The reader's tar is not held to the
   writer's floor. `--delay-directory-restore` makes GNU tar set every folder's mode and
   time as it ends. The stream is in byte order, so a sibling can stand between a folder

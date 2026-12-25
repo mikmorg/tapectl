@@ -103,7 +103,7 @@ pub struct RestoreOptions {
     /// root filesystem.
     pub scratch: Option<PathBuf>,
     /// Restore into a destination that already holds files: `restore unit`
-    /// replaces any that collide (`tar --overwrite`), `restore file`
+    /// replaces any that collide (tar's default), `restore file`
     /// replaces the one file. Without it either refuses before the tape is
     /// touched.
     pub overwrite: bool,
@@ -2723,7 +2723,7 @@ fn place_restored_entry(source: &Path, meta: &fs::Metadata, dest: &Path) -> Resu
     } else if meta.is_file() {
         // Review 15 #45 (B4a-4): `fs::copy` opens `dest` and follows a
         // symlink there; remove what is at the name first, as the symlink arm
-        // does and as tar's `--overwrite` does (the preflight lets `dest`
+        // does and as tar does (the preflight lets `dest`
         // exist only under `--overwrite`).
         if fs::symlink_metadata(dest).is_ok() {
             fs::remove_file(dest)?;

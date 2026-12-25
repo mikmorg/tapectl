@@ -1031,7 +1031,8 @@ fn the_space_figures_are_the_units_bytes_and_for_a_file_its_scratch() {
 
 /// A destination that is not empty is refused before the drive is opened
 /// (tar would keep each colliding file, found only after the whole unit was
-/// read); `--overwrite` replaces them and tar is told to.
+/// read); `--overwrite` replaces them: tar is not told to keep them, and
+/// never to write into them.
 #[test]
 fn a_non_empty_destination_is_refused_unless_overwrite() {
     let r = rig("PF-FULL");
@@ -1057,7 +1058,10 @@ fn a_non_empty_destination_is_refused_unless_overwrite() {
     r.unit("PF-FULL", dest.path(), &options).unwrap();
     assert_eq!(fs::read(dest.path().join("a.txt")).unwrap(), b"alpha");
     let argv = only_row(&r.h.conn).tar_argv.expect("tar ran");
-    assert!(argv.contains(r#""--overwrite""#), "{argv}");
+    assert!(
+        argv.contains("--extract") && !argv.contains("keep-old") && !argv.contains("overwrite"),
+        "{argv}"
+    );
 }
 
 /// `restore file` places one name, so only that name collides.
@@ -1741,8 +1745,8 @@ mod tests {
         assert_eq!(fs::read(dest.path().join("a.txt")).unwrap(), b"STALE");
     }
 
-    /// `--overwrite` is tar's own: it sets the root itself, and tapectl runs no
-    /// second tar for it.
+    /// Under `--overwrite` tar sets the root itself, and tapectl runs no second
+    /// tar for it.
     #[test]
     fn an_overwrite_restore_sets_the_root_by_tars_own_run_alone() {
         let (h, marks) = written_with_a_marked_root("R3-OW");
@@ -1755,7 +1759,10 @@ mod tests {
         r.unit("R3-OW", dest.path(), &options).unwrap();
         assert_root_is_recorded(dest.path(), marks);
         let argv = only_row(&r.h.conn).tar_argv.expect("tar ran");
-        assert!(argv.contains(r#""--overwrite""#), "{argv}");
+        assert!(
+            argv.contains("--extract") && !argv.contains("overwrite"),
+            "{argv}"
+        );
     }
 
     /// `restore file` places one file: the destination's own mode and times are
