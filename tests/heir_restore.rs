@@ -4176,14 +4176,16 @@ fn a_unit_listed_by_two_envelopes_is_picked_once_from_the_one_with_the_file_tabl
 /// The space check splits its need across two file systems: the files are
 /// counted against `--to`'s and one slice twice against `--work`'s; on one
 /// file system the two add. `df` is a stand-in that names a device for each
-/// path and gives each 800 KiB.
+/// path and gives each 880 KiB: between what this tape's envelopes need of
+/// the work directory (838,842 bytes, the keys a staging was proved with
+/// included) and what the unit's files and slices need together.
 #[test]
 fn the_space_need_is_split_across_two_file_systems_and_added_on_one() {
     let t = two();
     let df = |h: &Heir| {
         h.put_tool(
             "df",
-            "#!/bin/sh\nfor a; do last=$a; done\ncase \"$last\" in\n  *workdir*) dev=/dev/work ;;\n  *) dev=/dev/dest ;;\nesac\necho 'Filesystem 1024-blocks Used Available Capacity Mounted on'\necho \"$dev 999999 0 800 0% /\"\n",
+            "#!/bin/sh\nfor a; do last=$a; done\ncase \"$last\" in\n  *workdir*) dev=/dev/work ;;\n  *) dev=/dev/dest ;;\nesac\necho 'Filesystem 1024-blocks Used Available Capacity Mounted on'\necho \"$dev 999999 0 880 0% /\"\n",
         );
     };
     // Two file systems: each need fits its own.
@@ -4215,7 +4217,10 @@ fn the_space_need_is_split_across_two_file_systems_and_added_on_one() {
     ]);
     assert_eq!(o.code, 1, "{}", o.all());
     assert!(
-        o.stderr.contains("bytes free and this needs about"),
+        o.stderr
+            .contains("needs its files, and the work directory one slice twice:")
+            && o.stderr
+                .contains(" has 901120 bytes free and this needs about"),
         "{}",
         o.stderr
     );
