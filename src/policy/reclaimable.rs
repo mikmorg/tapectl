@@ -19,6 +19,7 @@
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::config::Config;
+use crate::db::marks::UnsettledImports;
 use crate::db::models::Unit;
 use crate::error::Result;
 
@@ -118,7 +119,12 @@ pub fn assess(
             })
         }
     };
-    superseding_verdict(conn, config, unit, superseding, freeable)
+    let import = unsettled_import(conn)?;
+    superseding_verdict(conn, config, unit, superseding, freeable, import.as_ref())
+}
+
+fn unsettled_import(conn: &Connection) -> Result<Option<UnsettledImports>> {
+    Ok(UnsettledImports::of(&crate::db::marks::open(conn, None)?))
 }
 
 /// Preconditions 2 and on, for a release whose superseding snapshot is
@@ -126,8 +132,89 @@ pub fn assess(
 /// unit's policy requires. Nothing here depends on the version being
 /// released — only on the unit and the snapshot that supersedes it — so
 /// [`candidates`] asks once per unit, not once per superseded snapshot
-/// (issue #417). `freeable` is carried into the verdict as given.
+/// (issue #417). `freeable` is carried into the verdict as given. `import`
+/// is the import not settled, read once by the caller: with one, copies that
+/// meet the policy may be on tapes given up since the backup was made, which
+/// is a blocker beside whatever the policy finds short.
 fn superseding_verdict(
+    conn: &Connection,
+    config: &Config,
+    unit: &Unit,
+    superseding: (i64, i64),
+    freeable: i64,
+    import: Option<&UnsettledImports>,
+) -> Result<ReclaimVerdict> {
+    let by_policy = verdict_by_policy(conn, config, unit, superseding, freeable)?;
+    let doubt = match import {
+        Some(import) => superseding_in_doubt(conn, unit, superseding.1, import)?,
+        None => None,
+    };
+    Ok(match (by_policy, doubt) {
+        (verdict, None) => verdict,
+        (ReclaimVerdict::Releasable { .. }, Some(reason)) => ReclaimVerdict::Blocked {
+            superseding_version: Some(superseding.1),
+            freeable_bytes: freeable,
+            reason,
+        },
+        (
+            ReclaimVerdict::Blocked {
+                superseding_version,
+                freeable_bytes,
+                reason,
+            },
+            Some(doubt),
+        ) => ReclaimVerdict::Blocked {
+            superseding_version,
+            freeable_bytes,
+            reason: format!("{reason}; and {doubt}"),
+        },
+    })
+}
+
+/// Why the superseding `version` may have no real copy while `import` is not
+/// settled, with the way on, or `None`: when each of its copies is on a
+/// volume that import brought back into service (coverage's own fact), or
+/// when which volumes came back is not known.
+fn superseding_in_doubt(
+    conn: &Connection,
+    unit: &Unit,
+    version: i64,
+    import: &UnsettledImports,
+) -> Result<Option<String>> {
+    let resting = super::coverage::copies_in_doubt(conn, unit.id)?
+        .into_iter()
+        .find(|c| c.version == version && c.every_copy);
+    if let Some(c) = resting {
+        let read = c
+            .volumes
+            .iter()
+            .map(|(label, _)| {
+                format!(
+                    "tapectl volume verify {} --device <DEVICE>",
+                    crate::unit::shell_word(label)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Ok(Some(format!(
+            "superseding v{version} has no copy but on what an import not settled brought back \
+             into service: {}. Read it from there ({read}), then: tapectl db settle-import",
+            crate::destructive::named_in_doubt(&c.volumes)
+        )));
+    }
+    Ok(import.not_compared().then(|| {
+        format!(
+            "{}: the copies of superseding v{version} may be among them. Read those tapes \
+             (tapectl catalog locate {} names them; tapectl volume verify <LABEL> --device \
+             <DEVICE>), then: tapectl db settle-import",
+            import.fact(),
+            crate::unit::shell_word(&unit.name)
+        )
+    }))
+}
+
+/// [`superseding_verdict`] by the unit's policy alone.
+fn verdict_by_policy(
     conn: &Connection,
     config: &Config,
     unit: &Unit,
@@ -314,6 +401,10 @@ pub fn candidates(conn: &Connection, config: &Config) -> Result<Vec<Candidate>> 
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
+    let import = match rows.is_empty() {
+        true => None,
+        false => unsettled_import(conn)?,
+    };
     let mut out = Vec::with_capacity(rows.len());
     // The unit whose verdict was last asked, and that verdict. Rows come
     // ordered by unit name, so each unit's candidates are adjacent.
@@ -322,7 +413,7 @@ pub fn candidates(conn: &Connection, config: &Config) -> Result<Vec<Candidate>> 
         let verdict = match &asked {
             Some((id, v)) if *id == unit.id => v.clone(),
             _ => {
-                let v = superseding_verdict(conn, config, &unit, superseding, 0)?;
+                let v = superseding_verdict(conn, config, &unit, superseding, 0, import.as_ref())?;
                 asked = Some((unit.id, v.clone()));
                 v
             }
@@ -605,6 +696,95 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    /// An import not settled that brought back `returned`.
+    pub(crate) fn import_that_returned(conn: &Connection, returned: &[&str], compared: bool) {
+        let returned = returned
+            .iter()
+            .map(|label| crate::db::marks::ReturnedVolume {
+                volume_id: conn
+                    .query_row("SELECT id FROM volumes WHERE label = ?1", [label], |r| {
+                        r.get(0)
+                    })
+                    .unwrap(),
+                label: label.to_string(),
+                was: "retired".into(),
+            })
+            .collect();
+        let record = crate::db::marks::ImportRecord {
+            compared,
+            detail: "kept".into(),
+            newest_record: None,
+            replaced_newest_record: None,
+            returned,
+        };
+        crate::db::marks::record_import(conn, "S1", "/b/old.db", &record).unwrap();
+    }
+
+    /// The verdict's reason, held to be the same from the gate's reading and
+    /// the report's; `None` for a releasable one.
+    fn blocker(conn: &Connection, unit: &Unit) -> Option<String> {
+        let verdict = assess(conn, &Config::default(), unit, 1).unwrap();
+        let found = candidates(conn, &Config::default()).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].verdict, verdict);
+        match verdict {
+            ReclaimVerdict::Releasable { .. } => None,
+            ReclaimVerdict::Blocked { reason, .. } => Some(reason),
+        }
+    }
+
+    /// A superseding version whose every copy came back with an import not
+    /// settled may have none: blocked, the import the reason, until it is
+    /// settled. One sound copy is enough, as at every other floor.
+    #[test]
+    fn a_superseding_version_an_import_brought_back_is_no_ground_to_release() {
+        let (conn, unit) = setup("sup-back", 2, "sealed", "active");
+        import_that_returned(&conn, &["sup-back-SEALED", "sup-back-OTHER"], true);
+        let reason = blocker(&conn, &unit).expect("every copy is in doubt");
+        assert_eq!(
+            reason,
+            "superseding v2 has no copy but on what an import not settled brought back into \
+             service: volume \"sup-back-OTHER\" (retired in the catalog the import replaced), \
+             volume \"sup-back-SEALED\" (retired in the catalog the import replaced). Read it \
+             from there (tapectl volume verify sup-back-OTHER --device <DEVICE>, tapectl volume \
+             verify sup-back-SEALED --device <DEVICE>), then: tapectl db settle-import"
+        );
+        crate::db::marks::settle_imports(&conn).unwrap();
+        assert_eq!(blocker(&conn, &unit), None, "settled");
+
+        let (conn, unit) = setup("sup-one", 2, "sealed", "active");
+        import_that_returned(&conn, &["sup-one-OTHER"], true);
+        assert_eq!(blocker(&conn, &unit), None, "one sound copy");
+    }
+
+    /// An import that could not say which volumes came back leaves every
+    /// copy in doubt; and a shortfall of the policy is said beside it.
+    #[test]
+    fn an_import_not_compared_leaves_the_superseding_version_in_doubt() {
+        let (conn, unit) = setup("sup-nc", 2, "sealed", "active");
+        import_that_returned(&conn, &[], false);
+        let reason = blocker(&conn, &unit).expect("not known");
+        for part in [
+            "from /b/old.db and the import is not settled",
+            "cannot say which volumes came back into service",
+            "the copies of superseding v2 may be among them",
+            "tapectl catalog locate sup-nc",
+            "tapectl db settle-import",
+        ] {
+            assert!(reason.contains(part), "{part}: {reason}");
+        }
+
+        let (conn, unit) = setup("sup-short", 2, "retired", "active");
+        import_that_returned(&conn, &["sup-short-SEALED"], true);
+        let reason = blocker(&conn, &unit).unwrap();
+        assert!(
+            reason.starts_with(
+                "superseding v2 has 1 copies, needs 2; and superseding v2 has no copy but on"
+            ),
+            "{reason}"
+        );
     }
 
     /// (c) The #89 / ADR-0004 interaction: the superseding snapshot's

@@ -3797,6 +3797,10 @@ Tier-2 consent as `mark-tape-only`: a terminal asks, `--force` or `--yes`
 confirms in advance, and a session with no terminal and neither flag refuses,
 naming it (for example
 `superseding v2 has no copy at required location offsite (policy requires home-rack, offsite)`).
+While a `db import` is not settled, it asks too when every copy of the superseding version is on
+a volume the import brought back into service, or when which volumes came back is not known:
+those tapes may be gone. `report reclaimable` lists such a version as blocked, with the tapes to
+read.
 
 `--force` accepts a shortfall; it does not skip the check. When a superseding
 version exists, the unit's policy is resolved before any coverage is checked,

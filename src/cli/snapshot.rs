@@ -1639,6 +1639,41 @@ pub(crate) mod command_tests {
                 .expect("assess said Releasable, so the gate must accept");
         }
 
+        /// The superseding version's copies all came back with an import not
+        /// settled: the gate asks, with `assess`'s reason, and `--yes`
+        /// answers; settled, it does not ask.
+        #[test]
+        fn copies_an_import_brought_back_are_asked_about_until_it_is_settled() {
+            use crate::policy::reclaimable::tests::import_that_returned;
+            let world = || {
+                let (conn, unit) = setup("agree-back", 2, "sealed", "active");
+                import_that_returned(&conn, &["agree-back-SEALED", "agree-back-OTHER"], true);
+                (conn, unit)
+            };
+            let config = Config::default();
+            let mark = |conn: &Connection, globals| {
+                snapshot_mark_reclaimable(conn, &config, "agree-back", 1, false, globals)
+            };
+            let (conn, unit) = world();
+            let ReclaimVerdict::Blocked { reason, .. } = assess(&conn, &config, &unit, 1).unwrap()
+            else {
+                panic!("in doubt");
+            };
+            let msg = mark(&conn, Globals::default())
+                .expect_err("in doubt")
+                .to_string();
+            assert!(msg.contains(&format!("\n{reason}\n")), "{msg}");
+            assert!(msg.contains("refused: non-interactive session"), "{msg}");
+            crate::db::marks::settle_imports(&conn).unwrap();
+            mark(&conn, Globals::default()).expect("settled: nothing to ask");
+
+            let yes = Globals {
+                yes: true,
+                ..Globals::default()
+            };
+            mark(&world().0, yes).expect("Tier 2: --yes answers");
+        }
+
         /// Issue #425 (ADR-0012 2026-10-12 items 46 and 47): a tape-only
         /// unit whose superseding version holds 4 copies in ONE place meets
         /// the copy floor (2 x 2) and is short of `min_locations` 2, which
