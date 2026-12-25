@@ -2169,9 +2169,11 @@ coverage for unit "family/letters" rests on L8-0001, last verified 0 days ago
 (`--force` or `--yes` confirms this in advance)
 ```
 
-Two things no flag passes (ADR-0008 Tier 3): a unit that no tape holds, and a
-unit whose policy cannot be resolved, such as one with a malformed dotfile. The
-gate will not guess at a policy. "No tape holds it" means no copy of any of its
+Three things no flag passes (ADR-0008 Tier 3): a unit that no tape holds, a unit
+whose every copy is on volumes that a `db import` not yet settled brought back
+([Database Operations](#database-operations)), and a unit whose
+policy cannot be resolved, such as one with a malformed dotfile. The gate will
+not guess at a policy. "No tape holds it" means no copy of any of its
 versions still in service on a volume that is not retired, erased or
 quarantined: a unit never archived, one snapshotted or staged but never written,
 one whose every copy is on such a volume, and one whose only copies are of
@@ -4296,7 +4298,7 @@ quarantined since then reads `sealed` and `ok` again and counts as a live copy. 
 the imported catalog says so until you settle it: `audit` warns (`catalog_imported`),
 `status` has a line, and no command gives up a volume whose version's only other copies are
 on volumes that came back (ADR-0008 Tier 3, no `--force`): read those tapes, or give them up
-first. The catalog it replaces can say that only of volumes it has a record of. A home made
+first. `unit mark-tape-only` refuses in the same way a unit whose every copy is on them. The catalog it replaces can say that only of volumes it has a record of. A home made
 anew has none of the backup's, and a catalog older than the backup lacks the later ones: the
 import names such volumes as ones it cannot judge, before it asks and after, and until it is
 settled a command that gives a copy up says so before it asks. When you have looked at each, `tapectl db settle-import` records that; it asks, and

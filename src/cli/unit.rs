@@ -126,8 +126,10 @@ pub enum UnitCommands {
     /// Mark a unit tape-only: its tapes are all there is, its source may go
     ///
     /// Refused while the unit is short of its copies or locations, or dirty,
-    /// unless confirmed (--force, --yes, or a terminal's prompt); a unit
-    /// that was never archived is refused whatever the flags.
+    /// unless confirmed (--force, --yes, or a terminal's prompt). A unit
+    /// that no tape holds is refused whatever the flags, and so is one whose
+    /// every copy is on tapes a `db import` brought back, until `tapectl db
+    /// settle-import`.
     MarkTapeOnly {
         /// The unit
         name: String,
@@ -143,7 +145,8 @@ pub enum UnitCommands {
         /// or is dirty (changed since its last snapshot). Without either flag
         /// a terminal asks, and a non-interactive run refuses, naming each
         /// shortfall. It never overrides the refusal of a unit that no tape
-        /// holds.
+        /// holds, or of one whose every copy an import not settled brought
+        /// back.
         #[arg(long)]
         force: bool,
     },

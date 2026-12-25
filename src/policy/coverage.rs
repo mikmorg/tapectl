@@ -1338,6 +1338,28 @@ pub fn has_a_copy_of_a_version_in_service(
     )?)
 }
 
+/// Whether some version of `unit_id` in service has a copy that rests on no
+/// volume an import not settled brought back: [`has_a_copy_of_a_version_in_service`]
+/// asked of the sound copies alone, `unit mark-tape-only`'s other Tier 3
+/// while an import is not settled (ADR-0012 item 370).
+pub fn has_a_sound_copy_of_a_version_in_service(
+    conn: &Connection,
+    unit_id: i64,
+) -> crate::error::Result<bool> {
+    // No volume has the id 0.
+    Ok(conn.query_row(
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM snapshots isv
+                             WHERE isv.unit_id = ?1
+                               AND isv.status NOT IN ('reclaimable', 'purged')
+                               AND {})",
+            a_sound_copy("isv.id", "0")
+        ),
+        params![unit_id],
+        |row| row.get(0),
+    )?)
+}
+
 /// How many of the copies counted by [`copy_count_expr`] are warehouse
 /// deposits. Purely for DISPLAY: the advisory surfaces print it beside the
 /// total so a warehouse copy is visibly distinguishable rather than

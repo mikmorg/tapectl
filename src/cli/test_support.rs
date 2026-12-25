@@ -1030,10 +1030,10 @@ mod while_an_import_is_not_settled {
 
     /// Marking a unit tape-only is what permits deleting its source: with
     /// every policy met, copies that rest on a volume the import brought back
-    /// are still asked about, in the give-up family's words, and what is said
-    /// tells some copies from all of them.
+    /// are still asked about, in the give-up family's words; where every copy
+    /// does, it is refused, and no flag answers that.
     #[test]
-    fn mark_tape_only_asks_about_copies_in_doubt() {
+    fn mark_tape_only_asks_about_copies_in_doubt_and_refuses_when_all_are() {
         let mut met = Config::default();
         met.defaults.min_copies = 1;
         met.defaults.min_locations = 0;
@@ -1041,11 +1041,12 @@ mod while_an_import_is_not_settled {
         let mark = |c: &Connection, yes| unit_mark_tape_only(c, &met, "unitA", yes, false);
         let some = "copies of this unit that may not be there: v1 on volume \"OTHER-VOL\" \
                     (retired in the catalog the import replaced)";
-        let every = "every copy this catalog knows may not be there: v1 on volume \"L6-CART\" \
-                     (retired in the catalog the import replaced), volume \"OTHER-VOL\"";
+        let every = "every copy of unit \"unitA\" is on a volume an import not settled brought \
+                     back, and may not be there: v1 on volume \"L6-CART\" (retired in the \
+                     catalog the import replaced), volume \"OTHER-VOL\"";
         for (returned, says, not) in [
             (&["OTHER-VOL"][..], some, "every copy"),
-            (&["L6-CART", "OTHER-VOL"], every, "copies of this unit that"),
+            (&["L6-CART", "OTHER-VOL"], every, "non-interactive session"),
         ] {
             let conn = world(returned);
             let said = mark(&conn, false).expect_err("it asks").to_string();
@@ -1059,9 +1060,16 @@ mod while_an_import_is_not_settled {
             }
             assert!(!said.contains(not), "{returned:?}: {said}");
             assert_eq!(status_of_unit(&conn, "unitA"), "active");
-            // It asks, and does not refuse.
-            mark(&conn, true).unwrap();
-            assert_eq!(status_of_unit(&conn, "unitA"), "tape_only");
+            // Of some copies it asks; of every one it refuses, flag or not.
+            if returned.len() == 1 {
+                mark(&conn, true).unwrap();
+                assert_eq!(status_of_unit(&conn, "unitA"), "tape_only");
+            } else {
+                let still = mark(&conn, true).expect_err("no flag").to_string();
+                assert_eq!(still, said);
+                assert!(said.contains("not by --force, not by --yes"), "{said}");
+                assert_eq!(status_of_unit(&conn, "unitA"), "active");
+            }
             // Settled, there is nothing to ask.
             let conn = world(returned);
             settle_imports(&conn).unwrap();
@@ -1084,6 +1092,64 @@ mod while_an_import_is_not_settled {
         let said = mark(&conn, false).expect_err("not known").to_string();
         assert!(said.contains("it was not compared in full with"), "{said}");
         mark(&conn, true).unwrap();
+    }
+
+    /// A version whose every copy is in doubt beside one with a sound copy:
+    /// the unit has a copy, so it asks, and names the version. Released, that
+    /// sound copy counts for nothing here, and it is refused.
+    #[test]
+    fn mark_tape_only_asks_while_another_version_has_a_sound_copy() {
+        let mut met = Config::default();
+        met.defaults.min_copies = 1;
+        met.defaults.min_locations = 0;
+        met.compaction.tape_only_safety_multiplier = 1;
+        let mark = |c: &Connection, yes| unit_mark_tape_only(c, &met, "unitA", yes, false);
+        let conn = world(&["L6-CART", "OTHER-VOL"]);
+        conn.execute_batch(
+            "INSERT INTO snapshots (unit_id, version, snapshot_type, status, source_path)
+                 SELECT unit_id, 2, 'full', 'current', source_path FROM snapshots LIMIT 1;
+             INSERT INTO stage_sets (snapshot_id, status, slice_size, num_slices)
+                 SELECT MAX(id), 'staged', 1, 0 FROM snapshots;
+             INSERT INTO volumes (label, backend_type, backend_name, media_type,
+                                  capacity_bytes, status)
+                 VALUES ('SOUND', 'lto', 'l', 'LTO-6', 1, 'sealed');
+             INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+                 SELECT (SELECT MAX(id) FROM stage_sets), (SELECT MAX(id) FROM snapshots),
+                        (SELECT MAX(id) FROM volumes), 'completed';",
+        )
+        .unwrap();
+        let said = mark(&conn, false).expect_err("it asks").to_string();
+        for part in [
+            "non-interactive session",
+            "every copy this catalog knows of a version may not be there: v1 on volume",
+        ] {
+            assert!(said.contains(part), "{part}\n{said}");
+        }
+        conn.execute(
+            "UPDATE snapshots SET status = 'reclaimable' WHERE version = 2",
+            [],
+        )
+        .unwrap();
+        let said = mark(&conn, true).expect_err("no flag").to_string();
+        assert!(said.contains("every copy of unit \"unitA\""), "{said}");
+    }
+
+    /// The one sound copy given up while the prompt waited: the refusal is
+    /// read again where the change commits (ADR-0012 item 331).
+    #[test]
+    fn mark_tape_only_reads_the_import_again_before_it_commits() {
+        let conn = world(&["OTHER-VOL"]);
+        let plan =
+            crate::destructive::unit::plan_mark_tape_only(&conn, &Config::default(), "unitA")
+                .unwrap();
+        conn.execute(
+            "UPDATE volumes SET status = 'retired' WHERE label = 'L6-CART'",
+            [],
+        )
+        .unwrap();
+        let commit = crate::destructive::unit::apply_mark_tape_only(&conn, &plan.change).unwrap();
+        assert!(matches!(commit, crate::destructive::Commit::FloorMoved(_)));
+        assert_eq!(status_of_unit(&conn, "unitA"), "active");
     }
 
     /// Runbook C to its end: the kit's catalog imported into the home `init`

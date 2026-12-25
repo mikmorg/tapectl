@@ -153,8 +153,10 @@ fn no_tape_copy_refusal(
 }
 
 /// `unit mark-tape-only`'s Tier 3 (ADR-0008), its refusals the `Err`: a
-/// unit never archived (no snapshot), and a unit with no copy of a version
-/// in service on any tape ([`no_tape_copy_refusal`]). Returns the newest
+/// unit never archived (no snapshot), a unit with no copy of a version in
+/// service on any tape ([`no_tape_copy_refusal`]), and one whose every such
+/// copy is on a volume an import not settled brought back
+/// ([`RestsOnAnImport::refusal`]). Returns the newest
 /// version, `(snapshot id, version, status)`. Read by the plan, before the
 /// prompt, and read again by the apply inside the transaction that commits
 /// the change (ADR-0012 item 331), so a copy given up while the prompt
@@ -208,6 +210,9 @@ fn refuse_no_tape_copy(
             copies_of_any_version > 0,
         )?));
     }
+    if let Some(refusal) = RestsOnAnImport::of(conn, unit)?.refusal(unit_name) {
+        return Err(TapectlError::Other(refusal));
+    }
     Ok((newest_id, newest_version, newest_status))
 }
 
@@ -247,7 +252,9 @@ pub(crate) enum RestsOnAnImport {
     /// Some copies are on volumes it brought back; every version in service
     /// has another.
     SomeCopies { import: String, copies: String },
-    /// A version in service has no other copy.
+    /// A version in service has no other copy; another version has one.
+    EveryCopyOfAVersion { import: String, copies: String },
+    /// No version in service has any other copy: refused.
     EveryCopy { import: String, copies: String },
 }
 
@@ -275,9 +282,11 @@ impl RestsOnAnImport {
                 .join("; ")
         };
         Ok(if found.iter().any(|v| v.every_copy) {
-            RestsOnAnImport::EveryCopy {
-                import,
-                copies: list(true),
+            let copies = list(true);
+            if crate::policy::coverage::has_a_sound_copy_of_a_version_in_service(conn, unit.id)? {
+                RestsOnAnImport::EveryCopyOfAVersion { import, copies }
+            } else {
+                RestsOnAnImport::EveryCopy { import, copies }
             }
         } else if !found.is_empty() {
             RestsOnAnImport::SomeCopies {
@@ -291,8 +300,22 @@ impl RestsOnAnImport {
         })
     }
 
-    /// What the consent states. The one place that says what each reading
-    /// means for the marking: none refuses.
+    /// The refusal no flag answers, where every copy of the unit rests on
+    /// the import: the source this marking lets go may be all there is of it
+    /// (the owner's ruling of 2026-12-25, ADR-0012 item 370).
+    fn refusal(&self, unit_name: &str) -> Option<String> {
+        let RestsOnAnImport::EveryCopy { import, copies } = self else {
+            return None;
+        };
+        Some(format!(
+            "every copy of unit \"{unit_name}\" is on a volume an import not settled brought \
+             back, and may not be there: {copies}. Marking it tape-only would greenlight \
+             deleting its source, which may be the only copy, and this cannot be overridden \
+             (ADR-0008 Tier 3): not by --force, not by --yes. {import}"
+        ))
+    }
+
+    /// What the consent states of the readings that do not refuse.
     pub(crate) fn facts(&self) -> Vec<String> {
         match self {
             RestsOnAnImport::No => Vec::new(),
@@ -301,11 +324,12 @@ impl RestsOnAnImport {
                 import.clone(),
                 format!("copies of this unit that may not be there: {copies}"),
             ],
-            RestsOnAnImport::EveryCopy { import, copies } => vec![
+            RestsOnAnImport::EveryCopyOfAVersion { import, copies }
+            | RestsOnAnImport::EveryCopy { import, copies } => vec![
                 import.clone(),
                 format!(
-                    "every copy this catalog knows may not be there: {copies}. Its source may be \
-                     the only one"
+                    "every copy this catalog knows of a version may not be there: {copies}. \
+                     Nothing else on tape holds that version"
                 ),
             ],
         }

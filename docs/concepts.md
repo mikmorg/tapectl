@@ -753,8 +753,9 @@ The commands that take a copy out of service (`volume retire`,
 have a floor. Removing the last eligible copy of a live version is refused
 outright, and no flag reaches it. `unit mark-tape-only` and
 `snapshot mark-reclaimable` remove no copy, so their hard stops are different.
-`unit mark-tape-only` refuses a unit that no tape holds, whatever the flags;
-once one tape holds it, a shortfall below the floor is a question that consent
+`unit mark-tape-only` refuses a unit that no tape holds, whatever the flags,
+and one whose every copy is on tapes that a `db import` not yet settled brought
+back; once one other tape holds it, a shortfall below the floor is a question that consent
 answers. `snapshot mark-reclaimable` releases a version even when the newer
 version that replaces it has no eligible copy, and a version with no newer
 current version needs an explicit `--force`. See
