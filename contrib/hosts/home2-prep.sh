@@ -248,15 +248,7 @@ cat <<EOF
    measurements. This script does not do it.
 EOF
 
+# The one list of what comes next is the handoff's: a release, a flag or a step
+# repeated here goes stale without a word (review 18, K2).
 hdr "Next"
-cat <<EOF
-   cd ~/devel/git/tapectl && git fetch --tags && git checkout v2.4.0
-   git describe --tags        # must read v2.4.0 (a tag checkout is detached: never git pull on it)
-   tmux new -s tapectl        # staging, writing and verifying run for days
-   scripts/first-run.sh --profile contrib/hosts/home2.profile --to 6
-   ... read what steps 1-6 found, then, with paper ready for the escrow secret:
-   scripts/first-run.sh --profile contrib/hosts/home2.profile --from 7 --to 12
-   ... after writing the secret down: tmux clear-history (it is in the scrollback)
-   ... after the rehearsal: unload EW7VWMVKF6 (mt -f <dev> offline), load a production cartridge
-   scripts/first-run.sh --profile contrib/hosts/home2.profile --from 13
-EOF
+echo "   go on with docs/handoff.md, step 3"

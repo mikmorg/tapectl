@@ -21,8 +21,8 @@ POST_WARNING_BYTES=99008M
 
 OPERATOR=mikmorg
 
-# home2's first install is 2.4.0 (ADR-0012 items 339 and 341), a fresh start with
-# a NEW post-quantum escrow (items 336, 337). The X25519 escrow that item 39 kept is
+# home2's first install is the release docs/handoff.md names, a fresh start with
+# a NEW post-quantum escrow (ADR-0012 items 336, 337). The X25519 escrow that item 39 kept is
 # retired, and every release from 2.2.0 refuses it by name at step 7's dry run: for
 # that install, have no
 # ESCROW_PUBLIC_KEY set (take an X25519 one out of the local profile below) and

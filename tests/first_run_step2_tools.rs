@@ -108,3 +108,32 @@ fn home2_prep_installs_every_layout_3_package() {
         );
     }
 }
+
+/// Review 18 K2: home2-prep.sh ended by checking out a release that home2
+/// never installs, and home2.profile named it too. Which release, and what
+/// follows the preparation, is docs/handoff.md's alone.
+#[test]
+fn home2_prep_and_its_profile_name_no_release() {
+    let handoff = read("docs/handoff.md");
+    let step = |n: usize| {
+        let from = handoff.find(&format!("\n{n}. **")).expect("the step");
+        let to = handoff.find(&format!("\n{}. **", n + 1)).expect("the next");
+        &handoff[from..to]
+    };
+    assert!(
+        step(2).contains("contrib/hosts/home2-prep.sh --apply") && !step(3).contains("home2-prep"),
+        "the preparation is not the handoff's step 2, so its last line is stale"
+    );
+    let prep = read("contrib/hosts/home2-prep.sh");
+    let next = &prep[prep.rfind("hdr \"Next\"").expect("its last part")..];
+    assert_eq!(
+        next.lines().skip(1).collect::<Vec<_>>(),
+        ["echo \"   go on with docs/handoff.md, step 3\""]
+    );
+    assert!(!prep.contains("git checkout"), "it names a release");
+    let profile = read("contrib/hosts/home2.profile");
+    assert!(
+        profile.contains("first install is the release docs/handoff.md names"),
+        "the profile names a release"
+    );
+}
