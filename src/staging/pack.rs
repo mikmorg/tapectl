@@ -70,9 +70,9 @@ pub(crate) struct Packing {
 
 impl Packing {
     /// What packing a slice at this algorithm and level holds beside the
-    /// staging's own buffers (#570): the encoder's working memory plus the
-    /// check's decoder, which runs beside it ([`Packer`] decodes every
-    /// packed byte as it passes). A level the table does not list is
+    /// staging's own buffers (#570): the encoder's working memory plus one
+    /// decoder's, which runs beside it (the reread decodes every packed byte
+    /// as it comes back out of the encryption, `super::reread`). A level the table does not list is
     /// counted at the algorithm's largest figure, never a smaller one.
     pub(crate) fn memory(self) -> u64 {
         let (pack, decode) = match self.algorithm {

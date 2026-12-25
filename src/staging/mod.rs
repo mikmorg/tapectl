@@ -1214,6 +1214,51 @@ fn keys_changed(conn: &Connection, unit: &models::Unit, sealed_to: &[String]) ->
     recipients_of(conn, unit).map_or(true, |now| set(&now) != set(sealed_to))
 }
 
+/// The refusal of a version whose source folder is not there, with the ways
+/// on: the folder back, or, for a unit whose folder is elsewhere now, a link
+/// to it from where the version was recorded; a version never staged can also
+/// be recorded again where the folder is.
+fn no_source_folder(unit: &models::Unit, snapshot: &models::Snapshot) -> String {
+    let word = crate::unit::shell_word(&unit.name);
+    let (v, source) = (snapshot.version, snapshot.source_path.as_str());
+    if !Path::new(source).is_absolute() {
+        return format!(
+            "unit \"{}\" v{v} cannot be staged: this catalog does not know its source folder \
+             {source}. Its files are on its tapes: tapectl restore unit {word} --version {v} \
+             --to <FOLDER>. Nothing was staged.",
+            unit.name
+        );
+    }
+    let elsewhere = unit
+        .current_path
+        .as_deref()
+        .filter(|p| *p != source && Path::new(p).is_dir());
+    let way_on = match elsewhere {
+        Some(now) => {
+            let again = match snapshot.status.as_str() {
+                "created" => format!(
+                    ", or drop v{v}, which was never staged, and record the folder where it is: \
+                     tapectl snapshot delete {word} --version {v}, then tapectl snapshot create \
+                     {word}"
+                ),
+                _ => String::new(),
+            };
+            format!(
+                "The unit's folder is {now} now. Make {source} a link to it and run this \
+                 again{again}."
+            )
+        }
+        None => "Put the folder back (or mount its disk) and run this again. If it is gone for \
+                 good, `tapectl audit` says what is left of the unit."
+            .to_string(),
+    };
+    format!(
+        "unit \"{}\" v{v} cannot be staged: its source folder {source} is not there. {way_on} \
+         Nothing was staged.",
+        unit.name
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stage_create_inner(
     conn: &Connection,
@@ -1264,6 +1309,9 @@ fn stage_create_inner(
             "unit \"{}\" ({}) has no folder in the snapshot: {read_root} is not a directory",
             unit.name, snapshot.source_path
         )));
+    }
+    if !Path::new(&read_root).is_dir() {
+        return Err(TapectlError::Other(no_source_folder(&unit, &snapshot)));
     }
     check_file_list_complete(conn, &snapshot, &unit.name)?;
     // Resolve policy (dotfile > archive_set > defaults) — issue #47/#48:
@@ -5871,6 +5919,61 @@ mod tests {
         assert!(text.contains("1 set being staged now"), "{text}");
         assert!(text.contains("unit1 v1"), "{text}");
         assert!(!text.contains("still staged"), "{text}");
+    }
+
+    /// A source folder that is not there is refused before a stage set is
+    /// made, by name and with the ways on: put it back, or, moved, a link to
+    /// it from where the version was recorded, which stages.
+    #[test]
+    fn a_missing_source_folder_is_named_with_the_ways_on() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        write_dense_file(&src.join("a.bin"), 64 * 1024);
+        let snap_id = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        let away = tmp.path().join("away");
+        fs::rename(&src, &away).unwrap();
+        let stage =
+            || stage_create_reporting(&conn, &paths, &config, snap_id, false, &mut Vec::new());
+        let sets = || -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM stage_sets", [], |r| r.get(0))
+                .unwrap()
+        };
+        let folder = src.to_str().unwrap();
+
+        let said = stage().unwrap_err().to_string();
+        assert!(
+            said.contains(&format!("its source folder {folder} is not there."))
+                && said.contains("Put the folder back (or mount its disk) and run this again")
+                && !said.contains("IO error"),
+            "{said}"
+        );
+        assert_eq!(sets(), 0, "refused before a stage set is made");
+
+        conn.execute("UPDATE units SET current_path = ?1", [away.to_str()])
+            .unwrap();
+        let said = stage().unwrap_err().to_string();
+        assert!(
+            said.contains(&format!("The unit's folder is {} now.", away.display()))
+                && said.contains(&format!("Make {folder} a link to it"))
+                && said.contains("tapectl snapshot delete unit1 --version 1"),
+            "{said}"
+        );
+        std::os::unix::fs::symlink(&away, &src).unwrap();
+        stage().expect("the link is followed");
+        assert_eq!(sets(), 1);
+
+        fs::remove_file(&src).unwrap();
+        conn.execute(
+            "UPDATE snapshots SET source_path = '(unknown: this tape''s catalog.db has no row)'",
+            [],
+        )
+        .unwrap();
+        let said = stage().unwrap_err().to_string();
+        assert!(
+            said.contains("does not know its source folder (unknown: ")
+                && said.contains("tapectl restore unit unit1 --version 1 --to <FOLDER>"),
+            "{said}"
+        );
     }
 
     /// `key rotate` and `tenant reassign` name `stage clean` for a staged set

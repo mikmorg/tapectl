@@ -1251,7 +1251,7 @@ the record.
 another size is refused before tar starts; the content is hashed as it passes in
 tar's stream, so a file whose content changed at the same size is refused when
 the stream reaches it. Like `unit check-integrity`, it tells an edit from damage
-by the file's modified time (to the second): moved since the snapshot is an
+by the file's modified time (to the nanosecond): moved since the snapshot is an
 edit (DIRTY), unmoved is possible damage:
 
 ```text
@@ -1270,9 +1270,23 @@ current=<sha>. Refusing to stage; investigate before re-staging (`tapectl unit c
 every file against its recorded baseline).
 ```
 
-An edit made within the same second as the snapshot leaves the modified time
-where the snapshot recorded it, and is called possible damage; `unit
-check-integrity` judges it the same way.
+A snapshot made before 2.5.0 recorded whole seconds, and agrees with any time
+inside its second: an edit made within the same second as such a snapshot is
+called possible damage. A filesystem that keeps whole seconds only gives the
+same. `unit check-integrity` judges it the same way.
+
+When the unit's whole folder is not there, the refusal names it, and nothing is
+staged (from 2.5.0; before, it said `IO error`):
+
+```text
+error: unit "<unit>" v<N> cannot be staged: its source folder <path> is not there. Put the folder back (or
+mount its disk) and run this again. If it is gone for good, `tapectl audit` says what is left of the unit.
+Nothing was staged.
+```
+
+If the unit's folder has moved since the snapshot, it says where it is now: make the
+old path a link to it, or, for a version never staged, delete that snapshot and take
+one where the folder is.
 
 A version that has never been staged has no recorded hash yet, so on its first
 stage a moved modified time is all there is to tell an edit at the same size
