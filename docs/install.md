@@ -596,6 +596,7 @@ can go red on its own.
 
 **Your own settings go in a drop-in** (ADR-0012 item 191). The healthcheck URLs
 (`TAPECTL_HEALTHCHECK_URL` for the audit and the backup,
+`TAPECTL_WARNINGS_HEALTHCHECK_URL` for the audit's warnings,
 `TAPECTL_DRIVE_HEALTHCHECK_URL` for the drive poll), `TAPECTL_BACKUP_INCLUDE_KEYS=1`
 and a keep count other than 14 are settings of yours, not the script's. Put each
 in a drop-in for its service:
