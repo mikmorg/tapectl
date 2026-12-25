@@ -1113,6 +1113,62 @@ resolve_tapectl() {
   else TAPECTL=""; fi
 }
 
+# ---------------------------------------------------------------- the escrow secret
+# The profile as upgrade_child passes it: --profile none stays none, or the
+# printed command is refused by item 187 on a host with a recorded profile.
+FR_CMD="scripts/first-run.sh"
+[ "$PROFILE_GIVEN" = 0 ] || FR_CMD+=" --profile $(printf %q "${PROFILE:-none}")"
+# The home whose minted escrow secret was printed and not yet confirmed as
+# written down: written before a minting init, removed at `written`, and by an
+# init that refused or failed before it made the catalog, which minted nothing.
+# A run stopped in between (Ctrl-C, a dropped terminal) leaves it, and the
+# re-run, which finds the home initialised, asks again (review 2 of r31-a, S1).
+ESCROW_MARK="$(dirname "$LOG")/escrow-not-confirmed"
+# escrow_unconfirmed: this home's mark is there, and the home is.
+escrow_unconfirmed() {
+  [ -f "$ESCROW_MARK" ] && [ "$(cat "$ESCROW_MARK" 2>/dev/null)" = "$EFFECTIVE_HOME" ] \
+    && svc_test -e "$EFFECTIVE_HOME/tapectl.db"
+}
+# nothing_written: the catalog records no write to any tape. Read by python3,
+# never by tapectl, whose first open of a catalog migrates it; a catalog that
+# cannot be read is not said to have none.
+nothing_written() {
+  [ "$(as_svc python3 - "$EFFECTIVE_HOME/tapectl.db" 2>/dev/null <<'PY'
+import sqlite3, sys, urllib.parse
+c = sqlite3.connect("file:" + urllib.parse.quote(sys.argv[1]) + "?mode=ro", uri=True, timeout=30)
+print(c.execute("SELECT COUNT(*) FROM writes").fetchone()[0])
+PY
+)" = 0 ]
+}
+# escrow_on_paper STEP: nothing goes on until the word is typed; then the mark
+# goes. STEP is where the re-run it prints begins.
+escrow_on_paper() {
+  local _tries=0 _on
+  until confirm_destructive "Is it on paper, and the paper read back against the screen?" written; do
+    _tries=$((_tries + 1))
+    if [ "$_tries" -ge 5 ]; then
+      _on="stopped: the escrow secret was not confirmed as written down. If it IS on paper, go on with \`$FR_CMD --from $1$ALL_GIVEN\`. If it is not, this home's escrow can never be opened"
+      if nothing_written; then
+        die "$_on: nothing is written to it yet, so move the home aside and make a new one: \`$([ "$SVC_MODE" = 1 ] && printf 'sudo ')mv $(printf %q "$EFFECTIVE_HOME") $(printf %q "$EFFECTIVE_HOME-unused")\`, then \`$FR_CMD --from $([ "$SVC_MODE" = 1 ] && echo 5 || echo 7)${ALL_GIVEN/ --upgrade/}\`"
+      fi
+      die "$_on, and its catalog records writes to tape. Those tapes open with the key files in $EFFECTIVE_HOME/keys and with nothing else: a Heir Kit made from this home opens none of them. So do not delete this home, and keep a copy of the key files off this machine (\`$OP_CMD db backup DIR --include-keys\`). Write no more tapes from it. No command replaces an escrow identity: tapes an heir can open need a new home, with a new secret on paper, and the same units written again from there"
+    fi
+    note "Nothing goes on until you type: written"
+  done
+  rm -f "$ESCROW_MARK"
+}
+# escrow_asked_again STEP: an earlier run minted the secret and stopped before
+# the word. Asked by step 7, and before anything else by a run that skips it.
+escrow_asked_again() {
+  note "An earlier run minted this home's escrow identity, printed its secret once, and stopped before the secret was confirmed as written down. It is stored nowhere on this machine, and no command prints it again."
+  [ "$AUTO" != 1 ] || die "the escrow secret of $EFFECTIVE_HOME was never confirmed as written down (above), and --auto cannot ask: re-run without --auto, \`$FR_CMD --from $1${ALL_GIVEN/ --auto/}\`"
+  escrow_on_paper "$1"
+}
+# --upgrade never runs step 7, whatever number it starts at.
+if { [ "$UPGRADE" = 1 ] || [ "$FROM" -gt 7 ]; } && escrow_unconfirmed; then
+  escrow_asked_again "$FROM"
+fi
+
 # ================================================================ --upgrade
 # ADR-0012 item 192 (#505): the in-place upgrade of a host this script
 # installed, built from handoff (h)'s run (home2, 1.5.0 → 1.8.0, 2026-10-29).
@@ -1897,35 +1953,11 @@ install_tape_lock_dir
 }
 
 # ================================================================ step 7
-# The profile as upgrade_child passes it: --profile none stays none, or the
-# printed command is refused by item 187 on a host with a recorded profile.
-FR_CMD="scripts/first-run.sh"
-[ "$PROFILE_GIVEN" = 0 ] || FR_CMD+=" --profile $(printf %q "${PROFILE:-none}")"
-# The home whose minted escrow secret was printed and not yet confirmed as
-# written down: written before a minting init, removed at `written`, and by an
-# init that refused or failed before it made the catalog, which minted nothing.
-# A run stopped in between (Ctrl-C, a dropped terminal) leaves it, and the
-# re-run, which finds the home initialised, asks again (review 2 of r31-a, S1).
-ESCROW_MARK="$(dirname "$LOG")/escrow-not-confirmed"
-# escrow_on_paper: nothing goes on until the word is typed; then the mark goes.
-escrow_on_paper() {
-  local _tries=0
-  until confirm_destructive "Is it on paper, and the paper read back against the screen?" written; do
-    _tries=$((_tries + 1))
-    [ "$_tries" -lt 5 ] || die "stopped: the escrow secret was not confirmed as written down. If it IS on paper, go on with \`$FR_CMD --from 7$ALL_GIVEN\`. If it is not, this home's escrow can never be opened: nothing is written to it yet, so move the home aside and make a new one: \`$([ "$SVC_MODE" = 1 ] && printf 'sudo ')mv $(printf %q "$EFFECTIVE_HOME") $(printf %q "$EFFECTIVE_HOME-unused")\`, then \`$FR_CMD --from $([ "$SVC_MODE" = 1 ] && echo 5 || echo 7)$ALL_GIVEN\`"
-    note "Nothing goes on until you type: written"
-  done
-  rm -f "$ESCROW_MARK"
-}
 hdr 7 "Initialise the tapectl home"
 skip_if || {
 if svc_test -e "$EFFECTIVE_HOME/tapectl.db"; then
   ok "$EFFECTIVE_HOME is already initialised — not re-running init"
-  if [ -f "$ESCROW_MARK" ] && [ "$(cat "$ESCROW_MARK" 2>/dev/null)" = "$EFFECTIVE_HOME" ]; then
-    note "An earlier run minted this home's escrow identity, printed its secret once, and stopped before the secret was confirmed as written down. It is stored nowhere on this machine, and no command prints it again."
-    [ "$AUTO" != 1 ] || die "the escrow secret of $EFFECTIVE_HOME was never confirmed as written down (above), and --auto cannot ask: re-run without --auto, \`$FR_CMD --from 7${ALL_GIVEN/ --auto/}\`"
-    escrow_on_paper
-  fi
+  if escrow_unconfirmed; then escrow_asked_again 7; fi
   [ -n "$ADOPT_KEYS_FROM" ] && note "the operator's keys are left as they are (ADOPT_KEYS_FROM applies to a fresh init only)"
   # An initialised home can still carry a config this version refuses to
   # load: #171 made unknown keys a hard error and #172 deleted four keys
@@ -2040,7 +2072,7 @@ EOF
     note "The escrow secret above is shown this once. It is stored nowhere on this machine, and no command prints it again."
     if [ "$AUTO" = 1 ]; then note "Write it down now, before anything else (--auto does not wait for it)."
     else
-      escrow_on_paper
+      escrow_on_paper 7
       note "Now clear it from this terminal's scrollback (in tmux: tmux clear-history)."
     fi
   fi

@@ -350,6 +350,101 @@ fn step_7_asks_for_written_again_after_an_interrupted_run() {
     assert!(!out.contains(ASKED), "asked once it was answered: {out}");
 }
 
+/// Review 18 K1: a run that starts after step 7, or an `--upgrade`, does not
+/// walk past a secret nobody confirmed: the question comes before anything
+/// else, `--auto` stops, and once answered it is not asked again. Refused five
+/// times, the home may be set aside only while its catalog has no write.
+#[test]
+fn a_run_that_skips_step_7_asks_for_written_first() {
+    const ASKED: &str = "type written to proceed: ";
+    const NO: &[&str] = &["no"; 5];
+    let rig = Rig::new();
+    let home = rig.p("home/a");
+    let line = |from: &str| {
+        format!(
+            "scripts/first-run.sh --no-service-user --work-dir {} --from {from} --home {} \
+             --tapectl {} --staging {}",
+            rig.p("work").display(),
+            home.display(),
+            env!("CARGO_BIN_EXE_tapectl"),
+            rig.p("work").display(),
+        )
+    };
+    let o = rig.on_a_terminal(&line("7 --to 7"), &["\u{3}"]);
+    assert!(redacted(&o).contains("<SECRET>"), "{}", redacted(&o));
+    let mark = rig.p("state/tapectl/escrow-not-confirmed");
+    assert!(mark.exists());
+    let step10 = line("10 --to 10 --location shelf");
+
+    // Nobody to ask: a stop, naming this run without `--auto`.
+    let o = rig.on_a_terminal(&format!("{step10} --auto"), &["no"]);
+    let out = redacted(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(!out.contains("== Step"), "{out}");
+    let stop = &out[out.find("--auto cannot ask").expect("the stop")..];
+    let named = stop.split('`').nth(1).expect("the command it names");
+    assert!(
+        named.contains("--from 10 ") && !named.contains("--auto"),
+        "{stop}"
+    );
+    let bin = rig.stub("inst/tapectl", "echo 'tapectl 2.4.0 (v2.4.0, 0123abcd)'");
+    let upgrade = ["--upgrade", "--home", home.to_str().unwrap()];
+    let o = rig.run(&upgrade, Some(&bin));
+    let (out, err) = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}{err}");
+    assert!(
+        err.contains("--auto cannot ask") && !out.contains("== Upgrade step"),
+        "{out}{err}"
+    );
+
+    // Not on paper. Nothing written: the home may go. A write in the
+    // catalog: it may not, and what still opens those tapes is said.
+    let o = rig.on_a_terminal(&step10, NO);
+    let out = redacted(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(
+        out.contains("nothing is written to it yet, so move the home aside")
+            && out.contains("`mv "),
+        "{out}"
+    );
+    assert!(!out.contains("== Step"), "{out}");
+    let written = |sql: &str| {
+        let conn = rusqlite::Connection::open(home.join("tapectl.db")).unwrap();
+        conn.execute_batch(&format!("PRAGMA foreign_keys = OFF; {sql}"))
+            .unwrap();
+    };
+    written(
+        "INSERT INTO writes (id, stage_set_id, snapshot_id, volume_id, status)
+              VALUES (1, 1, 1, 1, 'completed')",
+    );
+    let o = rig.on_a_terminal(&step10, NO);
+    let out = redacted(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(
+        !out.contains("nothing is written") && !out.contains("`mv "),
+        "{out}"
+    );
+    for part in [
+        "its catalog records writes to tape",
+        "open with the key files in",
+        "do not delete this home",
+    ] {
+        assert!(out.contains(part), "{part}: {out}");
+    }
+    written("DELETE FROM writes");
+    assert!(mark.exists(), "still not confirmed");
+
+    // Answered, before the first step; and then never again.
+    let o = rig.on_a_terminal(&step10, &["", "written"]);
+    let out = redacted(&o);
+    assert!(o.status.success(), "{out}");
+    let asked = out.rfind(ASKED).expect("asked");
+    assert!(asked < out.find("== Step 1 ").expect("the steps"), "{out}");
+    let o = rig.on_a_terminal(&step10, &["no"]);
+    let out = redacted(&o);
+    assert!(o.status.success() && !out.contains(ASKED), "{out}");
+}
+
 /// An `init` that refuses has minted nothing, so it leaves no "not confirmed"
 /// mark: followed as its words say (the backup imported), the re-run finds the
 /// home initialised and goes on, with no question about a secret that never
