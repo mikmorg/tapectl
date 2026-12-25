@@ -541,16 +541,22 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn two_stagings_of(items: &[Item]) -> (Home, i64, i64) {
+        two_stagings_on(items, A, B)
+    }
+
+    /// [`two_stagings_of`], the first staging written to volume `a` and the
+    /// second to `b`.
+    pub(crate) fn two_stagings_on(items: &[Item], a: &str, b: &str) -> (Home, i64, i64) {
         let mut h = Home::new("256K", None, 2);
         h.unit(TENANT, UNIT, items);
         h.stage(UNIT);
-        h.volume(A);
-        h.volume(B);
-        h.write(A);
+        h.volume(a);
+        h.volume(b);
+        h.write(a);
         let one = h.stage_set(UNIT, 1);
         let two = restage(&mut h, "192K");
         assert_ne!(one, two, "a second stage set");
-        h.write(B);
+        h.write(b);
         assert_ne!(
             h.num_slices(UNIT),
             slices_of(&h, one),

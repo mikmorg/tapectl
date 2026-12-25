@@ -3752,9 +3752,12 @@ error: slice <n> of stage set <id>: the catalog records ciphertext sha256 <sha> 
 A Version staged twice (for example, re-staged for a later copy) has two stage
 sets, and because each staging encrypts afresh, their slices differ byte for
 byte even though the content is the same. `catalog rebuild` tells them apart by
-the first slice's ciphertext hash: a tape whose first slice matches no stage
-set of that Version gets a stage set of its own. This refusal means the first
-slice matched but a later one did not, so the catalog's record of that stage set
+the slices' ciphertext hashes: a stage set of that Version that holds any slice
+of the tape's is the tape's, and otherwise the one the catalog already records
+on this volume is, unless it is another staging the same tape holds (two tapes
+compacted onto one can leave a Version on it twice). A staging that is none of
+them gets a stage set of its own. This refusal means the stage set was found and
+one of its slices has another hash, so the catalog's record of that stage set
 contradicts the tape. The rebuild's own changes are rolled back: no volume,
 stage set, write or file row is added or changed. Two things stay, both
 recorded before the rebuild began: the drive contact, and — when the volume is
@@ -3762,7 +3765,11 @@ already in the catalog, bound to a cartridge with no serial recorded — the
 serial the drive reported, learnt onto that cartridge (the `note: cartridge
 ... learnt <serial>` line says so). Verify the tape (`tapectl volume verify <label>`), which
 checks the tape against its own front index; if it passes, the catalog's rows
-are the ones in doubt.
+are the ones in doubt, and a rebuild of the tape into a home of its own, as under
+the next heading, has nothing to contradict and reads it.
+
+tapectl 2.4.0 and earlier gave this refusal, in an empty catalog too, for a sound
+tape that holds one Version in two stagings. 2.5.0 rebuilds that tape.
 
 ### `catalog rebuild`: `conflict:` a version on this tape is not the catalog's
 

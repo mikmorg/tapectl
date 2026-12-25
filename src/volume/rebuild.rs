@@ -2898,8 +2898,16 @@ fn insert_all(
         // r33: a version the catalog already holds is this tape's only when
         // its content is. Otherwise nothing of it is recorded, as for a
         // refused unit, and the rest of the tape rebuilds.
-        let version =
-            version_is_the_catalogs(tx, unit, unit_id, volume_id, label, supplement, report)?;
+        let version = version_is_the_catalogs(
+            tx,
+            &operator.units,
+            unit,
+            unit_id,
+            volume_id,
+            label,
+            supplement,
+            report,
+        )?;
         if version == TapesVersion::Refused {
             continue;
         }
@@ -2934,7 +2942,15 @@ fn insert_all(
         if version == TapesVersion::Same {
             ensure_version_facts(tx, unit, snapshot_id, snapshot_inserted, supplement, report)?;
         }
-        let stage_set_id = ensure_stage_set(tx, unit, snapshot_id, volume_id, supplement, report)?;
+        let stage_set_id = ensure_stage_set(
+            tx,
+            &operator.units,
+            unit,
+            snapshot_id,
+            volume_id,
+            supplement,
+            report,
+        )?;
 
         let mut slice_ids = Vec::with_capacity(unit.slices.len());
         for slice in &unit.slices {
@@ -3007,13 +3023,17 @@ fn insert_all(
 /// version of that number (r33, the CTO's ruling of 2026-12-22). A version
 /// new to the catalog is; one the catalog holds is when [`judge_version`]
 /// finds it the same, or cannot tell and the catalog already holds this
-/// tape's staging of it ([`matching_stage_set`]). Otherwise it is marked
-/// ([`mark_version`]) and reported, and `false` says to record nothing of
-/// it. A staging an earlier build already attached whose content differs is
-/// marked and reported `merged`, and stays as it is: [`Recorded::Merged`], no
-/// repair.
+/// tape's staging of it ([`matching_stage_set`]), or another staging of it
+/// this tape holds: one catalog wrote the tape, so the blocks of one version
+/// are of one content. Otherwise it is marked
+/// ([`mark_version`]) and reported, and [`TapesVersion::Refused`] says to
+/// record nothing of it. A staging an earlier build already attached whose
+/// content differs is marked and reported `merged`, and stays as it is:
+/// [`TapesVersion::NotKnown`], no repair.
+#[allow(clippy::too_many_arguments)]
 fn version_is_the_catalogs(
     tx: &Connection,
+    blocks: &[envelope::ManifestUnit],
     unit: &envelope::ManifestUnit,
     unit_id: i64,
     volume_id: i64,
@@ -3030,11 +3050,18 @@ fn version_is_the_catalogs(
         None => Verdict::Same,
         Some(snapshot_id) => judge_version(tx, unit, snapshot_id, supplement)?,
     };
-    let attached = match found {
-        Some(snapshot_id) => matching_stage_set(tx, unit, snapshot_id, volume_id)?.is_some(),
-        None => false,
-    };
-    let (word, what) = match (verdict, attached) {
+    let mut attached = false;
+    let mut another_attached = false;
+    if let Some(snapshot_id) = found {
+        let held = |b| -> Result<bool> {
+            Ok(matching_stage_set(tx, blocks, b, snapshot_id, volume_id)?.is_some())
+        };
+        attached = held(unit)?;
+        for other in other_stagings(blocks, unit) {
+            another_attached |= held(other)?;
+        }
+    }
+    let (word, what) = match (verdict, attached || another_attached) {
         (Verdict::Same, _) => {
             if mark_version(tx, volume_id, label, unit, None)? {
                 report
@@ -3065,15 +3092,19 @@ fn version_is_the_catalogs(
         }
     );
     mark_version(tx, volume_id, label, unit, Some((word, &details)))?;
-    report.version_conflicts.push(VersionConflict {
+    let conflict = VersionConflict {
         volume: label.to_string(),
         unit: unit.name.clone(),
         unit_uuid: unit.uuid.clone(),
         version: unit.snapshot_version,
         verdict: word.to_string(),
         details,
-    });
-    Ok(if word == "merged" {
+    };
+    // One for the version, however many stagings of it the tape holds.
+    if !report.version_conflicts.contains(&conflict) {
+        report.version_conflicts.push(conflict);
+    }
+    Ok(if attached {
         TapesVersion::NotKnown
     } else {
         TapesVersion::Refused
@@ -3532,10 +3563,50 @@ struct Promotion {
     tenant_id: i64,
 }
 
-/// The stage set of `snapshot_id` the catalog already holds that is this
-/// tape's staging of it, if any.
+/// The other blocks of `blocks`, the tape's whole list, that hold a staging
+/// of the version `unit` holds one of: a tape written by a compaction can
+/// carry a version in two stagings.
+fn other_stagings<'a>(
+    blocks: &'a [envelope::ManifestUnit],
+    unit: &'a envelope::ManifestUnit,
+) -> impl Iterator<Item = &'a envelope::ManifestUnit> {
+    blocks.iter().filter(move |b| {
+        !std::ptr::eq(*b, unit)
+            && b.uuid == unit.uuid
+            && b.snapshot_version == unit.snapshot_version
+    })
+}
+
+/// The stage set of `snapshot_id` that holds any of `unit`'s slices, by its
+/// number and ciphertext.
+fn stage_set_by_ciphertext(
+    tx: &Connection,
+    unit: &envelope::ManifestUnit,
+    snapshot_id: i64,
+) -> Result<Option<i64>> {
+    let mut slices: Vec<_> = unit.slices.iter().collect();
+    slices.sort_by_key(|s| s.number);
+    for slice in slices {
+        if let Some(id) = existing_id(
+            tx,
+            "SELECT ss.id FROM stage_sets ss
+             JOIN stage_slices sl ON sl.stage_set_id = ss.id
+             WHERE ss.snapshot_id = ?1 AND sl.slice_number = ?2 AND sl.sha256_encrypted = ?3
+             ORDER BY ss.id LIMIT 1",
+            params![snapshot_id, slice.number, slice.sha256_encrypted],
+        )? {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+/// The stage set of `snapshot_id` the catalog already holds that is the
+/// staging `unit` holds, if any. `blocks` is the tape's whole list, `unit`
+/// one of it.
 fn matching_stage_set(
     tx: &Connection,
+    blocks: &[envelope::ManifestUnit],
     unit: &envelope::ManifestUnit,
     snapshot_id: i64,
     volume_id: i64,
@@ -3553,47 +3624,47 @@ fn matching_stage_set(
     // `ensure_slice` compares EVERY slice of it with the tape, refusing on
     // any mismatch, whichever slice it is:
     //
-    // 1. This volume: a stage set of this Version the catalog already
-    //    records as written to THIS volume. A volume is written once
-    //    (ADR-0003), so that is the stage set on this tape -- whatever its
-    //    slice rows now say.
-    // 2. The ciphertext: a stage set of this Version holding ANY of this
-    //    tape's slices (same number, same `sha256_encrypted`). Each staging
+    // 1. The ciphertext: a stage set of this Version holding ANY of this
+    //    block's slices (same number, same `sha256_encrypted`). Each staging
     //    encrypts under fresh file keys, so one shared hash proves the same
     //    stage set; a different staging shares none and gets its own.
+    // 2. This volume: a stage set of this Version the catalog already
+    //    records as written to THIS volume. A volume is written once
+    //    (ADR-0003), so its rows are of the blocks on this tape, and the one
+    //    that is none of the tape's OTHER blocks by its ciphertext is this
+    //    one -- whatever its slice rows now say. A tape can hold a version in
+    //    two stagings (one each of two tapes compacted onto it), so a set
+    //    written here may be the other block's: which are is read from the
+    //    whole list, so neither the blocks' order nor a second run matters.
     //
     // Matching on the first slice alone (as #379 first did) made a slice-1
     // disagreement miss the stage set, mint a sibling of the same Version
     // and record a second write of it to this volume, where a disagreement
     // on any later slice refused. Now the two refuse alike.
-    let on_this_volume = existing_id(
-        tx,
-        "SELECT ss.id FROM stage_sets ss
-         JOIN writes w ON w.stage_set_id = ss.id
-         WHERE ss.snapshot_id = ?1 AND w.volume_id = ?2
-         ORDER BY ss.id LIMIT 1",
-        params![snapshot_id, volume_id],
-    )?;
-    if let Some(id) = on_this_volume {
+    if let Some(id) = stage_set_by_ciphertext(tx, unit, snapshot_id)? {
         return Ok(Some(id));
     }
-    let mut slices: Vec<_> = unit.slices.iter().collect();
-    slices.sort_by_key(|s| s.number);
-    for slice in &slices {
-        if let Some(id) = existing_id(
-            tx,
+    let of_other_blocks = other_stagings(blocks, unit)
+        .map(|b| stage_set_by_ciphertext(tx, b, snapshot_id))
+        .collect::<Result<Vec<_>>>()?;
+    let on_this_volume: Vec<i64> = tx
+        .prepare(
             "SELECT ss.id FROM stage_sets ss
-             JOIN stage_slices sl ON sl.stage_set_id = ss.id
-             WHERE ss.snapshot_id = ?1 AND sl.slice_number = ?2 AND sl.sha256_encrypted = ?3
-             ORDER BY ss.id LIMIT 1",
-            params![snapshot_id, slice.number, slice.sha256_encrypted],
-        )? {
-            return Ok(Some(id));
-        }
+             JOIN writes w ON w.stage_set_id = ss.id
+             WHERE ss.snapshot_id = ?1 AND w.volume_id = ?2
+             ORDER BY ss.id",
+        )?
+        .query_map(params![snapshot_id, volume_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if let Some(id) = on_this_volume
+        .into_iter()
+        .find(|id| !of_other_blocks.contains(&Some(*id)))
+    {
+        return Ok(Some(id));
     }
     // A unit with no slices carries no ciphertext to tell its stage sets
     // apart, and no slice row a mismatch could corrupt.
-    if slices.is_empty() {
+    if unit.slices.is_empty() {
         if let Some(id) = existing_id(
             tx,
             "SELECT id FROM stage_sets WHERE snapshot_id = ?1 ORDER BY id LIMIT 1",
@@ -3607,13 +3678,14 @@ fn matching_stage_set(
 
 fn ensure_stage_set(
     tx: &Connection,
+    blocks: &[envelope::ManifestUnit],
     unit: &envelope::ManifestUnit,
     snapshot_id: i64,
     volume_id: i64,
     supplement: &Supplement,
     report: &mut RebuildReport,
 ) -> Result<i64> {
-    if let Some(id) = matching_stage_set(tx, unit, snapshot_id, volume_id)? {
+    if let Some(id) = matching_stage_set(tx, blocks, unit, snapshot_id, volume_id)? {
         fill_staging_facts(tx, unit, id, supplement, report)?;
         return Ok(id);
     }

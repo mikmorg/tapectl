@@ -5600,6 +5600,27 @@ mod tests {
         /// of its own, never among the units carried whole; and `volume
         /// list` counts its unit's copies, so the tape does not read as
         /// holding no data.
+        /// A volume rebuilt from a tape that holds one version in two
+        /// stagings: one unit, one copy of it, and every slice counted.
+        #[test]
+        fn info_and_list_show_one_unit_for_two_stagings_of_its_version() {
+            let (conn, _dir, label) = crate::volume::restaged_proofs::rebuilt();
+            let info = volume_info(&conn, label, true).unwrap();
+            assert_eq!(info.unit_count, 1);
+            assert_eq!(info.units.unwrap().len(), 1);
+            assert!(info.range_units.is_empty());
+            let bytes: i64 = conn
+                .query_row("SELECT SUM(encrypted_bytes) FROM stage_slices", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(info.unit_total_bytes, bytes, "both stagings are on it");
+            let held = recorded::copy_summary(&conn, label).unwrap();
+            assert_eq!((held.units, held.bytes), (1, bytes));
+            let rows = volume_rows(&conn, None).unwrap();
+            assert_eq!(rows[0].copies, Some(1));
+        }
+
         #[test]
         fn info_and_list_show_a_range_the_volume_holds() {
             let conn = crate::db::open_memory().unwrap();

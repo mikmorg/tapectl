@@ -2891,16 +2891,15 @@ pub struct RestoreSelection {
 /// - No snapshot-status filter, as AWK has none: a superseded or reclaimable
 ///   version that is physically on the tape stays restorable.
 ///
-/// **Two stage sets of one version on one volume** is not reachable through
-/// the CLI: `writes` is `UNIQUE(stage_set_id, volume_id)`, and `stage create
-/// --version` refuses while any stage set of that version still has live
-/// slices, so two sets of one version are never staged together into one
-/// write session. It is resolved deterministically anyway, by the highest
-/// `stage_sets.id` (the later staging): each stage set is a complete archive
-/// of the same snapshot, so either is a correct restore, and mixing them is
-/// the one wrong answer. AWK breaks the same tie by manifest order (`>=`
-/// keeps the last block), which is equally arbitrary; any deterministic
-/// choice of ONE set matches it in what matters.
+/// **Two stage sets of one version on one volume** come of a compaction: a
+/// version staged for one tape and staged again for another, both tapes read
+/// back (`compact-read`) and written to one volume. One is picked: a set the
+/// volume holds whole before one it holds a range of, then the highest
+/// `stage_sets.id`. Each stage set is a complete archive of the same
+/// snapshot, so either is a correct restore, and mixing them is the one
+/// wrong answer. RESTORE.sh (`choose_units`) takes ONE set too, the highest
+/// `stage_set_id`, and does not look at which is whole: where the later one
+/// is a range it asks for the tapes that hold the rest.
 ///
 /// **A version this volume holds a range of** (#478, `volume-format-v3.md`
 /// §5.3) is named on the tape as a cut one is, and is then planned across
@@ -2998,15 +2997,17 @@ fn select(
     let unit = queries::get_unit_by_name(conn, unit_name)?
         .ok_or_else(|| TapectlError::UnitNotFound(unit_name.to_string()))?;
 
-    // Every (version, stage set) of this unit on this volume — newest
-    // version first, later stage set first within one — whose write is a
-    // copy here (`completed`, with written slices), a range of a version
-    // held across cartridges (#478, `range`, with written slices). A range is
-    // picked as RESTORE.sh picks it (the newest on the tape, or `--version`)
-    // and read across cartridges (`volume-format-v3.md` §5.3). A set the tape
-    // was planned to take and did not (ADR-0012 item 288) has no row.
+    // Every (version, stage set) of this unit on this volume whose write is
+    // a copy here (`completed`, with written slices) or a range of a version
+    // held across cartridges (#478, `range`, with written slices). Newest
+    // version first; within one, a set held whole before a range, then the
+    // later stage set. The version is picked as RESTORE.sh picks it (the
+    // newest on the tape, or `--version`), a range of it is read across
+    // cartridges (`volume-format-v3.md` §5.3). A set the tape was planned to
+    // take and did not (ADR-0012 item 288) has no row.
     let mut stmt = conn.prepare(&format!(
-        "SELECT DISTINCT s.version, ss.id, w.status, v.ended_after, v.status
+        "SELECT DISTINCT s.version, ss.id, w.status, v.ended_after, v.status,
+                w.status = 'completed'
          FROM writes w
          JOIN stage_sets ss ON ss.id = w.stage_set_id
          JOIN snapshots s ON s.id = ss.snapshot_id
@@ -3015,7 +3016,7 @@ fn select(
            AND {holds_w}
            AND EXISTS (SELECT 1 FROM write_positions wp
                         WHERE wp.write_id = w.id AND wp.status = 'written')
-         ORDER BY s.version DESC, ss.id DESC",
+         ORDER BY s.version DESC, w.status = 'completed' DESC, ss.id DESC",
         holds_w = crate::policy::coverage::holds_slices("w")
     ))?;
     let candidates = stmt
@@ -4099,8 +4100,9 @@ mod tests {
             }
         }
 
-        /// The unreachable-through-the-CLI tie (two stage sets of ONE version
-        /// on one volume) still selects ONE set — the later one — never both.
+        /// Two stage sets of ONE version on one volume (two tapes compacted
+        /// onto it): ONE set is selected, the later one, never both; and a
+        /// set held whole before a later one held in part.
         #[test]
         fn two_stage_sets_of_one_version_select_the_later_set_only() {
             let f = two_versions_on_one_volume();
@@ -4125,6 +4127,15 @@ mod tests {
             assert_eq!(sel.stage_set_id, f.v2_set);
             assert!(sel.positions.iter().all(|p| p.stage_set_id == f.v2_set));
             assert_eq!(sel.positions.len(), 1);
+
+            f.conn
+                .execute(
+                    "UPDATE writes SET status = 'range' WHERE stage_set_id = ?1",
+                    params![f.v2_set],
+                )
+                .unwrap();
+            let sel = select_write_positions(&f.conn, "big", "VOL-PM4", None).unwrap();
+            assert_eq!(sel.stage_set_id, f.v1_set, "the one held whole");
         }
 
         /// ADR-0012 item 220: a dry run with no `--from` previews from the
