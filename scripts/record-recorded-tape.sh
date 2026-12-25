@@ -25,7 +25,7 @@
 #                            with a non-ASCII letter, a hard link, a symbolic link)
 #   rec-bravo:  bravo-zstd, bravo-gzip (one small slice each; each compressed alone; xz is left
 #               out: each unit costs a tape file of 512 KiB in the fixture)
-#   rec-alpha:  charlie-span (four slices, uncompressed, and one file a [defaults] global_excludes
+#   rec-alpha:  charlie-span (fourteen slices or so, uncompressed, and one file a [defaults] global_excludes
 #               pattern leaves out): it starts on this tape and ends on the next one
 # THE SECOND TAPE. The first drive is given so small a capacity_override that its plan stops inside
 # charlie-span (item 289, D20: no post_warning_bytes, so the plan ends at the fill ceiling), and the
@@ -120,8 +120,8 @@ TCTL init --operator "$OPERATOR" >"$WORK/init.out" 2>&1
 # go before the match.
 ESCROW_SECRET="$(tr -d ' \n' <"$WORK/init.out" | grep -oE 'AGE-SECRET-KEY-PQ-1[A-Z0-9]{58}' | head -n 1)"
 [ -n "$ESCROW_SECRET" ] || die "init printed no escrow secret"
-# The first tape's capacity in bytes: File 0 to the seal with the three whole units and two of
-# charlie-span's four slices, and no room for the third. The dump below checks that it did so.
+# The first tape's capacity in bytes: room for File 0 to the seal, the three whole units, the
+# blocks the plan holds back and two of charlie-span's slices. Checked after the write.
 FIRST_CAPACITY="${RECORD_FIRST_CAPACITY:-17400000}"
 python3 - "$CFG" "$STAGING" "$TAPE_DEV" "$TAR_BIN" "$TAPE_DEV2" "$FIRST_CAPACITY" <<'PY'
 import re, sys
@@ -245,8 +245,10 @@ if mode == "make":
 
     r = os.path.join(src, SPANNING)
     os.makedirs(r)
-    for i in range(6):
-        put(r, f"part-{i + 1}.bin", noise(30_000, 200 + i))
+    # One file to a slice, and more slices than the plan holds back: it keeps a block free for each
+    # file of the tape that is not a slice (eleven), or the whole unit would fit.
+    for i in range(14):
+        put(r, f"part-{i + 1:02}.bin", noise(40_000, 200 + i))
     put(r, "zz/last.txt", b"the last file of the unit, on the second tape\n")
     put(r, "copying.partial", b"left out by the pattern *.partial\n")
     for d, _, _ in os.walk(r):
@@ -378,7 +380,7 @@ dump_tape() { # <node> <directory>
 count_of() { find "$1" -maxdepth 1 -name 'file-*' | wc -l; }
 
 write_tape "$LABEL" "$TAPE_DEV"
-# The plan must have stopped inside charlie-span: two of its slices on this tape, two owed.
+# The plan must have stopped inside charlie-span, whose other slices are owed.
 TCTL stage list --owing >"$WORK/owing.txt" 2>&1
 cat "$WORK/owing.txt" >>"$LOG"
 grep -F charlie-span "$WORK/owing.txt" >/dev/null \
