@@ -20,7 +20,30 @@ tapectl config set compaction.tape_only_safety_multiplier 1   # only if two copi
       envelope's paper, restored a whole tape and it equalled the originals.
 - [ ] One tape was read in a second drive, not the one that wrote it.
 - [ ] All four copies were written with `--full-confirm`, so every file on each was read back.
-- [ ] The four copies are in two places, and `tapectl report copies` shows them there.
+- [ ] The four copies are in two places: `tapectl report copies` shows them there, and you
+      have seen the cartridges on both shelves. The catalog moves a tape when its write ends,
+      with the tape still in the drive.
+
+Copies 3 and 4 need a word to the writes before them. Until the unit is marked its floor is
+two copies, and the write that reaches it releases the staged slices. So keep them on copy 2
+and on copy 3, and let copy 4 release them:
+
+```bash
+tapectl volume write LABEL2 --init --full-confirm --move-to PLACE-B --keep-staging
+tapectl volume write LABEL3 --init --full-confirm --move-to PLACE-A --keep-staging
+tapectl volume write LABEL4 --init --full-confirm --move-to PLACE-B
+```
+
+If copy 2 is written and the slices are gone, stage the same version again first, while its
+folder is as the snapshot saw it, and write copies 3 and 4 as above. A bare `stage create`
+has nothing to stage then; name the version, which `tapectl snapshot list --unit UNIT` shows:
+
+```bash
+tapectl stage create UNIT --version N
+```
+
+Do not raise `min_copies` to 4 to get there: a tape-only unit's floor is `min_copies` times
+the multiplier, and it would ask for eight.
 
 **The keys and the catalog survive this machine**
 

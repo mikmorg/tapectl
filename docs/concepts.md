@@ -120,7 +120,9 @@ because tape punishes surprises.
   tape short, and the slices it did not write stay staged for the next cartridge. If
   the drive hits the physical end of tape anyway, the write aborts cleanly and leaves
   an unsealed tape. It never salvages a partial tape.
-  [`volume plan`](cli/volume.md#tapectl-volume-plan) shows you the same arithmetic:
+  [`volume plan`](cli/volume.md#tapectl-volume-plan) shows you the same arithmetic. Its
+  `estimated tapes` is all the copies' bytes over one tape; two copies never share a
+  cartridge, so the two copies below take two:
 
   ```text
   $ tapectl volume plan

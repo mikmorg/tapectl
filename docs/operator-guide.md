@@ -424,8 +424,9 @@ tapectl report dirty
 tapectl snapshot create family/letters photos/2019-italy photos/2020-garden work/invoices-2024
 tapectl stage create family/letters photos/2019-italy photos/2020-garden work/invoices-2024
 
-# 2. What will go on tape, and how many cartridges?
-tapectl volume plan
+# 2. What will go on tape, and how many cartridges? Two copies never share one, so
+#    count those of one copy, times the copies (volume plan's own figure does not)
+tapectl volume plan --copies 1
 
 # 3. First copy: load a blank cartridge. One command initialises it, writes the
 #    volume, reads every file back, and moves it to the shelf once it is confirmed
@@ -458,7 +459,7 @@ staged: photos/2019-italy (1 slice, 1.1 MiB stream, 1.1 MiB encrypted)
 staged: photos/2020-garden (1 slice, 600.0 KiB stream, 600.8 KiB encrypted)
 staged: work/invoices-2024 (1 slice, 10.0 KiB stream, 10.7 KiB encrypted)
 
-$ tapectl volume plan
+$ tapectl volume plan            # with both copies: its "estimated tapes" divides their bytes together, so here it is 2 cartridges, not 1
 volume write plan (2 copies: the copy floor of photos/2019-italy, the largest among the staged units; --copies plans another number):
   photos/2019-italy v1: 1 slice, 1.1 MiB
   photos/2020-garden v1: 1 slice, 600.8 KiB

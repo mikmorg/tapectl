@@ -889,6 +889,10 @@ Else Fails".
    RESTORE.sh tells you to eject it, names the cartridge that holds the slice and waits.
    Load it and press ENTER; type `done` and ENTER if you do not have it (the restore goes
    on with what it has and lists the rest with the tapes that hold it), or `quit` to stop.
+   For a unit over three or more tapes the prompt can name the very tape you started on, or
+   none: load the next tape of the set then, in the order they were written, since any that
+   holds the slice is taken. If you do not know which that is, stop and ask the newest tape
+   you have: `./RESTORE.sh --where UNIT --key family-primary.age.key` lists what each tape holds.
    A restore may start on any tape of a span and takes the files that tape holds whole; a
    later run into the same `--to`, from another tape of the same unit, adds that tape's
    files and leaves alone those that already pass.

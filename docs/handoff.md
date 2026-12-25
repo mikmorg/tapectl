@@ -297,6 +297,8 @@ tape as soon as the first one reads back.
    names a sealed volume of THIS catalog, L6-0001 is still in the drive: nothing is erased,
    so eject it, load L6-0002 and run the command again. This write completes the copy policy,
    so it releases each unit's staging.
+   The catalog says `offsite` from here on, and `audit` believes it, but the tape is in your
+   hand: keep it for the drill, which reads it, and carry it there after ("The verdict", below).
 3. **Finish.**
 
    ```bash
@@ -346,37 +348,75 @@ tape as soon as the first one reads back.
    escrow.pub` against the sheet's FINGERPRINT, and point the local profile's
    `ESCROW_PUBLIC_KEY` at that file (`ESCROW_PUBLIC_KEY=/path/to/escrow.pub`).
 
+   **Copy the private keys off home2.** The daily backup leaves them out and the kit holds
+   none, so with the host gone the paper alone opens the tapes. Write them to a medium the
+   service user can write, with the configuration beside them, and keep it as safe as the
+   paper; again after each `key rotate` or `tenant add`:
+
+   ```bash
+   tapectl-op db backup /media/usb/tapectl.db --include-keys   # and the keys in /media/usb/tapectl.keys/
+   sudo cp /srv/archive_meta/tapectl/home/config.toml /media/usb/
+   ```
+
 ## The drill (step 4 of the plan; #548)
 
 The tapes are not production until someone other than you has restored them from the paper.
 The drill is that restore, at real scale, and this is what it must show. Agree on a day, have
 an external disk with room for a whole tape, made ext4 or xfs (exFAT and NTFS keep no modes, and
 the comparison would fail), and a second drive that reads LTO-6 (an LTO-6 or
-an LTO-7), borrowed or bought.
+an LTO-7), borrowed or bought. It has two parts: in the first you say nothing, in the second
+you read out what to do. It passes when every one of (a) to (h) is true.
 
-**It passes when every one of these is true:**
+**Part 1: the paper alone**
 
 - **(a) Another person, the paper alone.** Someone who did not write tapectl or this archive
-  does it, with one sealed envelope (the sheet and its medium), the tape, a drive, and a Linux
-  machine that has never held tapectl, its catalog or its keys. You watch and write; you do
-  not help.
+  does this part, with one sealed envelope (the sheet and its medium), the tape, a drive, and a
+  Linux machine that has never held tapectl, its catalog or its keys. They follow the sheet to
+  its end. You watch and write; you do not help.
 - **(b) The secret is typed from the paper** into `escrow.key`, and its fingerprint is the
   sheet's (HOW TO CHECK THE PAIR). It is not copied from a file.
-- **(c) Copy 1, L6-0001, is restored whole and equals the originals.** They run RESTORE.sh's
-  `--info`, `--verify`, `--find-envelope` and `--list`, then `--restore --all` onto the external
-  disk, under `time`, and it ends without `RESTORE INCOMPLETE`. The comparison below, on
-  home2, prints no difference. The hours are written down.
+- **(c) Copy 1, L6-0001, is restored whole and equals the originals.** The sheet's
+  `--restore … --all`, onto the external disk, ends without `RESTORE INCOMPLETE`. The comparison
+  below, on home2, prints no difference. You write down the hours, by your own clock.
+- **(g) Every place the person hesitated, guessed or asked is written down,** with the page or
+  the line they were at. Each becomes a finding, whether or not they got past it. In part 2 too.
+
+**Part 2: you read it out**
+
+The sheet asks for none of this, so the person is told what to run, in this order, on the same
+machine:
+
+- **RESTORE.sh's other modes,** on copy 1, each without a `FAIL` or an error, `--verify` under
+  `time` (the first two need no key). `KIT` and `PATH` are as the sheet set them:
+
+  ```bash
+  export TAPE_DEVICE=/dev/nst0                     # the drive, as in part 1
+  "$KIT/RESTORE.sh" --info
+  time "$KIT/RESTORE.sh" --verify
+  "$KIT/RESTORE.sh" --find-envelope --key escrow.key
+  "$KIT/RESTORE.sh" --list --key escrow.key --unit UNIT
+  ```
+- **(h) One unit is taken off by hand,** by the steps of the tape's own guide (File 1), with
+  `mt`, `dd`, `age` and `tar`.
 - **(d) Copy 2, L6-0002, is read in the SECOND drive** (#549), not the one that wrote it:
   `RESTORE.sh --verify` of the whole tape, and one unit restored and compared the same way.
   Write down the drive's make, model and serial (`sg_inq`).
 - **(e) The kit's own programs run on that machine:** its `age` and `age-keygen`, first on
-  PATH as the sheet says (`age --version` reads `v1.3.2`), and its static
-  `tapectl-2.5.0-x86_64-linux-musl --version`.
+  PATH as the sheet says (`age --version` reads `v1.3.2`), and its static tapectl, which reads
+  a tape there: with no catalog on that machine it needs a home, then the tape's rows, then the
+  unit. `escrow.key` is the secret typed in (b):
+
+  ```bash
+  T="$KIT/tapectl-2.5.0-x86_64-linux-musl"
+  age-keygen -y escrow.key > escrow.pub            # its sha256sum is the sheet's FINGERPRINT
+  "$T" --home ~/drill-home init --operator drill --escrow-public-key escrow.pub
+  "$T" --home ~/drill-home catalog rebuild --from-volume --key escrow.key --device "$TAPE_DEVICE"
+  "$T" --home ~/drill-home restore unit UNIT --key escrow.key --device "$TAPE_DEVICE" --to ~/drill-unit
+  ```
+
+  UNIT is a name part 1's `--list` printed, as `unit list` now does too. The rebuild ends without
+  `conflict:` or `disagrees:`, the restore prints `restored "UNIT" v1 from …`, and each exits 0.
 - **(f) It is recorded,** with the commands below.
-- **(g) Every place the person hesitated, guessed or asked is written down,** with the page or
-  the line they were at. Each becomes a finding, whether or not they got past it.
-- **(h) One unit is taken off by hand,** by the steps of the tape's own guide (File 1), with
-  `mt`, `dd`, `age` and `tar`.
 
 The comparison, with the disk attached to home2 (here at `/mnt/drill`, the restore in `out`).
 A restore as an ordinary user makes the files that user's, so owners are not compared. Nor are
@@ -404,8 +444,8 @@ tapectl-op drill record L6-0001 --note "whole tape, by NAME, escrow secret from 
 tapectl-op drill record L6-0002 --note "verify and unit UNIT, by NAME, escrow secret from envelope A, second drive MODEL SERIAL"
 ```
 
-**It FAILS on any difference, any refusal or damage RESTORE.sh reports, and any step that
-needed you.** Then the tapes stay test articles, and the originals stay where they are. Keep
+**It FAILS on any difference, any refusal or damage RESTORE.sh or tapectl reports, and any
+step of part 1 that needed you.** Then the tapes stay test articles, and the originals stay where they are. Keep
 the output, and read it before anything writes that cartridge again: it is the evidence. Send
 the coordinator the output and the list of (g), pass or fail. Until it passes, no unit is
 marked tape-only: [the checklist for that](before-tape-only.md) starts with this drill.
@@ -421,6 +461,11 @@ after it, a failing byte pin in `tests/on_tape_golden.rs` is a CTO decision, nev
 re-pin. If it fails, they are test articles again, the fix is a new release (never a re-pushed
 tag; the minor moves if on-tape bytes move), and the run is repeated by another fresh start
 with new keys and a new kit.
+
+**Carry copy 2 to the second place.** After the drill both tapes are on one desk while the
+catalog says `offsite`. Slide L6-0002's tab to read-only, take it there with the second
+envelope, and write down the date. `tapectl-op report copies` shows the record, not the shelf:
+look at the shelf.
 
 **Tidy, once the new L6-0002 has read back in full:**
 

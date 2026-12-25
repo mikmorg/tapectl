@@ -8,8 +8,8 @@ how the pieces fit before you read the reference pages.
 > [!NOTE]
 > This page runs each step by hand, from `init` on. To set up a machine of your own,
 > start at the [Quick start](quick-start.md): `tapectl setup` does the first steps
-> here and also arms the daily catalog backup and the weekly audit, which this page
-> never does.
+> here and also writes the timers of the daily catalog backup and the weekly audit,
+> which this page never does. They run once you give the `systemctl` command it prints.
 
 The session was captured on a virtual tape library ([mhvtl](operator-guide.md)), so
 the drive is an LTO-8 emulation and the cartridges' serials look like
@@ -384,7 +384,10 @@ Stage Set   Unit                 Version   Status   Slices   Size        Copies 
 ```
 
 `volume plan` is an estimate, and it needs no drive. It plans as many copies as the
-units' copy floor asks for (two here, the default `min_copies`). The authoritative
+units' copy floor asks for (two here, the default `min_copies`). Its `estimated tapes`
+divides the bytes of all the copies by one tape, but two copies never share a cartridge:
+bring one for each copy at the least (two here), and for a set larger than a tape, the
+number `tapectl volume plan --copies 1` prints, times the copies. The authoritative
 capacity is read from the cartridge at `volume init`, and `volume write` refuses an
 over-full plan before writing a byte. `stage list --owing` lists the stage sets whose
 version still owes a copy, and how many it has of how many it needs.
