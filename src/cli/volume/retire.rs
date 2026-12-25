@@ -2639,7 +2639,7 @@ pub(crate) mod tests {
         import(&conn, false, &[]);
         let said = facts(&conn);
         assert!(
-            said.len() == 1 && said[0].contains("cannot say which volumes came back"),
+            said.len() == 1 && said[0].contains("what it brought back into service may be no copy"),
             "{said:?}"
         );
     }

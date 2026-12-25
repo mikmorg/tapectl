@@ -1039,13 +1039,13 @@ pub fn render_overview(overview: &Overview) -> String {
     }
     if let Some((date, volumes, all)) = &screen.import {
         let came_back = match (volumes, all) {
-            (0, false) => "which volumes came back into service is not known".to_string(),
+            (0, false) => "what came back into service may be no copy any more".to_string(),
             (n, all) => format!(
                 "{} brought back into service{}",
                 plural(*n as i64, "volume", "volumes"),
                 match all {
                     true => "",
-                    false => ", and which others is not known",
+                    false => ", and more that may be no copy any more",
                 }
             ),
         };

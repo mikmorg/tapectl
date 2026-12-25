@@ -1387,13 +1387,20 @@ tapectl audit
      tapectl-replaced-<UTC stamp>.db "SELECT label, status, observed_condition
      FROM volumes"`). When it does not, go by your own records of what left the
      shelf.
+     *A warehouse deposit you removed since is back too*, and counts as a copy and a
+     place. The import names each one the catalog it replaced did not have (one whose
+     warehouse was only renamed is not named): if the bytes are gone, say so again with
+     `tapectl volume deposit remove <label> --from <place>`. *A volume you moved since* is at
+     its older place again; the import names both places: `tapectl volume move <label> --to
+     <place>`. With no catalog to compare with it can name neither: check `tapectl volume
+     deposit list` and `tapectl location info <place>` against the shelf.
   3. *Say that you have looked.* Until you do, `audit` warns on every run
      (`catalog_imported`) with the volumes that came back by name, `status` has a line,
      and `volume retire`, `volume compact-finish`, `cartridge retire` and `cartridge
      mark-erased` refuse to give up a copy when every other copy of a version is on such
      a volume: its tape may be gone, and the one you are giving up the last real copy.
-     Where the catalog that was replaced could not judge every volume, or there was none,
-     they say that before they ask instead.
+     Where the catalog that was replaced could not judge every volume, had not a deposit the
+     backup has, or there was none, they say that before they ask instead.
      When each is rebuilt, read or given up again:
 
      ```bash

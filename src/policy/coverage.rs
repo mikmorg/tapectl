@@ -594,6 +594,121 @@ pub struct HeldAgainst {
     /// The labels of those the catalog it replaces has no row for, in order:
     /// whether they were given up since is not in it.
     pub unrecorded: Vec<String>,
+    /// The deposits of the others that the catalog it replaces has not.
+    pub deposits: Vec<ReturnedDeposit>,
+    /// Those of the others it has at another place.
+    pub moved: Vec<MovedBack>,
+}
+
+/// A warehouse deposit an older catalog has and the live one has not: it was
+/// removed since (`volume deposit remove`), and would count as a copy and a
+/// place again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReturnedDeposit {
+    /// The volume's label, and the warehouse's name, in the OLDER catalog.
+    pub label: String,
+    pub place: String,
+    /// The live catalog has no location that is this warehouse: rather than
+    /// removed, the deposit may be on record under another name.
+    pub place_unknown: bool,
+}
+
+/// A volume an older catalog has at another place than the live one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MovedBack {
+    /// Its label in the OLDER catalog.
+    pub label: String,
+    /// Where the live catalog has it now; `None` where no place is recorded.
+    pub now_at: Option<String>,
+    /// Where the older one puts it back.
+    pub back_at: Option<String>,
+    /// The older catalog has a location of `now_at`'s name.
+    pub now_at_known_there: bool,
+}
+
+/// One catalog's locations by id: name and the moment each was made.
+type Places = std::collections::BTreeMap<i64, (String, String)>;
+
+fn places(conn: &Connection) -> crate::error::Result<Places> {
+    Ok(conn
+        .prepare("SELECT id, name, created_at FROM locations")?
+        .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+        .collect::<std::result::Result<_, _>>()?)
+}
+
+/// The location of `live` that is `older`'s location `id`. A backup shares
+/// its rows with the catalog it was made from, so the row with the same id
+/// made at the same moment is it, whatever it was renamed to since; a catalog
+/// of another history (one `init` made anew) shares none, and there the name
+/// says it.
+fn the_same_place(live: &Places, older: &Places, id: i64) -> Option<i64> {
+    let (name, made) = older.get(&id)?;
+    if live.get(&id).is_some_and(|(_, m)| m == made) {
+        return Some(id);
+    }
+    live.iter()
+        .find(|(_, (n, _))| n == name)
+        .map(|(live_id, _)| *live_id)
+}
+
+/// What an import undoes of the volumes both catalogs have (`pairs`: each
+/// one's row in `live` and in `older`, and its label in `older`): a deposit
+/// removed since, and a place moved from.
+fn undone_by(
+    live: &Connection,
+    older: &Connection,
+    pairs: &[(i64, i64, String)],
+) -> crate::error::Result<(Vec<ReturnedDeposit>, Vec<MovedBack>)> {
+    let (live_places, older_places) = (places(live)?, places(older)?);
+    let deposits_of = |conn: &Connection, volume: i64| -> rusqlite::Result<Vec<i64>> {
+        conn.prepare_cached(
+            "SELECT location_id FROM volume_deposits WHERE volume_id = ?1 ORDER BY location_id",
+        )?
+        .query_map(params![volume], |r| r.get(0))?
+        .collect()
+    };
+    let place_of = |conn: &Connection, volume: i64| -> rusqlite::Result<Option<i64>> {
+        conn.prepare_cached(
+            "SELECT COALESCE(v.location_id,
+                             (SELECT c.location_id FROM cartridge_volumes cv
+                                JOIN cartridges c ON c.id = cv.cartridge_id
+                               WHERE cv.volume_id = v.id))
+               FROM volumes v WHERE v.id = ?1",
+        )?
+        .query_row(params![volume], |r| r.get(0))
+    };
+    let name = |places: &Places, id: i64| places.get(&id).map(|(name, _)| name.clone());
+    let (mut deposits, mut moved) = (Vec::new(), Vec::new());
+    for (live_id, older_id, label) in pairs {
+        let here = deposits_of(live, *live_id)?;
+        for place in deposits_of(older, *older_id)? {
+            let same = the_same_place(&live_places, &older_places, place);
+            if same.is_none_or(|same| !here.contains(&same)) {
+                deposits.push(ReturnedDeposit {
+                    label: label.clone(),
+                    place: name(&older_places, place).unwrap_or_default(),
+                    place_unknown: same.is_none(),
+                });
+            }
+        }
+        let (now, back) = (place_of(live, *live_id)?, place_of(older, *older_id)?);
+        let the_same = match back {
+            Some(back) => now.is_some() && the_same_place(&live_places, &older_places, back) == now,
+            None => now.is_none(),
+        };
+        if !the_same {
+            let now_at = now.and_then(|id| name(&live_places, id));
+            moved.push(MovedBack {
+                label: label.clone(),
+                now_at_known_there: older_places
+                    .values()
+                    .any(|(there, _)| Some(there) == now_at.as_ref()),
+                now_at,
+                back_at: back.and_then(|id| name(&older_places, id)),
+            });
+        }
+    }
+    Ok((deposits, moved))
 }
 
 /// The volumes `older` (a backup about to replace `live`) holds as a copy
@@ -601,7 +716,8 @@ pub struct HeldAgainst {
 /// ([`given_up`]) or quarantined ([`quarantined`]): `db import` would make
 /// each count as a copy again, of a tape that was retired, erased or proven
 /// bad. In label order. And those `live` has no row for at all, of which it
-/// can say nothing.
+/// can say nothing. And, of those both have, the deposits and the places the
+/// import would put back ([`undone_by`]).
 ///
 /// A volume is matched by its uuid when both catalogs record one, else by
 /// its label. A volume the two agree on, one only `live` holds and one
@@ -650,14 +766,15 @@ pub fn returned_to_service_by(
     // A row of `live`: its label and uuid, and, where the import returns it
     // to service, its cartridge's status and what is said of it.
     type Gone = (Option<String>, ReturnedToService);
-    let here: Vec<(String, Option<String>, Option<Gone>)> = stmt
+    let here: Vec<(i64, String, Option<String>, Option<Gone>)> = stmt
         .query_map([], |r| {
             let (label, uuid): (String, Option<String>) = (r.get(0)?, r.get(1)?);
+            let id: i64 = r.get(6)?;
             let out_of_service: bool = r.get(7)?;
-            let said = match (out_of_service, doubted.get(&r.get(6)?)) {
+            let said = match (out_of_service, doubted.get(&id)) {
                 (true, _) => r.get(4)?,
                 (false, Some(was)) => was.clone(),
-                (false, None) => return Ok((label, uuid, None)),
+                (false, None) => return Ok((id, label, uuid, None)),
             };
             let (mut status, mut condition): (String, String) = (r.get(2)?, r.get(3)?);
             if !out_of_service {
@@ -676,7 +793,7 @@ pub fn returned_to_service_by(
                 cartridge: None,
                 cartridge_unretired: false,
             };
-            Ok((label, uuid, Some((r.get(5)?, gone))))
+            Ok((id, label, uuid, Some((r.get(5)?, gone))))
         })?
         .collect::<std::result::Result<_, _>>()?;
     let the_same = |here: (&String, &Option<String>), theirs: &Counted| match (here.1, &theirs.1) {
@@ -688,13 +805,21 @@ pub fn returned_to_service_by(
         .filter(|v| {
             !here
                 .iter()
-                .any(|(label, uuid, _)| the_same((label, uuid), v))
+                .any(|(_, label, uuid, _)| the_same((label, uuid), v))
         })
         .map(|(label, ..)| label.clone())
         .collect();
     unrecorded.sort();
+    let pairs: Vec<(i64, i64, String)> = here
+        .iter()
+        .filter_map(|(id, label, uuid, _)| {
+            let older = counted.iter().find(|c| the_same((label, uuid), c))?;
+            Some((*id, older.4, older.0.clone()))
+        })
+        .collect();
+    let (deposits, moved) = undone_by(live, older, &pairs)?;
     let mut returned = Vec::new();
-    for (label, uuid, gone) in here {
+    for (_, label, uuid, gone) in here {
         let Some((retired_here, mut v)) = gone else {
             continue;
         };
@@ -714,6 +839,8 @@ pub fn returned_to_service_by(
     Ok(HeldAgainst {
         returned,
         unrecorded,
+        deposits,
+        moved,
     })
 }
 

@@ -4531,17 +4531,17 @@ fn an_import_into_a_home_made_anew_never_says_nothing_came_back() {
 
     let (_, status, _) = run(&home, &["status"]);
     assert!(
-        status.contains("not settled (which volumes came back into service is not known)"),
+        status.contains("not settled (what came back into service may be no copy any more)"),
         "{status}"
     );
     let (_, audit, _) = run(&home, &["--json", "audit"]);
     assert!(
-        audit.contains("cannot say which volumes came back into service"),
+        audit.contains("what it brought back into service may be no copy any more"),
         "{audit}"
     );
     let (_, settle, _) = run(&home, &["--dry-run", "db", "settle-import"]);
     assert!(
-        settle.contains(named) && settle.contains("is not known in full"),
+        settle.contains(named) && settle.contains("may be no copy any more"),
         "{settle}"
     );
     for said in [&audit, &settle] {

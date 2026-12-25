@@ -600,7 +600,7 @@ fn settle_import(conn: &Connection, globals: Globals) -> Result<()> {
                 if *compared {
                     ""
                 } else {
-                    "; which volumes came back into service with it is not known in full"
+                    "; what it brought back into service may be no copy any more"
                 }
             )
         })
@@ -670,7 +670,7 @@ fn returned_json(
 ) -> serde_json::Value {
     match returned {
         None => serde_json::Value::Null,
-        Some([]) if !untold.is_nothing() => serde_json::Value::Null,
+        Some([]) if !untold.knows_the_volumes() => serde_json::Value::Null,
         Some(list) => list
             .iter()
             .map(|v| serde_json::json!({"label": v.label, "status": v.status, "condition": v.condition}))

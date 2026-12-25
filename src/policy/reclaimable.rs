@@ -768,7 +768,7 @@ pub(crate) mod tests {
         let reason = blocker(&conn, &unit).expect("not known");
         for part in [
             "from /b/old.db and the import is not settled",
-            "cannot say which volumes came back into service",
+            "what it brought back into service may be no copy any more",
             "the copies of superseding v2 may be among them",
             "tapectl catalog locate sup-nc",
             "tapectl db settle-import",

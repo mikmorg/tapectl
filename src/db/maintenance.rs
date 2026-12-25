@@ -13,7 +13,7 @@ use tracing::{info, warn};
 use crate::config::TapectlPaths;
 use crate::db::{events, invariants, orphans, search_index};
 use crate::error::{Result, TapectlError};
-pub use crate::policy::coverage::ReturnedToService;
+pub use crate::policy::coverage::{MovedBack, ReturnedDeposit, ReturnedToService};
 
 /// The tracing target these events carried in `cli/operations.rs`, kept so a
 /// log filter or a reader of the log finds them where it always did: the
@@ -462,9 +462,10 @@ pub enum Import {
     },
 }
 
-/// What an import cannot say of the volumes it brings back into service,
+/// What an import brings back beside volumes, and cannot say of the volumes,
 /// where the backup and the catalog it replaces were compared: with any of
-/// it, the import is recorded as not compared, beside what was found.
+/// it but `moved`, the import is recorded as not compared, beside what was
+/// found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Untold {
     /// The volumes the backup counts as copies and the catalog it replaces
@@ -473,11 +474,55 @@ pub struct Untold {
     /// The catalog it replaces is itself an import not settled and not
     /// compared in full, so what came back with that one stays unknown.
     pub doubt_kept: bool,
+    /// The warehouse deposits the backup has and the catalog it replaces has
+    /// not: removed since, and counted as copies again.
+    pub deposits: Vec<ReturnedDeposit>,
+    /// The volumes the import puts back at another place. A copy is no less
+    /// one for it, so it is said and leaves nothing in doubt.
+    pub moved: Vec<MovedBack>,
 }
 
 impl Untold {
+    /// Nothing the import brings back is in doubt.
     pub fn is_nothing(&self) -> bool {
+        self.knows_the_volumes() && self.deposits.is_empty()
+    }
+
+    /// Which volumes came back into service is known in full.
+    pub fn knows_the_volumes(&self) -> bool {
         self.unrecorded.is_empty() && !self.doubt_kept
+    }
+
+    /// What the import's record says of the deposits and the places, each
+    /// part behind a comma.
+    fn detail(&self) -> String {
+        let mut said = String::new();
+        if !self.deposits.is_empty() {
+            said.push_str(&format!(
+                ", and had no {}, which {} here",
+                deposits_named(&self.deposits),
+                match self.deposits.len() {
+                    1 => "counts as a copy",
+                    _ => "count as copies",
+                }
+            ));
+        }
+        if !self.moved.is_empty() {
+            const SHOWN: usize = 3;
+            let shown = self
+                .moved
+                .iter()
+                .take(SHOWN)
+                .map(|m| format!("\"{}\" {}", m.label, at_place(m.now_at.as_deref())))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let more = match self.moved.len().saturating_sub(SHOWN) {
+                0 => String::new(),
+                n => format!(" and {n} more elsewhere than here"),
+            };
+            said.push_str(&format!(", and had volume {shown}{more}"));
+        }
+        said
     }
 
     /// `volume "A"`, or `volumes "A", "B", "C" and 4 more`.
@@ -499,6 +544,23 @@ impl Untold {
             _ => "volumes",
         };
         format!("{volumes} {shown}{more}")
+    }
+}
+
+/// `deposit of "A" at "b2"`, or each of several, comma apart.
+fn deposits_named(deposits: &[ReturnedDeposit]) -> String {
+    deposits
+        .iter()
+        .map(|d| format!("deposit of \"{}\" at \"{}\"", d.label, d.place))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// `at "home"`, or that no place is recorded.
+fn at_place(place: Option<&str>) -> String {
+    match place {
+        Some(place) => format!("at \"{place}\""),
+        None => "at no recorded place".to_string(),
     }
 }
 
@@ -756,6 +818,7 @@ fn db_import_stepping(
                 if untold.doubt_kept {
                     detail.push_str(", and was itself put back by an import that was not settled");
                 }
+                detail.push_str(&untold.detail());
                 detail
             } else {
                 "there was no catalog here to replace".to_string()
@@ -986,6 +1049,8 @@ fn compare_with_the_live_catalog(live: &Path, source: &Path, read: LiveRead) -> 
                 untold: Untold {
                     unrecorded: held.unrecorded,
                     doubt_kept: crate::db::marks::import_doubt(live_conn)?.not_compared,
+                    deposits: held.deposits,
+                    moved: held.moved,
                 },
                 newest_record: newest_record(live_conn)?,
             })
@@ -1108,12 +1173,38 @@ pub fn db_import_untold_facts(import_path: &str, untold: &Untold) -> Vec<String>
     if untold.doubt_kept {
         facts.push(
             "the catalog here was itself put back by an import that is not settled and could \
-             not say of every volume whether it had been given up: which volumes that one \
+             not say of every volume or deposit whether it had been given up: what that one \
              brought back into service stays unknown after this one"
                 .to_string(),
         );
     }
+    facts.extend(untold.deposits.iter().map(|d| {
+        format!(
+            "the catalog it replaces has no deposit of volume \"{}\" at \"{}\", which {import_path} \
+             has: {}, and it counts as a copy again after the import",
+            d.label,
+            d.place,
+            how_a_deposit_went(d, "that backup")
+        )
+    }));
+    facts.extend(untold.moved.iter().map(|m| {
+        format!(
+            "volume \"{}\" is {} in the catalog it replaces and {} in {import_path}: the import \
+             puts the older place back",
+            m.label,
+            at_place(m.now_at.as_deref()),
+            at_place(m.back_at.as_deref())
+        )
+    }));
     facts
+}
+
+/// How a deposit the replaced catalog has not came to be missing from it.
+fn how_a_deposit_went(d: &ReturnedDeposit, backup: &str) -> String {
+    match d.place_unknown {
+        false => format!("it was removed since {backup} was made"),
+        true => format!("it was removed since {backup} was made, or its place renamed"),
+    }
 }
 
 /// The live catalog at `live` opened as an IMMUTABLE file (`immutable=1`):
@@ -1229,8 +1320,9 @@ pub fn db_import_closing_lines(
     // What is said again from the operator's own record when nothing lists
     // it: the tapes say what they hold, never what was given up.
     const FROM_YOUR_RECORD: &str = "The rebuilds above put back what the tapes written since \
-         hold; what was retired, erased or quarantined since has to be said again from your \
-         own record (`tapectl volume retire <LABEL>`)";
+         hold; what was retired, erased or quarantined since, and each warehouse deposit \
+         removed, has to be said again from your own record (`tapectl volume retire <LABEL>`, \
+         `tapectl volume deposit remove <LABEL> --from <PLACE>`)";
     match returned {
         None => lines.push(match kept {
             // Nothing was replaced: a lost catalog and a new home alike.
@@ -1328,11 +1420,45 @@ pub fn db_import_closing_lines(
     if untold.doubt_kept {
         lines.push(
             "the catalog it replaced was itself put back by an import that was not settled and \
-             could not say of every volume whether it had been given up: which volumes that \
+             could not say of every volume or deposit whether it had been given up: what that \
              one brought back into service is still not known"
                 .to_string(),
         );
     }
+    lines.extend(untold.deposits.iter().map(|d| {
+        format!(
+            "the catalog it replaced had no deposit of volume \"{}\" at \"{}\": {}, and it \
+             counts as a copy again here. If it is gone, say so again: `tapectl volume deposit \
+             remove {} --from {}`",
+            d.label,
+            d.place,
+            how_a_deposit_went(d, "the backup"),
+            crate::unit::shell_word(&d.label),
+            crate::unit::shell_word(&d.place)
+        )
+    }));
+    lines.extend(untold.moved.iter().map(|m| {
+        let again = match (&m.now_at, m.now_at_known_there) {
+            (None, _) => String::new(),
+            (Some(place), known) => format!(
+                ". If it is still where that catalog had it: `tapectl volume move {} --to {}`{}",
+                crate::unit::shell_word(&m.label),
+                crate::unit::shell_word(place),
+                match known {
+                    true => "",
+                    false =>
+                        ", after `tapectl location add` for that place, which this catalog \
+                              does not have",
+                }
+            ),
+        };
+        format!(
+            "volume \"{}\" was {} in the catalog it replaced, and is {} here{again}",
+            m.label,
+            at_place(m.now_at.as_deref()),
+            at_place(m.back_at.as_deref())
+        )
+    }));
     // Last, since it comes last: after the rebuilds, and after each volume
     // above was read or given up again.
     let until = match (returned, untold.is_nothing()) {

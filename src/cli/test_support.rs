@@ -1090,7 +1090,10 @@ mod while_an_import_is_not_settled {
         };
         record_import(&conn, "S1", "/b/older.db", &record).unwrap();
         let said = mark(&conn, false).expect_err("not known").to_string();
-        assert!(said.contains("it was not compared in full with"), "{said}");
+        assert!(
+            said.contains("may be no copy any more (there was no catalog here to replace)"),
+            "{said}"
+        );
         mark(&conn, true).unwrap();
     }
 
@@ -1195,7 +1198,7 @@ mod while_an_import_is_not_settled {
                 for part in [
                     "refused: non-interactive session",
                     "the import is not settled",
-                    "cannot say which volumes came back into service",
+                    "what it brought back into service may be no copy any more",
                 ] {
                     assert!(said.contains(part), "{what}: {part}\n{said}");
                 }

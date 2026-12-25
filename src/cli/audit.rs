@@ -6729,7 +6729,7 @@ mod tests {
                 .contains("from /b/two.db (and 1 import before it)")
                 && found[0]
                     .message
-                    .contains("cannot say which volumes came back"),
+                    .contains("what it brought back into service may be no copy"),
             "{}",
             found[0].message
         );

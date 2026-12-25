@@ -51,8 +51,10 @@ impl Kind {
 /// An [`Kind::Import`]'s verdict: what the import brought back was worked out
 /// against the catalog it replaced.
 pub const COMPARED: &str = "compared";
-/// Nothing could be compared, or the catalog replaced could not judge every
-/// volume: which volumes came back is not known in full.
+/// Nothing could be compared, the catalog replaced could not judge every
+/// volume, or it had not a warehouse deposit the import counts again: what
+/// came back is not known in full, or is no volume a mark names. The detail
+/// says which.
 pub const NOT_COMPARED: &str = "not_compared";
 
 /// One open mark, with its volume as the catalog has it now.
@@ -189,8 +191,9 @@ pub fn settle(
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ImportRecord {
     /// The catalog it replaced could say of every volume whether it had been
-    /// given up, so `returned` is all of what came back. Where it could not,
-    /// `returned` is what was found all the same.
+    /// given up, and had every deposit, so `returned` is all of what came
+    /// back. Where not, `returned` is what was found all the same, and
+    /// `detail` says the rest.
     pub compared: bool,
     /// One sentence for the operator: where the replaced catalog is.
     pub detail: String,
@@ -436,7 +439,8 @@ impl UnsettledImports {
         })
     }
 
-    /// Whether which volumes came back is not fully known.
+    /// Whether what came back is more than the volumes in doubt: which
+    /// volumes did is not fully known, or a removed deposit did.
     pub fn not_compared(&self) -> bool {
         self.each.iter().any(|(_, _, compared, _)| !compared)
     }
@@ -502,15 +506,18 @@ impl UnsettledImports {
         }
         if self.not_compared() {
             said.push_str(match self.in_doubt.is_empty() {
-                true => {
-                    ": it was not compared in full with the catalog it replaced, so tapectl \
-                     cannot say which volumes came back into service with it"
-                }
-                false => {
-                    "; and it was not compared in full with the catalog it replaced, so there \
-                     may be others tapectl cannot name"
-                }
+                true => ": what it brought back into service may be no copy any more",
+                false => "; and what else it brought back into service may be no copy any more",
             });
+            let details: Vec<&str> = self
+                .each
+                .iter()
+                .filter(|(_, _, compared, detail)| !compared && !detail.is_empty())
+                .map(|(.., detail)| detail.as_str())
+                .collect();
+            if !details.is_empty() {
+                said.push_str(&format!(" ({})", details.join("; ")));
+            }
         }
         if self.in_doubt.is_empty() && !self.not_compared() {
             said.push_str(": no volume it brought back into service counts as a copy now");
