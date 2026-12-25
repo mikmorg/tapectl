@@ -1431,8 +1431,8 @@ considered. `--force` releases the retained ones too, and is wider than the
 gate it overrides: it also drops staged data for sets never written to any
 tape. Before it deletes slices that may be the only copy of their data (no tape
 in service holds the version, and it may not be stageable again) it warns, `THE
-STAGED FILES MAY BE THE ONLY COPY of <unit> v<n>`, with the reason; it does not
-ask. A bare `stage clean` names each set it kept, why, and the write that
+STAGED FILES MAY BE THE ONLY COPY of <unit> v<n>`, with the reason, and asks; `--yes`
+answers, and without either it deletes nothing. A bare `stage clean` names each set it kept, why, and the write that
 releases it, and says the same beside any `--force` it prints. Without `--unit`, `--force` keeps a set an interrupted write session
 still needs (`volume resume` continues from it) and one a span in progress
 continues from, and names each with the scoped command that releases it
@@ -1803,7 +1803,9 @@ tape, and refuses with nothing read
 - **The destination.** `restore unit` wants an empty or new `--to`
   (`restore volume`, an empty or new `DIR/<unit name>` for each unit), and
   `restore file` refuses when a file of the same name is already there.
-  `--overwrite` restores anyway and replaces what collides.
+  `--overwrite` restores anyway and replaces what collides: each file is made anew
+  under its name, so another name of the old one (a hard link, as `cp -al` makes)
+  keeps the old bytes. Folders without owner write are opened for it.
 - **A key that is not in the home.** `--key FILE` (repeatable) on `restore unit`,
   `restore file`, `restore volume` and `catalog rebuild` adds an age identity file to
   the keys tried, for that command only (ADR-0012 item 107). It is never copied into
@@ -3101,6 +3103,11 @@ tapectl-audit.service`, never the installed unit, which a reinstall replaces:
 endpoint (`/start` before, bare URL on 0 or 1, `/fail` on 2 and on any code
 but 75, no second ping on 75, catalog busy). It is off unless set, and a missing `curl` or a failed
 ping never changes the run's own result.
+
+That check is green on warnings, so an overdue verify can stand for years and reach nobody.
+`TAPECTL_WARNINGS_HEALTHCHECK_URL`, in the same drop-in, is a second check for them: `/fail`
+on 1 and on 2, the bare URL on 0, and nothing when there was no verdict. It stays red until
+the audit is clean. The unit's own result does not change.
 
 ### What a reporting tool reads
 
