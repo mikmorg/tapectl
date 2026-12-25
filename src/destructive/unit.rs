@@ -302,7 +302,7 @@ impl RestsOnAnImport {
 
     /// The refusal no flag answers, where every copy of the unit rests on
     /// the import: the source this marking lets go may be all there is of it
-    /// (the owner's ruling of 2026-12-25, ADR-0012 item 370).
+    /// (the owner's ruling of 2026-12-25, ADR-0012 item 371).
     fn refusal(&self, unit_name: &str) -> Option<String> {
         let RestsOnAnImport::EveryCopy { import, copies } = self else {
             return None;

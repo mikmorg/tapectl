@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # record-recorded-tape.sh -- record a tape for tests/fixtures/recorded-<version>/ (#552, plan T6.4;
 # recorded-2.0.0 by tapectl 2.0.0, recorded-2.2.0 by tapectl 2.2.0, ADR-0012 item 336;
-# recorded-2.5.0, the first of two tapes, by tapectl 2.5.0, item 370).
+# recorded-2.5.0, the first of two tapes, by tapectl 2.5.0, item 371).
 #
 # WHAT IT MAKES. A small tape written by the tapectl binary it is given, through the real
 # staging path (GNU tar, the cut at member starts, each slice compressed alone when asked and

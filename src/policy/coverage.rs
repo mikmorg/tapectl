@@ -1468,7 +1468,7 @@ pub fn has_a_copy_of_a_version_in_service(
 /// Whether some version of `unit_id` in service has a copy that rests on no
 /// volume an import not settled brought back: [`has_a_copy_of_a_version_in_service`]
 /// asked of the sound copies alone, `unit mark-tape-only`'s other Tier 3
-/// while an import is not settled (ADR-0012 item 370).
+/// while an import is not settled (ADR-0012 item 371).
 pub fn has_a_sound_copy_of_a_version_in_service(
     conn: &Connection,
     unit_id: i64,

@@ -1407,7 +1407,7 @@ reader zero-fills a lost slice, and none passes `--ignore-zeros`** (item 264).
   `--keep-old-files` unless the restore was given `--overwrite`; never `--ignore-zeros`, never
   `--absolute-names`, and never tar's own `--overwrite`, which writes into the old file and so
   changes every other name of it, outside the destination too (the owner's ruling of 2026-12-25,
-  ADR-0012 item 370). GNU tar's default, RESTORE.sh's as well, removes the old name and makes the
+  ADR-0012 item 371). GNU tar's default, RESTORE.sh's as well, removes the old name and makes the
   file. For a restore given `--overwrite` tapectl first opens the folders of the destination that
   a member goes into and that lack owner write; tar gives each its recorded mode as it ends, and
   one the unit does not name gets its own back; with `LC_ALL=C` and without `TAR_OPTIONS` or `POSIXLY_CORRECT`. What
