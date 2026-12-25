@@ -3092,7 +3092,10 @@ nor the home's own keys opens this slice)`. `--key` takes a post-quantum
 (`AGE-SECRET-KEY-PQ-1…`) or an X25519 (`AGE-SECRET-KEY-1…`, a tape of 2.0 or 2.1)
 identity. A file that is neither is refused before the drive is opened:
 `error: encryption error: --key PATH is not an age identity file (post-quantum or
-X25519): <why>`. `catalog rebuild --key` takes the same flag. Otherwise recover
+X25519): <why>`. A secret key typed there in place of a file (`that is a secret key
+itself, where the path of the file that holds it belongs`) is refused without being read or
+shown: put it alone on a line of a file only you can read, and treat it as seen, since the
+shell's history has it. `catalog rebuild --key` takes the same flag. Otherwise recover
 with the operator or escrow key. See [keys-and-recovery.md](keys-and-recovery.md).
 
 ### A slice fails its checksum on the way back

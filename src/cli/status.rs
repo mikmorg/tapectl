@@ -310,10 +310,12 @@ pub fn read_sessions(logs_dir: &Path, last: usize) -> Result<Vec<SessionStatus>>
                 continue;
             }
         };
+        // A log an older tapectl wrote may hold a secret typed where a key
+        // file's path belonged.
         let s = parse_log(
             name.trim_end_matches(".log"),
             &path,
-            &text,
+            &crate::crypto::keys::without_secret_keys(&text),
             tapectl_is_running,
             chrono::Utc::now(),
         );

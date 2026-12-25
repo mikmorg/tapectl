@@ -93,6 +93,62 @@ pub(crate) fn save_secret_key(path: &Path, secret_key: &str) -> Result<()> {
     crate::staging::make_durable(&file, path)
 }
 
+const SECRET_KEY_PREFIX: &str = "AGE-SECRET-KEY-";
+
+/// Whether `text` begins as an age secret key does, in either case.
+fn begins_a_secret_key(text: &str) -> bool {
+    text.get(..SECRET_KEY_PREFIX.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(SECRET_KEY_PREFIX))
+}
+
+/// What a secret key given on a command line has become, whatever refuses it.
+const SEEN: &str = "Treat that key as seen: it is in this shell's history, it was in the \
+     process list, and sudo logs it where sudo ran this";
+
+/// Refuse a key file's path that is itself a secret key (`--key
+/// AGE-SECRET-KEY-…`, or `--key "$(cat FILE)"`, comments and all), before
+/// anything reads or repeats it: every refusal that names the path would put
+/// the secret on the screen, in `--json` and in the session log.
+fn refuse_a_secret_as_a_path(path: &Path) -> Result<()> {
+    let given = path.to_string_lossy();
+    if !given.lines().any(|l| begins_a_secret_key(l.trim_start())) {
+        return Ok(());
+    }
+    Err(TapectlError::Encryption(format!(
+        "that is a secret key itself, where the path of the file that holds it belongs; it was \
+         not read and is not shown. {SEEN}. Put the key alone on a line of a file that only you \
+         can read, and give that file"
+    )))
+}
+
+/// `text` with every secret key in it cut to its prefix: for a session log
+/// that a tapectl before 2.5.0 let one into, which `status` reads aloud.
+pub fn without_secret_keys(text: &str) -> std::borrow::Cow<'_, str> {
+    let upper = text.to_ascii_uppercase();
+    if !upper.contains(SECRET_KEY_PREFIX) {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    while let Some(at) = upper[from..].find(SECRET_KEY_PREFIX) {
+        let key = from + at;
+        let rest = key + SECRET_KEY_PREFIX.len();
+        let end = text[rest..]
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .map_or(text.len(), |n| rest + n);
+        out.push_str(&text[from..rest]);
+        // A message may name the prefix (`AGE-SECRET-KEY-PQ-1…`), which is no
+        // key: a key has 58 characters after it.
+        out.push_str(match end - rest {
+            0..16 => &text[rest..end],
+            _ => "(not shown)",
+        });
+        from = end;
+    }
+    out.push_str(&text[from..]);
+    out.into()
+}
+
 /// Resolve a public key argument that may be either a literal `age1...`
 /// string or a path to a file containing one. `key import --escrow <pubkey>`
 /// accepts both: an operator retyping a printed key has no file to point at,
@@ -101,13 +157,12 @@ pub(crate) fn save_secret_key(path: &Path, secret_key: &str) -> Result<()> {
 /// validation (and its error) when the value doesn't look like a literal key.
 pub fn read_or_parse_public_key(value: &str) -> Result<String> {
     let trimmed = value.trim();
-    if trimmed.starts_with("AGE-SECRET-KEY-") {
+    if begins_a_secret_key(trimmed) {
         // Never echo it: it is a secret.
-        return Err(TapectlError::Encryption(
+        return Err(TapectlError::Encryption(format!(
             "that is a secret key, not a public key (a recipient starts age1pq1); its \
-             public half is what `age-keygen -y` writes from it"
-                .into(),
-        ));
+             public half is what `age-keygen -y` writes from it. {SEEN}"
+        )));
     }
     if trimmed.starts_with("age1") {
         return parse_recipient(trimmed, "the value given");
@@ -127,6 +182,7 @@ fn parse_recipient(key: &str, what: &str) -> Result<String> {
 
 /// Read a public key from a file.
 pub fn read_public_key(path: &Path) -> Result<String> {
+    refuse_a_secret_as_a_path(path)?;
     let content = fs::read_to_string(path)?;
     // UX-10 (ADR-0012 item 339): a secret key file (as `age-keygen` writes
     // one: comments, then the AGE-SECRET-KEY- line) is named as one, with
@@ -215,6 +271,7 @@ impl AdoptableIdentity {
 /// and `#` comments (what `age-keygen -o` writes around the key) are allowed
 /// and kept.
 pub fn read_adoptable_identity(path: &Path) -> Result<AdoptableIdentity> {
+    refuse_a_secret_as_a_path(path)?;
     let refuse = |why: String| {
         TapectlError::Encryption(format!(
             "{} is not a single post-quantum age identity: {why}",
@@ -432,6 +489,7 @@ impl KeyFile {
     /// identity or a public key, has any other non-comment line, or holds
     /// no identity at all. A refusal never echoes a line of the file.
     pub fn read(path: &Path) -> Result<KeyFile> {
+        refuse_a_secret_as_a_path(path)?;
         let refuse = |why: String| {
             TapectlError::Encryption(format!(
                 "--key {} is not an age identity file (post-quantum or X25519): {why}",
@@ -1009,6 +1067,51 @@ mod tests {
             let e = f(&path, "loser").unwrap_err();
             assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
             assert_eq!(fs::read_to_string(&path).unwrap(), "winner\n");
+        }
+    }
+
+    /// Review 18 K3: a secret given where a key file's path belongs is
+    /// refused by every reader of one, unread and not repeated. A file whose
+    /// name only holds the words is a file.
+    #[test]
+    fn a_secret_given_as_a_path_is_refused_and_not_repeated() {
+        let kp = generate_keypair();
+        let body = kp.secret_key.rsplit("PQ-1").next().unwrap();
+        for given in [
+            kp.secret_key.clone(),
+            kp.secret_key.to_ascii_lowercase(),
+            format!("# created: today\n# public key: x\n{}\n", kp.secret_key),
+        ] {
+            let path = Path::new(&given);
+            for err in [
+                KeyFile::read(path).unwrap_err(),
+                read_adoptable_identity(path).unwrap_err(),
+                read_public_key(path).unwrap_err(),
+            ] {
+                let said = err.to_string();
+                assert!(said.contains("that is a secret key itself"), "{said}");
+                assert!(said.contains("Treat that key as seen"), "{said}");
+                assert!(!said.to_uppercase().contains(body), "never repeated");
+            }
+        }
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("AGE-SECRET-KEY-of-mine.key");
+        fs::write(&file, &kp.secret_key).unwrap();
+        assert_eq!(KeyFile::read(&file).unwrap().identities().len(), 1);
+    }
+
+    #[test]
+    fn a_secret_key_in_a_text_is_cut_to_its_prefix() {
+        let kp = generate_keypair();
+        for key in [&kp.secret_key, &kp.secret_key.to_ascii_lowercase()] {
+            let said =
+                without_secret_keys(&format!("é: cannot read {key}: No such; {key}")).into_owned();
+            assert_eq!(said.matches("(not shown)").count(), 2, "{said}");
+            assert!(said.starts_with("é: cannot read ") && said.contains(": No such; "));
+            assert!(!said.contains(&key[20..]), "{said}");
+        }
+        for said in ["nothing", "the SECRET file (AGE-SECRET-KEY-PQ-1… or …)"] {
+            assert_eq!(without_secret_keys(said), said);
         }
     }
 
