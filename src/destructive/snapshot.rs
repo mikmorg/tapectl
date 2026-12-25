@@ -184,6 +184,23 @@ fn delete_checks(
         return Err(TapectlError::Other(refusal));
     }
 
+    // A stage of this version running now, by `unit remove`'s own question:
+    // its rows gone, hours of staging end in a database error (review 18 F3).
+    // One that crashed holds nothing.
+    let running: Vec<i64> = conn
+        .prepare("SELECT id FROM stage_sets WHERE snapshot_id = ?1 AND status = 'staging'")?
+        .query_map(params![snap_id], |row| row.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    if running
+        .iter()
+        .any(|set| crate::staging::lock::stage_live(conn, *set))
+    {
+        return Err(TapectlError::Other(format!(
+            "cannot delete v{version} of \"{unit_name}\": a stage of it is running now. Stop that \
+             `stage create` first, or let it finish"
+        )));
+    }
+
     // Check if staged (allow with --force)
     let staged_count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM stage_sets WHERE snapshot_id = ?1 AND status = 'staged'",

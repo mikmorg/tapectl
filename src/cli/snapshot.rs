@@ -73,8 +73,9 @@ pub enum SnapshotCommands {
     ///
     /// Refused for a version on tape (a completed write or a range), for one
     /// a write session holds (running now, interrupted, or aborted with its
-    /// seal recorded, which `volume resume` can still take up), and for one
-    /// with staged data unless --force.
+    /// seal recorded, which `volume resume` can still take up), for one a
+    /// `stage create` is staging now, and for one with staged data unless
+    /// --force.
     Delete {
         /// The unit
         name: String,
@@ -2632,6 +2633,46 @@ pub(crate) mod command_tests {
         drop(holder);
         snapshot_delete(&conn, "unit1", 1, true, false)
             .expect("with no session running, a planned row holds nothing");
+        assert_eq!(snapshot_rows(&conn, snap_id), 0);
+    }
+
+    /// Review 18 F3: a `stage create` of the version running now (its stage
+    /// set's lock held) keeps the snapshot, whatever `--force` says, in the
+    /// dry run as in the delete; one that crashed does not.
+    #[test]
+    fn delete_is_refused_while_a_stage_of_the_version_is_running() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_file = tmp.path().join("tapectl.db");
+        let conn = crate::db::open(&db_file).unwrap();
+        conn.execute(
+            "INSERT INTO tenants (name, is_operator, status) VALUES ('op', 1, 'active')",
+            [],
+        )
+        .unwrap();
+        let tid = conn.last_insert_rowid();
+        let (snap_id, _) = add_unit_snapshot(&conn, tid, "unit1", tmp.path());
+        conn.execute("UPDATE stage_sets SET status = 'staging'", [])
+            .unwrap();
+        let set: i64 = conn
+            .query_row("SELECT id FROM stage_sets", [], |r| r.get(0))
+            .unwrap();
+        let running = crate::staging::lock::acquire(&db_file, set).unwrap();
+
+        for force in [false, true] {
+            let msg = snapshot_delete(&conn, "unit1", 1, force, false)
+                .expect_err("its stage is running")
+                .to_string();
+            assert_eq!(
+                msg,
+                "cannot delete v1 of \"unit1\": a stage of it is running now. Stop that \
+                 `stage create` first, or let it finish"
+            );
+        }
+        let dry = delete_dry_run(&conn, tmp.path()).unwrap_err().to_string();
+        assert!(dry.contains("a stage of it is running now"), "{dry}");
+
+        drop(running);
+        snapshot_delete(&conn, "unit1", 1, false, false).expect("a crashed stage holds nothing");
         assert_eq!(snapshot_rows(&conn, snap_id), 0);
     }
 

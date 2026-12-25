@@ -4337,7 +4337,7 @@ stage reports under the home are kept the same way.
 Two commands do delete journal rows, and only rows the catalog can no longer
 refer to. `snapshot delete`, which deletes only a snapshot never written to tape
 (with `--force` once it is staged, and never while a write session holds its staged
-slices, live, interrupted or able to be re-confirmed, #540), takes that snapshot's own
+slices, live, interrupted or able to be re-confirmed, #540, or a `stage create` of it is running), takes that snapshot's own
 `verification_results` rows with the slices they point at. `db fsck --repair`
 deletes any row, in any table, whose foreign-key parent is gone, once you have
 seen the list and agreed.
