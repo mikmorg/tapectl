@@ -11,7 +11,9 @@ use super::commit::{
     before_the_commit, refuse_if_the_floor_moved, restate_status, Commit, IfTheRowChanged,
     StatusTable, Tier,
 };
-use super::impacts::{below_policy_facts, refuse_last_eligible_copy, retire_impacts, RetireImpact};
+use super::impacts::{
+    below_policy_facts, conflicts_given_up, refuse_last_eligible_copy, retire_impacts, RetireImpact,
+};
 use crate::config::Config;
 use crate::db::events;
 use crate::error::{Result, TapectlError};
@@ -232,8 +234,9 @@ pub(crate) fn record_cartridge_erased(
 pub(crate) enum CartridgeRetirePlan {
     /// The cartridge is already `retired_permanent`: nothing to do.
     AlreadyRetired { status: String },
-    /// The cartridge and the volumes retired with it.
-    Retire(CartridgeRetire),
+    /// The cartridge and the volumes retired with it (boxed: the plan is
+    /// far larger than the other variant).
+    Retire(Box<CartridgeRetire>),
 }
 
 /// `cartridge retire`'s facts: the cartridge, the volumes mounted on it and
@@ -252,6 +255,9 @@ pub(crate) struct CartridgeRetire {
     per_volume: Vec<(String, Vec<RetireImpact>)>,
     /// The units the merged impact analysis reads as left with no copy.
     pub(crate) at_risk: Vec<String>,
+    /// The volume's open marks ([`conflicts_given_up`]): each one's Tier 2
+    /// fact, and its `--json` object.
+    pub(crate) conflicts: (Vec<String>, Vec<serde_json::Value>),
     /// What the floor and the prompt call the act.
     pub(crate) action: String,
     /// Held to the end of the command, through its prints.
@@ -347,10 +353,11 @@ pub(crate) fn plan_retire(
         .map(|impact| impact.unit_name.clone())
         .collect();
 
-    Ok(CartridgeRetirePlan::Retire(CartridgeRetire {
+    Ok(CartridgeRetirePlan::Retire(Box::new(CartridgeRetire {
         id,
         barcode: barcode.to_string(),
         status,
+        conflicts: conflicts_given_up(conn, mounted.iter().map(|m| m.0))?,
         mounted,
         volume_labels,
         merged,
@@ -358,7 +365,7 @@ pub(crate) fn plan_retire(
         at_risk,
         action: format!("retire cartridge \"{barcode}\" permanently"),
         _volume_locks,
-    }))
+    })))
 }
 
 impl CartridgeRetire {
@@ -375,9 +382,9 @@ impl CartridgeRetire {
     /// ADR-0008 Tier 2, every time: retiring a medium permanently is a
     /// declaration worth confirming even when no unit loses coverage by it.
     pub(crate) fn tier(&self, conn: &Connection, config: &Config) -> Result<Tier> {
-        Ok(Tier::Two {
-            below_policy: below_policy_facts(conn, config, &self.merged)?,
-        })
+        let mut below_policy = below_policy_facts(conn, config, &self.merged)?;
+        below_policy.extend(self.conflicts.0.iter().cloned());
+        Ok(Tier::Two { below_policy })
     }
 }
 
@@ -504,6 +511,9 @@ pub(crate) struct MarkErased {
     per_volume: Vec<(String, Vec<RetireImpact>)>,
     /// The units the merged impact analysis reads as left with no copy.
     pub(crate) at_risk: Vec<String>,
+    /// The volume's open marks ([`conflicts_given_up`]): each one's Tier 2
+    /// fact, and its `--json` object.
+    pub(crate) conflicts: (Vec<String>, Vec<serde_json::Value>),
     /// What the floor and the prompt call the act.
     pub(crate) action: String,
     /// Held to the end of the command, through its prints.
@@ -615,6 +625,7 @@ pub(crate) fn plan_mark_erased(
         id,
         barcode: barcode.to_string(),
         status,
+        conflicts: conflicts_given_up(conn, mounted_volumes.iter().map(|m| m.0))?,
         mounted_volumes,
         volume_labels,
         merged,
@@ -642,9 +653,9 @@ impl MarkErased {
     /// that is, the expected end of retire -> erase -> mark-erased.
     pub(crate) fn tier(&self, conn: &Connection, config: &Config) -> Result<Tier> {
         if self.status != "pending_erase" {
-            Ok(Tier::Two {
-                below_policy: below_policy_facts(conn, config, &self.merged)?,
-            })
+            let mut below_policy = below_policy_facts(conn, config, &self.merged)?;
+            below_policy.extend(self.conflicts.0.iter().cloned());
+            Ok(Tier::Two { below_policy })
         } else {
             Ok(Tier::One)
         }
@@ -664,8 +675,8 @@ pub(crate) fn apply_mark_erased(conn: &Connection, erase: &MarkErased) -> Result
     );
     // A-2 (#613): the floor read again, per volume, inside the IMMEDIATE
     // transaction that records the erase, as `volume retire` does. Here and
-    // not in `record_cartridge_erased`, which `cartridge erase` and `volume
-    // rewrite` share and which writes only.
+    // not in `record_cartridge_erased`, which `cartridge erase` shares and
+    // which writes only.
     before_the_commit();
     let tx = crate::db::busy::immediate_tx(conn)?;
     let giving_up: Vec<(i64, &str)> = mounted_volumes

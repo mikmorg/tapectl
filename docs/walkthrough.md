@@ -8,8 +8,8 @@ how the pieces fit before you read the reference pages.
 > [!NOTE]
 > This page runs each step by hand, from `init` on. To set up a machine of your own,
 > start at the [Quick start](quick-start.md): `tapectl setup` does the first steps
-> here and also arms the daily catalog backup and the weekly audit, which this page
-> never does.
+> here and also writes the timers of the daily catalog backup and the weekly audit,
+> which this page never does. They run once you give the `systemctl` command it prints.
 
 The session was captured on a virtual tape library ([mhvtl](operator-guide.md)), so
 the drive is an LTO-8 emulation and the cartridges' serials look like
@@ -166,7 +166,7 @@ tapectl config check
 
 ```text
 config: valid
-home: ~/.tapectl (named by --home)
+home: ~/.tapectl (this account's ~/.tapectl)
 tar: tar (GNU tar) 1.35 at '/usr/bin/tar' (meets the writer's floor, GNU tar 1.35 with ACL support)
 staging: '/srv/staging' exists and is writable
 host check (defaults, no [host_check] table): units none; processes cargo, rustc, docker, Runner.Worker; max load 1.00/CPU; min available 2048 MiB; max memory pressure 10.00%; max I/O pressure 10.00% — `tapectl host check` runs it
@@ -297,7 +297,7 @@ tapectl status
 ```
 
 ```text
-home: ~/.tapectl (named by --home)
+home: ~/.tapectl (this account's ~/.tapectl)
 session logs: ~/.tapectl/logs
 running: nothing
 units: 4 active
@@ -384,7 +384,10 @@ Stage Set   Unit                 Version   Status   Slices   Size        Copies 
 ```
 
 `volume plan` is an estimate, and it needs no drive. It plans as many copies as the
-units' copy floor asks for (two here, the default `min_copies`). The authoritative
+units' copy floor asks for (two here, the default `min_copies`). Its `estimated tapes`
+divides the bytes of all the copies by one tape, but two copies never share a cartridge:
+bring one for each copy at the least (two here), and for a set larger than a tape, the
+number `tapectl volume plan --copies 1` prints, times the copies. The authoritative
 capacity is read from the cartridge at `volume init`, and `volume write` refuses an
 over-full plan before writing a byte. `stage list --owing` lists the stage sets whose
 version still owes a copy, and how many it has of how many it needs.
@@ -567,7 +570,7 @@ tapectl status
   photos/2020-garden: 1 copy, 1 location [tapes holding any version: L8-0001]
   work/invoices-2024: 1 copy, 1 location [tapes holding any version: L8-0001]
 
-home: ~/.tapectl (named by --home)
+home: ~/.tapectl (this account's ~/.tapectl)
 session logs: ~/.tapectl/logs
 running: nothing
 recent:
@@ -733,8 +736,8 @@ heir kit written to ~/heir-kit
   COVER.txt        the printable cover sheet (print this)
   escrow-kit.html  same content with a QR, for a browser's print dialog
   catalog.db.age   encrypted catalog, 776.5 KiB, covering 1 sealed volume
-  RESTORE.sh       this build's restore script, as file 2 of every tape it writes, 207.8 KiB, sha256 d0d56082ef54… (named on the sheet)
-  tapectl-2.2.0    the program that made this kit, <its size>, sha256 <its sha256> (named on the sheet)
+  RESTORE.sh       this build's restore script, as file 2 of every tape it writes, 306.8 KiB, sha256 57a841d94044… (named on the sheet)
+  tapectl-<version>  the program that made this kit (named for the version that ran), <its size>, sha256 <its sha256> (named on the sheet)
   age              age v1.3.2, static, for the heir, 6.7 MiB, sha256 eb7dd1b518f0… (named on the sheet)
   age-keygen       age-keygen v1.3.2, static, 3.9 MiB, sha256 0a0009db8422… (named on the sheet)
   age-LICENSE      age's licence (BSD 3-Clause), which goes with every copy

@@ -307,7 +307,9 @@ fn run(command: Command, conn: &Connection, config: &Config) {
                 .unwrap();
         }
         Command::Audit => {
-            tapectl::cli::audit::run(conn, config, None, false, true).unwrap();
+            // A `keys/` with nothing in it: `key_files` still reads every row.
+            let keys = std::path::Path::new("/nonexistent/keys");
+            tapectl::cli::audit::run(conn, config, keys, None, false, true).unwrap();
         }
         Command::IndexBuild => {
             // A write carrying unit-0000's stage set (the first the fixture
@@ -361,8 +363,7 @@ fn budget(command: Command) -> (usize, usize, &'static [&'static str]) {
         Command::Ls => (3, 0, &[]),
         // The FTS5 index answers the match (`VIRTUAL TABLE INDEX`).
         Command::Search => (1, 0, &[]),
-        // `encryption_keys` is a handful of rows.
-        Command::Locate => (4, 0, &["encryption_keys"]),
+        Command::Locate => (4, 0, &[]),
         // Totals over every version: one pass over `snapshots` is the job.
         Command::Stats => (4, 0, &["snapshots"]),
         Command::RestoreSelect => (3, 0, &[]),
@@ -401,8 +402,19 @@ fn budget(command: Command) -> (usize, usize, &'static [&'static str]) {
         // whose newest full readback failed (`last_verify_failed`), each
         // volume's newest session reached by the session index: 17 + 8 a
         // unit, no new full scan (measured 260 -> 261 statements at 40
-        // units, 1220 -> 1221 at 200).
-        Command::Audit => (17 + 8 * LARGE, 8, &["encryption_keys", "h", "v", "w"]),
+        // units, 1220 -> 1221 at 200). Then r33 (the CTO's ruling of
+        // 2026-12-22, ruling 9): ONE more statement over the whole catalog,
+        // the open version marks (`version_conflict`), through an index and
+        // each one's volume by key: 18 + 8 a unit, no new full scan
+        // (measured 261 -> 262 statements at 40 units, 1221 -> 1222 at 200).
+        // From `pending_marks` since migration 002, the marks of every kind
+        // in that one statement (`db::marks::open`), so an import not
+        // settled (`catalog_imported`) costs no statement of its own. Then
+        // C-1 (the owner's ruling of 2026-12-23): ONE more statement over the
+        // whole catalog, the keys each one's file under `keys/` is compared
+        // with (`key_files`): 19 + 8 a unit, no new full scan
+        // (`encryption_keys` is already read in full for the tenants' keys).
+        Command::Audit => (19 + 8 * LARGE, 8, &["encryption_keys", "h", "v", "w"]),
         // Per unit by design today: the unit list, then for each unit
         // under the root its policy (`policy::resolve`) and its copy count
         // — three statements a unit.
@@ -440,6 +452,124 @@ fn every_catalog_command_stays_within_its_budget() {
         }
     }
     assert!(over.is_empty(), "{over:#?}");
+}
+
+/// The steps SQLite's machine takes in `f`, in thousands: what a foreign key's
+/// check costs, which no statement and no query plan shows.
+fn thousands_of_steps(conn: &mut Connection, f: impl FnOnce(&Connection)) -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static STEPS: AtomicUsize = AtomicUsize::new(0);
+    STEPS.store(0, Ordering::Relaxed);
+    conn.progress_handler(
+        1000,
+        Some(|| {
+            STEPS.fetch_add(1, Ordering::Relaxed);
+            false
+        }),
+    )
+    .unwrap();
+    f(conn);
+    conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+    STEPS.load(Ordering::Relaxed)
+}
+
+/// `unit remove` deletes a folder registered by mistake without reading every
+/// file record of the catalog again for each of its paths (review 18 C-1: 50
+/// ms a path at 480,000 records, hours for a big folder, the write lock held).
+/// Its cost is the records read a fixed number of times and a little for each
+/// path; and the indexes that make it so are gone after it, committed or not.
+#[test]
+fn unit_remove_does_not_read_the_catalog_again_for_each_path() {
+    const PATHS: usize = 2000;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut conn, config) = catalog(LARGE, dir.path());
+    conn.execute_batch(
+        "INSERT INTO stage_files (stage_set_id, seq, kind, slice, path_id, size, sha256, start,
+                                  \"end\")
+              SELECT ss.id, fv.path_id, 'f', 1, fv.path_id, 1, zeroblob(32), 0, 1
+                FROM file_versions fv JOIN stage_sets ss ON ss.snapshot_id = fv.snapshot_id;",
+    )
+    .unwrap();
+    let records = LARGE * FILES;
+    let mistake = |conn: &Connection, name: &str, paths: usize| {
+        conn.execute(
+            "INSERT INTO units (uuid, name, tenant_id, current_path, status)
+             VALUES (?1, ?1, 2, ?2, 'active')",
+            params![name, format!("/nonexistent/{name}")],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO snapshots (unit_id, version, status, source_path, file_count, total_size)
+             VALUES (last_insert_rowid(), 1, 'created', '/x', 1, 1)",
+            [],
+        )
+        .unwrap();
+        let entry = |i| {
+            Ok(FileEntry {
+                path: format!("f{i}"),
+                kind: FileKind::Regular,
+                size_bytes: 1,
+                mtime_ns: None,
+                sha256: Some([0x22; 32]),
+                link_target: None,
+            })
+        };
+        let snapshot_id = conn.last_insert_rowid();
+        tapectl::db::files::insert_version(conn, snapshot_id, (0..paths).map(entry)).unwrap();
+    };
+    let remove = |conn: &Connection, name: &str| {
+        let paths = tapectl::config::TapectlPaths::new(dir.path().to_path_buf());
+        let command = tapectl::cli::unit::UnitCommands::Remove { name: name.into() };
+        let yes = Globals {
+            yes: true,
+            ..Globals::default()
+        };
+        tapectl::cli::unit::run(conn, &paths, &config, &command, yes)
+    };
+    let schema = |conn: &Connection| -> (i64, String) {
+        conn.query_row(
+            "SELECT (SELECT user_version FROM pragma_user_version),
+                    (SELECT group_concat(name || COALESCE(sql, ''), x'0a' ORDER BY name)
+                       FROM sqlite_master)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    let before = schema(&conn);
+    let paths_held = |conn: &Connection| -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM paths", [], |r| r.get(0))
+            .unwrap()
+    };
+    let held = paths_held(&conn);
+
+    mistake(&conn, "few", 1);
+    let few = thousands_of_steps(&mut conn, |conn| {
+        remove(conn, "few").unwrap();
+    });
+    mistake(&conn, "many", PATHS);
+    let many = thousands_of_steps(&mut conn, |conn| {
+        remove(conn, "many").unwrap();
+    });
+    assert_eq!(schema(&conn), before, "nothing left by a commit");
+    assert_eq!(paths_held(&conn), held, "every path of both is gone");
+    // Reading the records again for a path would cost more steps than there
+    // are records.
+    let a_path = (many.saturating_sub(few)) * 1000 / PATHS;
+    assert!(
+        a_path < records / 10,
+        "each path costs {a_path} steps beside {records} records ({few}k, {many}k)"
+    );
+
+    mistake(&conn, "kept", 3);
+    conn.execute_batch(
+        "CREATE TEMP TRIGGER refuse_the_audit_row BEFORE INSERT ON main.events
+         BEGIN SELECT RAISE(ABORT, 'not today'); END;",
+    )
+    .unwrap();
+    let refused = remove(&conn, "kept").unwrap_err().to_string();
+    assert!(refused.contains("not today"), "{refused}");
+    assert_eq!(schema(&conn), before, "nothing left by a rollback");
 }
 
 /// The statement counter's positive control: a command that IS per unit

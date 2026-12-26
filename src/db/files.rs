@@ -144,14 +144,65 @@ pub fn sha256_column(value: Option<Vec<u8>>) -> Option<String> {
     value.map(|b| sha256_to_hex(&b))
 }
 
-/// Whole seconds since the epoch -> `mtime_ns`. The walks record whole
-/// seconds, so a recorded version and a fresh walk compare equal.
-pub fn mtime_ns_from_secs(secs: i64) -> Option<i64> {
-    secs.checked_mul(1_000_000_000)
+const SECOND: i64 = 1_000_000_000;
+
+/// A file's `mtime_ns`, as both walks record it: to the nanosecond, so that
+/// an edit in the second of the snapshot is seen. `None` for a time no
+/// nanosecond count in an i64 holds (before 1677-09-21 or after 2262-04-11).
+///
+/// tapectl 2.4.0 and before recorded whole seconds, so what is read back is
+/// compared by [`mtime_agrees`], never by `==`.
+pub fn mtime_ns_of(meta: &std::fs::Metadata) -> Option<i64> {
+    use std::os::unix::fs::MetadataExt;
+    meta.mtime()
+        .checked_mul(SECOND)?
+        .checked_add(meta.mtime_nsec())
+}
+
+/// Whether two recorded or walked mtimes are the same file time: equal, or
+/// one of them a whole second and the other inside it. A version recorded by
+/// tapectl 2.4.0 or before, and the tapes it wrote, have whole seconds, and
+/// the file they are of has not changed since.
+///
+/// What that costs: a file whose time IS a whole second (an archive's
+/// member, a copy made by a tool that drops the fraction) and is edited in
+/// that very second still agrees, as every file did before.
+///
+/// [`mtime_agrees_sql`] is the same rule in SQL.
+pub fn mtime_agrees(a: Option<i64>, b: Option<i64>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            a == b
+                || (a % SECOND == 0 && a.div_euclid(SECOND) == b.div_euclid(SECOND))
+                || (b % SECOND == 0 && a.div_euclid(SECOND) == b.div_euclid(SECOND))
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// [`mtime_agrees`] of two columns, a SQL boolean and never NULL.
+fn mtime_agrees_sql(a: &str, b: &str) -> String {
+    let in_the_second_of = |whole: &str, other: &str| {
+        format!("({whole} % {SECOND} = 0 AND {other} >= {whole} AND {other} - {whole} < {SECOND})")
+    };
+    format!(
+        "({a} IS {b} OR COALESCE({} OR {}, 0))",
+        in_the_second_of(a, b),
+        in_the_second_of(b, a)
+    )
+}
+
+/// Whole seconds since the epoch -> `mtime_ns`, as 2.4.0 and before recorded
+/// every file's.
+#[cfg(test)]
+pub(crate) fn mtime_ns_from_secs(secs: i64) -> Option<i64> {
+    secs.checked_mul(SECOND)
 }
 
 /// `mtime_ns` -> the RFC 3339 text tapectl has always shown and the on-tape
-/// `catalog.db` carries (`2026-09-01T12:00:00+00:00` for a whole second).
+/// `catalog.db` carries (`2026-09-01T12:00:00+00:00` for a whole second,
+/// with the fraction for any other).
 pub fn mtime_ns_to_rfc3339(ns: i64) -> Option<String> {
     let secs = ns.div_euclid(1_000_000_000);
     let nanos = ns.rem_euclid(1_000_000_000) as u32;
@@ -165,7 +216,7 @@ pub fn mtime_ns_to_rfc3339(ns: i64) -> Option<String> {
 ///
 /// `Ok(None)` for a time the walk spelled before migration 030 but that no
 /// nanosecond count in an i64 holds (before 1677-09-21 or after 2262-04-11):
-/// the walk records no mtime for such a file now ([`mtime_ns_from_secs`]),
+/// the walk records no mtime for such a file now ([`mtime_ns_of`]),
 /// so `None` is what a fresh walk of the same file gives, and a DR rebuild
 /// must not fail over one far-off timestamp.
 #[cfg(test)]
@@ -211,37 +262,7 @@ pub fn insert_version(
     entries: impl IntoIterator<Item = Result<FileEntry>>,
 ) -> Result<usize> {
     let unit_id = unit_of(conn, snapshot_id)?;
-    conn.execute_batch(
-        "CREATE TEMP TABLE IF NOT EXISTS version_files_in (
-             seq         INTEGER PRIMARY KEY,
-             path        TEXT NOT NULL,
-             kind        INTEGER NOT NULL,
-             size_bytes  INTEGER NOT NULL,
-             mtime_ns    INTEGER,
-             sha256      BLOB,
-             link_target TEXT
-         );
-         DELETE FROM temp.version_files_in;",
-    )?;
-    let written = (|| -> Result<usize> {
-        {
-            let mut gather = conn.prepare(
-                "INSERT INTO temp.version_files_in
-                     (path, kind, size_bytes, mtime_ns, sha256, link_target)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )?;
-            for entry in entries {
-                let e = entry?;
-                gather.execute(params![
-                    e.path,
-                    e.kind,
-                    e.size_bytes,
-                    e.mtime_ns,
-                    e.sha256.as_ref().map(|h| h.as_slice()),
-                    e.link_target,
-                ])?;
-            }
-        }
+    gathered(conn, entries, || {
         conn.execute(
             "INSERT INTO paths (unit_id, path)
              SELECT ?1, t.path FROM temp.version_files_in t
@@ -260,6 +281,48 @@ pub fn insert_version(
               ORDER BY t.seq",
             params![snapshot_id, unit_id],
         )?)
+    })
+}
+
+/// Run `f` over `entries` gathered in the TEMP table `version_files_in`
+/// (`seq` is the order they came in), which is emptied before and after.
+fn gathered<R>(
+    conn: &Connection,
+    entries: impl IntoIterator<Item = Result<FileEntry>>,
+    f: impl FnOnce() -> Result<R>,
+) -> Result<R> {
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS version_files_in (
+             seq         INTEGER PRIMARY KEY,
+             path        TEXT NOT NULL,
+             kind        INTEGER NOT NULL,
+             size_bytes  INTEGER NOT NULL,
+             mtime_ns    INTEGER,
+             sha256      BLOB,
+             link_target TEXT
+         );
+         DELETE FROM temp.version_files_in;",
+    )?;
+    let written = (|| -> Result<R> {
+        {
+            let mut gather = conn.prepare(
+                "INSERT INTO temp.version_files_in
+                     (path, kind, size_bytes, mtime_ns, sha256, link_target)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for entry in entries {
+                let e = entry?;
+                gather.execute(params![
+                    e.path,
+                    e.kind,
+                    e.size_bytes,
+                    e.mtime_ns,
+                    e.sha256.as_ref().map(|h| h.as_slice()),
+                    e.link_target,
+                ])?;
+            }
+        }
+        f()
     })();
     // Emptied on every outcome: the TEMP table lives as long as the
     // connection, and a failed batch must not leak into the next one.
@@ -268,6 +331,100 @@ pub fn insert_version(
     let written = written?;
     cleared?;
     Ok(written)
+}
+
+/// What [`compare_version`] counted, of the paths a tape lists for a version
+/// against the catalog's rows of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListComparison {
+    /// Rows in the tape's list, and in the catalog's.
+    pub tape_rows: i64,
+    pub catalog_rows: i64,
+    /// Paths of the tape's list the catalog's version does not hold.
+    pub only_on_tape: i64,
+    /// Rows of the catalog's version the tape's list does not name:
+    /// `catalog_rows` less the tape's rows that matched one (review of r33,
+    /// S2). 0 when the catalog has no row of the version.
+    pub only_in_catalog: i64,
+    /// Paths both hold with another kind or link target, or, for a regular
+    /// file, another size or another sha256 where both record one.
+    pub changed: i64,
+    /// Regular files both hold where a side records no sha256.
+    pub unhashed: i64,
+    /// Paths both hold, directories aside, with another mtime
+    /// ([`mtime_agrees`]).
+    pub mtime_moved: i64,
+    /// The catalog's size of the unit's dotfile less the tape's.
+    pub dotfile_delta: i64,
+    /// The first ten paths counted in `only_on_tape` or `changed`.
+    pub examples: Vec<String>,
+}
+
+/// Compare `entries`, a tape's list of the version `snapshot_id` is in the
+/// catalog, with the catalog's rows, writing nothing (r33, the CTO's ruling
+/// of 2026-12-22). The unit's own dotfile is compared by kind only, as
+/// `stage create` compares it (#562): tapectl rewrites it. A path the
+/// catalog holds and the tape does not is counted, not named
+/// (`only_in_catalog`).
+pub fn compare_version(
+    conn: &Connection,
+    snapshot_id: i64,
+    entries: impl IntoIterator<Item = Result<FileEntry>>,
+) -> Result<ListComparison> {
+    // `fv.kind IS NULL` is a path the catalog's version lacks.
+    const CHANGED: &str = "(t.kind <> fv.kind OR t.link_target IS NOT fv.link_target
+          OR (t.kind = 1 AND t.path <> ?3
+              AND (t.size_bytes <> fv.size_bytes
+                   OR (t.sha256 IS NOT NULL AND fv.sha256 IS NOT NULL AND t.sha256 <> fv.sha256))))";
+    const BOTH: &str = "temp.version_files_in t
+          LEFT JOIN paths p ON p.unit_id = ?2 AND p.path = t.path
+          LEFT JOIN file_versions fv ON fv.snapshot_id = ?1 AND fv.path_id = p.id";
+    let unit_id = unit_of(conn, snapshot_id)?;
+    let dotfile = crate::unit::dotfile::UNIT_DOTFILE;
+    let bound = params![snapshot_id, unit_id, dotfile];
+    gathered(conn, entries, || {
+        let mut found = conn.query_row(
+            &format!(
+                "SELECT COUNT(*),
+                        (SELECT COUNT(*) FROM file_versions WHERE snapshot_id = ?1),
+                        COALESCE(SUM(fv.kind IS NULL), 0),
+                        COALESCE(SUM(fv.kind IS NOT NULL AND {CHANGED}), 0),
+                        COALESCE(SUM(t.kind = 1 AND fv.kind = 1 AND t.path <> ?3
+                                     AND (t.sha256 IS NULL OR fv.sha256 IS NULL)), 0),
+                        COALESCE(SUM(fv.kind IS NOT NULL AND t.kind <> 0 AND t.path <> ?3
+                                     AND NOT {agrees}), 0),
+                        COALESCE(SUM(CASE WHEN t.path = ?3 AND fv.kind IS NOT NULL
+                                          THEN fv.size_bytes - t.size_bytes ELSE 0 END), 0)
+                   FROM {BOTH}",
+                agrees = mtime_agrees_sql("t.mtime_ns", "fv.mtime_ns"),
+            ),
+            bound,
+            |r| {
+                Ok(ListComparison {
+                    tape_rows: r.get(0)?,
+                    catalog_rows: r.get(1)?,
+                    only_on_tape: r.get(2)?,
+                    only_in_catalog: 0,
+                    changed: r.get(3)?,
+                    unhashed: r.get(4)?,
+                    mtime_moved: r.get(5)?,
+                    dotfile_delta: r.get(6)?,
+                    examples: Vec::new(),
+                })
+            },
+        )?;
+        found.only_in_catalog = found.catalog_rows - (found.tape_rows - found.only_on_tape);
+        if found.only_on_tape + found.changed > 0 {
+            found.examples = conn
+                .prepare(&format!(
+                    "SELECT t.path FROM {BOTH} WHERE fv.kind IS NULL OR {CHANGED}
+                      ORDER BY t.seq LIMIT 10"
+                ))?
+                .query_map(bound, |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+        }
+        Ok(found)
+    })
 }
 
 /// Fill in the sha256 of every file of a staging's version that has none
@@ -596,5 +753,74 @@ mod tests {
             "{n} writes to the search index for {N} paths: it must be flushed once, \
              not once per row"
         );
+    }
+
+    /// A row 2.4.0 recorded in whole seconds agrees with the same file read
+    /// to the nanosecond, on either side, before 1970 too; two times with a
+    /// fraction agree only when equal. The SQL says the same of each pair.
+    #[test]
+    fn a_whole_second_row_agrees_with_any_time_in_its_second() {
+        const S: i64 = 1_788_264_000 * SECOND;
+        let cases = [
+            (Some(S), Some(S), true),
+            (Some(S), Some(S + 1), true),
+            (Some(S), Some(S + SECOND - 1), true),
+            (Some(S), Some(S + SECOND), false),
+            (Some(S), Some(S - 1), false),
+            (Some(S + 1), Some(S + 2), false),
+            (Some(S + 1), Some(S + 1), true),
+            (Some(-SECOND), Some(-SECOND + 5), true),
+            (Some(-SECOND), Some(-SECOND - 5), false),
+            (Some(0), Some(-1), false),
+            (Some(i64::MAX), Some(i64::MIN), false),
+            (Some(S), None, false),
+            (None, None, true),
+        ];
+        let conn = Connection::open_in_memory().unwrap();
+        let sql = format!("SELECT {}", mtime_agrees_sql("?1", "?2"));
+        for (a, b, expected) in cases {
+            for (a, b) in [(a, b), (b, a)] {
+                assert_eq!(mtime_agrees(a, b), expected, "{a:?} {b:?}");
+                let said: bool = conn.query_row(&sql, params![a, b], |r| r.get(0)).unwrap();
+                assert_eq!(said, expected, "SQL: {a:?} {b:?}");
+            }
+        }
+    }
+
+    /// `catalog rebuild`'s comparison of a tape's list with the catalog's
+    /// version: whole seconds on one side are no other mtime, a fraction
+    /// that differs is.
+    #[test]
+    fn a_tapes_whole_seconds_are_not_a_moved_mtime() {
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO tenants (id, name) VALUES (1, 't');
+             INSERT INTO units (id, uuid, name, tenant_id) VALUES (1, 'u', 'photos', 1);
+             INSERT INTO snapshots (id, unit_id, version, source_path) VALUES (1, 1, 1, '/p');",
+        )
+        .unwrap();
+        let entry = |path: &str, mtime_ns: i64| {
+            Ok(FileEntry {
+                path: path.into(),
+                kind: FileKind::Regular,
+                size_bytes: 1,
+                mtime_ns: Some(mtime_ns),
+                sha256: None,
+                link_target: None,
+            })
+        };
+        insert_version(
+            &conn,
+            1,
+            [entry("a", 5 * SECOND + 7), entry("b", 5 * SECOND + 7)],
+        )
+        .unwrap();
+        let found = compare_version(
+            &conn,
+            1,
+            [entry("a", 5 * SECOND), entry("b", 5 * SECOND + 8)],
+        )
+        .unwrap();
+        assert_eq!((found.mtime_moved, found.changed), (1, 0), "{found:?}");
     }
 }

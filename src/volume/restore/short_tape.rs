@@ -259,6 +259,7 @@ mod tests {
                 unit_uuid,
                 tenant_id,
                 tar_version,
+                recorded: Default::default(),
                 stream_bytes: stream_bytes.unwrap_or(0),
                 compression: compression.filter(|c| c != "none"),
                 snapshot_version,

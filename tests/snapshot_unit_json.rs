@@ -85,106 +85,6 @@ fn snapshot_diff_json_lists_the_files() {
     assert_eq!(files["modified"][0]["new_size"], 8);
 }
 
-/// U5: `unit init-bulk --json` names each folder and why it was skipped.
-#[test]
-fn init_bulk_json_names_each_folder() {
-    let home = TempDir::new().unwrap();
-    ok(home.path(), &["init"]);
-    ok(home.path(), &["tenant", "add", "acme"]);
-    let root = tempfile::Builder::new().prefix("bulk").tempdir().unwrap();
-    for n in ["one", "two"] {
-        std::fs::create_dir_all(root.path().join(n)).unwrap();
-    }
-    let first = ok(
-        home.path(),
-        &[
-            "unit",
-            "init-bulk",
-            root.path().to_str().unwrap(),
-            "--tenant",
-            "acme",
-            "--json",
-        ],
-    );
-    let v = json(&first);
-    assert_eq!(v["success"], 2, "{v}");
-    assert_eq!(v["failed"], 0);
-    let units = v["units"].as_array().unwrap();
-    assert_eq!(units.len(), 2, "{v}");
-    assert!(
-        units
-            .iter()
-            .all(|u| u["id"].is_i64() && u["error"].is_null()),
-        "{v}"
-    );
-    // rerun: both are already units, so each is a named skip.
-    let again = ok(
-        home.path(),
-        &[
-            "unit",
-            "init-bulk",
-            root.path().to_str().unwrap(),
-            "--tenant",
-            "acme",
-            "--json",
-        ],
-    );
-    let v = json(&again);
-    assert_eq!(v["failed"], 2, "{v}");
-    let units = v["units"].as_array().unwrap();
-    assert!(
-        units
-            .iter()
-            .all(|u| u["id"].is_null() && u["error"].is_string()),
-        "{v}"
-    );
-    assert!(
-        units
-            .iter()
-            .any(|u| u["path"].as_str().unwrap().ends_with("/one")),
-        "{v}"
-    );
-}
-
-/// Review 15 #23 (UX2-1, ADR-0012 item 212): a mistyped `--tenant` is an
-/// error (exit 2) before the walk, not one skip per folder and exit 0.
-#[test]
-fn init_bulk_refuses_an_unknown_tenant_before_the_walk() {
-    let home = TempDir::new().unwrap();
-    ok(home.path(), &["init"]);
-    ok(home.path(), &["tenant", "add", "acme"]);
-    let root = tempfile::Builder::new().prefix("bulk").tempdir().unwrap();
-    for n in ["one", "two"] {
-        std::fs::create_dir_all(root.path().join(n)).unwrap();
-    }
-    let out = run(
-        home.path(),
-        &[
-            "unit",
-            "init-bulk",
-            root.path().to_str().unwrap(),
-            "--tenant",
-            "acmee",
-        ],
-    );
-    assert_eq!(out.status.code(), Some(2), "{}", shown(&out));
-    assert!(stderr(&out).contains("acmee"), "{}", shown(&out));
-    assert!(!stdout(&out).contains("skip:"), "{}", shown(&out));
-    // Positive control: the right tenant registers both.
-    let good = ok(
-        home.path(),
-        &[
-            "unit",
-            "init-bulk",
-            root.path().to_str().unwrap(),
-            "--tenant",
-            "acme",
-            "--json",
-        ],
-    );
-    assert_eq!(json(&good)["success"], 2, "{}", shown(&good));
-}
-
 /// U5: `unit discover --json` says a watch root was skipped.
 #[test]
 fn discover_json_names_a_skipped_root() {
@@ -278,6 +178,36 @@ fn snapshot_diff_of_a_staged_and_an_unstaged_version_is_not_all_modified() {
     assert_eq!(v["modified"], 1, "{v}");
     assert!(v["unchanged"].as_i64().unwrap() >= 1, "{v}");
     assert_eq!(v["files"]["modified"][0]["path"], "b.txt", "{v}");
+}
+
+/// C-2: an edit at the same size within the second of the snapshot is a new
+/// version (it was `unchanged`, and never archived), and the diff names it.
+#[test]
+fn an_edit_in_the_same_second_is_a_new_version() {
+    let (home, _root, d) = unit_v1(&["a.txt", "b.txt"]);
+    let file = d.join("a.txt");
+    let then = std::fs::metadata(&file).unwrap().modified().unwrap();
+    let since = then.duration_since(std::time::UNIX_EPOCH).unwrap();
+    let millis = if since.subsec_millis() < 500 {
+        900
+    } else {
+        100
+    };
+    std::fs::write(&file, "two").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(
+            std::time::UNIX_EPOCH
+                + std::time::Duration::from_secs(since.as_secs())
+                + std::time::Duration::from_millis(millis),
+        )
+        .unwrap();
+    ok(home.path(), &["snapshot", "create", "u1"]);
+    let v = diff_json(home.path());
+    assert_eq!(v["modified"], 1, "{v}");
+    assert_eq!(v["files"]["modified"][0]["path"], "a.txt", "{v}");
 }
 
 /// Q75, U1: two unstaged versions; a same-size edit with a new mtime is

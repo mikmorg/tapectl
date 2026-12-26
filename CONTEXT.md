@@ -61,6 +61,21 @@ assertions, detected at contact.
 The volume state entered on divergence: no operation may rely on the volume's
 claims until an operator reconciles them at contact.
 
+**Mark**:
+Something the catalog holds open until it is answered (`pending_marks`): a
+version a rebuild could not take as the catalog's, an import, a volume an
+import brought back into service. Each is said on every `audit` until it is
+**settled**: by the rebuild that finds the version the same, or, for an
+import, by the operator's word (`db settle-import`).
+_Avoid_: pending mark in prose beside [[pending]] (a unit with work
+outstanding); resolved, acknowledged (settle is the word)
+
+**In doubt**:
+Of a volume: it counts as a copy only because a `db import` that is not
+settled put back a catalog older than the one that gave it up, so its tape may
+not hold what the catalog says. It counts everywhere as before; the last-copy
+floor alone does not rest on it, and marking a unit tape-only asks about it.
+
 **Dirty**:
 A unit whose source directory no longer matches the snapshot describing it:
 the claim is stale and the disk has moved on. Divergence's sibling at the

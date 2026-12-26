@@ -42,7 +42,9 @@ use crate::error::Result;
 pub(crate) struct FileStamp {
     pub(crate) path: String,
     pub(crate) size_bytes: i64,
-    /// Whole seconds, in ns (`db::files::mtime_ns_from_secs`), on both sides.
+    /// `db::files::mtime_ns_of` on a walked side; a side recorded by tapectl
+    /// 2.4.0 or before has whole seconds, so [`diff_stamps`] compares by
+    /// `db::files::mtime_agrees`, and nothing by `==`.
     pub(crate) mtime_ns: Option<i64>,
 }
 
@@ -134,7 +136,7 @@ pub(crate) fn diff_stamps(recorded: &[FileStamp], fresh: &[FileStamp]) -> Finger
         match recorded[i].path.cmp(&fresh[j].path) {
             std::cmp::Ordering::Equal => {
                 if recorded[i].size_bytes != fresh[j].size_bytes
-                    || recorded[i].mtime_ns != fresh[j].mtime_ns
+                    || !crate::db::files::mtime_agrees(recorded[i].mtime_ns, fresh[j].mtime_ns)
                 {
                     modified.push(fresh[j].path.clone());
                 }
@@ -386,5 +388,22 @@ mod tests {
         let fresh = vec![stamp("a.txt", 6, 1)];
         let diff = diff_stamps(&recorded, &fresh);
         assert_eq!(diff.modified, vec!["a.txt".to_string()]);
+    }
+
+    /// To the nanosecond between two walks; a list recorded in whole seconds
+    /// agrees with the same files walked now.
+    #[test]
+    fn diff_stamps_sees_an_edit_within_a_second() {
+        let at = |ns: i64| {
+            vec![FileStamp {
+                path: "a.txt".into(),
+                size_bytes: 5,
+                mtime_ns: Some(ns),
+            }]
+        };
+        let edited = diff_stamps(&at(1_000_000_007), &at(1_000_000_008));
+        assert_eq!(edited.modified, vec!["a.txt"]);
+        assert!(diff_stamps(&at(1_000_000_000), &at(1_999_999_999)).is_empty());
+        assert!(!diff_stamps(&at(1_000_000_000), &at(2_000_000_000)).is_empty());
     }
 }

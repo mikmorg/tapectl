@@ -436,26 +436,155 @@ pub(crate) fn fill_derived_sg_under(root: &Path, backend: &mut LtoBackendConfig)
     }
 }
 
+/// The ONE sentence for a drive that is not there (review 17 U1): no device
+/// node exists where the command would open it, which is what a drive that
+/// is switched off or unplugged looks like. Every command that opens a
+/// drive says it at its first touch of the drive, before the open
+/// ([`ensure_drive_answers`]); `drive poll`, which reads through the sg
+/// node alone, says it of that node; `drive eject` reports it as its own
+/// outcome.
+///
+/// `why` is the operating system's word for the missing node. The remedies
+/// are the ones that are true for a drive that is off: nothing in the config
+/// needs editing and no cartridge needs naming (the two the old messages
+/// gave). Nor does it say what was recorded: that is the command's to know,
+/// and a `collection run` has snapshotted and staged by then. Held by `tests/no_drive_answers.rs` (the words, and every
+/// command) and `tests/runtime_text.rs` (worded here and nowhere else).
+pub fn no_drive_answers(device: &str, why: &str) -> String {
+    format!(
+        "no drive answers at {device} ({why}): the drive is off, unplugged, or not at this \
+         path. Switch it on and check its cable, then run this again; \
+         `tapectl drive status --device {device}` shows what answers there."
+    )
+}
+
+/// The operating system's reason when no node exists at `path`. `None` when
+/// one does, and for any other failure to look (a permission on the way to
+/// it, say): that is another fault, said where it is met.
+pub fn node_absent(path: &str) -> Option<String> {
+    match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(e.to_string()),
+        _ => None,
+    }
+}
+
+/// A tape device node that is not there:
+/// [`crate::error::TapectlError::NoDriveAnswers`]. One `stat`, no open, no
+/// SCSI command, nothing recorded. Asked whoever calls; the commands ask
+/// through [`ensure_drive_answers`].
+pub fn drive_answers(device_tape: &str) -> Result<()> {
+    match node_absent(device_tape) {
+        Some(why) => Err(crate::error::TapectlError::NoDriveAnswers {
+            device: device_tape.to_string(),
+            why,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Whether this process is the `tapectl` program, whose device paths name
+/// real drives ([`the_program_drives_real_drives`]).
+static REAL_DRIVES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Said once by the `tapectl` binary, before it runs a command: from here
+/// on a device path is a real drive's, and one with no node is a drive that
+/// is off ([`ensure_drive_answers`]).
+///
+/// Nothing else says it. The library's own callers of the write and read
+/// paths, its tests above all, address the drive at paths that name no node
+/// on purpose: a store or a fake stands in for it, or the test wants the
+/// failure that follows. For them the first touch asks nothing, as before
+/// review 17 U1, and what a command does at a path with no node stays what
+/// those tests hold it to.
+pub fn the_program_drives_real_drives() {
+    REAL_DRIVES.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    static REAL_DRIVES_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test-only: while this lives, this test's thread asks as the program does.
+#[cfg(test)]
+pub(crate) struct AsTheProgram;
+
+#[cfg(test)]
+impl AsTheProgram {
+    pub(crate) fn begin() -> Self {
+        REAL_DRIVES_HERE.with(|c| c.set(true));
+        AsTheProgram
+    }
+}
+
+#[cfg(test)]
+impl Drop for AsTheProgram {
+    fn drop(&mut self) {
+        REAL_DRIVES_HERE.with(|c| c.set(false));
+    }
+}
+
+fn drives_are_real() -> bool {
+    #[cfg(test)]
+    if REAL_DRIVES_HERE.with(|c| c.get()) {
+        return true;
+    }
+    REAL_DRIVES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A command's first touch of its drive: refuse a tape device node that is
+/// not there ([`drive_answers`]), before anything opens it. For the
+/// `tapectl` program only ([`the_program_drives_real_drives`]).
+///
+/// Asked where the empty-drive check is and before it: after the command's
+/// own fact checks (an unknown label, nothing staged and the like still say
+/// their own reason first), before the chip read, the contact and the open.
+/// - every WRITE path: [`crate::tape::media_detect::ensure_medium_loaded`];
+/// - every READ path: `contact_runner::ReadCheck::check`, the one way a
+///   read path reaches the drive;
+/// - `drive cleaned`, before its identity read (`cli::drive`), when its sg
+///   node is not there either.
+///
+/// A drive whose sg node is derived from the tape node has neither when it
+/// is off, and the strict resolver, which always refused that, now refuses
+/// it in the same sentence ([`crate::config::resolve_lto_backend`], with
+/// [`drive_answers`]: it is a refusal either way, so it asks whoever
+/// calls). `drive poll`, which reads through the sg node alone, asks of
+/// that node, and `drive eject` words its own report with the sentence.
+pub fn ensure_drive_answers(device_tape: &str) -> Result<()> {
+    if !drives_are_real() {
+        return Ok(());
+    }
+    drive_answers(device_tape)
+}
+
 /// Issue #431: the refusal for a backend whose `device_sg` is empty — the
 /// config did not declare one and the kernel's binding for `device_tape`
-/// could not be proven. Names the backend, why, and how to set it; the
+/// could not be proven. Names the backend, why, and what to do; the
 /// caller decides whether it refuses (a write, `drive poll`), warns and
 /// proceeds as a no-backend read (`resolve_device`) or reports it
 /// (`config check`).
+///
+/// A tape node that does not exist is a drive that is off (review 17 U1):
+/// there is then nothing to set, and the text no longer says to write a
+/// `/dev/sgN` number into the config, which moves at the next boot.
 pub fn unresolved_sg_problem(backend: &LtoBackendConfig) -> String {
-    let why = if Path::new(&backend.device_tape).exists() {
-        "the kernel's sysfs does not name exactly one SCSI generic node for it (is it a \
-         /dev/nstN tape node?)"
-    } else {
-        "it does not exist on this machine (is the drive attached?)"
-    };
+    let (name, tape) = (&backend.name, &backend.device_tape);
+    if !Path::new(tape).exists() {
+        return format!(
+            "drive \"{name}\": device_sg is not set and cannot be derived from device_tape = \
+             {tape} — it does not exist on this machine: the drive is off, unplugged, or not \
+             at this path. The cartridge chip (MAM) and the drive's log pages are read \
+             through the sg node, which tapectl derives once the drive answers there; \
+             nothing needs setting meanwhile."
+        );
+    }
     format!(
         "drive \"{name}\": device_sg is not set and cannot be derived from device_tape = \
-         {tape} — {why}. The cartridge chip (MAM) and the drive's log pages are read \
-         through the sg node, so tapectl will not guess one. Set device_sg = \"/dev/sgN\" \
-         in this [[backends.lto]] entry (`lsscsi -g` lists the nodes).",
-        name = backend.name,
-        tape = backend.device_tape,
+         {tape} — the kernel's sysfs does not name exactly one SCSI generic node for it (is \
+         it a /dev/nstN tape node?). The cartridge chip (MAM) and the drive's log pages are \
+         read through the sg node, so tapectl will not guess one. Set device_sg = \
+         \"/dev/sgN\" in this [[backends.lto]] entry (`lsscsi -g` lists the nodes)."
     )
 }
 
@@ -1089,9 +1218,54 @@ mod tests {
         assert!(problem.contains("drive \"lto0\""), "{problem}");
         assert!(problem.contains("device_sg is not set"), "{problem}");
         assert!(problem.contains(&b.device_tape), "{problem}");
+        // The drive is not attached here, and the message says that: there
+        // is then nothing to set (review 17 U1), and it does not say to
+        // write a `/dev/sgN` number into the config.
+        assert!(problem.contains("the drive is off, unplugged"), "{problem}");
+        assert!(problem.contains("nothing needs setting"), "{problem}");
+        assert!(!problem.contains("Set device_sg"), "{problem}");
+        assert!(!problem.contains("lsscsi"), "{problem}");
+
+        // A tape node that EXISTS and that the kernel binds no sg node to
+        // (here, a plain file) is the case with something to set: the way
+        // out is named.
+        let node = tmp.path().join("nst-not-a-drive");
+        std::fs::write(&node, b"").unwrap();
+        b.device_tape = node.to_str().unwrap().to_string();
+        assert!(!fill_derived_sg_under(tmp.path(), &mut b));
+        let problem = sg_pairing_problem(&b).expect("an empty device_sg is a problem");
+        assert!(problem.contains("device_sg is not set"), "{problem}");
         assert!(problem.contains("Set device_sg"), "{problem}");
-        // The drive is not attached here, and the message says that.
-        assert!(problem.contains("is the drive attached"), "{problem}");
+        assert!(!problem.contains("the drive is off"), "{problem}");
+    }
+
+    /// Review 17 U1: the one sentence, and the check that raises it. A node
+    /// that exists is never refused here, whatever it is.
+    #[test]
+    fn a_tape_node_that_is_not_there_is_no_drive_answering() {
+        const NODE: &str = "/nonexistent/tapectl-sg-derive/nst-off";
+        let why = node_absent(NODE).expect("the node is not there");
+        assert_eq!(why, "No such file or directory (os error 2)");
+        // The library's own callers are asked nothing at the first touch;
+        // the program is.
+        ensure_drive_answers(NODE).expect("not the program: nothing is asked");
+        let _program = AsTheProgram::begin();
+        let err = ensure_drive_answers(NODE).unwrap_err();
+        assert!(
+            matches!(&err, crate::error::TapectlError::NoDriveAnswers { device, .. } if device == NODE),
+            "{err:?}"
+        );
+        assert_eq!(err.to_string(), no_drive_answers(NODE, &why));
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("a-file");
+        std::fs::write(&file, b"").unwrap();
+        let file = file.to_str().unwrap();
+        assert_eq!(node_absent(file), None);
+        ensure_drive_answers(file).expect("a node that exists is not a drive that is off");
+        drive_answers(file).expect("a node that exists is not a drive that is off");
+        drop(_program);
+        ensure_drive_answers(NODE).expect("and the test's thread is as it was");
     }
 
     /// A configured node is not judged empty: unprovable pairing is still

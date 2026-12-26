@@ -34,24 +34,6 @@ pub enum UnitCommands {
         archive_set: Option<String>,
     },
 
-    /// Register each subdirectory of a directory as a unit
-    ///
-    /// Each is registered as `unit init` registers it; one that cannot be is
-    /// skipped and named, and the others are registered.
-    ///
-    /// Exit status: 0 = every folder registered, or already the unit at its
-    /// path; 1 = a folder was refused or failed (each is named).
-    InitBulk {
-        /// The directory whose subdirectories become units
-        path: String,
-        /// The tenant the units belong to
-        #[arg(long)]
-        tenant: String,
-        /// A tag to give every unit (repeat it for several)
-        #[arg(long, short)]
-        tag: Vec<String>,
-    },
-
     /// List the units, with their tenant, path and tags
     List {
         /// Only this tenant's units
@@ -144,8 +126,13 @@ pub enum UnitCommands {
     /// Mark a unit tape-only: its tapes are all there is, its source may go
     ///
     /// Refused while the unit is short of its copies or locations, or dirty,
-    /// unless confirmed (--force, --yes, or a terminal's prompt); a unit
-    /// that was never archived is refused whatever the flags.
+    /// unless confirmed (--force, --yes, or a terminal's prompt). A unit
+    /// that no tape holds is refused whatever the flags, and so is one whose
+    /// every copy is on tapes a `db import` brought back, until `tapectl db
+    /// settle-import`.
+    ///
+    /// No command marks the unit active again, and `audit` and `report dirty`
+    /// no longer say when its folder changes.
     MarkTapeOnly {
         /// The unit
         name: String,
@@ -161,9 +148,36 @@ pub enum UnitCommands {
         /// or is dirty (changed since its last snapshot). Without either flag
         /// a terminal asks, and a non-interactive run refuses, naming each
         /// shortfall. It never overrides the refusal of a unit that no tape
-        /// holds.
+        /// holds, or of one whose every copy an import not settled brought
+        /// back.
         #[arg(long)]
         force: bool,
+    },
+
+    /// Remove a unit the catalog has no record of on any tape
+    ///
+    /// For a unit that was registered and never reached a tape. The catalog
+    /// can only answer for the tapes it knows: if it came from a backup or a
+    /// Heir Kit, run `catalog rebuild --from-volume` for each tape written
+    /// since before this. It drops the
+    /// unit, its snapshots and its staged slices, with their files in the
+    /// staging directory, and says so before it asks (--yes confirms in
+    /// advance; without a terminal and without it, it refuses). A unit that
+    /// any write put on a tape is refused, naming the volume, whatever the
+    /// flags and whatever became of that tape since. So is one whose staged
+    /// files are not where the catalog has them: their disk may only be
+    /// unmounted.
+    ///
+    /// The unit's folder and the .tapectl-unit.toml in it are never touched.
+    /// A folder that is still there under a collection's root is registered
+    /// again by the next `collection sync`.
+    ///
+    /// Exit status: 0 = removed; 2 = an error or a refusal; 75 = the catalog
+    /// was busy.
+    Remove {
+        /// The unit
+        #[arg(value_name = "UNIT")]
+        name: String,
     },
 }
 
@@ -320,65 +334,6 @@ pub fn run(
                         crate::unit::dotfile::UNIT_DOTFILE
                     ),
                 }
-            }
-        }
-
-        UnitCommands::InitBulk { path, tenant, tag } => {
-            // Issue #241: same reasoning as `unit init`, multiplied over
-            // every subdirectory.
-            if dry_run {
-                return Err(crate::cli::refuse_dry_run(
-                    "unit init-bulk",
-                    "it writes `.tapectl-unit.toml` into every subdirectory it registers; a \
-                     faithful preview would duplicate `unit init`'s own logic.",
-                ));
-            }
-            let results = crate::unit::init_bulk(conn, config, path, tenant, tag)?;
-            let mut success = 0;
-            let mut failed = 0;
-            let mut refused = false;
-            // Q71: the text's per-folder lines, as a new `units` key.
-            let mut listed = Vec::new();
-            for (dir, result) in &results {
-                listed.push(match result {
-                    Ok(id) => serde_json::json!({"path": dir, "id": id, "error": null}),
-                    Err(e) => {
-                        serde_json::json!({"path": dir, "id": null, "error": e.to_string()})
-                    }
-                });
-                match result {
-                    Ok(id) => {
-                        if !json_output {
-                            println!("  ok: {dir} (id={id})");
-                        }
-                        success += 1;
-                    }
-                    Err(e) => {
-                        if !json_output {
-                            println!("  skip: {dir}: {e}");
-                        }
-                        failed += 1;
-                        // ADR-0012 item 365 (Q13, review 15 UX2-1): a folder
-                        // that is already the unit at its path is a re-run's
-                        // skip, not a refusal.
-                        if queries::get_unit_by_path(conn, dir)?.is_none() {
-                            refused = true;
-                        }
-                    }
-                }
-            }
-            if json_output {
-                crate::render::print_json(
-                    &serde_json::json!({"success": success, "failed": failed, "units": listed}),
-                );
-            } else {
-                println!(
-                    "{} created, {failed} skipped",
-                    crate::render::plural(success, "unit", "units")
-                );
-            }
-            if refused {
-                return Ok(crate::error::EXIT_WARNING);
             }
         }
 
@@ -628,6 +583,8 @@ pub fn run(
             // `--yes`, which is only true if it arrives.
             unit_mark_tape_only(conn, config, name, *force || assume_yes, json_output)?;
         }
+
+        UnitCommands::Remove { name } => unit_remove(conn, config, name, globals)?,
     }
     Ok(crate::error::EXIT_SUCCESS)
 }
@@ -1021,14 +978,12 @@ pub fn check_integrity(conn: &Connection, unit_name: &str) -> Result<IntegrityRe
             continue;
         }
         let meta = fs::metadata(&full_path)?;
-        // ADR-0012 item 208: an edit moves the mtime, damage does not. The
-        // walk records whole seconds (`mtime_ns_from_secs`), so the live
-        // file is read at the same resolution.
-        let mtime_moved = {
-            use std::os::unix::fs::MetadataExt;
-            let now = crate::db::files::mtime_ns_from_secs(meta.mtime());
-            recorded_mtime.is_some_and(|then| now != Some(then))
-        };
+        // ADR-0012 item 208: an edit moves the mtime, damage does not.
+        let mtime_moved = recorded_mtime.is_some()
+            && !crate::db::files::mtime_agrees(
+                *recorded_mtime,
+                crate::db::files::mtime_ns_of(&meta),
+            );
         if meta.len() as i64 != *expected_size {
             // ADR-0012 item 224: the mtime decides a size change too. A size
             // change whose mtime moved since the snapshot is an edit,
@@ -1208,6 +1163,177 @@ fn newest_version_fact(version: i64, status: &str, copies: i64) -> Option<String
     ))
 }
 
+/// `unit remove`: what it would drop, the question (Tier 2), the removal. The
+/// dry run is the plan: it refuses what the real run refuses.
+fn unit_remove(conn: &Connection, config: &Config, name: &str, globals: Globals) -> Result<()> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        yes: assume_yes,
+    } = globals;
+    let remove = crate::destructive::remove::plan_remove(conn, config, name)?;
+    let only_copy = crate::policy::only_copy::staged_only_copies(conn, Some(remove.unit.id), None)?;
+    let only_copy = crate::policy::only_copy::sentences(&only_copy);
+    let mut facts = unit_remove_facts(config, &remove);
+    facts.extend(only_copy.clone());
+    let json = |more: serde_json::Value| {
+        let mut out = serde_json::json!({
+            "unit": name,
+            "snapshots": remove.versions.len(),
+            "staged_files": remove.staged.len(),
+        });
+        if let (Some(out), serde_json::Value::Object(more)) = (out.as_object_mut(), more) {
+            out.extend(more);
+        }
+        crate::render::print_json(&out);
+    };
+    if dry_run {
+        if json_output {
+            json(serde_json::json!({"dry_run": true}));
+        } else {
+            println!("would remove unit \"{name}\" (DRY RUN — no changes made)");
+            for fact in &facts {
+                println!("  {fact}");
+            }
+        }
+        return Ok(());
+    }
+    // `--yes` shows no facts; this one is said all the same.
+    if let Some(only_copy) = only_copy.filter(|_| assume_yes) {
+        eprintln!("warning: {only_copy}");
+    }
+    crate::cli::consent::confirm(&remove.action(), &facts, assume_yes)?;
+    let removed = match crate::destructive::remove::apply_remove(conn, config, &remove)? {
+        Commit::Done(removed) => removed,
+        Commit::FloorMoved(e) => return Err(e),
+    };
+    for path in &removed.stranded {
+        eprintln!(
+            "warning: could not remove {}: nothing in the catalog names it now, so remove it by hand",
+            path.display()
+        );
+    }
+    if json_output {
+        json(serde_json::json!({
+            "removed": true,
+            "staged_files_removed": removed.files_removed,
+        }));
+    } else {
+        println!(
+            "unit \"{name}\" removed from the catalog, with {} and {}",
+            crate::render::plural(remove.versions.len() as i64, "snapshot", "snapshots"),
+            crate::render::plural(removed.files_removed as i64, "staged file", "staged files"),
+        );
+        println!("{}", unit_remove_folder_fact(config, &remove.unit));
+        println!(
+            "this catalog had no record of a tape that holds or held it; if one written since a \
+             backup this catalog came from does, `tapectl catalog rebuild --from-volume` of that \
+             tape puts the unit back"
+        );
+    }
+    Ok(())
+}
+
+/// What the catalog can vouch for of a unit it has no write of: it knows
+/// nothing of a tape written after the backup it was put back from.
+const NO_TAPE_ON_RECORD: &str = "this catalog has no record of a tape that holds or held this \
+     unit; if the catalog came from a backup or a Heir Kit, rebuild it first from each tape \
+     written since";
+
+/// What `unit remove` drops and leaves, one line each.
+fn unit_remove_facts(
+    config: &Config,
+    remove: &crate::destructive::remove::UnitRemove,
+) -> Vec<String> {
+    let versions = if remove.versions.is_empty() {
+        "no snapshots".to_string()
+    } else {
+        format!(
+            "{} ({})",
+            crate::render::plural(remove.versions.len() as i64, "snapshot", "snapshots"),
+            remove
+                .versions
+                .iter()
+                .map(|(v, status)| format!("v{v} {status}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    let staged = if remove.staged.is_empty() {
+        "no staged files".to_string()
+    } else {
+        format!(
+            "{} ({}) in {}",
+            crate::render::plural(remove.staged.len() as i64, "staged file", "staged files"),
+            crate::util::format_bytes_binary(remove.staged_bytes() as i64),
+            config.staging.directory
+        )
+    };
+    vec![
+        format!(
+            "drops from the catalog: unit \"{}\" ({}), {versions}",
+            remove.unit.name, remove.unit.status
+        ),
+        format!("removes from disk: {staged}"),
+        format!("{NO_TAPE_ON_RECORD} (`tapectl catalog rebuild --from-volume`)"),
+        unit_remove_folder_fact(config, &remove.unit),
+    ]
+}
+
+/// `v1, v3`.
+pub(crate) fn version_list(versions: &[i64]) -> String {
+    versions
+        .iter()
+        .map(|v| format!("v{v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn folder_is_there(unit: &crate::db::models::Unit) -> bool {
+    unit.current_path
+        .as_deref()
+        .is_some_and(|p| std::path::Path::new(p).exists())
+}
+
+/// What becomes of the unit's folder: nothing, and who registers it again.
+fn unit_remove_folder_fact(config: &Config, unit: &crate::db::models::Unit) -> String {
+    let dotfile = crate::unit::dotfile::UNIT_DOTFILE;
+    let Some(path) = unit.current_path.as_deref() else {
+        return "the catalog knows no folder of it, and touches none".to_string();
+    };
+    if !folder_is_there(unit) {
+        return format!("its folder {path} is not there now");
+    }
+    let has_dotfile = std::path::Path::new(path).join(dotfile).exists();
+    // `unit discover` reads dotfiles, and `unit init` refuses a folder that
+    // has one: each is named only where it registers this folder.
+    let watched = has_dotfile
+        && config.discovery.watch_roots.iter().any(|root| {
+            std::fs::canonicalize(root)
+                .is_ok_and(|root| std::path::Path::new(path).starts_with(root))
+        });
+    let again = match crate::collection::Roots::of(config).collection_of(Some(path)) {
+        Some(collection) => format!(
+            "`tapectl collection sync` registers it again as a new unit while it lies under \
+             collection \"{collection}\""
+        ),
+        None if watched => {
+            "`tapectl unit discover` registers it again while it lies under a watch root"
+                .to_string()
+        }
+        None if has_dotfile => format!(
+            "to register it again, remove that {dotfile} first, then run `tapectl unit init`, \
+             which refuses a folder that has one"
+        ),
+        None => "`tapectl unit init` registers it again".to_string(),
+    };
+    if has_dotfile {
+        format!("its folder {path} and the {dotfile} in it are not touched: {again}")
+    } else {
+        format!("its folder {path} is not touched: {again}")
+    }
+}
+
 /// Mark a unit as tape-only with enforcement.
 ///
 /// `force` is ADR-0008's Tier-2 confirmation for this command: it answers
@@ -1238,6 +1364,7 @@ pub fn unit_mark_tape_only(
         evidence,
         evidence_summary,
         newest_copies,
+        rests,
         change,
     } = crate::destructive::unit::plan_mark_tape_only(conn, config, unit_name)?;
 
@@ -1331,10 +1458,17 @@ pub fn unit_mark_tape_only(
             facts.push(fact);
         }
     }
+    // An import not settled (the owner's ruling of 2026-12-23): the counts
+    // above take the volumes it brought back as they stand.
+    facts.extend(rests.facts());
     if !facts.is_empty() {
         if let Some(line) = &evidence_summary {
             facts.push(line.clone());
         }
+        facts.push(format!(
+            "no command marks \"{unit_name}\" active again, and `audit` no longer says when its \
+             folder changes"
+        ));
         // `force` is the caller's OR of `--force` and the global `--yes`
         // (`cli::unit::run`, issue #348), so the line names both.
         facts.push("(`--force` or `--yes` confirms this in advance)".to_string());
@@ -2050,72 +2184,6 @@ mod checksum_mode_tests {
         assert_eq!(stored_mode(&conn, "a"), "mtime_size");
     }
 
-    #[test]
-    fn unit_init_bulk_takes_checksum_mode_from_defaults() {
-        let (conn, _tmp, paths) = harness();
-        // init-bulk derives each unit's name from its path, and a unit name
-        // may not have a dot-led segment -- so not under TempDir's `.tmpXXX`.
-        let tmp = tempfile::Builder::new().prefix("bulk").tempdir().unwrap();
-        let parent = tmp.path().join("parent");
-        for d in ["x", "y"] {
-            std::fs::create_dir_all(parent.join(d)).unwrap();
-        }
-        let mut config = Config::default();
-        config.defaults.checksum_mode = "sha256".into();
-        run(
-            &conn,
-            &paths,
-            &config,
-            &UnitCommands::InitBulk {
-                path: parent.to_string_lossy().to_string(),
-                tenant: "alice".into(),
-                tag: vec![],
-            },
-            Globals::default(),
-        )
-        .unwrap();
-        let units = queries::list_units(&conn, None, None).unwrap();
-        assert_eq!(units.len(), 2);
-        for u in units {
-            assert_eq!(u.checksum_mode, "sha256", "unit {}", u.name);
-        }
-    }
-
-    /// ADR-0012 item 365 (Q13, review 15 UX2-1): `unit init-bulk` exits 1
-    /// when a folder was refused or errored, and 0 when every folder was
-    /// registered or already is the unit at its path (a re-run).
-    #[test]
-    fn unit_init_bulk_exits_1_when_a_folder_is_refused() {
-        let (conn, _tmp, paths) = harness();
-        // Not under TempDir's dot-led `.tmpXXX`: a unit name may not have one.
-        let tmp = tempfile::Builder::new().prefix("bulk").tempdir().unwrap();
-        let parent = tmp.path().join("bulk");
-        for d in ["one", "two"] {
-            std::fs::create_dir_all(parent.join(d)).unwrap();
-        }
-        let mut config = Config::default();
-        config.defaults.checksum_mode = "sha256".into();
-        let bulk = || UnitCommands::InitBulk {
-            path: parent.to_string_lossy().to_string(),
-            tenant: "alice".into(),
-            tag: vec![],
-        };
-        let code = run(&conn, &paths, &config, &bulk(), Globals::default()).unwrap();
-        assert_eq!(code, crate::error::EXIT_SUCCESS, "both registered");
-        let code = run(&conn, &paths, &config, &bulk(), Globals::default()).unwrap();
-        assert_eq!(
-            code,
-            crate::error::EXIT_SUCCESS,
-            "a re-run: both are units already"
-        );
-        // A third folder that carries a dotfile the catalog never saw is
-        // refused by name.
-        std::fs::create_dir_all(parent.join("three")).unwrap();
-        std::fs::write(parent.join("three/.tapectl-unit.toml"), "not toml [").unwrap();
-        let code = run(&conn, &paths, &config, &bulk(), Globals::default()).unwrap();
-        assert_eq!(code, crate::error::EXIT_WARNING, "a folder refused");
-    }
-
     /// ADR-0012 item 365 (Q13, review 15 UX2-1): `unit discover` exits 1
     /// when a folder was refused or errored, and 0 on a clean scan; a
     /// skipped watch root alone stays advisory (exit 0).
@@ -2322,6 +2390,11 @@ mod mark_tape_only_consent_tests {
         assert!(
             msg.contains("`--force` or `--yes` confirms this in advance"),
             "the refusal names both flags that now reach the handler: {msg}"
+        );
+        // Review 18 UX-3: said while the answer can still be no.
+        assert!(
+            msg.contains("\nno command marks \"photos\" active again, and `audit` no longer says when its folder changes\n"),
+            "{msg}"
         );
         assert_eq!(status(&conn), "active");
     }
@@ -2708,6 +2781,53 @@ pub(crate) mod command_tests {
             (1.into(), 0.into())
         );
         assert_eq!(json["details"][0]["status"], "CHANGED");
+    }
+
+    /// An edit in the second of the snapshot is CHANGED, not BITROT: the
+    /// version's mtime has the fraction. Recorded in whole seconds, as 2.4.0
+    /// did, the two cannot be told apart, and it is still called damage.
+    #[test]
+    fn a_same_second_edit_is_changed_not_bitrot() {
+        for (then, now, status) in [
+            (
+                1_788_264_000_000_000_007_i64,
+                1_788_264_000_500_000_000,
+                "CHANGED",
+            ),
+            (
+                1_788_264_000_000_000_000,
+                1_788_264_000_500_000_000,
+                "BITROT",
+            ),
+            (
+                1_788_264_000_500_000_000,
+                1_788_264_000_500_000_000,
+                "BITROT",
+            ),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let f = tmp.path().join("f.txt");
+            std::fs::write(&f, b"HELLO").unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&f)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_nanos(now))
+                .unwrap();
+            let (conn, v1) = setup_conn_with_unit(tmp.path().to_str().unwrap());
+            insert_file_with_mtime(
+                &conn,
+                v1,
+                "f.txt",
+                5,
+                &direct_old_style_hash(b"hello"),
+                Some(0),
+            );
+            conn.execute("UPDATE file_versions SET mtime_ns = ?1", [then])
+                .unwrap();
+            let report = check_integrity(&conn, "unit1").unwrap();
+            assert_eq!(report.details[0].status, status, "{then} {now}");
+        }
     }
 
     /// ...and a size change at the recorded mtime stays SIZE_MISMATCH,

@@ -179,8 +179,8 @@ before `]`. RESTORE.sh reads the list by deleting brackets, quotes and commas an
 splitting what is left at spaces.
 
 The rules every reader keeps (tapectl's `format::FormatClaims`, at each File 0 contact of
-`restore`, `catalog rebuild`, `volume verify`, `volume read-slices`, compaction's read,
-`volume rewrite` and the adoption of a lost write, and in the chain walk on the seal;
+`restore`, `catalog rebuild`, `volume verify`, `volume read-slices`, compaction's read
+and the adoption of a lost write, and in the chain walk on the seal;
 RESTORE.sh's `check_magic` and `check_requires`):
 
 1. **Refuse what you do not know, by name.** A tape whose File 0 or seal marker lists a
@@ -289,13 +289,30 @@ and id maps only as these rows; it has no `tables/` member (§1.6). So a rebuild
 after a rebuild carries both. `catalog rebuild` takes the file table and the id map from
 this file and from nowhere else (T4.9, determined).
 
-**Its tables are exactly those `catalog rebuild` reads, plus `stage_files` and
-`stage_ids`, and nothing else** (ADR-0012 item 294): `tenants`, `units`, `snapshots`,
-`stage_sets`, `stage_slices`, `paths`, `file_versions`, `stage_files`, `stage_ids`.
-Appendix A lists their columns.
+**Its tables are exactly those `catalog rebuild` reads, plus `stage_files`, `stage_ids` and
+`snapshot_left_out`, and nothing else** (ADR-0012 item 294): `tenants`, `units`, `snapshots`,
+`stage_sets`, `stage_slices`, `paths`, `file_versions`, `stage_files`, `stage_ids`, and from
+2.5.0 `snapshot_left_out`. Appendix A lists their columns.
+
+**What 2.5.0 added, a tape states only when its writer's catalog recorded it**: when each
+version was taken (`snapshots.taken_at`); every path its snapshot left out
+(`snapshot_left_out`, whole when `snapshots.left_out_recorded` is 1); when, by which tapectl
+and with which tar command its staging was made (`stage_sets.staged_at`, `tapectl_version`,
+`tar_command`); and the keys proved to open every slice of it (`decrypt_proof`). NULL, or 0 for
+`left_out_recorded`, is "not recorded", and never a fact. So a version snapshotted before 2.5.0,
+or rebuilt from an older tape, is not dated and its list is not given, on this tape or any later
+copy. A writer never fills one in with the day of the write or its own release. Two rules follow
+for it: rows of `snapshot_left_out` are written only for a version whose list is recorded whole;
+and `staged_at` and `tar_command` only beside a `tapectl_version`, because a rebuild before 2.5.0
+put its own day in `staged_at`.
+
+**A reader takes a column or a table this file gained after 2.0.0 as "not recorded" when the
+file lacks it, and never refuses the file for it.** The tapes 2.0.0 to 2.4.0 wrote have none of
+them, and are sound.
 
 A reader refuses, naming the row, a value outside a column's allowed set; it does not
-guess.
+guess. (Text in `taken_at` or `staged_at` that is no `YYYY-MM-DD HH:MM:SS` is "not recorded",
+as an unreadable date is anywhere on a tape: no reason to refuse it.)
 
 ### 1.5 The cross-volume index (normative)
 
@@ -481,8 +498,17 @@ that left a member out or whose files failed their recorded sha256. Line 1:
 path relative to the unit's root, escaped as §1.5 escapes. **It is the heir's one
 repair** (ADR-0012 items 255, 264): given to `--paths-from` on another copy of the same
 unit and version, it restores only those paths, overwriting only them, and the list is
-rewritten with the paths still damaged, or removed. Another version or another unit is
-refused. A range is a source for the files whose slices it holds (item 260).
+rewritten with the paths still damaged, or, when none is left, removed. A list whose unit
+or version the tape does not hold is refused. A range is a source for the files whose
+slices it holds (item 260).
+
+**A unit may hold a member of that name itself** (an archived directory that once was a
+restore's). The reader tells the two apart by the unit's file table: a file there whose
+sha256 is the table's is the unit's own, and is no list. A list the reader writes lies in
+the member's place and names it too, and the member is given to `tar` last, by the run
+that finishes the list; the list is then finished with, and the unit's own file stays.
+The list of another unit or version is never added to: a restore into its directory is
+refused, `--overwrite` replaces it with a warning, and a repair leaves it alone.
 
 ### 1.8 What every Layout 3 tape declares up front (normative)
 
@@ -525,6 +551,16 @@ file_table = "tables/{uuid8}_v{version}_s{stage_set_id}.tsv"
 id_map = "tables/{uuid8}_v{version}_s{stage_set_id}.ids.tsv"
 tar_version = "{the writer's tar --version first line}"
 compression = "{gzip|xz|zstd}"      # only for a compressed staging
+staged_by_tapectl = "{version}"     # each line from here to the slices: from 2.5.0,
+snapshot_taken_at = "{RFC 3339, Z}" # and only when the writing catalog recorded it
+left_out_files = {files}
+left_out_bytes = {bytes}
+
+[[units.left_out]]                   # one for each reason and pattern
+reason = "{pattern|socket}"
+pattern = "{the exclusion pattern}" # not for a socket
+files = {files}
+bytes = {bytes}
 
 [[units.slices]]
 number = 1
@@ -544,6 +580,25 @@ The `#` notes above are for this document; they are not in the file.
   and `id_map`, the names of the staging's two texts in the envelope (§1.6); `tar_version`,
   the writer's `tar --version` first line, for a reader's diagnosis only; and
   `compression`, named only when the staging is compressed (§3.5).
+- **What the writing catalog recorded of the version** (2.5.0), after those and in this order.
+  Each is stated **only when the writing catalog recorded it**, on its own; a line that is
+  absent says nothing. A tape tapectl 2.4.0 or earlier wrote states none, and neither does a
+  staging rebuilt from one, on any later copy: such a block is byte for byte what 2.4.0 wrote.
+  The first key is a fact of the staging and the others of the snapshot, so a version
+  snapshotted before 2.5.0 and staged by 2.5.0 states the first alone.
+  - `staged_by_tapectl`: the release of the tapectl that ran tar, cut, packed and encrypted
+    these slices. File 0's `tapectl_version` is the tape writer's, which can be a later one.
+  - `snapshot_taken_at`: when `snapshot create` took the version, by the clock of the host that
+    took it, in the form of the seal's `sealed_at` (`2026-11-20T09:15:02Z`).
+  - `left_out_files` and `left_out_bytes`: how many files, and bytes of content, the snapshot
+    left out (§3.1). They are written together, and only when the whole list is recorded, so
+    `left_out_files = 0` says that the unit is the whole folder. A folder left out counts the
+    files under it; one that could not be read counts for nothing.
+  - `[[units.left_out]]`: what makes up those two totals, one table for each pattern, in the
+    patterns' bytewise order, then one for the sockets. `pattern` is the text of the exclusion
+    as it was written. They name no path: the paths are in the operator's `catalog.db` (§1.4).
+    They come before the unit's `[[units.slices]]`, and none of their keys is ever named as a
+    unit's or a slice's key is, because the shipped guides read this file by its lines.
 - **The slice list lists every slice of the staging**, 1 to N, in slice order, each with
   `size_bytes` (the plaintext length of the slice's cut, before compression, §3.4),
   `encrypted_bytes` (the tape file's length), `sha256_plain` (of the cut) and
@@ -636,7 +691,9 @@ and withholds a third:
 2. **Catalog.** With the operator or escrow key, `catalog rebuild --from-volume`
    reconstructs everything the catalog knew about this write at staging time: volume
    identity, units, snapshots, the slice map and plaintext hashes, tenant ownership, each
-   stage set's recorded recipient list, the per-file index, the file tables and the id
+   stage set's recorded recipient list, when each version was taken, what its snapshot left
+   out and which tapectl staged it (tapes written by 2.5.0 or later, for a version that has
+   them recorded), the per-file index, the file tables and the id
    maps (§1.4). A rebuild from one tape of a span records what that tape shows: every
    slice of the staging, and positions only for its own.
 3. **Never on the tape:** where the cartridge is, whether it has been verified and when,
@@ -717,7 +774,9 @@ the list it reads the names against the wrong directory and exits 2 (measured).
 
 **What the snapshot leaves out** (D14; items 252, 270). tapectl's matcher is the only one:
 tar is given the exact list. A snapshot records and reports what each exclusion pattern
-left out, and `init` writes an empty list. **Sockets are left out of every unit** and
+left out, and `init` writes an empty list. From 2.5.0 the tape says it too: the count and size
+for each pattern in the unit's MANIFEST block (§1.9), every path in the operator's `catalog.db`
+(§1.4). **Sockets are left out of every unit** and
 reported with the reason "socket": tar skips a socket at exit 0, so a listed socket would
 have no member. FIFOs and device nodes are kept.
 
@@ -859,10 +918,15 @@ in `[defaults]`, an archive set or a unit's dotfile, the most specific winning, 
   bytes. **Determined** (the coordinator's, from T0.5's measurement, with a margin): the
   format states the worst growth of each of gzip, xz and zstd as **0.1% of `slice_size`
   plus 64 KiB**.
-- **The check at staging.** Staging decodes every slice it has just packed and compares
-  the sha256 of the decoded bytes with the cut's `sha256_plain`, both taken as the bytes
-  pass, before the bytes go on; a difference refuses the staging. Item 253's "each file's
-  sha256 from the bytes that go to tape" holds through it.
+- **The check at staging.** Staging reads every slice back, packed or not, before it is kept:
+  the slice's ciphertext is decrypted in memory as it passes to its file, decoded when it is
+  packed, and its length and sha256 compared with the cut's `size_bytes` and `sha256_plain`; a
+  difference refuses the staging. (Before 2.5.0 only a packed slice was decoded, before its
+  encryption.) The payload is opened with the file key the encryption drew, and the header must
+  hold one stanza for each recipient and give that key to each secret key file of the host;
+  `decrypt_proof` (A.4) names those. No secret of the escrow key is on a host, so that its
+  stanza opens is proved only by a use of the paper key. Item 253's "each file's sha256 from
+  the bytes that go to tape" holds through it.
 - **A decompressor's exit status is never the verdict** (invariant 6): BusyBox `unxz`
   exits 0 after writing wrong bytes, and on a slice whose first age chunk is damaged it
   exits 0 on empty input (T0.5). A slice's decoded length against `size_bytes`, its
@@ -1245,39 +1309,31 @@ made (T0.7). So one run across the swap is the way to read a unit whole; a later
 another tape adds that tape's files and leaves alone the ones already restored and
 checked, and the hard-linked names it could not make are restored by the repair (§1.7).
 
-### 5.4 A range in `volume rewrite` and in compaction (normative; D21)
+### 5.4 A range in compaction (normative; D21)
 
 Item 133's refusal of a volume that holds a range is superseded (item 288): most full tapes
-hold one. D21, as ratified (item 290): **a rewrite or a compaction carries a volume's live
+hold one. D21, as ratified (item 290): **a compaction carries a volume's live
 slices as they are, by ciphertext, in slice order; the new volume's block for that staging
 lists every slice of it and gives positions to the ones this volume holds, exactly as a
-range written from staging does; whether a slice is live is its version's state; `volume
-rewrite`'s typed consent names every version of which the volume is the only holder of some
-slice.**
+range written from staging does; whether a slice is live is its version's state.** (D21
+ruled the same for `volume rewrite`, removed in 2.5.0 with its typed consent.)
 
 What follows is the coordinator's determination under it (the plan's T5.3):
 - **What is carried.** Every slice the source holds a `written` position of, in a
   `completed` or a `range` row, whose version is neither reclaimable nor purged. A source's
   `range` row is carried as the one run it is.
-- **The destination's plan** is §5.3's, held at or below the fill ceiling (item 142: a
-  rewrite may hold a unit's only copy, and never plans past the ceiling). The slices are
-  written as the run they were read as; the stagings keep the source's order.
+- **The destination's plan** is §5.3's. The slices are written as the run they were read
+  as; the stagings keep the source's order. The plan is the same whether the source is
+  still sealed (another cartridge) or retired and erased (its own).
 - **Two sources that hold runs of one staging** go onto one destination only when their
   runs join into one unbroken run. Otherwise they are not paired, and a pairing asked for
   by hand is refused, naming the staging.
 - **The destination's rows** come from confirm's split (§5.3): a carried range stays a
   range, and two runs that join into the whole staging become a whole copy.
-- **The hold of a rewrite is tested for each slice** (T5.1, determined): a staged slice of
-  a staging the rewrite staged is held while the rewrite is open and no eligible volume
-  holds that slice at a `written` position in a `completed` or `range` row that was read
-  back in full. The rewrite closes when every slice it staged passes that test.
 - **An early warning on the destination** leaves a range there: the slices not taken stay
-  staged and held, the rewrite stays open, and the stop names the ordinary `volume write`
-  with a full readback that writes them to another cartridge.
+  staged, and the next ordinary `volume write` puts them on another cartridge.
 - **`compact-finish` retires the source** only when every live slice the source holds,
   in either kind of row, is held by another eligible volume.
-- **The consent's facts** say, for a version of which the source holds some slices, which
-  slices, and name the volumes that hold the rest.
 
 ---
 
@@ -1348,8 +1404,13 @@ reader zero-fills a lost slice, and none passes `--ignore-zeros`** (item 264).
   `--no-file-check` (D16).
 - **tar's command line** (T4.8, determined): `--extract --file=- --directory=<destination>
   --numeric-owner --preserve-permissions --xattrs --acls --delay-directory-restore`, and
-  `--keep-old-files`, or `--overwrite` when the restore was given `--overwrite`; never `--ignore-zeros`, never
-  `--absolute-names`; with `LC_ALL=C` and without `TAR_OPTIONS` or `POSIXLY_CORRECT`. What
+  `--keep-old-files` unless the restore was given `--overwrite`; never `--ignore-zeros`, never
+  `--absolute-names`, and never tar's own `--overwrite`, which writes into the old file and so
+  changes every other name of it, outside the destination too (the owner's ruling of 2026-12-25,
+  ADR-0012 item 371). GNU tar's default, RESTORE.sh's as well, removes the old name and makes the
+  file. For a restore given `--overwrite` tapectl first opens the folders of the destination that
+  a member goes into and that lack owner write; tar gives each its recorded mode as it ends, and
+  one the unit does not name gets its own back; with `LC_ALL=C` and without `TAR_OPTIONS` or `POSIXLY_CORRECT`. What
   tar could not set it says, and tapectl repeats it. The reader's tar is not held to the
   writer's floor. `--delay-directory-restore` makes GNU tar set every folder's mode and
   time as it ends. The stream is in byte order, so a sibling can stand between a folder
@@ -1487,8 +1548,24 @@ clears a `TAR_OPTIONS` in the heir's environment.
   restored directory holds a damaged-file list (§1.7) of the same unit and version, a whole
   restore of that unit continues it: only the files this tape holds whole that do not pass
   their sha256 are fed, a file that passes is never rewritten, and the list is rewritten.
+  Under `--no-file-check` nothing says which files pass, so every listed path is fed again,
+  and a listed path the file table lacks stays on the list and leaves the run INCOMPLETE
+  (with the check it leaves the list).
   A hard-linked name whose own member was not read is made from its first name when that is
   on disk, as tar makes it.
+- **A destination that is not empty and holds no such list** is refused without
+  `--overwrite`. A restore of several units is refused before any of them is touched. With
+  no file of the list's name anywhere under `--to` it is refused at once. Otherwise each
+  unit's directory that is not empty and holds no list of that unit and version is judged:
+  its files are hashed against the file table (under `--no-file-check` too, so the refusal
+  can take as long as reading them), and the refusal says of each whether it is whole, not
+  whole, or holds another restore's list. It prints one command for the units that are not
+  whole (with `--overwrite`) and one for the units left: those with a list, and those whose
+  directory is missing or empty, which are not begun. When all are whole it prints none.
+- **The way on from an INCOMPLETE run** is printed as a command, quoted for the shell: the
+  repair (§1.7), one for each unit. After a run with `--no-file-check` it is the restore
+  without that flag and with `--overwrite`, which checks every file and then names the
+  repair.
 - **The tool check** for each mode is drawn from one table, before the first tape read. The
   decompressor is checked for a unit that states compression, and only for such a unit.
 - **After a restore** it prints the damaged-file list, the id map of each unit restored,
@@ -1523,6 +1600,10 @@ command either text gives is run as written by a test, or it is not in the text.
   measured with that binary (D13) and written into File 1 and the guide;
 - how to tell a compressed unit, which tool reads each algorithm and which package holds
   it, and the manual path for one;
+- the last resort when no copy of any envelope reads and the key still opens the slices:
+  the front index gives the data slices, a slice whose first member is the unit's root
+  begins a unit, and one `tar` run restores its slices in order; nothing checks the files
+  after it but each slice's own sha256;
 - the one repair (§1.7); per-unit directories; the right route for each key holder; only
   messages `age` prints (#522, #523, #526).
 
@@ -1569,8 +1650,7 @@ From Layout 2, by ADR-0012 items 241, 242, 258, 264, 267, 283 and 288, and D10:
 - **The opt-in to spanning** (item 82): `allow_spanning`, `writes.may_span` and the block's
   `may_span = true` line; and with them a spannable set as a kind of staging and a "span
   tape" as a kind of tape (items 121, 124, 125).
-- **Item 133's refusal** of a volume that holds a range in `volume rewrite` and compaction
-  (§5.4).
+- **Item 133's refusal** of a volume that holds a range in compaction (§5.4).
 - **The three generations of the on-tape `catalog.db`** (item 258(d)): one generation
   (§1.4).
 - **Layout 2's seal rule S3**, a seal with no `ended_after` read as full (§5).
@@ -1609,7 +1689,9 @@ ratified, item 290; items 287 and 288; the plan's determinations under D9).
   refused by name. **Determined** (T3.1): the value is `0x54504354` ("TPCT", 1414546260,
   `db::APPLICATION_ID`); a database with another nonzero id is refused as not a catalog of
   tapectl's. The baseline's `user_version` is 1, and the on-tape `catalog.db` copies it, so
-  that stamp reads 1 on every Layout 3 tape (it read 41 on the last Layout 2 tapes).
+  that stamp reads 1 on a Layout 3 tape 2.0.0 to 2.4.0 wrote (it read 41 on the last Layout 2
+  tapes) and 2 from 2.5.0 (A.5). Nothing reads the number: a reader probes the file's tables
+  and columns.
 - Until `v2.0.0` is tagged the baseline is edited in place; no migration 002 is written.
   After the tag it is frozen and changes are numbered migrations again.
 
@@ -1687,19 +1769,26 @@ fields and the one insert that still writes them.
 ### A.4 The on-tape `catalog.db` (§1.4; item 294)
 
 Exactly the tables `catalog rebuild` reads (`db::ontape_catalog`, generation 3), plus
-`stage_files` and `stage_ids`, and nothing else:
+`stage_files`, `stage_ids` and `snapshot_left_out`, and nothing else. The columns and the table
+marked 2.5.0 are absent from every tape written before it; a reader takes one the file lacks as
+"not recorded" (§1.4):
 
 | Table | Columns |
 |---|---|
 | `tenants` | `id`, `name` |
 | `units` | `id`, `uuid`, `name`, `tenant_id`, `status` |
-| `snapshots` | `id`, `unit_id`, `version`, `snapshot_type`, `source_path`, `total_size`, `file_count` |
-| `stage_sets` | `id`, `snapshot_id`, `slice_size`, `num_slices`, `stream_bytes` (1.x `total_dar_size`, renamed by D11), `total_encrypted_size`, `key_fingerprints`, `compression`, `compression_level`, `tar_version` |
+| `snapshots` | `id`, `unit_id`, `version`, `snapshot_type`, `source_path`, `total_size`, `file_count`; 2.5.0: `taken_at`, `left_out_recorded` (0 or 1) |
+| `snapshot_left_out` (2.5.0) | as A.3, for the versions here whose `left_out_recorded` is 1 |
+| `stage_sets` | `id`, `snapshot_id`, `slice_size`, `num_slices`, `stream_bytes` (1.x `total_dar_size`, renamed by D11), `total_encrypted_size`, `key_fingerprints`, `compression`, `compression_level`, `tar_version`; 2.5.0: `staged_at`, `tapectl_version`, `tar_command`, `decrypt_proof` (a JSON array of public keys) |
 | `stage_slices` | `id`, `stage_set_id`, `slice_number`, `size_bytes`, `encrypted_bytes`, `sha256_plain`, `sha256_encrypted`, `continues` |
 | `paths` | `id`, `unit_id`, `path` |
 | `file_versions` | `snapshot_id`, `path_id`, `kind` (0 dir, 1 regular, 2 symlink, 3 special), `size_bytes`, `mtime_ns`, `sha256` (32 bytes or NULL), `link_target`; primary key `(snapshot_id, path_id)`, `WITHOUT ROWID` |
 | `stage_files` | as A.3, for the stagings this tape holds a slice of |
 | `stage_ids` | as A.3, for the same stagings |
+
+`file_versions.mtime_ns` is Unix time in nanoseconds. From 2.5.0 its value has the
+fraction the source's filesystem keeps; 2.4.0 and before wrote the same column in whole
+seconds. A reader takes a whole-second value and one inside that second as the same time.
 
 `paths` has no `UNIQUE(unit_id, path)` index, no full-text index and no triggers. Layout
 2's generation-1 and generation-2 `files` table is not carried (item 258(d)).
@@ -1708,6 +1797,22 @@ The on-tape `stage_sets` and `stage_slices` carry the columns the main catalog g
 (`compression`, `compression_level`, `tar_version`, `continues`), so that a rebuild reads
 every fact of a staging from this one file (ADR-0012 item 295). The MANIFEST still states
 `compression`, `tar_version` and `continues` (§1.9), for the heir.
+
+### A.5 Migration 002 (2.5.0)
+
+The first numbered migration. A.1 to A.3 describe the baseline, which stays as it is; 002
+(`src/db/migrations/002_marks_and_floors.sql`) then changes the main catalog so. It rebuilds no
+table and changes no kept row. The on-tape `catalog.db` carries the `snapshots` and `stage_sets`
+columns below from the same release (A.4).
+
+| | |
+|---|---|
+| New table | `pending_marks`: what waits for the operator (an import not settled, the volumes it brought back, a version a rebuild could not take as the catalog's) |
+| New columns | `encryption_keys.secret_on_host`; `snapshots.taken_at`, `snapshots.left_out_recorded`; `stage_sets.tapectl_version`, `stage_sets.decrypt_proof`. In a row from before, each reads "not recorded" (NULL, or 0 for `left_out_recorded`) |
+| Held by the schema | one operator tenant; one escrow key; one open mount a cartridge; a volume label that is one name |
+| Gone | `pending_rewrites`, `pending_rewrite_sets` (`volume rewrite` left in 2.5.0). An unfinished rewrite's row becomes an `events` row, `rewrite_left_unfinished` |
+
+A catalog that already breaks one of the four rules is refused by name and left at schema 1.
 
 ## Appendix B. #562's rules, each with the section that carries it
 

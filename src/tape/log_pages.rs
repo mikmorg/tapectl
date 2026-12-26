@@ -1116,6 +1116,28 @@ pub(crate) mod tests {
         all.into_iter().map(|(p, (b, t))| (p, b, t)).collect()
     }
 
+    /// The mhvtl fixture's page 0x2E bytes with the flags `codes` raised:
+    /// 64 parameters of five bytes (code, control, length, value) after the
+    /// four-byte header, the flag in the value byte's bit 0.
+    pub(crate) fn fixture_bytes_0x2e_raising(codes: &[u16]) -> Vec<u8> {
+        let mut bytes = fixture_pages()
+            .into_iter()
+            .find(|(p, _, _)| *p == 0x2e)
+            .unwrap()
+            .1
+            .to_vec();
+        for code in codes {
+            let value_at = 4 + (*code as usize - 1) * 5 + 4;
+            assert_eq!(
+                u16::from_be_bytes([bytes[value_at - 4], bytes[value_at - 3]]),
+                *code,
+                "positive control: the fixture lists parameter {code} in order"
+            );
+            bytes[value_at] = 1;
+        }
+        bytes
+    }
+
     /// The live `sg_logs --page=0` output — its first line is the INQUIRY
     /// identity header sg_logs prints without `--raw`.
     const PAGE_00_LIVE: &str =
@@ -1383,7 +1405,7 @@ pub(crate) mod tests {
             ]
         );
 
-        let report = crate::db::maintenance::db_fsck(&conn, false, false).unwrap();
+        let report = crate::db::maintenance::db_fsck(&conn).unwrap();
         assert!(report.integrity_ok, "integrity_check on a fresh catalog");
         assert!(report.issues.is_empty(), "{:?}", report.issues);
     }

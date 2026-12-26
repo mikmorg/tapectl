@@ -161,6 +161,9 @@ const TABLE: &[(&[&str], Verdict)] = &[
     // It was fenced with its siblings anyway (`db.rs` as a whole was outside
     // #241's file scope), never fixed here, only moved out of `Excluded`.
     (&["db", "import"], Verdict::Honours),
+    // Lists what it would settle and asks nothing; proven in
+    // `tests/cli_smoke.rs` (`settle_needs_the_operators_word`).
+    (&["db", "settle-import"], Verdict::Honours),
     (&["db", "stats"], Verdict::ReadOnly),
     // Issue #430: a cleaning is recorded as an event on the drive; `--dry-run`
     // reports what it would record (the cartridge named or found in the
@@ -240,11 +243,9 @@ const TABLE: &[(&[&str], Verdict)] = &[
     (&["report", "dirty"], Verdict::ReadOnly),
     (&["report", "events"], Verdict::ReadOnly),
     (&["report", "failed-stages"], Verdict::ReadOnly),
-    (&["report", "fire-risk"], Verdict::ReadOnly),
     (&["report", "health"], Verdict::ReadOnly),
     (&["report", "needs"], Verdict::ReadOnly),
     (&["report", "reclaimable"], Verdict::ReadOnly),
-    (&["report", "tape-only"], Verdict::ReadOnly),
     (&["report", "verify-status"], Verdict::ReadOnly),
     (
         &["restore", "file"],
@@ -332,16 +333,6 @@ const TABLE: &[(&[&str], Verdict)] = &[
             ],
         },
     ),
-    (
-        &["unit", "init-bulk"],
-        Verdict::Refuses {
-            probe_args: &[
-                "/tmp/tapectl-dry-run-contract-nonexistent",
-                "--tenant",
-                "nonexistent-tenant",
-            ],
-        },
-    ),
     (&["unit", "list"], Verdict::ReadOnly),
     (
         &["unit", "mark-tape-only"],
@@ -349,17 +340,12 @@ const TABLE: &[(&[&str], Verdict)] = &[
             probe_args: &["nonexistent-unit"],
         },
     ),
+    (&["unit", "remove"], Verdict::Honours),
     (&["unit", "rename"], Verdict::Honours),
     (&["unit", "info"], Verdict::ReadOnly),
     (&["unit", "tag"], Verdict::Honours),
     (
         &["volume", "abort"],
-        Verdict::Refuses {
-            probe_args: &["NOSUCHVOL"],
-        },
-    ),
-    (
-        &["volume", "compact"],
         Verdict::Refuses {
             probe_args: &["NOSUCHVOL"],
         },
@@ -376,18 +362,6 @@ const TABLE: &[(&[&str], Verdict)] = &[
             probe_args: &["NOSUCHVOL"],
         },
     ),
-    (
-        &["volume", "compact-write"],
-        Verdict::Refuses {
-            probe_args: &["--to", "NOSUCHVOL"],
-        },
-    ),
-    // Issue #483: `volume rewrite SRC --label NEW --dry-run` runs the
-    // catalog-only plan (the same function the real run starts with) and
-    // shows the consent it would need, touching nothing -- proven by
-    // `volume::rewrite::tests::a_dry_run_plan_changes_nothing`. `--resume`
-    // refuses it as the first statement of the arm.
-    (&["volume", "rewrite"], Verdict::Honours),
     (&["volume", "deposit", "add"], Verdict::Honours),
     (&["volume", "deposit", "list"], Verdict::ReadOnly),
     (&["volume", "deposit", "remove"], Verdict::Honours),

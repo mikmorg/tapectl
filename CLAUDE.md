@@ -47,10 +47,11 @@ Rules that outlived the history:
   format to home2's older tools (item 273). Weigh a format choice by what one slice gives
   the stock tools alone, with no file table.
 - **The recorded tapes** (`tests/fixtures/recorded-2.0.0/` and, from 2.2.0, `recorded-2.2.0/`,
-  read by `tests/recorded_tape.rs` and `tests/recorded_tape_2_2_0.rs` in plain `cargo test`;
-  #552, ADR-0012 item 336): tapes 2.0.0 (X25519) and 2.2.0 (post-quantum) wrote on mhvtl,
+  and from 2.5.0 `recorded-2.5.0/`, two tapes with one unit across them, item 371; read by
+  `tests/recorded_tape.rs`, `recorded_tape_2_2_0.rs` and `recorded_tape_2_5_0.rs` in plain `cargo test`;
+  #552, ADR-0012 item 336): tapes 2.0.0 (X25519), 2.2.0 and 2.5.0 (post-quantum) wrote on mhvtl,
   restored, rebuilt and verified by every later build, each one's own RESTORE.sh included. A
-  build that cannot read one is a format break, the CTO's decision; neither is ever re-recorded
+  build that cannot read one is a format break, the CTO's decision; none is ever re-recorded
   to make a test pass.
 - **Prove a RESTORE.sh change** in the `tapectl-u26` container (`/scratch/tapectl-u26`) as
   uid 1000, and in a PR's CI: Ubuntu 26.04's uutils hang on `tail -c 1 <fifo` and enlarge
@@ -123,7 +124,7 @@ production slowdown passed a correctness suite. All ungated:
 ```bash
 cargo test --lib cost_budget        # tape motions per read path, FakeTape at 150-slice scale
 cargo test --test catalog_budget    # statements and full-table scans per catalog command
-cargo test --test pass_budget       # sha256 bytes and staging reads per write / stage create
+cargo test --test pass_budget       # sha256 bytes and staging reads per write / stage create (four layers)
 ```
 
 A budget pin moves only on purpose, with the reason in the commit message; a pin that
@@ -198,7 +199,7 @@ TAPECTL_MHVTL=1 bash scripts/upgrade-mhvtl.sh \
 **Layout 3's on-tape bytes are held twice in plain `cargo test`:** `tests/on_tape_golden.rs`
 pins every plaintext file and envelope text a build generates (File 0, File 1, RESTORE.sh by
 sha256, MANIFEST, the front index, the seal, RECOVERY.md, the file table and id map), and
-`tests/recorded_tape.rs` and `tests/recorded_tape_2_2_0.rs` read the tapes 2.0.0 and 2.2.0 wrote
+`tests/recorded_tape.rs`, `recorded_tape_2_2_0.rs` and `recorded_tape_2_5_0.rs` read the tapes 2.0.0, 2.2.0 and 2.5.0 wrote
 (rebuild, restores, verify, and each tape's own RESTORE.sh under the heir harness).
 
 **The heir path's only test with real tools is the mhvtl gate** (ADR-0012 item 70,
@@ -207,7 +208,7 @@ main job has no age CLI); only the gate's RESTORE.sh legs (`heir_*`) and home2's
 proof run it with the real `age`, `mt`, `tar` and decompressors. (`tests/recorded_tape_2_2_0.rs`
 also decrypts that tape's envelopes and a slice with a real age ≥ 1.3 when one is on PATH; it
 skips loudly without one, and fails instead under `TAPECTL_REQUIRE_HEIR_TOOLS=1`; CI's heir job installs the pinned
-age v1.3.2 and runs it that way, with `heir_restore` and `heir_restore_s6`, item 339.) A release is not proven on
+age v1.3.2 and runs it that way, with `heir_restore`, `heir_restore_s6` and `file1_as_written`, item 339.) A release is not proven on
 the heir path until the gate has run; each run record names the age version it used
 (`age --version`). The gate has one heir leg per RESTORE.sh mode (`heir_*`), each
 compression included (`heir_gzip_*`, `heir_xz_*`, `heir_zstd_*`). The gate's Rust legs pass only when every test they name ran and
@@ -222,7 +223,7 @@ said `ok`, and a gate run turns an on-media skip into a failure (#471).
 - **Database** (`src/db/`): SQLite with WAL mode, forward-only numbered migrations, full audit trail; `ontape_catalog.rs` is the operator envelope's `catalog.db` — schema, generation probe, read and write in one place; `maintenance.rs` is `db backup`, `db import` and `db fsck` (item 347 A6)
 - **Unit management** (`src/unit/`): archival entities tracked via `.tapectl-unit.toml` dotfiles in each directory
 - **tar** (`src/tar/`): the GNU tar writer (`writer.rs`), the pax stream reader and its checks (`pax.rs`, `stream.rs`), the version probe (`probe.rs`)
-- **Staging** (`src/staging/`): sha256 beside tar's single read of the source; the stream cut at member starts into slices (`cut.rs`), each compressed alone (`pack.rs`) and age-encrypted in memory (no plaintext on the staging device, #370); the file table and id map (`files.rs`); `release.rs` is the policy gate in front of `clean_staging`, shared by `collection run`, `volume write` and `volume resume` (#440); `post_seal.rs` is the follow-through after a seal, the move then the release, written once and called by `volume write`, `volume resume`, `volume rewrite` and `collection run` (item 343; the CLI only prints what it did)
+- **Staging** (`src/staging/`): sha256 beside tar's single read of the source; the stream cut at member starts into slices (`cut.rs`), each compressed alone (`pack.rs`) and age-encrypted in memory (no plaintext on the staging device, #370), then read back before it is kept: decrypted with the file key noted at encryption, decoded, hashed and compared with its cut, one thread a stage (`reread.rs`; the header's half is `crypto/sealing.rs`); the file table and id map (`files.rs`); `release.rs` is the policy gate in front of `clean_staging`, shared by `collection run`, `volume write` and `volume resume` (#440); `post_seal.rs` is the follow-through after a seal, the move then the release, written once and called by `volume write`, `volume resume` and `collection run` (item 343; the CLI only prints what it did)
 - **Volume management** (`src/volume/`): Layout 3's self-describing layout (`volume-format-v3.md`), the typestate write session (`session.rs`), the write family's one request per command (`request.rs`: `InitRequest`/`WriteRequest`/`ResumeRequest`, one `WriteFlags`, and `WriteDrive`, the drive or a `Store` (item 343); `volume_init`/`volume_write`/`volume_resume` are the only entry points), Layout build/materialize (`build.rs`), front-index/seal/ID-thunk parsers (`format.rs`), the tape map (`tape_map.rs`: File 0, the front index and the seal read and judged by §1.2 in one place, rule 6 spelled once, item 343; held by `tests/tape_map_owns_its_reads.rs`), `MANIFEST.toml` in both directions (`manifest.rs`), envelope read-back (`envelope.rs`), the heir's RESTORE.sh (`src/volume/heir/`), tapectl's one restore reader (`restore/`; one request per command: `restore` takes a `RestoreRequest` for a unit or a file, `restore_units` a `RestoreSetRequest` for a volume's units, and both reach the drive through `RestoreDrive`, item 347 A2), catalog rebuild (`rebuild.rs`), raw dump (`raw.rs`), verify and identify (`verify.rs`), read-slices and compaction (`recovery.rs`), the quarantine family (`quarantine.rs`) and the catalog's per-volume queries (`recorded.rs`), each moved out of `write.rs` by item 347 A5 (their events keep `tapectl::volume::write` as their log target)
 - **Tape I/O** (`src/tape/`): kernel st driver via ioctl, fixed 512KB block mode; `contact_runner.rs` (with its sealed `sweep.rs`) owns every drive contact: the contact row, the open at the MAM read, the one post-command health sweep, the health record and the phase timings. A read path opens its drive only through `ReadCheck` (the no-medium check, then the pre-store MAM read, then the read-only store; held by `only_the_read_check_opens_a_read_paths_drive`, item 347 A1). A command supplies its in-contact body and its kind of contact, never opens, closes or sweeps a contact itself (held by `only_the_contact_runner_opens_closes_and_sweeps`). Every contact closes, then sweeps (#650 D1, ADR-0012 item 345): the runner closes the slot family's contacts too, so an entry point never calls `finish_result`
 - **Crypto** (`src/crypto/`): age multi-recipient encryption, per-tenant key isolation

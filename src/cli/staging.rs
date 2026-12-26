@@ -3,6 +3,7 @@ use rusqlite::{params, params_from_iter, Connection};
 use crate::cli::Globals;
 use crate::config::{Config, TapectlPaths};
 use crate::error::{Result, TapectlError};
+use crate::policy::only_copy::{staged_only_copies, OnlyCopy};
 use crate::staging::clean;
 
 /// What `stage clean` releases: its flags.
@@ -15,9 +16,10 @@ pub struct CleanArgs {
     /// retain for being below its copy floor (the larger of its policy's
     /// min_copies and the sum of its copies_at targets, times the tape-only
     /// multiplier for a tape-only unit). It never releases a set a live
-    /// write session or a pending `volume rewrite` is using. Without
-    /// `--unit` it also keeps a set an interrupted write session or a span
-    /// in progress still needs; name its unit (and version) to release it.
+    /// write session is using. Without `--unit` it also keeps a set an
+    /// interrupted write session or a span in progress still needs; name its
+    /// unit (and version) to release it. It asks before it deletes slices
+    /// that may be the only copy of their data; `--yes` answers.
     #[arg(long)]
     pub force: bool,
 
@@ -185,7 +187,10 @@ fn release_scope(ids: &[i64], version: Option<i64>) -> clean::CleanScope<'_> {
 /// Lines naming each retained unit and its shortfall, for both the
 /// human-readable report and the JSON `"retained"` array. Factored out so a
 /// test can assert on the exact wording without scraping `println!` output.
-fn retention_notice(under_copied: &[UnderCopiedUnit]) -> String {
+///
+/// `--force` is never offered without saying whose slices may be the only
+/// copy of their data (`only`, [`crate::policy::only_copy`]).
+fn retention_notice(under_copied: &[UnderCopiedUnit], only: &[OnlyCopy]) -> String {
     // A real plural (ADR-0012 item 212), the pronouns with it.
     let mut msg = if under_copied.len() == 1 {
         "retained 1 unit below its policy's copy floor -- not cleaned; releasing it now \
@@ -206,8 +211,76 @@ fn retention_notice(under_copied: &[UnderCopiedUnit]) -> String {
             "  {}: {}/{} copies\n",
             u.unit_name, u.copies, u.min_copies
         ));
+        for o in only.iter().filter(|o| o.unit == u.unit_name) {
+            msg.push_str(&format!("    {}\n", o.sentence()));
+        }
     }
     msg
+}
+
+/// Each staged set in scope that a bare `stage clean` left for its writes'
+/// sake, with why and what comes next: one line a set, and with it, where
+/// `--force` would delete what may be the only copy, that. The sets kept for
+/// the copy floor, for a live session and for a span have lines of their own.
+fn kept_unwritten_notice(
+    conn: &Connection,
+    unit_scope: Option<&[i64]>,
+    version: Option<i64>,
+    only: &[OnlyCopy],
+) -> Result<String> {
+    use crate::staging::clean::ReleaseBlocker;
+    let sets: Vec<(i64, i64, String, i64)> = conn
+        .prepare(
+            "SELECT ss.id, u.id, u.name, s.version
+               FROM stage_sets ss
+               JOIN snapshots s ON s.id = ss.snapshot_id
+               JOIN units u ON u.id = s.unit_id
+              WHERE ss.status = 'staged' AND (?1 IS NULL OR s.version = ?1)
+              ORDER BY u.name, s.version, ss.id",
+        )?
+        .query_map(params![version], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<std::result::Result<_, _>>()?;
+    let mut msg = String::new();
+    for (id, unit_id, unit, version) in sets {
+        if unit_scope.is_some_and(|ids| !ids.contains(&unit_id)) {
+            continue;
+        }
+        let word = crate::unit::shell_word(&unit);
+        let force = format!("`tapectl stage clean --unit {word} --version {version} --force`");
+        let why = match clean::release_blocker(conn, id)? {
+            ReleaseBlocker::NeverWritten => "it is staged and not yet written: `tapectl volume \
+                 write <LABEL>` writes it"
+                .to_string(),
+            ReleaseBlocker::Interrupted { volume_label } => {
+                let label = volume_label.unwrap_or_else(|| "<LABEL>".to_string());
+                format!(
+                    "its write to volume \"{label}\" was interrupted, and `tapectl volume resume \
+                     {label}` continues it from these slices"
+                )
+            }
+            ReleaseBlocker::Abandoned {
+                reconfirm_on: Some(label),
+            } => format!(
+                "its write to volume \"{label}\" was aborted after its seal: `tapectl volume \
+                 verify {label}`, then `tapectl volume resume {label}`, counts that tape from \
+                 these slices"
+            ),
+            ReleaseBlocker::Abandoned { reconfirm_on: None } => {
+                "an aborted or failed write of it still holds it".to_string()
+            }
+            ReleaseBlocker::None
+            | ReleaseBlocker::SlicesShort { .. }
+            | ReleaseBlocker::WriteInFlight { .. } => continue,
+        };
+        msg.push_str(&format!("  stage set {id} ({unit} v{version}) kept: {why}"));
+        match only.iter().find(|o| o.stage_sets.contains(&id)) {
+            Some(o) => msg.push_str(&format!(". {}; {force} deletes them\n", o.sentence())),
+            None => msg.push_str(&format!("; to release it all the same: {force}\n")),
+        }
+    }
+    Ok(msg)
 }
 
 /// `[{"stage_set_id": N, "slices": [..]}, ..]` for a report's per-slice
@@ -260,7 +333,7 @@ pub fn clean(
     let Globals {
         json: json_output,
         dry_run,
-        ..
+        yes: assume_yes,
     } = globals;
     let CleanArgs {
         force,
@@ -337,6 +410,11 @@ pub fn clean(
     // keeps the sets an interrupted session or a span in progress still
     // needs; `--unit` naming them releases them. Read before the release.
     let mut kept_resumable: Vec<clean::KeptResumable> = Vec::new();
+    // The staged slices in scope that may be the only copy of their data,
+    // read before the release: `--force` asks when it deletes one (the owner's
+    // ruling of 2026-12-25), and the lines for what is kept say so beside
+    // every `--force` they name.
+    let only_copies = only_copies_in(conn, &named_ids, *version)?;
     let (mut report, retained): (clean::CleanReport, Vec<UnderCopiedUnit>) = if *force {
         let scope = match unit_scope {
             Some(ids) => release_scope(ids, *version),
@@ -345,6 +423,26 @@ pub fn clean(
                 clean::CleanScope::WholeKeepingResumable
             }
         };
+        let kept: Vec<i64> = kept_resumable.iter().map(|k| k.stage_set_id).collect();
+        let mut goes = Vec::new();
+        for only in &only_copies {
+            let mut stays = false;
+            for set in &only.stage_sets {
+                stays |= kept.contains(set) || !clean::live_session_labels(conn, *set)?.is_empty();
+            }
+            if !stays {
+                goes.push(only);
+            }
+        }
+        if !goes.is_empty() {
+            let facts: Vec<String> = goes.iter().map(|o| format!("{}.", o.sentence())).collect();
+            crate::cli::consent::confirm("delete these staged slices", &facts, assume_yes)?;
+        }
+        if assume_yes {
+            for only in goes {
+                eprintln!("warning: {}. Deleting them now", only.fact());
+            }
+        }
         (clean::clean_staging(conn, config, true, scope)?, Vec::new())
     } else {
         let candidates = staged_release_candidate_units(conn, unit_scope)?;
@@ -428,16 +526,6 @@ pub fn clean(
                     "stage_set_id": id,
                     "volumes": labels,
                 })).collect::<Vec<_>>(),
-                // Issue #483: stage sets a pending `volume rewrite`
-                // holds (they may be the only copy until its new
-                // volume has passed a full readback), never
-                // released, `--force` or not.
-                "held_by_pending_rewrite": report.held_by_pending_rewrite.iter().map(|(id, hold)| serde_json::json!({
-                    "stage_set_id": id,
-                    "source": hold.source,
-                    "destination": hold.destination,
-                    "resume": hold.resume_command(),
-                })).collect::<Vec<_>>(),
                 // Issue #262: units whose staged bytes were
                 // retained because they have not met their copy
                 // floor. Always present (empty when nothing was
@@ -504,13 +592,8 @@ pub fn clean(
                 labels.join(", ")
             );
         }
-        // Issue #483 (ADR-0012 2026-10-19 item 106): a pending
-        // rewrite's staged slices may be the only copy of a unit.
-        for (id, hold) in &report.held_by_pending_rewrite {
-            println!("  {}", hold.describe(*id));
-        }
         for kept in &kept_resumable {
-            println!("  {}", kept_resumable_line(kept));
+            println!("  {}", kept_resumable_line(kept, &only_copies));
         }
         // Issue #108: `stage clean` nulls `staging_path` before it
         // unlinks, so a file whose unlink failed can never be found
@@ -533,16 +616,34 @@ pub fn clean(
             }
         }
         if !retained.is_empty() {
-            print!("{}", retention_notice(&retained));
+            print!("{}", retention_notice(&retained, &only_copies));
         }
         print!("{}", slice_release_notice(&report));
+        if !*force {
+            print!(
+                "{}",
+                kept_unwritten_notice(conn, unit_scope, *version, &only_copies)?
+            );
+        }
     }
     Ok(())
 }
 
+/// [`staged_only_copies`] in `stage clean`'s scope: the units named, or all.
+fn only_copies_in(conn: &Connection, units: &[i64], version: Option<i64>) -> Result<Vec<OnlyCopy>> {
+    if units.is_empty() {
+        return staged_only_copies(conn, None, version);
+    }
+    let mut only = Vec::new();
+    for &unit in units {
+        only.extend(staged_only_copies(conn, Some(unit), version)?);
+    }
+    Ok(only)
+}
+
 /// What an unscoped `stage clean --force` says of a set it kept (review 15
 /// Q16, ADR-0012 item 365): why, and the scoped command that releases it.
-fn kept_resumable_line(kept: &clean::KeptResumable) -> String {
+fn kept_resumable_line(kept: &clean::KeptResumable, only: &[OnlyCopy]) -> String {
     let why = match &kept.interrupted_on {
         Some(label) => format!(
             "its write to volume \"{label}\" was interrupted, and `tapectl volume resume \
@@ -554,8 +655,16 @@ fn kept_resumable_line(kept: &clean::KeptResumable) -> String {
     };
     format!(
         "stage set {} ({} v{}) kept: {why}; to release it all the same, name it: `tapectl \
-         stage clean --unit {} --version {} --force`",
-        kept.stage_set_id, kept.unit, kept.version, kept.unit, kept.version
+         stage clean --unit {} --version {} --force`{}",
+        kept.stage_set_id,
+        kept.unit,
+        kept.version,
+        kept.unit,
+        kept.version,
+        only.iter()
+            .find(|o| o.stage_sets.contains(&kept.stage_set_id))
+            .map(|o| format!(". {}", o.sentence()))
+            .unwrap_or_default()
     )
 }
 
@@ -738,7 +847,7 @@ mod tests {
             copies: 1,
             min_copies: 2,
         }];
-        let msg = retention_notice(&under);
+        let msg = retention_notice(&under, &[]);
         assert!(
             msg.contains("solo: 1/2 copies"),
             "must name the unit and its N/M copies: {msg}"

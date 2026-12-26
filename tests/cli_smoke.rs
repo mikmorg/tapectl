@@ -13,6 +13,9 @@
 //! visible from here — this is a separate integration-test binary, so
 //! process-level tests are the only way to reach `main`'s dispatch.
 
+#[path = "common/stub.rs"]
+mod stub;
+
 use clap::{CommandFactory, Parser};
 use rusqlite::params;
 use std::process::Command;
@@ -42,25 +45,6 @@ fn cli_debug_assert() {
 fn every_write_planned_afresh_takes_fill_ceiling() {
     for args in [
         vec!["tapectl", "volume", "write", "L", "--fill-ceiling", "99%"],
-        vec![
-            "tapectl",
-            "volume",
-            "compact-write",
-            "--to",
-            "L",
-            "--fill-ceiling",
-            "99%",
-        ],
-        vec![
-            "tapectl",
-            "volume",
-            "compact",
-            "S",
-            "--to",
-            "L",
-            "--fill-ceiling",
-            "0.99",
-        ],
         vec![
             "tapectl",
             "collection",
@@ -975,11 +959,38 @@ fn issue_233_db_fsck_repair_can_fix_a_database_ordinary_commands_refuse_to_open(
         String::from_utf8_lossy(&refused.stderr)
     );
 
+    // What the refusal says to run first opens the same catalog, names the
+    // row, and changes nothing.
+    let looked = behind(&["db", "fsck"]);
+    let said = String::from_utf8_lossy(&looked.stdout);
+    assert_eq!(looked.status.code(), Some(1), "{said}");
+    assert!(said.contains("1 row in units"), "{said}");
+    assert!(said.contains("has not finished migrating"), "{said}");
+
+    // The repair asks before it deletes: with nobody to answer and no
+    // `--yes` it refuses, names the row, and deletes nothing.
+    let asked = behind(&["db", "fsck", "--repair", "--json"]);
+    let said = String::from_utf8_lossy(&asked.stderr);
+    assert_eq!(asked.status.code(), Some(2), "{said}");
+    assert!(
+        said.contains("unit orphan-unit itself (its tenant's row is gone)"),
+        "{said}"
+    );
+    assert!(said.contains("Nothing was changed"), "{said}");
+    let doc: serde_json::Value = serde_json::from_slice(&asked.stdout).expect("one document");
+    assert_eq!(doc["refused"], true, "{doc}");
+    assert_eq!(doc["repaired"], 0, "{doc}");
+    let kept: i64 = rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM units", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kept, 1, "a refused repair deletes nothing");
+
     // THE assertion that is red before the fix: `db fsck --repair` must be
     // able to open and fix this database even though it is behind head and
     // carrying an orphan that would otherwise block every command,
     // including this one.
-    let repair_out = behind(&["db", "fsck", "--repair"]);
+    let repair_out = behind(&["db", "fsck", "--repair", "--yes"]);
     assert!(
         matches!(repair_out.status.code(), Some(0) | Some(1)),
         "db fsck --repair must not exit with the ERROR code for a database it just fixed \
@@ -1019,7 +1030,7 @@ fn issue_233_db_fsck_repair_can_fix_a_database_ordinary_commands_refuse_to_open(
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
     assert_eq!(
-        version, 2,
+        version, 3,
         "the pending migration ran once the orphan was gone"
     );
 }
@@ -1883,7 +1894,7 @@ fn ambiguous_backends_no_longer_brick_a_read_command_but_a_write_still_refuses()
 /// The same collision, for the rest of the named set (issue #261). Every
 /// one of these exits 0 on a freshly-`init`ed, empty catalog even WITHOUT
 /// the ambiguous backend config (none of them need any data to succeed —
-/// `audit`/`report fire-risk` on zero units, `catalog stats` on an empty
+/// `audit`/`report needs` on zero units, `catalog stats` on an empty
 /// catalog, `db backup`/`db fsck --repair` on a fresh database), so a bare
 /// success assertion is not vacuous here: anything other than exit 0 —
 /// the config-load refusal this issue is about, but equally a panic or a
@@ -1901,7 +1912,7 @@ fn ambiguous_backends_do_not_surface_as_a_config_load_failure_for_the_rest_of_th
     for args in [
         vec!["audit".to_string()],
         vec!["catalog".to_string(), "stats".to_string()],
-        vec!["report".to_string(), "fire-risk".to_string()],
+        vec!["report".to_string(), "needs".to_string()],
         // `report pending` until 1.9.0, which had this door (item 207).
         vec![
             "stage".to_string(),
@@ -2721,16 +2732,10 @@ fn quiet_silences_progress_and_volume_info_json_keeps_its_shape() {
 /// still applies); everything else (`--version`, the probe's archive of one
 /// file) is the real tar.
 fn slow_tar(dir: &std::path::Path) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let script = dir.join("slow-tar");
-    std::fs::write(
-        &script,
-        "#!/bin/sh\n\
+    stub::executable(&script, "#!/bin/sh\n\
          if [ \"$1\" = --create ] && [ ! -e acl-probe ]; then echo $$ > \"$0.pid.tmp\"; mv \"$0.pid.tmp\" \"$0.pid\"; exec sleep 60; fi\n\
-         exec tar \"$@\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+         exec tar \"$@\"\n");
     script
 }
 
@@ -2853,7 +2858,9 @@ fn a_signal_stops_stage_create_cleanly(signal: &str) {
         "SIG{signal}: {stderr}"
     );
     assert!(
-        stderr.contains("run `tapectl stage create unit1` to stage it again"),
+        // Review 16 WP-10: the version is named, the one spelling that
+        // stages it again whether this was a first stage or a re-stage.
+        stderr.contains("run `tapectl stage create unit1 --version 1` to stage it again"),
         "{stderr}"
     );
     assert!(!process_alive(tar_pid), "tar must not outlive the stop");
@@ -4311,4 +4318,314 @@ fn db_backup_keep_reports_the_backup_before_a_prune_that_fails() {
             assert!(!dir.join("tapectl-20200101T000000Z.db").exists());
         }
     }
+}
+
+/// A complete copy is a backup whether or not the catalog could record it:
+/// the result is printed, the exit is 0 (a caller, the timer's wrapper among
+/// them, keeps the file) and stderr says what the backup-age check will not
+/// know. A trigger stands in for whatever stops the event.
+#[test]
+fn a_backup_whose_event_cannot_be_written_is_still_a_backup() {
+    let home = TempDir::new().expect("tempdir");
+    assert!(run_tapectl(home.path(), &["init"]).status.success());
+    let db = home.path().join(".tapectl").join("tapectl.db");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER no_backup_event BEFORE INSERT ON events
+             WHEN NEW.action = 'db_backup' BEGIN SELECT RAISE(ABORT, 'not today'); END;",
+        )
+        .unwrap();
+    for json in [false, true] {
+        let to = home.path().join(format!("b-{json}.db"));
+        let mut args = vec!["db", "backup", to.to_str().unwrap()];
+        if json {
+            args.insert(0, "--json");
+        }
+        let out = run_tapectl(home.path(), &args);
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+        if json {
+            let doc: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+            assert_eq!(doc["check"], "ok", "{doc}");
+        } else {
+            assert!(stdout.contains("database backed up to"), "{stdout}");
+        }
+        assert!(
+            stderr.contains(&format!(
+                "warning: the backup at {} is complete and checked; only its record in the \
+                 catalog could not be written (",
+                to.display()
+            )) && stderr.contains("not today")
+                && stderr.contains("the backup-age check will not count it"),
+            "{stderr}"
+        );
+        let copy = rusqlite::Connection::open(&to).unwrap();
+        let ok: String = copy
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ok, "ok");
+    }
+}
+
+/// The whole life of an import not settled, through the binary: `db import`
+/// ends by saying so, `status` has its one line (and `--json` no key for
+/// it), `audit` warns by name, `volume retire` of the other copy's volume is
+/// refused, and `db settle-import` asks: refused with no terminal and no
+/// `--yes`, a dry run changes nothing, and after `--yes` all of them are
+/// quiet and a second one has nothing to settle.
+#[test]
+fn settle_needs_the_operators_word() {
+    let home = TempDir::new().expect("tempdir");
+    let tapectl = |args: &[&str]| -> (i32, String, String) {
+        let out = run_tapectl(home.path(), args);
+        (
+            out.status.code().expect("an exit code"),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    };
+    let ok = |args: &[&str]| -> String {
+        let (code, stdout, stderr) = tapectl(args);
+        assert_eq!(code, 0, "{args:?}: {stdout}{stderr}");
+        stdout
+    };
+    ok(&["init"]);
+    let db = home.path().join(".tapectl").join("tapectl.db");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO units (uuid, name, tenant_id, status)
+                 VALUES ('u1', 'photos', 1, 'active');
+             INSERT INTO snapshots (unit_id, version, snapshot_type, status, source_path)
+                 VALUES (1, 1, 'full', 'current', '/src');
+             INSERT INTO stage_sets (snapshot_id, status, slice_size) VALUES (1, 'staged', 1000);
+             INSERT INTO volumes (label, uuid, backend_type, backend_name, capacity_bytes, status)
+                 VALUES ('HERE', 'uuid-h', 'lto', 'lto0', 1000, 'sealed'),
+                        ('BACK', 'uuid-b', 'lto', 'lto0', 1000, 'sealed');
+             INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+                 VALUES (1, 1, 1, 'completed'), (1, 1, 2, 'completed');",
+        )
+        .unwrap();
+    let (code, stdout, _) = tapectl(&["db", "settle-import"]);
+    assert_eq!(
+        (code, stdout.trim()),
+        (0, "no import waits to be settled"),
+        "control"
+    );
+    let backup = home.path().join("b.db");
+    let backup = backup.to_str().unwrap();
+    ok(&["db", "backup", backup]);
+    ok(&["--yes", "volume", "retire", "BACK"]);
+    let said = ok(&["--yes", "db", "import", backup]);
+    assert!(
+        said.trim_end()
+            .ends_with("say so: `tapectl db settle-import`")
+            && said.contains("volume \"BACK\" was retired"),
+        "{said}"
+    );
+
+    let status = ok(&["status"]);
+    let line = status
+        .lines()
+        .find(|l| l.starts_with("catalog: imported "))
+        .unwrap_or_else(|| panic!("the line: {status}"));
+    assert!(
+        line.ends_with(", not settled (1 volume brought back into service): tapectl audit"),
+        "{line}"
+    );
+    let doc = ok(&["--json", "status"]);
+    assert!(
+        !doc.contains("settle") && !doc.contains("\"import"),
+        "no key for it: {doc}"
+    );
+    let warned = || -> usize {
+        let (code, stdout, stderr) = tapectl(&["--json", "audit"]);
+        assert!(code == 1 || code == 2, "{stdout}{stderr}");
+        stdout.matches("catalog_imported").count()
+    };
+    assert!(warned() >= 1, "audit names it");
+    let (code, _, stderr) = tapectl(&["--yes", "volume", "retire", "HERE"]);
+    assert_ne!(code, 0);
+    assert!(
+        stderr.contains("tapectl db settle-import") && stderr.contains("BACK"),
+        "{stderr}"
+    );
+
+    let (code, stdout, stderr) = tapectl(&["db", "settle-import"]);
+    assert_eq!(code, 2, "{stdout}{stderr}");
+    assert!(stderr.contains("volume \"BACK\" was retired"), "{stderr}");
+    let (code, stdout, _) = tapectl(&["--json", "db", "settle-import"]);
+    let doc: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(code, 2, "{doc}");
+    assert_eq!(doc["settled"], 0, "{doc}");
+    assert_eq!(doc["volumes"][0]["label"], "BACK", "{doc}");
+    let dry = ok(&["--dry-run", "db", "settle-import"]);
+    assert!(
+        dry.starts_with("would settle, with no changes made:") && dry.contains("BACK"),
+        "{dry}"
+    );
+    // The first thing it says: the tapes written since the backup.
+    assert!(
+        dry.lines().nth(1).is_some_and(|l| {
+            l.contains("First rebuild from each tape written since the backup was made (`tapectl catalog rebuild --from-volume --device <DEVICE> --key <KEY>`)")
+        }),
+        "{dry}"
+    );
+    assert!(warned() >= 1, "nothing above settled it");
+
+    let doc: serde_json::Value =
+        serde_json::from_str(ok(&["--json", "--yes", "db", "settle-import"]).trim()).unwrap();
+    assert_eq!(doc["settled"], 1, "{doc}");
+    assert_eq!(warned(), 0, "settled");
+    assert!(!ok(&["status"]).contains("catalog: imported"));
+    assert_eq!(
+        ok(&["db", "settle-import"]).trim(),
+        "no import waits to be settled"
+    );
+    ok(&["--yes", "volume", "retire", "HERE"]);
+}
+
+/// Runbook C's import, through the binary: over the catalog `init` has just
+/// made, every reader says that which volumes came back is not known, and
+/// none that no volume did: the dry run, the question, the closing lines,
+/// `--json`, `status`, `audit` and `db settle-import`.
+#[test]
+fn an_import_into_a_home_made_anew_never_says_nothing_came_back() {
+    let run = |home: &TempDir, args: &[&str]| -> (i32, String, String) {
+        let out = run_tapectl(home.path(), args);
+        (
+            out.status.code().expect("an exit code"),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    };
+    let lost = TempDir::new().expect("tempdir");
+    assert_eq!(run(&lost, &["init"]).0, 0);
+    rusqlite::Connection::open(lost.path().join(".tapectl").join("tapectl.db"))
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO volumes (label, uuid, backend_type, backend_name, capacity_bytes, status)
+                 VALUES ('GONE', 'uuid-g', 'lto', 'lto0', 1000, 'sealed'),
+                        ('HERE', 'uuid-h', 'lto', 'lto0', 1000, 'sealed');",
+        )
+        .unwrap();
+    let kit = lost.path().join("catalog.db");
+    let kit = kit.to_str().unwrap();
+    assert_eq!(run(&lost, &["db", "backup", kit]).0, 0);
+
+    let home = TempDir::new().expect("tempdir");
+    assert_eq!(run(&home, &["init"]).0, 0);
+    let named = "no record of volumes \"GONE\", \"HERE\"";
+    let (code, dry, _) = run(&home, &["--dry-run", "db", "import", kit]);
+    assert!(code == 0 && dry.contains(named), "{dry}");
+    let (code, dry, stderr) = run(&home, &["--json", "--dry-run", "db", "import", kit]);
+    let doc: serde_json::Value = serde_json::from_str(dry.trim()).unwrap();
+    assert!(code == 0 && doc["returned_to_service"].is_null(), "{doc}");
+    assert!(stderr.contains(named), "{stderr}");
+    let (code, _, stderr) = run(&home, &["db", "import", kit]);
+    assert!(code == 2 && stderr.contains(named), "{stderr}");
+
+    let (code, said, _) = run(&home, &["--yes", "db", "import", kit]);
+    assert!(code == 0 && said.contains(named), "{said}");
+    assert!(
+        said.contains("from your own record")
+            && said.contains("a command that gives a copy up says so before it asks"),
+        "{said}"
+    );
+    assert!(!said.contains("be compared"), "{said}");
+
+    let (_, status, _) = run(&home, &["status"]);
+    assert!(
+        status.contains("not settled (what came back into service may be no copy any more)"),
+        "{status}"
+    );
+    let (_, audit, _) = run(&home, &["--json", "audit"]);
+    assert!(
+        audit.contains("what it brought back into service may be no copy any more"),
+        "{audit}"
+    );
+    let (_, settle, _) = run(&home, &["--dry-run", "db", "settle-import"]);
+    assert!(
+        settle.contains(named) && settle.contains("may be no copy any more"),
+        "{settle}"
+    );
+    for said in [&audit, &settle] {
+        assert!(!said.contains("no volume it brought back"), "{said}");
+    }
+
+    // Again, over what the first one left: still not known, and said.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let (code, again, stderr) = run(&home, &["--json", "--yes", "db", "import", kit]);
+    let doc: serde_json::Value = serde_json::from_str(again.trim()).unwrap();
+    assert!(code == 0 && doc["returned_to_service"].is_null(), "{doc}");
+    assert!(stderr.contains("stays unknown after this one"), "{stderr}");
+    assert_eq!(run(&home, &["--yes", "db", "settle-import"]).0, 0);
+    let (_, audit, _) = run(&home, &["--json", "audit"]);
+    assert!(!audit.contains("catalog_imported"), "{audit}");
+}
+
+/// Review 16 TC-3: `volume import` holds a label to the rule every other
+/// label passes (`volume init`, `collection`): an empty label, a path, a
+/// padded one are refused with exit 2 and no row. And the capacity it prints
+/// is the one it parsed, in bytes, as `cartridge register` prints it (item
+/// 365 Q8), so `--capacity 2500` reads as 2.5 kB and not as the text typed.
+#[test]
+fn volume_import_refuses_a_bad_label_and_echoes_the_parsed_capacity() {
+    let home = TempDir::new().unwrap();
+    let out = run_tapectl(home.path(), &["init", "--no-escrow"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for bad in ["", "../evil", "a/b", " pad "] {
+        for dry in [false, true] {
+            let mut args = vec!["volume", "import", bad, "--generation", "LTO-6"];
+            if dry {
+                args.push("--dry-run");
+            }
+            let out = run_tapectl(home.path(), &args);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(2), "{bad:?} dry={dry}: {err}");
+            assert!(err.contains("invalid volume label"), "{bad:?}: {err}");
+        }
+    }
+    let conn = tapectl::db::open(&home.path().join(".tapectl").join("tapectl.db")).unwrap();
+    let n: i64 = conn
+        .query_row("SELECT COUNT(*) FROM volumes", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0, "a refused label writes no row");
+    drop(conn);
+
+    // The control, and the echo.
+    let out = run_tapectl(
+        home.path(),
+        &[
+            "volume",
+            "import",
+            "OLD9",
+            "--generation",
+            "LTO-6",
+            "--capacity",
+            "2500",
+        ],
+    );
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(said.contains("(2500 bytes)"), "{said}");
+    let out = run_tapectl(
+        home.path(),
+        &["volume", "import", "OLD10", "--generation", "LTO-6"],
+    );
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        said.contains("(2500000000000 bytes), the LTO-6 default"),
+        "{said}"
+    );
 }

@@ -39,6 +39,11 @@
 # unset, or curl is missing, or the ping fails, the run's own exit status is
 # unchanged. Monitoring must never be able to break the thing it monitors
 # (same fail-open rule as the audit's other advisory probes, issue #97).
+#
+# TAPECTL_WARNINGS_HEALTHCHECK_URL is a second check, red while the audit is
+# not clean: /fail on warnings and on violations, success on 0. The first
+# check stays green on warnings, so years of them would reach nobody. No
+# verdict is the first check's to say; this one then keeps its colour.
 
 set -uo pipefail
 # NOTE: deliberately no `set -e`. We need `audit`'s nonzero exit as data, and
@@ -46,13 +51,17 @@ set -uo pipefail
 
 TAPECTL=${TAPECTL_BIN:-tapectl}
 HC=${TAPECTL_HEALTHCHECK_URL:-}
+HC_WARNINGS=${TAPECTL_WARNINGS_HEALTHCHECK_URL:-}
 
-ping_hc() {
-	# $1: path suffix ("/start", "/fail", "" for success)
-	[ -n "$HC" ] || return 0
+ping_url() {
+	# $1: the check's URL, or nothing; $2: path suffix ("/start", "/fail",
+	# "" for success)
+	[ -n "$1" ] || return 0
 	command -v curl >/dev/null 2>&1 || return 0
-	curl -fsS -m 10 --retry 3 -o /dev/null "${HC}${1}" || true
+	curl -fsS -m 10 --retry 3 -o /dev/null "${1}${2}" || true
 }
+ping_hc() { ping_url "$HC" "$1"; }
+ping_warnings() { ping_url "$HC_WARNINGS" "$1"; }
 
 ping_hc /start
 
@@ -68,10 +77,12 @@ case "$rc" in
 0)
 	echo "audit: clean"
 	ping_hc ""
+	ping_warnings ""
 	;;
 1)
 	echo "audit: warnings only (advisory — not a failure)"
 	ping_hc ""
+	ping_warnings /fail
 	;;
 75)
 	# Issue #377: another tapectl command held the catalog's write lock past
@@ -82,6 +93,7 @@ case "$rc" in
 2)
 	echo "audit: VIOLATIONS (exit $rc)" >&2
 	ping_hc /fail
+	ping_warnings /fail
 	;;
 70)
 	# ADR-0012, 2026-10-07 item 19: the audit stopped on an error (a database

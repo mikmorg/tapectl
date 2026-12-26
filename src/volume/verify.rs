@@ -2433,6 +2433,110 @@ mod tests {
         );
     }
 
+    /// RV3-2 (#633): a `cartridge erase` that began and was not recorded
+    /// keeps a retired volume out until a full verify, started after it, has
+    /// passed, and the refusal names that verify. The verify is run as named
+    /// with a full readback from BEFORE the erase left interrupted: it does
+    /// not continue that one (whose reads say nothing of the tape since), so
+    /// it is dated after the erase, and the volume comes back.
+    #[test]
+    fn the_verify_an_unrecorded_erase_asks_for_lets_the_volume_return_the_first_time() {
+        let conn = crate::db::open_memory().unwrap();
+        let good = b"intact slice bytes, repeated a few times. ".repeat(4);
+        seed_one_slice_fixture(&conn, "VR-LOOP", "vl-unit", 4, &good, "completed", "staged");
+        let volume_id: i64 = conn
+            .query_row("SELECT id FROM volumes WHERE label = 'VR-LOOP'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let mut mem = mem_store_v2_tape("VR-LOOP", &good, &good);
+        let fi_text = String::from_utf8_lossy(&mem.files[3]).to_string();
+        let fi_true = fi_text.trim_end_matches('\0');
+        let claims = format::parse_front_index(fi_true).unwrap();
+        conn.execute(
+            "INSERT INTO verification_sessions (volume_id, started_at, verify_type, outcome)
+             VALUES (?1, datetime('now', '-1 hour'), 'full', 'aborted')",
+            params![volume_id],
+        )
+        .unwrap();
+        let interrupted = conn.last_insert_rowid();
+        for p in [0u32, 1, 2] {
+            let claim = claims.iter().find(|c| c.position == p as i32).unwrap();
+            conn.execute(
+                "INSERT INTO readback_checkpoints
+                     (session_id, position, sha256, front_index_sha256, checked_at)
+                 VALUES (?1, ?2, ?3, ?4, datetime('now', '-1 hour'))",
+                params![
+                    interrupted,
+                    p,
+                    claim.sha256_encrypted.as_deref().unwrap(),
+                    direct_hash(fi_true.as_bytes())
+                ],
+            )
+            .unwrap();
+        }
+        // The volume on its cartridge, retired; then the erase that stopped.
+        conn.execute_batch(
+            "INSERT INTO cartridges (id, barcode, media_type, nominal_capacity, status)
+                 VALUES (90, 'BC-LOOP', 'LTO-6', 2500000000000, 'pending_erase');
+             UPDATE volumes SET status = 'retired' WHERE label = 'VR-LOOP';",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cartridge_volumes (cartridge_id, volume_id) VALUES (90, ?1)",
+            params![volume_id],
+        )
+        .unwrap();
+        crate::db::events::log_field_change(
+            &conn,
+            "volume",
+            volume_id,
+            "VR-LOOP",
+            "retired",
+            "status",
+            Some("sealed"),
+            "retired",
+            None,
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO cartridge_contacts
+                 (id, cartridge_id, operation, device, closed_at, outcome)
+                 VALUES (91, 90, 'cartridge erase', '/dev/nst-test', datetime('now'), 'failed');
+             INSERT INTO mam_journal
+                 (contact_id, device_sg, trigger, hook, ok, tool_argv, tapectl_version)
+                 VALUES (91, '/dev/sg-test', 'cartridge erase', 'cartridge_erase_recheck',
+                         1, '[]', 'test');",
+        )
+        .unwrap();
+        let unretire = || {
+            crate::cli::volume::volume_unretire(&conn, "VR-LOOP", crate::cli::Globals::default())
+        };
+        let err = unretire().expect_err("the erase is unanswered").to_string();
+        assert!(err.contains("`tapectl volume verify VR-LOOP`"), "{err}");
+
+        let report = volume_verify_with_store(
+            &conn,
+            &mut mem,
+            "VR-LOOP",
+            volume_id,
+            4096,
+            Tier::Integrity,
+            site(Operation::VolumeVerify),
+        )
+        .unwrap();
+        assert_eq!(report.failed, 0, "{:?}", report.mismatches);
+        unretire().expect("the verify the refusal named has passed");
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM volumes WHERE id = ?1",
+                params![volume_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "sealed");
+    }
+
     /// A site on `config`, for a test whose answer depends on one.
     fn site_with_config(operation: Operation, config: &Config) -> ContactSite<'_> {
         ContactSite::new(config, operation, TEST_DEVICE, Medium::NoBackend)

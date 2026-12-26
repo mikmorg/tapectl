@@ -24,7 +24,7 @@
 //! drifted from the ADR in the first place — routing every call site
 //! through one function is what keeps destructive gates (`unit
 //! mark-tape-only`, `snapshot mark-reclaimable`, `volume retire`) and
-//! advisory surfaces (`report copies`/`fire-risk`/`tape-only`, `audit`)
+//! advisory surfaces (`report copies`, `status`, `audit`)
 //! from ever disagreeing about what a copy is again.
 
 use rusqlite::{params, Connection};
@@ -468,8 +468,7 @@ pub fn holds_bytes_to_verify(volume_alias: &str) -> String {
 /// `range` (#478; ADR-0012 item 121) is confirm's outcome for a spannable
 /// set the early warning ended inside: its written slices are on this tape,
 /// and for some of them this may be the only tape. Item 121 puts it here so
-/// the retire floor sees it, and `volume rewrite`'s consent with it, since
-/// that reads [`versions_at_stake`] through `destructive::retire_impacts`.
+/// the retire floor sees it.
 /// What a range is a copy OF is item 127's per-slice count, not this
 /// predicate's question.
 ///
@@ -545,6 +544,304 @@ pub fn is_given_up(conn: &Connection, volume_id: i64) -> crate::error::Result<bo
         params![volume_id],
         |row| row.get(0),
     )?)
+}
+
+/// A volume an older catalog would put back in service (review 16 CP-2,
+/// the CTO's ruling of 2026-12-22): what the live catalog says of it now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReturnedToService {
+    pub label: String,
+    /// The volume's row in the OLDER catalog, the live one once imported.
+    pub volume_id: i64,
+    /// The live catalog's `status` (`retired`, `erased`, or the status of a
+    /// quarantined volume). Of a [`carried`] volume, `now` where that is a
+    /// status.
+    ///
+    /// [`carried`]: ReturnedToService::carried
+    pub status: String,
+    /// The live catalog's `observed_condition`. Of a [`carried`] volume,
+    /// `now` where that is a condition.
+    ///
+    /// [`carried`]: ReturnedToService::carried
+    pub condition: String,
+    /// What the live catalog says in one word: the status of a volume given
+    /// up (`retired`, `erased`), else `quarantined`. Of a [`carried`]
+    /// volume, what the catalog an earlier import replaced said.
+    ///
+    /// [`carried`]: ReturnedToService::carried
+    pub now: String,
+    /// The live catalog holds the volume in service only because an import
+    /// that is not settled brought it back: importing again answers nothing.
+    pub carried: bool,
+    /// The barcode of the cartridge the OLDER catalog has the volume's mount
+    /// on (open or closed), when it has one: the commands that say it again
+    /// run on that catalog once it is imported, and a cartridge relabelled
+    /// since the backup is known there by its older barcode.
+    pub cartridge: Option<String>,
+    /// The cartridge the live catalog has the volume on is
+    /// `retired_permanent` there, and the one the older catalog has it on is
+    /// anything else: the import puts a medium declared unfit back among the
+    /// usable ones.
+    pub cartridge_unretired: bool,
+}
+
+/// The volumes a backup holds as a copy, held against the catalog it is about
+/// to replace ([`returned_to_service_by`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldAgainst {
+    /// Those the import would return to service.
+    pub returned: Vec<ReturnedToService>,
+    /// The labels of those the catalog it replaces has no row for, in order:
+    /// whether they were given up since is not in it.
+    pub unrecorded: Vec<String>,
+    /// The deposits of the others that the catalog it replaces has not.
+    pub deposits: Vec<ReturnedDeposit>,
+    /// Those of the others it has at another place.
+    pub moved: Vec<MovedBack>,
+}
+
+/// A warehouse deposit an older catalog has and the live one has not: it was
+/// removed since (`volume deposit remove`), and would count as a copy and a
+/// place again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReturnedDeposit {
+    /// The volume's label, and the warehouse's name, in the OLDER catalog.
+    pub label: String,
+    pub place: String,
+    /// The live catalog has no location that is this warehouse: rather than
+    /// removed, the deposit may be on record under another name.
+    pub place_unknown: bool,
+}
+
+/// A volume an older catalog has at another place than the live one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MovedBack {
+    /// Its label in the OLDER catalog.
+    pub label: String,
+    /// Where the live catalog has it now; `None` where no place is recorded.
+    pub now_at: Option<String>,
+    /// Where the older one puts it back.
+    pub back_at: Option<String>,
+    /// The older catalog has a location of `now_at`'s name.
+    pub now_at_known_there: bool,
+}
+
+/// One catalog's locations by id: name and the moment each was made.
+type Places = std::collections::BTreeMap<i64, (String, String)>;
+
+fn places(conn: &Connection) -> crate::error::Result<Places> {
+    Ok(conn
+        .prepare("SELECT id, name, created_at FROM locations")?
+        .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+        .collect::<std::result::Result<_, _>>()?)
+}
+
+/// The location of `live` that is `older`'s location `id`. A backup shares
+/// its rows with the catalog it was made from, so the row with the same id
+/// made at the same moment is it, whatever it was renamed to since; a catalog
+/// of another history (one `init` made anew) shares none, and there the name
+/// says it.
+fn the_same_place(live: &Places, older: &Places, id: i64) -> Option<i64> {
+    let (name, made) = older.get(&id)?;
+    if live.get(&id).is_some_and(|(_, m)| m == made) {
+        return Some(id);
+    }
+    live.iter()
+        .find(|(_, (n, _))| n == name)
+        .map(|(live_id, _)| *live_id)
+}
+
+/// What an import undoes of the volumes both catalogs have (`pairs`: each
+/// one's row in `live` and in `older`, and its label in `older`): a deposit
+/// removed since, and a place moved from.
+fn undone_by(
+    live: &Connection,
+    older: &Connection,
+    pairs: &[(i64, i64, String)],
+) -> crate::error::Result<(Vec<ReturnedDeposit>, Vec<MovedBack>)> {
+    let (live_places, older_places) = (places(live)?, places(older)?);
+    let deposits_of = |conn: &Connection, volume: i64| -> rusqlite::Result<Vec<i64>> {
+        conn.prepare_cached(
+            "SELECT location_id FROM volume_deposits WHERE volume_id = ?1 ORDER BY location_id",
+        )?
+        .query_map(params![volume], |r| r.get(0))?
+        .collect()
+    };
+    let place_of = |conn: &Connection, volume: i64| -> rusqlite::Result<Option<i64>> {
+        conn.prepare_cached(
+            "SELECT COALESCE(v.location_id,
+                             (SELECT c.location_id FROM cartridge_volumes cv
+                                JOIN cartridges c ON c.id = cv.cartridge_id
+                               WHERE cv.volume_id = v.id))
+               FROM volumes v WHERE v.id = ?1",
+        )?
+        .query_row(params![volume], |r| r.get(0))
+    };
+    let name = |places: &Places, id: i64| places.get(&id).map(|(name, _)| name.clone());
+    let (mut deposits, mut moved) = (Vec::new(), Vec::new());
+    for (live_id, older_id, label) in pairs {
+        let here = deposits_of(live, *live_id)?;
+        for place in deposits_of(older, *older_id)? {
+            let same = the_same_place(&live_places, &older_places, place);
+            if same.is_none_or(|same| !here.contains(&same)) {
+                deposits.push(ReturnedDeposit {
+                    label: label.clone(),
+                    place: name(&older_places, place).unwrap_or_default(),
+                    place_unknown: same.is_none(),
+                });
+            }
+        }
+        let (now, back) = (place_of(live, *live_id)?, place_of(older, *older_id)?);
+        let the_same = match back {
+            Some(back) => now.is_some() && the_same_place(&live_places, &older_places, back) == now,
+            None => now.is_none(),
+        };
+        if !the_same {
+            let now_at = now.and_then(|id| name(&live_places, id));
+            moved.push(MovedBack {
+                label: label.clone(),
+                now_at_known_there: older_places
+                    .values()
+                    .any(|(there, _)| Some(there) == now_at.as_ref()),
+                now_at,
+                back_at: back.and_then(|id| name(&older_places, id)),
+            });
+        }
+    }
+    Ok((deposits, moved))
+}
+
+/// The volumes `older` (a backup about to replace `live`) holds as a copy
+/// ([`eligible`]: sealed and ok) that `live` has since given up
+/// ([`given_up`]) or quarantined ([`quarantined`]): `db import` would make
+/// each count as a copy again, of a tape that was retired, erased or proven
+/// bad. In label order. And those `live` has no row for at all, of which it
+/// can say nothing. And, of those both have, the deposits and the places the
+/// import would put back ([`undone_by`]).
+///
+/// A volume is matched by its uuid when both catalogs record one, else by
+/// its label. A volume the two agree on, one only `live` holds and one
+/// `older` does not count as a copy are not listed. A volume `live` counts
+/// only because an import not settled brought it back is listed as that
+/// import's ([`crate::db::marks::import_doubt`]).
+pub fn returned_to_service_by(
+    live: &Connection,
+    older: &Connection,
+) -> crate::error::Result<HeldAgainst> {
+    // A volume has one mount row in its life (`UNIQUE(volume_id)`), so the
+    // cartridge it is, or was, on is one row, in either catalog.
+    type Counted = (String, Option<String>, Option<String>, Option<String>, i64);
+    let mut stmt = older.prepare(&format!(
+        "SELECT label, uuid,
+                (SELECT c.barcode FROM cartridge_volumes cv
+                   JOIN cartridges c ON c.id = cv.cartridge_id
+                  WHERE cv.volume_id = volumes.id),
+                (SELECT c.status FROM cartridge_volumes cv
+                   JOIN cartridges c ON c.id = cv.cartridge_id
+                  WHERE cv.volume_id = volumes.id),
+                id
+         FROM volumes WHERE {}",
+        eligible("volumes")
+    ))?;
+    let counted: Vec<Counted> = stmt
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<std::result::Result<_, _>>()?;
+    let doubted: std::collections::BTreeMap<i64, String> = crate::db::marks::import_doubt(live)?
+        .returned
+        .into_iter()
+        .collect();
+    let mut stmt = live.prepare(&format!(
+        "SELECT label, uuid, status, observed_condition,
+                CASE WHEN {given_up} THEN status ELSE 'quarantined' END,
+                (SELECT c.status FROM cartridge_volumes cv
+                   JOIN cartridges c ON c.id = cv.cartridge_id
+                  WHERE cv.volume_id = volumes.id),
+                id, {given_up} OR {quarantined}
+         FROM volumes ORDER BY label",
+        given_up = given_up("volumes"),
+        quarantined = quarantined("volumes"),
+    ))?;
+    // A row of `live`: its label and uuid, and, where the import returns it
+    // to service, its cartridge's status and what is said of it.
+    type Gone = (Option<String>, ReturnedToService);
+    let here: Vec<(i64, String, Option<String>, Option<Gone>)> = stmt
+        .query_map([], |r| {
+            let (label, uuid): (String, Option<String>) = (r.get(0)?, r.get(1)?);
+            let id: i64 = r.get(6)?;
+            let out_of_service: bool = r.get(7)?;
+            let said = match (out_of_service, doubted.get(&id)) {
+                (true, _) => r.get(4)?,
+                (false, Some(was)) => was.clone(),
+                (false, None) => return Ok((id, label, uuid, None)),
+            };
+            let (mut status, mut condition): (String, String) = (r.get(2)?, r.get(3)?);
+            if !out_of_service {
+                match said.as_str() {
+                    "quarantined" => condition = said.clone(),
+                    _ => status = said.clone(),
+                }
+            }
+            let gone = ReturnedToService {
+                label: label.clone(),
+                volume_id: 0,
+                status,
+                condition,
+                now: said,
+                carried: !out_of_service,
+                cartridge: None,
+                cartridge_unretired: false,
+            };
+            Ok((id, label, uuid, Some((r.get(5)?, gone))))
+        })?
+        .collect::<std::result::Result<_, _>>()?;
+    let the_same = |here: (&String, &Option<String>), theirs: &Counted| match (here.1, &theirs.1) {
+        (Some(a), Some(b)) => a == b,
+        _ => *here.0 == theirs.0,
+    };
+    let mut unrecorded: Vec<String> = counted
+        .iter()
+        .filter(|v| {
+            !here
+                .iter()
+                .any(|(_, label, uuid, _)| the_same((label, uuid), v))
+        })
+        .map(|(label, ..)| label.clone())
+        .collect();
+    unrecorded.sort();
+    let pairs: Vec<(i64, i64, String)> = here
+        .iter()
+        .filter_map(|(id, label, uuid, _)| {
+            let older = counted.iter().find(|c| the_same((label, uuid), c))?;
+            Some((*id, older.4, older.0.clone()))
+        })
+        .collect();
+    let (deposits, moved) = undone_by(live, older, &pairs)?;
+    let mut returned = Vec::new();
+    for (_, label, uuid, gone) in here {
+        let Some((retired_here, mut v)) = gone else {
+            continue;
+        };
+        let Some((_, _, barcode, status, id)) =
+            counted.iter().find(|c| the_same((&label, &uuid), c))
+        else {
+            continue;
+        };
+        v.volume_id = *id;
+        v.cartridge = barcode.clone();
+        v.cartridge_unretired = retired_here.as_deref() == Some("retired_permanent")
+            && status
+                .as_deref()
+                .is_some_and(|there| there != "retired_permanent");
+        returned.push(v);
+    }
+    Ok(HeldAgainst {
+        returned,
+        unrecorded,
+        deposits,
+        moved,
+    })
 }
 
 /// True when `volume_label` counts as a Copy RIGHT NOW (issue #280) —
@@ -1162,6 +1459,28 @@ pub fn has_a_copy_of_a_version_in_service(
                              WHERE isv.unit_id = ?1
                                AND isv.status NOT IN ('reclaimable', 'purged')
                                AND {copies} > 0)"
+        ),
+        params![unit_id],
+        |row| row.get(0),
+    )?)
+}
+
+/// Whether some version of `unit_id` in service has a copy that rests on no
+/// volume an import not settled brought back: [`has_a_copy_of_a_version_in_service`]
+/// asked of the sound copies alone, `unit mark-tape-only`'s other Tier 3
+/// while an import is not settled (ADR-0012 item 371).
+pub fn has_a_sound_copy_of_a_version_in_service(
+    conn: &Connection,
+    unit_id: i64,
+) -> crate::error::Result<bool> {
+    // No volume has the id 0.
+    Ok(conn.query_row(
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM snapshots isv
+                             WHERE isv.unit_id = ?1
+                               AND isv.status NOT IN ('reclaimable', 'purged')
+                               AND {})",
+            a_sound_copy("isv.id", "0")
         ),
         params![unit_id],
         |row| row.get(0),
@@ -2596,6 +2915,38 @@ pub struct VersionAtStake {
     /// Distinct locations this VERSION would still be in,
     /// [`location_count_expr`] with the volume excluded.
     pub locations_after: i64,
+    /// What those counts rest on: the floor's question.
+    pub elsewhere: Elsewhere,
+}
+
+/// What a version at stake has on the other volumes ([`versions_at_stake`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Elsewhere {
+    /// No copy: the volume holds the last one, or (a span in progress) the
+    /// only one of some of its slices.
+    Nothing,
+    /// Copies that count, and every one of them rests on these volumes,
+    /// which an import not settled brought back into service: each label
+    /// with what the catalog that import replaced said of it. Its tape may
+    /// have been erased, or proven bad, since the backup was made.
+    InDoubt(Vec<(String, String)>),
+    /// A copy with no such volume in it.
+    Sound,
+}
+
+impl VersionAtStake {
+    /// ADR-0008's absolute floor: giving the volume up leaves no copy.
+    pub fn is_last_copy(&self) -> bool {
+        self.elsewhere == Elsewhere::Nothing
+    }
+
+    /// The volumes in doubt that hold every other copy, when they do.
+    pub fn in_doubt(&self) -> Option<&[(String, String)]> {
+        match &self.elsewhere {
+            Elsewhere::InDoubt(volumes) => Some(volumes),
+            _ => None,
+        }
+    }
 }
 
 /// The versions of `unit_id` whose coverage retiring `volume_id` consumes,
@@ -2646,8 +2997,8 @@ pub struct VersionAtStake {
 /// when the volume holds a `range` of it, is [`eligible`], and is the only
 /// holder of at least one of the range's slices: no other eligible volume
 /// has a `written` position of it in a `completed` or `range` write. That is
-/// [`sole_slices`]' own reading of a copy elsewhere, so the floor and the
-/// rewrite's list agree about which slices a volume alone holds. Its
+/// [`sole_slices`]' own reading of a copy elsewhere, so the floor and
+/// `compact-finish` agree about which slices a volume alone holds. Its
 /// `copies_after` is the version's count without the volume, as for a
 /// current one, and it is 0 whenever the volume alone held a slice.
 ///
@@ -2661,11 +3012,28 @@ pub struct VersionAtStake {
 /// sealed-but-unconfirmed volumes now refuses retiring EITHER one, because
 /// neither counts as a copy that rescues the other.
 ///
+/// **An import not settled** (the owner's ruling of 2026-12-23). A backup put
+/// back by `db import` has in service every volume given up since it was
+/// made, and such a volume counts here as it does everywhere
+/// ([`eligible`], [`copy_count_expr`]): the counts do not move. The floor
+/// alone asks one thing more, [`VersionAtStake::elsewhere`]: whether a copy
+/// is left that rests on none of them
+/// ([`crate::db::marks::brought_back`]). For that a version is held by a
+/// `completed` write on one sound volume, or by a stage set every slice of
+/// which a sound volume holds; a warehouse deposit is its volume's, sound or
+/// not with it: in the catalog the import replaced, a given-up volume's
+/// deposits did not count either (a deposit counts where its volume is
+/// [`eligible`]), so the two readings agree. A span in progress is at stake too when a sound volume holds
+/// none of some slice of the range, so that a slice whose other holder is in
+/// doubt is seen.
+///
 /// Counted through [`copy_count_expr`] and [`location_count_expr`] at
 /// `Snapshot` scope, never hand-written: a warehouse deposit of some other
 /// eligible volume is a copy here exactly as it is in `audit` and the
 /// reports (ADR-0006, issue #73), and issue #96 is the record of what a
 /// seventh hand-written copy of this SQL costs.
+///
+/// [`copies_in_doubt`] asks the same of a unit's copies as they are.
 pub fn versions_at_stake(
     conn: &Connection,
     unit_id: i64,
@@ -2682,7 +3050,13 @@ pub fn versions_at_stake(
     // the duplicate rows they would produce are identical.
     let sql = format!(
         "SELECT DISTINCT s.id, s.version, {copies_after} AS copies_after,
-                {locations_after} AS locations_after
+                {locations_after} AS locations_after,
+                s.status = 'current' AS current,
+                EXISTS (SELECT 1 FROM write_positions ap
+                         WHERE ap.write_id = w.id AND ap.status = 'written'
+                           AND NOT {elsewhere_at_all}) AS alone,
+                {sound} AS sound,
+                {in_doubt} AS in_doubt
          FROM snapshots s
          JOIN stage_sets ss ON ss.snapshot_id = s.id
          JOIN writes w ON w.stage_set_id = ss.id
@@ -2693,26 +3067,150 @@ pub fn versions_at_stake(
                     AND w.status = 'range' AND {eligible}
                     AND EXISTS (SELECT 1 FROM write_positions sp
                                  WHERE sp.write_id = w.id AND sp.status = 'written'
-                                   AND NOT {elsewhere})))
+                                   AND NOT {soundly})))
          ORDER BY s.version",
         reaches = write_reaches_tape("w"),
         sealed_bytes = holds_sealed_bytes("v"),
         eligible = eligible("v"),
-        elsewhere = held_elsewhere("sp.stage_slice_id", "?2"),
+        elsewhere_at_all = held_elsewhere("ap.stage_slice_id", "?2"),
+        soundly = held_soundly_elsewhere("sp.stage_slice_id", "?2"),
+        sound = a_sound_copy("s.id", "?2"),
+        in_doubt = volumes_in_doubt("s.id", "?2"),
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt
+    // `current`, `alone`, `sound` and `in_doubt`, beside each row.
+    type Rests = (bool, bool, bool, String);
+    let read = stmt
         .query_map(rusqlite::params![unit_id, volume_id], |row| {
-            Ok(VersionAtStake {
+            let at = VersionAtStake {
                 snapshot_id: row.get(0)?,
                 volume_id,
                 version: row.get(1)?,
                 copies_after: row.get(2)?,
                 locations_after: row.get(3)?,
-            })
+                elsewhere: Elsewhere::Sound,
+            };
+            let rests: Rests = (row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?);
+            Ok((at, rests))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut rows: Vec<VersionAtStake> = Vec::new();
+    for (mut at, (current, alone, sound, in_doubt)) in read {
+        let in_doubt = read_volumes_in_doubt(&in_doubt)?;
+        at.elsewhere = if at.copies_after == 0 && (current || alone) {
+            Elsewhere::Nothing
+        } else if !sound && !in_doubt.is_empty() {
+            Elsewhere::InDoubt(in_doubt)
+        } else if current || alone {
+            Elsewhere::Sound
+        } else {
+            // A span's slice another set holds soundly: nothing is at stake.
+            continue;
+        };
+        // A version written to the volume from two stage sets reads as two
+        // rows that differ in `alone` at most: the worse one stands.
+        match rows.iter_mut().find(|r| r.snapshot_id == at.snapshot_id) {
+            Some(first) if at.is_last_copy() => *first = at,
+            Some(_) => {}
+            None => rows.push(at),
+        }
+    }
     Ok(rows)
+}
+
+/// A SQL boolean: a copy of the version `snapshot` on volumes other than
+/// `without` rests on none an import not settled brought back: one [`sound`]
+/// volume with a `completed` write of it, or a stage set every slice of
+/// which one holds.
+fn a_sound_copy(snapshot: &str, without: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM stage_sets cs
+                  WHERE cs.snapshot_id = {snapshot}
+                    AND (EXISTS (SELECT 1 FROM writes cw
+                                  JOIN volumes cv ON cv.id = cw.volume_id
+                                  WHERE cw.stage_set_id = cs.id
+                                    AND cw.status = 'completed' AND cv.id <> {without}
+                                    AND {sound})
+                         OR (EXISTS (SELECT 1 FROM stage_slices cl
+                                      WHERE cl.stage_set_id = cs.id)
+                             AND NOT EXISTS (SELECT 1 FROM stage_slices cl
+                                              WHERE cl.stage_set_id = cs.id
+                                                AND NOT {each_soundly}))))",
+        sound = sound("cv"),
+        each_soundly = held_soundly_elsewhere("cl.id", without),
+    )
+}
+
+/// A SQL text, a JSON array of `[label, what the replaced catalog said]`: the
+/// volumes other than `without` that count, hold slices of the version
+/// `snapshot` and were brought back by an import not settled. Read by
+/// [`read_volumes_in_doubt`].
+fn volumes_in_doubt(snapshot: &str, without: &str) -> String {
+    format!(
+        "(SELECT json_group_array(json_array(dv.label, {was}))
+            FROM volumes dv
+           WHERE dv.id <> {without} AND {counts} AND {was} IS NOT NULL
+             AND EXISTS (SELECT 1 FROM writes dw
+                          JOIN stage_sets ds ON ds.id = dw.stage_set_id
+                          WHERE dw.volume_id = dv.id AND ds.snapshot_id = {snapshot}
+                            AND {holds}))",
+        was = crate::db::marks::brought_back("dv.id"),
+        counts = eligible("dv"),
+        holds = holds_slices("dw"),
+    )
+}
+
+fn read_volumes_in_doubt(json: &str) -> crate::error::Result<Vec<(String, String)>> {
+    let mut volumes: Vec<(String, String)> = serde_json::from_str(json)
+        .map_err(|e| crate::error::TapectlError::Other(format!("volumes in doubt: {e}")))?;
+    volumes.sort();
+    Ok(volumes)
+}
+
+/// A version in service with a copy on a volume an import not settled
+/// brought back ([`copies_in_doubt`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopiesInDoubt {
+    pub version: i64,
+    /// Those volumes, each with what the replaced catalog said of it.
+    pub volumes: Vec<(String, String)>,
+    /// It has no copy that rests on none of them.
+    pub every_copy: bool,
+}
+
+/// The versions of `unit_id` in service (neither `reclaimable` nor
+/// `purged`) with a copy in doubt, by version: [`versions_at_stake`]'s two
+/// readings, with no volume given up.
+pub fn copies_in_doubt(
+    conn: &Connection,
+    unit_id: i64,
+) -> crate::error::Result<Vec<CopiesInDoubt>> {
+    // No volume has the id 0.
+    let sql = format!(
+        "SELECT s.version, {}, {} FROM snapshots s
+         WHERE s.unit_id = ?1 AND s.status NOT IN ('reclaimable', 'purged')
+         ORDER BY s.version",
+        a_sound_copy("s.id", "0"),
+        volumes_in_doubt("s.id", "0"),
+    );
+    let rows = conn
+        .prepare(&sql)?
+        .query_map(params![unit_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?))
+        })?
+        .collect::<std::result::Result<Vec<(i64, bool, String)>, _>>()?;
+    let mut found = Vec::new();
+    for (version, sound, volumes) in rows {
+        let volumes = read_volumes_in_doubt(&volumes)?;
+        if !volumes.is_empty() {
+            found.push(CopiesInDoubt {
+                version,
+                volumes,
+                every_copy: !sound,
+            });
+        }
+    }
+    Ok(found)
 }
 
 /// One version a tape holds that no other volume holds a copy of now
@@ -2770,7 +3268,7 @@ pub fn versions_with_no_other_copy(
     Ok(rows)
 }
 
-// ── What a `volume rewrite` asks of the catalog (ADR-0012 2026-10-19 item 106) ──
+// ── The slices a volume alone holds (ADR-0012 2026-10-19 item 106) ──
 
 /// A SQL boolean: the slice `slice_expr` (a `stage_slices` id) has a
 /// `written` position in a `completed` or `range` write on an [`eligible`]
@@ -2780,14 +3278,34 @@ pub fn versions_with_no_other_copy(
 /// warehouse deposit is not a copy elsewhere here: the bytes these callers
 /// rely on are on a cartridge. Aliases `wp2`, `w2`, `v2`.
 fn held_elsewhere(slice_expr: &str, volume_expr: &str) -> String {
+    held_on(slice_expr, volume_expr, &eligible("v2"))
+}
+
+/// [`held_elsewhere`] on a volume no import not settled brought back
+/// ([`sound`]): the floor's alone ([`versions_at_stake`]).
+fn held_soundly_elsewhere(slice_expr: &str, volume_expr: &str) -> String {
+    held_on(slice_expr, volume_expr, &sound("v2"))
+}
+
+/// A SQL boolean: the volume counts as a copy ([`eligible`]) and no import
+/// not settled brought it back into service. Never a copy count: a volume
+/// brought back counts until the operator says otherwise.
+fn sound(volume_alias: &str) -> String {
+    format!(
+        "({} AND {} IS NULL)",
+        eligible(volume_alias),
+        crate::db::marks::brought_back(&format!("{volume_alias}.id"))
+    )
+}
+
+fn held_on(slice_expr: &str, volume_expr: &str, volume_counts: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM write_positions wp2
                  JOIN writes w2 ON w2.id = wp2.write_id
                  JOIN volumes v2 ON v2.id = w2.volume_id
                  WHERE wp2.stage_slice_id = {slice_expr} AND w2.volume_id <> {volume_expr}
-                   AND {holds} AND wp2.status = 'written' AND {eligible})",
+                   AND {holds} AND wp2.status = 'written' AND {volume_counts})",
         holds = holds_slices("w2"),
-        eligible = eligible("v2"),
     )
 }
 
@@ -2803,18 +3321,15 @@ pub struct SoleSlice {
 }
 
 /// The live slices of `volume_id` that have NO copy on another volume that is
-/// [`eligible`] right now: the bytes whose only home, once the volume is given
-/// up, would be the staging disk a `volume rewrite` read them into.
+/// [`eligible`] right now: what `volume compact-finish` refuses to give up.
 ///
 /// "Live" is `compact-read`'s own reading: a slice of a completed write whose
 /// snapshot is neither `reclaimable` nor `purged`, so the slices returned are
 /// a subset of exactly the slices that command stages. "A copy elsewhere" is a
 /// `written` position of the same slice in a completed write on another
 /// eligible volume — a retired, erased, quarantined or unsealed volume carries
-/// nothing that counts, and neither does a warehouse deposit (the bytes a
-/// rewrite's operator can rely on are on a cartridge). That is deliberately
-/// stricter than `compact-finish`'s own gate, which asks only for a completed
-/// write on another volume of any status.
+/// nothing that counts, and neither does a warehouse deposit (a slice the
+/// source is given up for is on a cartridge).
 ///
 /// From 1.7.0 a `range` write counts on both sides (#478, ADR-0012 item 128):
 /// its `written` slices are on the volume, the range may be the only place a
@@ -2855,51 +3370,6 @@ pub fn sole_slices(conn: &Connection, volume_id: i64) -> crate::error::Result<Ve
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(rows)
-}
-
-/// A SQL boolean expression: every slice of stage set `stage_set_expr` that
-/// is STILL STAGED (`released_at IS NULL`) is held, in a write that was fully
-/// read back, by an [`eligible`] volume ([`slice_read_back_holder`]).
-///
-/// This is `volume rewrite`'s hold and close, tested for each slice the
-/// rewrite staged (`volume-format-v3.md` §5.4, "The hold of a rewrite is
-/// tested for each slice"; `layout-session.md`, "`volume rewrite`'s hold and
-/// close"). A rewrite of a source that holds only a range stages only that
-/// range's slices ([`crate::volume::recovery::compact_read`]); the rest of the
-/// staging was released and has holders of its own, which are not the
-/// rewrite's to wait on. A slice still staged is one the rewrite staged (or
-/// one still waiting to be written), and the set is held while any of them
-/// lacks a fully read back holder. A slice that is staged but has no
-/// holder counts against the set, so nothing is released on the strength of
-/// an empty test; a set with no staged slice has nothing to hold.
-pub fn staged_slices_fully_read_back(stage_set_expr: &str) -> String {
-    format!(
-        "NOT EXISTS (SELECT 1 FROM stage_slices hs
-                      WHERE hs.stage_set_id = {stage_set_expr} AND hs.released_at IS NULL
-                        AND NOT {holder})",
-        holder = slice_read_back_holder("hs")
-    )
-}
-
-/// A SQL boolean expression: the stage slice `slice_alias` (an alias of
-/// `stage_slices` in the caller's query) is held at a `written` position, in a
-/// `completed` or a `range` write that was fully read back, by an
-/// [`eligible`] volume. Embeds `writes`/`volumes` as `hw`/`hv` and
-/// `write_positions` as `hp`.
-pub fn slice_read_back_holder(slice_alias: &str) -> String {
-    format!(
-        "EXISTS (SELECT 1 FROM writes hw JOIN volumes hv ON hv.id = hw.volume_id
-                  WHERE hw.stage_set_id = {s}.stage_set_id AND hw.write_verified = 1
-                    AND {eligible}
-                    AND (hw.status = 'completed'
-                         OR (hw.status = 'range'
-                             AND EXISTS (SELECT 1 FROM write_positions hp
-                                          WHERE hp.write_id = hw.id
-                                            AND hp.stage_slice_id = {s}.id
-                                            AND hp.status = 'written'))))",
-        s = slice_alias,
-        eligible = eligible("hv")
-    )
 }
 
 // ── The cross-volume index's versions and holders (ADR-0012 items 78-80) ──
@@ -2972,7 +3442,7 @@ fn sealed_range_holder(volume_alias: &str) -> String {
 ///
 /// `also_on` is SQL for a list of volume ids whose `range` rows count
 /// whatever their status (`{volume_alias}.id IN {also_on}`): the volumes a
-/// write carries a run FROM, a `volume rewrite`'s source after its erase
+/// write carries a run FROM, one retired and erased to be written again
 /// included ([`has_sealed_range`]'s `carried_from`, T5.3). `None` for the
 /// rule alone.
 pub fn sealed_range(write_alias: &str, volume_alias: &str, also_on: Option<&str>) -> String {
@@ -3035,11 +3505,10 @@ pub fn sealed_ranges_adjoining(
 /// [`sealed_range`] row. One statement.
 ///
 /// `carried_from` is the planner's (`volume::write::plan_span_set`): the
-/// volumes this write carries a run FROM (a `volume rewrite`'s source, a
-/// compaction's), whose `range` rows count whatever their status, so the
-/// rewrite's rehearsal (source sealed), its write after the erase (source
-/// retired) and `compact-write` plan the same slices (T5.3; ADR-0012 items
-/// 106 and 288). `None` asks the rule alone; `Some` of no volume asks the
+/// volumes this write carries a run FROM (a compaction's source), whose
+/// `range` rows count whatever their status, so a write onto another
+/// cartridge (source sealed) and one onto the source's own (source retired
+/// and erased) plan the same slices (T5.3; ADR-0012 item 288). `None` asks the rule alone; `Some` of no volume asks the
 /// same.
 pub fn has_sealed_range(
     conn: &Connection,
@@ -3156,8 +3625,8 @@ pub fn owed_run(
     owed_run_of_spanning_set(conn, config, resolved, unit_status, stage_set_id)
 }
 
-/// The volumes a write carries a run of a stage set FROM (a `volume
-/// rewrite`'s source, a compaction's: the volumes whose `compact-LABEL`
+/// The volumes a write carries a run of a stage set FROM (a
+/// compaction's source: the volumes whose `compact-LABEL`
 /// staging holds its staged slices), for [`owed_run_carried`].
 pub struct CarriedFrom<'a> {
     /// `(volume id, label)` of each source.
@@ -3205,8 +3674,8 @@ pub fn owed_run_carried(
 }
 
 /// The label of the volume a staged slice file is carried from: the name of
-/// its directory after `compact-` (what `compact-read`, and so `volume
-/// rewrite`, stage into); `None` for a file staged anywhere else.
+/// its directory after `compact-` (what `compact-read` stages into);
+/// `None` for a file staged anywhere else.
 pub fn carried_from_label(staging_path: &str) -> Option<&str> {
     std::path::Path::new(staging_path)
         .parent()
@@ -3898,6 +4367,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let dest = conn.last_insert_rowid();
+        crate::db::allow_two_open_mounts(&conn);
         for barcode in [copy_cart, dest_cart] {
             conn.execute(
                 "INSERT OR IGNORE INTO cartridges (barcode, media_type, nominal_capacity)
@@ -7205,6 +7675,153 @@ pub(crate) mod tests {
         );
     }
 
+    /// Mark `volume` as brought back into service by an import not settled.
+    fn bring_back(c: &SpanCatalog, volume: i64) {
+        use crate::db::marks::{record_import, ImportRecord, ReturnedVolume};
+        let label: String = c
+            .conn
+            .query_row("SELECT label FROM volumes WHERE id = ?1", [volume], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        record_import(
+            &c.conn,
+            &format!("S-{label}"),
+            "/b/old.db",
+            &ImportRecord {
+                compared: true,
+                detail: "kept".into(),
+                newest_record: None,
+                replaced_newest_record: None,
+                returned: vec![ReturnedVolume {
+                    volume_id: volume,
+                    label,
+                    was: "retired".into(),
+                }],
+            },
+        )
+        .unwrap();
+    }
+
+    /// What each version `volume` holds rests on once it is given up.
+    fn rests_on(c: &SpanCatalog, volume: i64) -> Vec<Elsewhere> {
+        versions_at_stake(&c.conn, c.unit_id, volume)
+            .unwrap()
+            .into_iter()
+            .map(|v| v.elsewhere)
+            .collect()
+    }
+
+    fn in_doubt(labels: &[&str]) -> Vec<Elsewhere> {
+        vec![Elsewhere::InDoubt(
+            labels
+                .iter()
+                .map(|l| (l.to_string(), "retired".to_string()))
+                .collect(),
+        )]
+    }
+
+    /// The owner's ruling of 2026-12-23: a volume an import not settled
+    /// brought back counts as a copy as before, and the floor is told when
+    /// every copy left rests on one. A sound copy beside it answers, and so
+    /// does giving the doubtful one up (this one is then the last copy) or
+    /// settling the import.
+    #[test]
+    fn at_stake_says_when_every_other_copy_is_in_doubt() {
+        let c = SpanCatalog::new();
+        let snap = c.version(1, "current");
+        let set = c.stage_set(snap, 2);
+        let [here, back, sound] = ["HERE", "BACK", "SOUND"].map(|l| c.volume(l, None));
+        c.whole(set, 2, here);
+        c.whole(set, 2, back);
+        assert_eq!(rests_on(&c, here), [Elsewhere::Sound], "control: no import");
+
+        bring_back(&c, back);
+        assert_eq!(rests_on(&c, here), in_doubt(&["BACK"]));
+        let row = versions_at_stake(&c.conn, c.unit_id, here).unwrap()[0].clone();
+        assert_eq!(row.copies_after, 1, "it still counts: {row:?}");
+        assert!(!row.is_last_copy());
+        // The doubtful one itself may be given up: HERE is sound.
+        assert_eq!(rests_on(&c, back), [Elsewhere::Sound]);
+
+        let set_status = |volume: i64, status: &str| {
+            c.conn
+                .execute(
+                    "UPDATE volumes SET status = ?1 WHERE id = ?2",
+                    params![status, volume],
+                )
+                .unwrap();
+        };
+        set_status(back, "retired");
+        assert_eq!(rests_on(&c, here), [Elsewhere::Nothing]);
+        set_status(back, "sealed");
+        assert_eq!(
+            rests_on(&c, here),
+            in_doubt(&["BACK"]),
+            "back, in doubt again"
+        );
+
+        c.whole(set, 2, sound);
+        assert_eq!(rests_on(&c, here), [Elsewhere::Sound], "a sound copy");
+        bring_back(&c, sound);
+        assert_eq!(rests_on(&c, here), in_doubt(&["BACK", "SOUND"]));
+        // Both came back: neither answers for the other.
+        assert_eq!(rests_on(&c, back), [Elsewhere::Sound], "HERE is sound");
+        set_status(here, "retired");
+        assert_eq!(rests_on(&c, back), in_doubt(&["SOUND"]));
+
+        crate::db::marks::settle_imports(&c.conn).unwrap();
+        set_status(here, "sealed");
+        for v in [here, back, sound] {
+            assert_eq!(rests_on(&c, v), [Elsewhere::Sound], "settled: {v}");
+        }
+    }
+
+    /// The doubt is read slice by slice: item 93's three tapes, two copies.
+    #[test]
+    fn at_stake_reads_a_spans_doubt_slice_by_slice() {
+        let (c, _snap, set, [t1, t2, t3]) = item_93();
+        bring_back(&c, t2);
+        // Without tape 1, slices 1..2 are on tape 2 alone; without tape 3,
+        // so are 3..6; without tape 2, the two ranges make a sound copy.
+        assert_eq!(rests_on(&c, t1), in_doubt(&["SPAN-2"]));
+        assert_eq!(rests_on(&c, t3), in_doubt(&["SPAN-2"]));
+        assert_eq!(rests_on(&c, t2), [Elsewhere::Sound]);
+        // A sound range of 1..2 more: tape 1 may go, tape 3 may not.
+        let t4 = c.volume("SPAN-4", None);
+        c.range(set, t4, 1, 2, 2);
+        assert_eq!(rests_on(&c, t1), [Elsewhere::Sound]);
+        assert_eq!(rests_on(&c, t3), in_doubt(&["SPAN-2"]));
+    }
+
+    /// A span in progress (not current) whose slices are also on a volume in
+    /// doubt was nobody's stake before: it is now, and is the last copy only
+    /// where no volume at all has the slice.
+    #[test]
+    fn at_stake_sees_a_span_in_progress_beside_a_volume_in_doubt() {
+        let c = SpanCatalog::new();
+        let snap = c.version(1, "staged");
+        let set = c.stage_set(snap, 6);
+        let [t1, back, sound, more] =
+            ["SPAN-1", "BACK", "SOUND", "MORE"].map(|l| c.volume(l, None));
+        c.range(set, t1, 1, 2, 6);
+        c.range(set, back, 1, 2, 6);
+        assert!(rests_on(&c, t1).is_empty(), "control: held elsewhere");
+        bring_back(&c, back);
+        assert_eq!(rests_on(&c, t1), in_doubt(&["BACK"]));
+        c.range(set, sound, 2, 2, 6);
+        assert_eq!(rests_on(&c, t1), in_doubt(&["BACK"]), "slice 1 still");
+        c.range(set, more, 1, 1, 6);
+        assert!(rests_on(&c, t1).is_empty(), "both slices soundly elsewhere");
+        c.conn
+            .execute(
+                "UPDATE volumes SET status = 'retired' WHERE id IN (?1, ?2, ?3)",
+                params![back, sound, more],
+            )
+            .unwrap();
+        assert_eq!(rests_on(&c, t1), [Elsewhere::Nothing]);
+    }
+
     /// The floor for a CURRENT spanning version reads the per-slice count:
     /// with item 93's three tapes, no single retirement leaves no copy, and
     /// after tape 2 is gone, tape 1 and tape 3 are each the last holder of
@@ -7260,6 +7877,76 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(numbers(t1), vec![1, 2], "not 3..6: planned, never written");
         assert_eq!(numbers(t3), vec![3, 4, 5, 6]);
+    }
+
+    /// What a copy elsewhere is: a `written` position on another volume that
+    /// is sealed and not quarantined. A released version's slices are not
+    /// live, so none of them is listed.
+    #[test]
+    fn a_slice_has_a_copy_elsewhere_only_on_another_eligible_volume() {
+        let c = IndexCatalog::new();
+        let (photos, docs, old) = (
+            c.unit("alpha", "photos"),
+            c.unit("alpha", "docs"),
+            c.unit("alpha", "old"),
+        );
+        let at = Some("2026-10-21 10:00:00");
+        let src = c.volume("SRC", "sealed", "ok", at);
+        let other = c.volume("OTHER", "sealed", "ok", at);
+        let write = |set: i64, volume: i64| {
+            c.write(set, volume, "completed");
+            c.conn
+                .execute(
+                    "INSERT INTO write_positions (write_id, stage_slice_id, position, status)
+                     SELECT ?1, id, CAST(10 * stage_set_id + slice_number AS TEXT), 'written'
+                       FROM stage_slices WHERE stage_set_id = ?2",
+                    params![c.conn.last_insert_rowid(), set],
+                )
+                .unwrap();
+        };
+        let (_, p) = c.version(photos, 1, "current", &[70, 60]);
+        let (_, d) = c.version(docs, 1, "current", &[50]);
+        let (_, o) = c.version(old, 1, "reclaimable", &[40]);
+        for set in [p, d, o] {
+            write(set, src);
+        }
+        let sole = || -> Vec<(String, i64)> {
+            sole_slices(&c.conn, src)
+                .unwrap()
+                .into_iter()
+                .map(|s| (s.unit_name, s.encrypted_bytes))
+                .collect()
+        };
+        let all = [
+            ("docs".to_string(), 50),
+            ("photos".to_string(), 70),
+            ("photos".to_string(), 60),
+        ];
+        assert_eq!(sole(), all);
+
+        write(p, other);
+        assert_eq!(sole(), all[..1], "a sealed volume that is not quarantined");
+        for (set, why) in [
+            ("observed_condition = 'quarantined'", "quarantined"),
+            ("observed_condition = 'ok', status = 'retired'", "retired"),
+            ("status = 'erased'", "erased"),
+            ("status = 'initialized'", "never sealed"),
+        ] {
+            c.conn
+                .execute(
+                    &format!("UPDATE volumes SET {set} WHERE id = ?1"),
+                    params![other],
+                )
+                .unwrap();
+            assert_eq!(sole(), all, "a copy on a {why} volume is no copy");
+        }
+        c.conn
+            .execute(
+                "UPDATE volumes SET status = 'sealed' WHERE id = ?1",
+                params![other],
+            )
+            .unwrap();
+        assert_eq!(sole(), all[..1], "positive control: sealed again");
     }
 
     /// `(unit, version, volume, state, first_slice, last_slice)` of each row,
@@ -7860,7 +8547,7 @@ pub(crate) mod tests {
         });
         assert_eq!(carried(&staged), run, "the staged slices it carries");
 
-        // The source retired (a rewrite after its erase): its range still
+        // The source retired (compacted in place): its range still
         // marks the span; it is no copy, so nothing is subtracted.
         retire(&c, a);
         assert_eq!(

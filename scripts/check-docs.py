@@ -66,8 +66,9 @@ class Help:
     def subcommands(self, path):
         """The subcommands `--help` lists: the lines under every heading after
         the Usage line that is not an option, argument or example heading.
-        A subcommand lists them under `Commands:`; the top level groups them
-        under one heading per job (ADR-0012 item 211)."""
+        A subcommand lists them under `Commands:`, its rare ones under a second
+        heading; the top level under the everyday headings and one per job
+        (ADR-0012 item 211)."""
         rc, out = self.get(path)
         if rc != 0:
             return None
@@ -76,7 +77,7 @@ class Help:
             if line.startswith("Usage:"):
                 usage = True
                 continue
-            heading = re.match(r"^([A-Z][A-Za-z ]*):\s*$", line)
+            heading = re.match(r"^([A-Z][A-Za-z ,]*):\s*$", line)
             if usage and heading:
                 on = heading.group(1) not in NOT_COMMAND_HEADINGS
                 continue

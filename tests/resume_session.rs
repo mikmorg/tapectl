@@ -178,6 +178,7 @@ fn make_fixture() -> Fixture {
         unit_uuid: "unit-uuid-1".to_string(),
         tenant_id,
         tar_version: None,
+        recorded: Default::default(),
         stream_bytes: 0,
         compression: None,
         snapshot_version: 1,

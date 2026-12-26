@@ -13,6 +13,7 @@ pub mod depth_check;
 pub mod escrow;
 pub mod evidence;
 pub mod lenient_config;
+pub mod only_copy;
 pub mod reclaimable;
 pub mod shadowing;
 pub mod tape_alerts;

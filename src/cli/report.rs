@@ -9,15 +9,6 @@ use crate::tape::alert_sightings::{tape_alert_sightings, TapeAlertSighting, Tape
 
 #[derive(Subcommand, Debug)]
 pub enum ReportCommands {
-    /// Units below their copy floor, judged by copies only
-    ///
-    /// A unit is listed when it has fewer copies than its copy floor (the
-    /// larger of `min_copies` and its `copies_at` sum, raised by the tape-only
-    /// multiplier for a tape-only unit), or when its policy will not resolve.
-    /// The places its copies are in are counted and shown, not judged:
-    /// `report needs` judges each location, and `audit` judges everything.
-    #[command(after_long_help = EXIT_REPORT)]
-    FireRisk,
     /// Each unit's copy target, copies and shortfall at every location
     ///
     /// A unit's targets are its resolved `copies_at` map (an archive set's
@@ -46,13 +37,6 @@ pub enum ReportCommands {
     /// slices says which, and a tape the escrow key cannot open is named.
     #[command(after_long_help = EXIT_REPORT_UNIT)]
     Copies {
-        /// Only this unit
-        #[arg(long)]
-        unit: Option<String>,
-    },
-    /// Each tape-only unit's copies and locations
-    #[command(after_long_help = EXIT_REPORT_UNIT)]
-    TapeOnly {
         /// Only this unit
         #[arg(long)]
         unit: Option<String>,
@@ -116,9 +100,8 @@ pub enum ReportCommands {
     /// Volumes flagged for compaction
     ///
     /// With `--plan`, also groups the flagged volumes whose live data fits
-    /// one destination tape, largest reclaim first, and says how to compact
-    /// each group (`volume rewrite` for one volume, in place; `--with-staged`
-    /// to carry the others onto its cartridge).
+    /// one destination tape, largest reclaim first, and prints the commands
+    /// that compact each group onto one cartridge.
     #[command(after_long_help = EXIT_REPORT)]
     CompactionCandidates {
         /// Group the candidates by what fits one destination tape
@@ -167,12 +150,10 @@ pub fn run(
     json_output: bool,
 ) -> Result<()> {
     match command {
-        ReportCommands::FireRisk => report_fire_risk(conn, config, json_output),
         ReportCommands::Needs { location, all } => {
             report_needs(conn, config, location.as_deref(), *all, json_output)
         }
         ReportCommands::Copies { unit } => report_copies(conn, unit.as_deref(), json_output),
-        ReportCommands::TapeOnly { unit } => report_tape_only(conn, unit.as_deref(), json_output),
         ReportCommands::Dirty { unit } => report_dirty(
             conn,
             unit.as_deref(),
@@ -458,7 +439,8 @@ pub(crate) fn failed_stage_rows(conn: &Connection) -> Result<Vec<FailedStage>> {
 /// `report failed-stages`' figures: the rows, and the total of the hours
 /// that are known.
 fn failed_stages_json(rows: &[FailedStage]) -> serde_json::Value {
-    let total: f64 = rows.iter().filter_map(|r| r.hours_lost).sum();
+    // `+ 0.0`: the sum of no rows is IEEE's -0.0, printed as `-0.0`.
+    let total: f64 = rows.iter().filter_map(|r| r.hours_lost).sum::<f64>() + 0.0;
     // Times in RFC 3339 with `Z` (ADR-0012 item 212); the rows keep the
     // stored values, which `hours_lost` was computed from.
     let shown: Vec<serde_json::Value> = rows
@@ -692,43 +674,22 @@ pub(crate) fn summarize(conn: &Connection, config: &Config) -> Result<Summary> {
     })
 }
 
-/// Per-unit `(name, status, copies, locations, warehouse_deposits)` rows
-/// behind `report fire-risk`, split out from the printing so the computed
-/// counts are directly assertable in tests without capturing stdout — the
-/// same pattern as [`copies_rows`] and `dirty_rows`.
-///
-/// `warehouse_deposits` is reported separately from `copies` on purpose
-/// (issue #73): a deposit counts as a copy, but ADR-0006 names its
-/// evidence a different class — never re-verified, and it "dies weeks
-/// after payment stops". Folding it invisibly into one number would let an
-/// operator read "2 copies" as two cartridges.
-/// Why a unit appears in `report fire-risk`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Why [`fire_risk_rows`] names a unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FireRisk {
-    /// No copies at all.
-    NoCopies,
-    /// Fewer copies than this unit's own copy floor.
-    BelowMinimum,
+    /// Fewer copies than this unit's own copy floor, none at all included.
+    BelowFloor,
     /// The unit's policy could not be resolved, so its threshold is unknown
     /// (issue #106). It is LISTED rather than skipped: a unit whose policy
     /// will not resolve cannot be shown as safe, and silently dropping it
     /// reproduces the exact silent-pass class #59 removed from `audit`.
-    PolicyUnresolvable(String),
+    PolicyUnresolvable,
 }
 
-/// One at-risk unit. A struct rather than the old 5-tuple because #106 added
-/// the *resolved per-unit* threshold and a risk reason, and a 7-tuple of
-/// same-typed integers is a bug waiting to happen at the call site.
+/// One at-risk unit.
 #[derive(Debug, Clone)]
 pub(crate) struct FireRiskRow {
     pub unit: String,
-    pub status: String,
-    pub copies: i64,
-    pub locations: i64,
-    pub deposits: i64,
-    /// This unit's own copy floor (`coverage::copy_floor`), not the global
-    /// default (issue #106). `None` when the policy would not resolve.
-    pub copy_floor: Option<i64>,
     pub risk: FireRisk,
 }
 
@@ -746,60 +707,23 @@ fn warehouse_note(deposits: i64) -> String {
     }
 }
 
+/// The units short of their copy floor, judged by copies alone: what `status`
+/// counts as under-copied. Copies come from the shared deposit-aware
+/// expression (issue #73), which re-qualifies volume eligibility at use time
+/// per ADR-0004 (issue #89) and counts warehouse deposits per ADR-0006. The
+/// floor is each unit's own, through the dotfile > archive_set > defaults
+/// chain `audit` uses (issue #106), so the two cannot disagree about which
+/// unit is short.
 pub(crate) fn fire_risk_rows(conn: &Connection, config: &Config) -> Result<Vec<FireRiskRow>> {
-    // Units with fewer copies than min_copies. Copies and locations come
-    // from the shared deposit-aware expressions (issue #73), correlated to
-    // `u.id`: they re-qualify volume eligibility at use time per ADR-0004
-    // (issue #89) AND count recorded warehouse deposits per ADR-0006. A
-    // correlated subquery rather than the old `COUNT(DISTINCT CASE WHEN
-    // ...)` aggregate because deposits are not reachable from the
-    // writes/volumes join at all — and it keeps units with zero writes in
-    // the result (they simply evaluate to 0) without needing the LEFT JOIN
-    // chain the aggregate form required.
-    //
-    // The threshold filter has to sit in an OUTER query: with the joins
-    // gone there is no GROUP BY, so a HAVING clause would be a
-    // single-group aggregate filter, not a per-row one.
-    // Issue #106: the threshold is now resolved PER UNIT, so it cannot be a
-    // bound parameter in the SQL any more. The query returns every active
-    // unit with its counts and the comparison happens in Rust, against the
-    // same dotfile > archive_set > defaults chain `audit` uses.
-    //
-    // That matters because both commands answer one question — "is this unit
-    // under-covered?" — and before this they could DISAGREE: `audit` resolved
-    // per unit while fire-risk applied `defaults.min_copies` (then named `min_copies_for_tape_only`) to
-    // everything. The one an operator glances at was the wrong one.
-    //
-    // The old `OR copies = 0` is gone with it. Once the threshold is a real
-    // per-unit `min_copies`, zero is already below any positive minimum, so
-    // it read like a guard while guarding nothing.
     let scope = crate::policy::coverage::CoverageQuery::current_unit("u.id");
     let sql = format!(
-        "SELECT u.id, u.name, u.status,
-                {} as copies,
-                {} as locations,
-                {} as deposits
-         FROM units u
-         WHERE {}",
+        "SELECT u.id, {} FROM units u WHERE {}",
         crate::policy::coverage::copy_count_expr(&scope),
-        crate::policy::coverage::location_count_expr(&scope),
-        crate::policy::coverage::deposit_count_expr(&scope),
         judged_unit_status("u"),
     );
-    let mut stmt = conn.prepare(&sql)?;
-    let counts: std::collections::HashMap<i64, (String, String, i64, i64, i64)> = stmt
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                (
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                ),
-            ))
-        })?
+    let copies: std::collections::HashMap<i64, i64> = conn
+        .prepare(&sql)?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<std::result::Result<_, _>>()?;
 
     // Two queries total, indexed by id — not one query per unit. `resolve`
@@ -810,115 +734,31 @@ pub(crate) fn fire_risk_rows(conn: &Connection, config: &Config) -> Result<Vec<F
     // #539 (C2): a tape-only or missing unit below its floor is the unit
     // whose source is gone, the one `audit` judges and this must not leave out.
     for unit in crate::db::queries::list_units(conn, None, None)? {
-        let Some((name, status, copies, locations, deposits)) = counts.get(&unit.id).cloned()
-        else {
+        let Some(&copies) = copies.get(&unit.id) else {
             continue;
         };
-        let (copy_floor, risk) = match crate::policy::resolve(conn, config, &unit) {
-            Ok(p) => {
-                // The one copy floor (#493, ADR-0012 item 149: the larger of
-                // `min_copies` and the `copies_at` sum), as `audit` judges.
-                let floor =
-                    crate::policy::coverage::copy_floor(config, p.copy_floor_base(), &unit.status);
-                if copies == 0 {
-                    (Some(floor), FireRisk::NoCopies)
-                } else if copies < floor {
-                    (Some(floor), FireRisk::BelowMinimum)
-                } else {
-                    continue;
-                }
+        let risk = match crate::policy::resolve(conn, config, &unit) {
+            // The one copy floor (#493, ADR-0012 item 149: the larger of
+            // `min_copies` and the `copies_at` sum), as `audit` judges.
+            Ok(p)
+                if copies
+                    < crate::policy::coverage::copy_floor(
+                        config,
+                        p.copy_floor_base(),
+                        &unit.status,
+                    ) =>
+            {
+                FireRisk::BelowFloor
             }
-            Err(e) => (None, FireRisk::PolicyUnresolvable(e.to_string())),
+            Ok(_) => continue,
+            Err(_) => FireRisk::PolicyUnresolvable,
         };
         at_risk.push(FireRiskRow {
-            unit: name,
-            status,
-            copies,
-            locations,
-            deposits,
-            copy_floor,
+            unit: unit.name,
             risk,
         });
     }
     Ok(at_risk)
-}
-
-/// `report fire-risk --json`, built apart from the printing so its keys are
-/// assertable.
-fn fire_risk_json(at_risk: &[FireRiskRow]) -> serde_json::Value {
-    let risks: Vec<serde_json::Value> = at_risk
-        .iter()
-        .map(|r| {
-            serde_json::json!({
-                "unit": r.unit, "status": r.status, "copies": r.copies,
-                "locations": r.locations, "warehouse_deposits": r.deposits,
-                // The threshold this unit was actually judged against, so a
-                // scripted consumer can tell a 2-copy unit failing a
-                // min_copies=3 archive set from one failing the default. It
-                // is the copy floor, not the `min_copies` setting (ADR-0012
-                // item 208), so it carries the floor's name.
-                "copy_floor": r.copy_floor,
-                "risk": match &r.risk {
-                    FireRisk::NoCopies => "no_copies",
-                    FireRisk::BelowMinimum => "below_minimum",
-                    FireRisk::PolicyUnresolvable(_) => "policy_unresolvable",
-                },
-                "detail": match &r.risk {
-                    FireRisk::PolicyUnresolvable(e) => Some(e.clone()),
-                    _ => None,
-                },
-            })
-        })
-        .collect();
-    serde_json::json!({"at_risk": risks.len(), "units": risks})
-}
-
-fn report_fire_risk(conn: &Connection, config: &Config, json_output: bool) -> Result<()> {
-    let at_risk = fire_risk_rows(conn, config)?;
-
-    if json_output {
-        crate::render::print_json(&fire_risk_json(&at_risk));
-    } else if at_risk.is_empty() {
-        println!("fire-risk: every unit has the copies its copy floor asks for");
-    } else {
-        println!(
-            "FIRE RISK: {} at risk",
-            crate::render::plural(at_risk.len() as i64, "unit", "units")
-        );
-        for r in &at_risk {
-            match &r.risk {
-                // Named separately from a copy shortfall because it is a
-                // different problem with a different fix: nothing is known
-                // to be wrong with this unit's coverage — the tool cannot
-                // tell either way, which is strictly worse.
-                FireRisk::PolicyUnresolvable(e) => println!(
-                    "  {}: {}{}, {} — POLICY UNRESOLVABLE, coverage NOT checked ({e})",
-                    r.unit,
-                    crate::render::plural(r.copies, "copy", "copies"),
-                    warehouse_note(r.deposits),
-                    crate::render::plural(r.locations, "location", "locations"),
-                ),
-                other => {
-                    let severity = if *other == FireRisk::NoCopies {
-                        "ZERO COPIES"
-                    } else {
-                        "below its copy floor"
-                    };
-                    println!(
-                        "  {}: {}{}, {} — {severity} (needs {})",
-                        r.unit,
-                        crate::render::plural(r.copies, "copy", "copies"),
-                        warehouse_note(r.deposits),
-                        crate::render::plural(r.locations, "location", "locations"),
-                        r.copy_floor
-                            .map(|m| m.to_string())
-                            .unwrap_or_else(|| "?".into()),
-                    );
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 /// One location of a [`NeedsRow`].
@@ -1177,7 +1017,7 @@ fn needs_json(rows: &[NeedsRow], location: Option<&str>) -> serde_json::Value {
                 "status": r.status,
                 "copies": r.copies,
                 // The copy floor's name everywhere in JSON (OQ5, ADR-0012
-                // item 208), as `fire_risk_json` and `stage list` carry it.
+                // item 208), as `stage list` carries it.
                 "copy_floor": r.floor,
                 "copy_floor_short": r.floor_short(),
                 "multiplier": r.multiplier,
@@ -1228,8 +1068,11 @@ fn report_needs(
 /// Copies and locations route through `policy::coverage`'s shared
 /// deposit-aware expressions, so this report can never disagree with the
 /// gates about either count (ADR-0004 eligibility + ADR-0006 deposits).
-/// The 5th field (`i64`) is how many of `copies` are warehouse deposits —
-/// see [`FireRiskRow`] for why that is a separate number.
+/// The 5th field (`i64`) is how many of `copies` are warehouse deposits, kept
+/// apart on purpose (issue #73): a deposit counts as a copy, but ADR-0006
+/// names its evidence a different class — never re-verified, and it "dies
+/// weeks after payment stops" — and one number would read "2 copies" as two
+/// cartridges.
 ///
 /// The 6th field (issue #236 finding 2 follow-up) is the SUBSET of the 4th
 /// field's labels that are `in_service` but not currently ADR-0004-eligible
@@ -1250,7 +1093,7 @@ pub(crate) type CopyRow = (String, i64, i64, Option<String>, i64, Option<String>
 
 /// `u.status IN (...)` for the units `audit` judges
 /// ([`crate::cli::audit::ACTIVE_TAPE_ONLY_MISSING`]: active, tape-only and
-/// missing), so `report copies`, `report fire-risk` and `report needs` list
+/// missing), so `report copies`, `report needs` and `status` judge
 /// the units `audit` does (LC-2, #613: `report copies` left out `missing`).
 fn judged_unit_status(unit_alias: &str) -> String {
     let list = crate::cli::audit::ACTIVE_TAPE_ONLY_MISSING
@@ -1580,82 +1423,6 @@ fn escrow_gaps_by_unit(
         }
     }
     Ok(out)
-}
-
-/// Per-unit `(name, copies, locations, warehouse_deposits)` rows behind
-/// `report tape-only`, split out from the printing for the same
-/// testability reason as [`copies_rows`] and [`fire_risk_rows`].
-///
-/// Tape-only is where the deposit distinction bites hardest: the source
-/// directory is gone, so the copies listed here are all that exists. See
-/// [`FireRiskRow`] for why the deposit count is reported separately.
-pub(crate) type TapeOnlyRow = (String, i64, i64, i64);
-
-pub(crate) fn tape_only_rows(
-    conn: &Connection,
-    unit_filter: Option<&str>,
-) -> Result<Vec<TapeOnlyRow>> {
-    // Same shared deposit-aware expressions as `report_fire_risk` and
-    // `copies_rows` (issues #89 and #73): ADR-0004 eligibility re-checked
-    // at use time, ADR-0006 warehouse deposits counted, one expression for
-    // every surface so they cannot disagree.
-    let scope = crate::policy::coverage::CoverageQuery::current_unit("u.id");
-    let mut sql = format!(
-        "SELECT u.name,
-                {} as copies,
-                {} as locations,
-                {} as deposits
-         FROM units u
-         WHERE u.status = 'tape_only'",
-        crate::policy::coverage::copy_count_expr(&scope),
-        crate::policy::coverage::location_count_expr(&scope),
-        crate::policy::coverage::deposit_count_expr(&scope),
-    );
-    let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-    if let Some(name) = unit_filter {
-        sql.push_str(" AND u.name = ?");
-        param_values.push(Box::new(name.to_string()));
-    }
-    sql.push_str(" ORDER BY u.name");
-
-    let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-        param_values.iter().map(|p| p.as_ref()).collect();
-    let mut stmt = conn.prepare(&sql)?;
-    let rows: Vec<TapeOnlyRow> = stmt
-        .query_map(params_ref.as_slice(), |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(rows)
-}
-
-fn report_tape_only(conn: &Connection, unit_filter: Option<&str>, json_output: bool) -> Result<()> {
-    require_known_unit(conn, unit_filter)?;
-    let rows = tape_only_rows(conn, unit_filter)?;
-
-    if json_output {
-        let json: Vec<serde_json::Value> = rows
-            .iter()
-            .map(|(name, copies, locs, deposits)| {
-                serde_json::json!({"unit": name, "copies": copies,
-                 "locations": locs, "warehouse_deposits": deposits})
-            })
-            .collect();
-        crate::render::print_json(&serde_json::Value::Array(json));
-    } else if rows.is_empty() {
-        println!("no tape-only units");
-    } else {
-        println!("tape-only units:");
-        for (name, copies, locs, deposits) in &rows {
-            println!(
-                "  {name}: {}{}, {}",
-                crate::render::plural(*copies, "copy", "copies"),
-                warehouse_note(*deposits),
-                crate::render::plural(*locs, "location", "locations"),
-            );
-        }
-    }
-    Ok(())
 }
 
 /// One unit's dirty-scan row, split out from `report_dirty`'s printing so
@@ -3208,17 +2975,29 @@ fn report_capacity(conn: &Connection, per_volume: bool, json_output: bool) -> Re
     Ok(())
 }
 
+/// One `report age` row: a current snapshot and when it was taken.
+struct AgeRow {
+    unit: String,
+    version: i64,
+    status: String,
+    /// `db::version_dates`: `None` for a version a rebuild made from a tape
+    /// that does not say.
+    taken_at: Option<String>,
+    /// `snapshots.created_at`: the day of the rebuild, for such a version.
+    in_catalog: String,
+}
+
 /// `report age`'s table (ADR-0012 item 212): each current snapshot and when
 /// it was made, in UTC.
-fn age_table(rows: &[(String, i64, String, String)], width: Option<usize>) -> String {
+fn age_table(rows: &[AgeRow], width: Option<usize>) -> String {
     crate::render::table_with(
         &["unit", "version", "created"],
         rows.iter()
-            .map(|(name, ver, _status, created)| {
+            .map(|r| {
                 vec![
-                    name.clone(),
-                    format!("v{ver}"),
-                    crate::render::table_time(created),
+                    r.unit.clone(),
+                    format!("v{}", r.version),
+                    crate::render::taken_time(r.taken_at.as_deref(), &r.in_catalog),
                 ]
             })
             .collect(),
@@ -3228,37 +3007,9 @@ fn age_table(rows: &[(String, i64, String, String)], width: Option<usize>) -> St
 
 fn report_age(conn: &Connection, unit_filter: Option<&str>, json_output: bool) -> Result<()> {
     require_known_unit(conn, unit_filter)?;
-    let mut sql = String::from(
-        "SELECT u.name, s.version, s.status, s.created_at
-         FROM snapshots s
-         JOIN units u ON u.id = s.unit_id
-         WHERE s.status = 'current'",
-    );
-    let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-    if let Some(name) = unit_filter {
-        sql.push_str(" AND u.name = ?");
-        param_values.push(Box::new(name.to_string()));
-    }
-    sql.push_str(" ORDER BY s.created_at ASC");
-
-    let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-        param_values.iter().map(|p| p.as_ref()).collect();
-    let mut stmt = conn.prepare(&sql)?;
-    let rows: Vec<(String, i64, String, String)> = stmt
-        .query_map(params_ref.as_slice(), |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-
+    let rows = age_rows(conn, unit_filter)?;
     if json_output {
-        let json: Vec<serde_json::Value> = rows
-            .iter()
-            .map(|(name, ver, status, created)| {
-                serde_json::json!({"unit": name, "version": ver, "status": status,
-                               "created_at": crate::render::json_time(created)})
-            })
-            .collect();
-        crate::render::print_json(&serde_json::Value::Array(json));
+        crate::render::print_json(&age_json(&rows));
     } else if rows.is_empty() {
         println!("no current snapshots");
     } else {
@@ -3266,6 +3017,53 @@ fn report_age(conn: &Connection, unit_filter: Option<&str>, json_output: bool) -
         println!("{}", age_table(&rows, crate::render::terminal_width()));
     }
     Ok(())
+}
+
+/// `report age --json`: `created_at` is null for a version whose day is not
+/// recorded.
+fn age_json(rows: &[AgeRow]) -> serde_json::Value {
+    rows.iter()
+        .map(|r| {
+            serde_json::json!({
+                "unit": r.unit, "version": r.version, "status": r.status,
+                "created_at": r.taken_at.as_deref().map(crate::render::json_time),
+            })
+        })
+        .collect()
+}
+
+/// The current snapshots, oldest first; one whose day is not recorded is
+/// neither old nor new, and comes after them all.
+fn age_rows(conn: &Connection, unit_filter: Option<&str>) -> Result<Vec<AgeRow>> {
+    let mut sql = format!(
+        "SELECT u.name, s.version, s.status, {} AS taken, s.created_at
+         FROM snapshots s
+         JOIN units u ON u.id = s.unit_id
+         WHERE s.status = 'current'",
+        crate::db::version_dates::taken_at_sql("s")
+    );
+    let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+    if let Some(name) = unit_filter {
+        sql.push_str(" AND u.name = ?");
+        param_values.push(Box::new(name.to_string()));
+    }
+    sql.push_str(" ORDER BY taken IS NULL, taken, u.name");
+
+    let params_ref: Vec<&dyn rusqlite::types::ToSql> =
+        param_values.iter().map(|p| p.as_ref()).collect();
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_ref.as_slice(), |row| {
+            Ok(AgeRow {
+                unit: row.get(0)?,
+                version: row.get(1)?,
+                status: row.get(2)?,
+                taken_at: row.get(3)?,
+                in_catalog: row.get(4)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 /// One `report events` line, as a pure string so the whole rendering can be
@@ -3395,9 +3193,8 @@ fn report_events(
     };
 
     if json_output {
-        // `details` is the event's own record (`volume rewrite` names the
-        // window in which staging holds the only copy there): JSON when it
-        // was written as JSON, else the text as stored.
+        // `details` is the event's own record: JSON when it was written as
+        // JSON, else the text as stored.
         let json: Vec<serde_json::Value> = rows.iter().map(|(ts, etype, label, action, field, old, new, details)| {
             let wear = repositions(action, details);
             let details = details.as_deref().map(|d| {
@@ -3649,8 +3446,9 @@ impl PlanGroup {
         all.values().sum()
     }
 
-    /// The member to rewrite in place: the one freeing the most, then by
-    /// label. Its cartridge hosts the group.
+    /// The member freeing the most, then by label: `--plan --json`'s
+    /// `host`, the volume whose own cartridge gives back the most when it is
+    /// the one used again.
     pub fn host(&self) -> &PlanCandidate {
         self.members
             .iter()
@@ -3876,42 +3674,30 @@ fn compaction_plan_lines(plan: &CompactionPlan, budget: &crate::config::TapeBudg
             100.0 * g.live_bytes() as f64 / budget.bytes.max(1) as f64,
             fmt(g.reclaimable_bytes()),
         ));
-        let host = g.host();
-        if g.members.len() == 1 {
-            lines.push(format!(
-                "    in place: tapectl volume rewrite {} --label <NEW>",
-                host.label
-            ));
-        } else {
-            let others: Vec<&str> = g
-                .members
-                .iter()
-                .filter(|m| m.label != host.label)
-                .map(|m| m.label.as_str())
-                .collect();
-            lines.push(format!(
-                "    onto {}'s cartridge: tapectl volume compact-read {} (each, its tape \
-                 loaded), then with {} loaded: tapectl volume rewrite {} --label <NEW> \
-                 --with-staged, then tapectl volume compact-finish {}",
-                host.label,
-                others.join(" / "),
-                host.label,
-                host.label,
-                others.join(" / "),
-            ));
+        // The three steps, one command per line: a line is typed with its
+        // own tape in the drive.
+        for label in &labels {
+            lines.push(format!("    tapectl volume compact-read {label}"));
+        }
+        lines.push(
+            "    tapectl volume write <NEW-LABEL> --init --full-confirm   (another cartridge)"
+                .to_string(),
+        );
+        for label in &labels {
+            lines.push(format!("    tapectl volume compact-finish {label}"));
         }
     }
     for m in &plan.too_large {
         lines.push(format!(
-            "  {} does not fit one {} tape on its own (live {}); compact it in place with \
-             `tapectl volume rewrite {} --label <NEW>` or onto a larger generation (--generation)",
+            "  {} does not fit one {} tape on its own (live {}): plan for a larger generation \
+             (--generation), or compact it onto more than one cartridge; what the first does not \
+             take stays staged for the next `volume write`",
             m.label,
             budget
                 .subject
                 .trim_start_matches("one ")
                 .trim_end_matches(" tape"),
             fmt(m.live.values().sum()),
-            m.label,
         ));
     }
     lines
@@ -4604,8 +4390,8 @@ mod tests {
     }
     use tempfile::TempDir;
 
-    /// Issue #73 / ADR-0006: the three advisory surfaces that print a
-    /// copies/locations pair must all see a recorded warehouse deposit.
+    /// Issue #73 / ADR-0006: every advisory surface that counts copies must
+    /// see a recorded warehouse deposit.
     /// A unit whose second copy is a deposit is NOT at fire risk and is
     /// NOT single-location, and saying otherwise sends the operator to
     /// buy a tape they do not need.
@@ -4622,31 +4408,12 @@ mod tests {
             assert_eq!(rows[0].2, 2, "locations must include the warehouse");
         }
 
-        #[test]
-        fn fire_risk_rows_counts_the_deposit() {
-            let (conn, _unit_id, _vol) =
-                crate::policy::coverage::tests::setup_unit_with_deposit("active");
-            // min_copies = 3 keeps the unit in the at-risk set either way,
-            // so the assertion is about the COUNT, not about membership.
-            // The fixture unit has no dotfile and no archive set, so the
-            // resolved threshold IS the default (issue #106).
-            let mut config = Config::default();
-            config.defaults.min_copies = 3;
-            let rows = fire_risk_rows(&conn, &config).unwrap();
-            let row = rows
-                .iter()
-                .find(|r| r.unit == "photos")
-                .expect("photos listed");
-            assert_eq!(row.copies, 2, "copies must include the warehouse deposit");
-            assert_eq!(row.locations, 2, "locations must include the warehouse");
-        }
-
         /// Issue #106, the defect itself: an archive set demanding MORE
         /// copies than the global default must put the unit at risk. Before
-        /// this, fire-risk applied `defaults.min_copies` (then named `min_copies_for_tape_only`) to
-        /// every unit while `audit` resolved per unit — so the two commands
-        /// answered the same question differently, and the one an operator
-        /// glances at was the wrong one.
+        /// this, `report fire-risk` applied `defaults.min_copies` (then named
+        /// `min_copies_for_tape_only`) to every unit while `audit` resolved per
+        /// unit — so the two commands answered the same question differently,
+        /// and the one an operator glances at was the wrong one.
         #[test]
         fn fire_risk_uses_the_units_archive_set_threshold_not_the_global_default() {
             let (conn, unit_id, _vol) =
@@ -4673,24 +4440,7 @@ mod tests {
                 .iter()
                 .find(|r| r.unit == "photos")
                 .expect("the archive set demands 3 copies and the unit has 2 — it is at risk");
-            assert_eq!(
-                row.copy_floor,
-                Some(3),
-                "the reported threshold must be the RESOLVED one, not the global default"
-            );
-            assert_eq!(row.risk, FireRisk::BelowMinimum);
-
-            // ADR-0012 item 208, OQ5: the JSON key carrying that threshold
-            // is the copy floor's name, not the `min_copies` setting's.
-            let json = fire_risk_json(&rows);
-            let unit = json["units"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|u| u["unit"] == "photos")
-                .expect("photos in the JSON");
-            assert_eq!(unit["copy_floor"], 3, "{json}");
-            assert!(unit.get("min_copies").is_none(), "{json}");
+            assert_eq!(row.risk, FireRisk::BelowFloor);
         }
 
         /// The other direction, so the test above cannot pass by simply
@@ -4745,11 +4495,7 @@ mod tests {
                 .iter()
                 .find(|r| r.unit == "photos")
                 .expect("an unresolvable unit must not vanish from the risk report");
-            assert!(matches!(row.risk, FireRisk::PolicyUnresolvable(_)));
-            assert_eq!(
-                row.copy_floor, None,
-                "no threshold is known, and reporting one would be a guess"
-            );
+            assert_eq!(row.risk, FireRisk::PolicyUnresolvable);
         }
 
         #[test]
@@ -4763,16 +4509,6 @@ mod tests {
                 !rows.iter().any(|r| r.unit == "photos"),
                 "a unit with a tape copy AND a warehouse deposit meets min_copies=2: {rows:?}"
             );
-        }
-
-        #[test]
-        fn tape_only_rows_counts_the_deposit() {
-            let (conn, _unit_id, _vol) =
-                crate::policy::coverage::tests::setup_unit_with_deposit("tape_only");
-            let rows = tape_only_rows(&conn, Some("photos")).unwrap();
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].1, 2, "copies must include the warehouse deposit");
-            assert_eq!(rows[0].2, 2, "locations must include the warehouse");
         }
     }
 
@@ -4897,7 +4633,7 @@ mod tests {
     /// ADR-0012 items 212 and 220: a `--unit` naming no unit is an error in
     /// every report that takes one, never an empty report (`report copies
     /// --unit nope` printed nothing and exited 0). A unit that exists but
-    /// matches nothing (here: not tape-only) is still an empty report.
+    /// matches nothing is still an empty report.
     #[test]
     fn every_report_refuses_a_unit_that_does_not_exist() {
         let root = TempDir::new().unwrap();
@@ -4906,7 +4642,6 @@ mod tests {
         let unit = Some("nope".to_string());
         for command in [
             ReportCommands::Copies { unit: unit.clone() },
-            ReportCommands::TapeOnly { unit: unit.clone() },
             ReportCommands::Dirty { unit: unit.clone() },
             ReportCommands::Age { unit: unit.clone() },
         ] {
@@ -4923,9 +4658,6 @@ mod tests {
         let known = Some("clean_unit".to_string());
         for command in [
             ReportCommands::Copies {
-                unit: known.clone(),
-            },
-            ReportCommands::TapeOnly {
                 unit: known.clone(),
             },
             ReportCommands::Dirty {
@@ -5036,12 +4768,13 @@ mod tests {
             "{t}"
         );
         let t = age_table(
-            &[(
-                "photos".to_string(),
-                3,
-                "current".to_string(),
-                "2026-11-04 10:30:59".to_string(),
-            )],
+            &[AgeRow {
+                unit: "photos".to_string(),
+                version: 3,
+                status: "current".to_string(),
+                taken_at: Some("2026-11-04 10:30:59".to_string()),
+                in_catalog: "2026-11-05 00:00:00".to_string(),
+            }],
             None,
         );
         assert!(t.lines().next().unwrap().starts_with("Unit"), "{t}");
@@ -5050,6 +4783,47 @@ mod tests {
             "{t}"
         );
         assert!(!t.contains('|') && !t.contains('+'), "{t}");
+    }
+
+    /// A version a rebuild made from a tape that does not date it is not as
+    /// old as the rebuild: it comes after the dated ones, null in the JSON,
+    /// and the table says the day beside "not recorded" is the rebuild's.
+    #[test]
+    fn report_age_does_not_date_a_version_by_its_rebuild() {
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO tenants (name) VALUES ('t');
+             INSERT INTO units (id, uuid, name, tenant_id)
+             VALUES (1, 'a', 'a', 1), (2, 'b', 'b', 1), (3, 'c', 'c', 1);
+             INSERT INTO snapshots (id, unit_id, version, status, source_path, created_at,
+                                    taken_at)
+             VALUES (1, 1, 1, 'current', '/a', '2024-01-01 00:00:00', NULL),
+                    (2, 2, 1, 'current', '/b', '2026-06-06 06:06:06', NULL),
+                    (3, 3, 1, 'current', '/c', '2024-01-01 00:00:00', '2021-01-01 00:00:00');
+             INSERT INTO stage_sets (snapshot_id, status, origin, slice_size)
+             VALUES (1, 'cleaned', 'rebuilt', 1), (3, 'cleaned', 'rebuilt', 1);",
+        )
+        .unwrap();
+        let rows = age_rows(&conn, None).unwrap();
+        assert_eq!(
+            age_json(&rows),
+            serde_json::json!([
+                {"unit": "c", "version": 1, "status": "current",
+                 "created_at": "2021-01-01T00:00:00Z"},
+                {"unit": "b", "version": 1, "status": "current",
+                 "created_at": "2026-06-06T06:06:06Z"},
+                {"unit": "a", "version": 1, "status": "current", "created_at": null},
+            ])
+        );
+        let table = age_table(&rows, None);
+        assert!(
+            table
+                .lines()
+                .nth(3)
+                .unwrap()
+                .contains("not recorded (rebuilt 2024-01-01 00:00 UTC)"),
+            "{table}"
+        );
     }
 
     #[test]
@@ -5063,10 +4837,7 @@ mod tests {
     /// Issue #89 / ADR-0004: `copies_rows` must re-qualify eligibility at
     /// USE time via the shared `policy::coverage::eligible` predicate, the
     /// same rule the gates (`unit mark-tape-only`, `snapshot
-    /// mark-reclaimable`) apply — see that function's doc comment and
-    /// `report_fire_risk`'s inline comment for why the predicate has to
-    /// live inside a `CASE` here rather than a join condition (this query
-    /// LEFT JOINs volumes and must keep a zero-copy unit visible).
+    /// mark-reclaimable`) apply — see that function's doc comment.
     mod adr0004_copy_eligibility {
         use super::*;
 
@@ -5267,21 +5038,10 @@ mod tests {
         }
 
         #[test]
-        fn report_copies_and_report_fire_risk_run_end_to_end_without_panicking() {
-            // report_fire_risk shares the same CASE-in-aggregate fix but
-            // has no extracted rows function to unit-test directly (it
-            // filters units below min_copies rather than listing them
-            // all) -- this at least exercises it end-to-end over a
-            // fixture with a disqualified copy, so a regression that
-            // makes the query itself invalid (bad SQL, wrong arity) is
-            // still caught.
+        fn report_copies_runs_end_to_end_without_panicking() {
             let conn = setup_unit_with_two_volumes("rep-e2e", "quarantined");
-            let config = Config::default();
             report_copies(&conn, Some("rep-e2e"), false).expect("plain output must succeed");
             report_copies(&conn, Some("rep-e2e"), true).expect("json output must succeed");
-            report_fire_risk(&conn, &config, false).expect("fire-risk plain output must succeed");
-            report_tape_only(&conn, Some("rep-e2e"), false)
-                .expect("tape-only plain output must succeed");
         }
     }
 
@@ -7709,10 +7469,21 @@ Read error counter page  [0x3]
                 lines.contains("group 1: L6-0001, L6-0003, L6-0004"),
                 "{lines}"
             );
+            // The three steps, in the order they are typed, one command a
+            // line: every tape of the group read before the one write, and
+            // finished after it.
             assert!(
-                lines.contains("tapectl volume compact-read L6-0003 / L6-0004")
-                    && lines.contains("tapectl volume rewrite L6-0001 --label <NEW> --with-staged"),
-                "the group is hosted on the volume freeing the most: {lines}"
+                lines.contains(
+                    "    tapectl volume compact-read L6-0001\n    \
+                     tapectl volume compact-read L6-0003\n    \
+                     tapectl volume compact-read L6-0004\n    \
+                     tapectl volume write <NEW-LABEL> --init --full-confirm   (another \
+                     cartridge)\n    \
+                     tapectl volume compact-finish L6-0001\n    \
+                     tapectl volume compact-finish L6-0003\n    \
+                     tapectl volume compact-finish L6-0004"
+                ),
+                "{lines}"
             );
 
             // LTO-5 tapes (1.46 TB budget): 1.3 + 0.1 fit, 0.2 more do not.
@@ -7726,10 +7497,26 @@ Read error counter page  [0x3]
                 labels(&plan)
             );
             let lines = compaction_plan_lines(&plan, &lto5).join("\n");
+            // A group of one takes the same three steps.
             assert!(
-                lines.contains("in place: tapectl volume rewrite"),
+                lines.contains(
+                    "    tapectl volume compact-read L6-0004\n    \
+                     tapectl volume write <NEW-LABEL> --init --full-confirm"
+                ),
                 "{lines}"
             );
+            // A volume no one tape holds is told what is left to it.
+            let none = compaction_plan_lines(
+                &plan_compaction(plan_candidates(&conn, &config).unwrap(), 1_000),
+                &lto5,
+            )
+            .join("\n");
+            assert!(
+                none.contains("L6-0001 does not fit one")
+                    && none.contains("onto more than one cartridge"),
+                "{none}"
+            );
+            assert!(!none.contains("volume rewrite"), "{none}");
 
             let json = compaction_plan_json(&plan, &lto5);
             assert_eq!(json["destination"]["capacity_bytes"], 1_500_000_000_000u64);
@@ -7835,7 +7622,7 @@ Read error counter page  [0x3]
         }
 
         /// LC-2 (#613): `report copies` lists every unit `audit`, `report
-        /// needs` and `report fire-risk` judge, a `missing` one among them
+        /// needs` and `status` judge, a `missing` one among them
         /// (its source is gone and the tapes are what is left), with its
         /// copies and the tapes holding a range of it.
         #[test]
@@ -8011,6 +7798,12 @@ Read error counter page  [0x3]
             assert!(rows.is_empty());
             assert_eq!(failed_stages_lines(&rows), ["no failed stages recorded"]);
             assert_eq!(failed_stages_json(&rows)["total_hours_lost"], 0.0);
+            // Review 16 CSD-8 item 10: an empty sum is IEEE's -0.0, which
+            // the document printed as `-0.0`.
+            assert_eq!(
+                failed_stages_json(&rows)["total_hours_lost"].to_string(),
+                "0.0"
+            );
         }
     }
 

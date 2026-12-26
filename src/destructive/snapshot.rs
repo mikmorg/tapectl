@@ -75,8 +75,7 @@ pub(crate) fn snapshot_on_tape_refusal(
 /// `snap_id`) while a write session holds its staged slices (issue #540),
 /// `--force` or not: the delete removes the slices AND the `writes` rows that
 /// record the session. `stage clean --force` keeps a set from a session
-/// running now and from a pending `volume rewrite` (`staging::clean`'s
-/// `drop_held`); a delete also takes the record, so it refuses a session
+/// running now (`staging::clean`'s `drop_held`); a delete also takes the record, so it refuses a session
 /// that can still be taken up too: an `interrupted` write (`volume resume`
 /// continues it from these slices) and an `aborted` one whose seal is
 /// recorded (`volume resume` re-confirms it after a clean full verify,
@@ -90,9 +89,7 @@ pub(crate) fn snapshot_write_hold_refusal(
     unit_name: &str,
     version: i64,
 ) -> Result<Option<String>> {
-    use crate::staging::clean::{
-        live_session_labels, pending_rewrite_hold, reconfirmable_aborted_on,
-    };
+    use crate::staging::clean::{live_session_labels, reconfirmable_aborted_on};
     let what = format!("snapshot {unit_name} v{version}");
     let sets: Vec<i64> = conn
         .prepare("SELECT id FROM stage_sets WHERE snapshot_id = ?1 ORDER BY id")?
@@ -105,16 +102,6 @@ pub(crate) fn snapshot_write_hold_refusal(
                 "{what} is being written right now: a write session on volume \"{label}\" \
                  holds its staged slices — cannot delete. Let the session finish (or stop \
                  it), then run this again"
-            )));
-        }
-        if let Some(hold) = pending_rewrite_hold(conn, set)? {
-            return Ok(Some(format!(
-                "{what}'s staged slices are held by the rewrite of volume \"{}\", and may be \
-                 the only copy until \"{}\" has passed a full readback — cannot delete. \
-                 Finish the rewrite with `{}`",
-                hold.source,
-                hold.destination,
-                hold.resume_command()
             )));
         }
     }
@@ -144,16 +131,23 @@ pub(crate) fn snapshot_write_hold_refusal(
 /// takes: `snapshot delete --dry-run`'s check (issue #241: a dry run refuses
 /// exactly what the real delete would). The same reads, in the same order,
 /// as [`plan_delete`] makes inside its transaction ([`delete_checks`]), so
-/// the two cannot drift apart. A refusal is the `Err`.
+/// the two cannot drift apart. A refusal is the `Err`. For a version it takes,
+/// what is to be said first, if so: that the staged slices it deletes may be
+/// the only copy (it looks at the source, so never inside the transaction).
 pub(crate) fn delete_refusal(
     conn: &Connection,
     unit_name: &str,
     version: i64,
     force: bool,
-) -> Result<()> {
+) -> Result<Option<crate::policy::only_copy::OnlyCopy>> {
     let unit = queries::get_unit_by_name(conn, unit_name)?
         .ok_or_else(|| TapectlError::UnitNotFound(unit_name.to_string()))?;
-    delete_checks(conn, unit.id, unit_name, version, force).map(|_| ())
+    delete_checks(conn, unit.id, unit_name, version, force)?;
+    Ok(
+        crate::policy::only_copy::staged_only_copies(conn, Some(unit.id), Some(version))?
+            .into_iter()
+            .next(),
+    )
 }
 
 /// `snapshot delete`'s checks on unit `unit_id`'s version `version`, over
@@ -190,6 +184,23 @@ fn delete_checks(
         return Err(TapectlError::Other(refusal));
     }
 
+    // A stage of this version running now, by `unit remove`'s own question:
+    // its rows gone, hours of staging end in a database error (review 18 F3).
+    // One that crashed holds nothing.
+    let running: Vec<i64> = conn
+        .prepare("SELECT id FROM stage_sets WHERE snapshot_id = ?1 AND status = 'staging'")?
+        .query_map(params![snap_id], |row| row.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    if running
+        .iter()
+        .any(|set| crate::staging::lock::stage_live(conn, *set))
+    {
+        return Err(TapectlError::Other(format!(
+            "cannot delete v{version} of \"{unit_name}\": a stage of it is running now. Stop that \
+             `stage create` first, or let it finish"
+        )));
+    }
+
     // Check if staged (allow with --force)
     let staged_count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM stage_sets WHERE snapshot_id = ?1 AND status = 'staged'",
@@ -197,8 +208,13 @@ fn delete_checks(
         |row| row.get(0),
     )?;
     if staged_count > 0 && !force {
+        let only =
+            crate::policy::only_copy::staged_only_copies(conn, Some(unit_id), Some(version))?;
+        let only = crate::policy::only_copy::sentences(&only)
+            .map(|said| format!(". {said}"))
+            .unwrap_or_default();
         return Err(TapectlError::Other(format!(
-            "snapshot v{version} has staged data — use --force to delete anyway"
+            "snapshot v{version} has staged data — use --force to delete anyway{only}"
         )));
     }
     Ok((snap_id, status))
@@ -265,14 +281,7 @@ pub(crate) fn plan_delete<'c>(
     // collected inside the transaction, removed after commit, and only for
     // a directory no OTHER writes row still references — a multi-unit
     // `collection run` session shares one `session_dir` across snapshots.
-    let session_dirs: Vec<String> = {
-        let mut stmt = tx.prepare(
-            "SELECT DISTINCT session_dir FROM writes
-             WHERE snapshot_id = ?1 AND session_dir IS NOT NULL",
-        )?;
-        let rows = stmt.query_map(params![snap_id], |row| row.get::<_, String>(0))?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()?
-    };
+    let session_dirs = session_dirs_of(&tx, "?1", snap_id)?;
 
     Ok(SnapshotDelete {
         tx,
@@ -324,33 +333,7 @@ pub(crate) fn apply_delete(conn: &Connection, delete: SnapshotDelete<'_>) -> Res
     // same `write_positions` row. `verification_sessions` is evidence about
     // the *volume*, not this snapshot, and is never touched.
     before_the_commit();
-    tx.execute(
-        "DELETE FROM verification_results WHERE stage_slice_id IN
-         (SELECT sl.id FROM stage_slices sl
-          JOIN stage_sets ss ON ss.id = sl.stage_set_id
-          WHERE ss.snapshot_id = ?1)",
-        params![snap_id],
-    )?;
-    tx.execute(
-        "DELETE FROM write_positions WHERE write_id IN
-         (SELECT id FROM writes WHERE snapshot_id = ?1)",
-        params![snap_id],
-    )?;
-    tx.execute(
-        "DELETE FROM writes WHERE snapshot_id = ?1",
-        params![snap_id],
-    )?;
-    tx.execute(
-        "DELETE FROM stage_slices WHERE stage_set_id IN
-         (SELECT id FROM stage_sets WHERE snapshot_id = ?1)",
-        params![snap_id],
-    )?;
-    tx.execute(
-        "DELETE FROM stage_sets WHERE snapshot_id = ?1",
-        params![snap_id],
-    )?;
-    crate::db::files::delete_version(&tx, snap_id)?;
-    tx.execute("DELETE FROM snapshots WHERE id = ?1", params![snap_id])?;
+    delete_version_rows(&tx, snap_id)?;
 
     events::log_event(
         &tx,
@@ -394,12 +377,68 @@ pub(crate) fn apply_delete(conn: &Connection, delete: SnapshotDelete<'_>) -> Res
 
     // Same after-commit treatment as the staged slices above, for the same
     // reason: a rolled-back delete that had already removed a session
-    // directory would leave a live, resumable snapshot pointing at
-    // nothing. A directory another surviving `writes` row still names (a
-    // multi-unit `collection run` session) is left alone — `stage
-    // clean`'s RETAIN/RECLAIM rules still govern it.
+    // directory would leave a live, resumable snapshot pointing at nothing.
+    remove_unreferenced_session_dirs(conn, &session_dirs, &format!("{unit_name}/v{version}"));
+    Ok(status)
+}
+
+/// Delete every row of snapshot `snap_id`, itself last, inside the caller's
+/// transaction: `snapshot delete`'s cascade ([`apply_delete`], whose comment
+/// says why in this order), and `unit remove`'s for each version.
+pub(super) fn delete_version_rows(tx: &Connection, snap_id: i64) -> Result<()> {
+    tx.execute(
+        "DELETE FROM verification_results WHERE stage_slice_id IN
+         (SELECT sl.id FROM stage_slices sl
+          JOIN stage_sets ss ON ss.id = sl.stage_set_id
+          WHERE ss.snapshot_id = ?1)",
+        params![snap_id],
+    )?;
+    tx.execute(
+        "DELETE FROM write_positions WHERE write_id IN
+         (SELECT id FROM writes WHERE snapshot_id = ?1)",
+        params![snap_id],
+    )?;
+    tx.execute(
+        "DELETE FROM writes WHERE snapshot_id = ?1",
+        params![snap_id],
+    )?;
+    tx.execute(
+        "DELETE FROM stage_slices WHERE stage_set_id IN
+         (SELECT id FROM stage_sets WHERE snapshot_id = ?1)",
+        params![snap_id],
+    )?;
+    tx.execute(
+        "DELETE FROM stage_sets WHERE snapshot_id = ?1",
+        params![snap_id],
+    )?;
+    crate::db::files::delete_version(tx, snap_id)?;
+    tx.execute("DELETE FROM snapshots WHERE id = ?1", params![snap_id])?;
+    Ok(())
+}
+
+/// The write session directories the writes of some snapshots name;
+/// `snapshots` is SQL for their ids, over the parameter `id`.
+pub(super) fn session_dirs_of(tx: &Connection, snapshots: &str, id: i64) -> Result<Vec<String>> {
+    Ok(tx
+        .prepare(&format!(
+            "SELECT DISTINCT session_dir FROM writes
+             WHERE snapshot_id IN ({snapshots}) AND session_dir IS NOT NULL"
+        ))?
+        .query_map(params![id], |row| row.get(0))?
+        .collect::<std::result::Result<_, _>>()?)
+}
+
+/// Remove those of `session_dirs` that no `writes` row names any more, after
+/// the commit that deleted `of`'s rows. A directory another surviving row
+/// still names (a multi-unit `collection run` session) is left alone: `stage
+/// clean`'s RETAIN/RECLAIM rules still govern it.
+pub(super) fn remove_unreferenced_session_dirs(
+    conn: &Connection,
+    session_dirs: &[String],
+    of: &str,
+) {
     let mut session_dirs_removed = 0usize;
-    for dir in &session_dirs {
+    for dir in session_dirs {
         // Fail OPEN on the query and CLOSED on the removal. The delete is
         // already committed by this point, so propagating an error here
         // would report failure for work that actually succeeded — and the
@@ -439,11 +478,10 @@ pub(crate) fn apply_delete(conn: &Connection, delete: SnapshotDelete<'_>) -> Res
     if session_dirs_removed > 0 {
         tracing::info!(
             count = session_dirs_removed,
-            snapshot = %format!("{unit_name}/v{version}"),
-            "removed write session directories no snapshot references any more"
+            of = %of,
+            "removed write session directories no write references any more"
         );
     }
-    Ok(status)
 }
 
 /// `snapshot purge`'s facts ([`plan_purge`]): a `reclaimable` snapshot and
@@ -550,7 +588,7 @@ pub(crate) struct MarkReclaimable {
 }
 
 /// Read `snapshot mark-reclaimable`'s facts. Writes nothing; a snapshot
-/// already `reclaimable` is refused, the refusal the `Err`.
+/// already `reclaimable`, or `purged`, is refused, the refusal the `Err`.
 pub(crate) fn plan_mark_reclaimable(
     conn: &Connection,
     config: &crate::config::Config,
@@ -575,6 +613,15 @@ pub(crate) fn plan_mark_reclaimable(
     if status == "reclaimable" {
         return Err(TapectlError::Other(format!(
             "snapshot v{version} is already reclaimable"
+        )));
+    }
+    // Review 16 CP-3 (ruled 2026-12-22): a purged version stays purged. Its
+    // file list was removed, so `reclaimable` again would give nothing back
+    // and would make `catalog list` read it as an empty version.
+    if status == "purged" {
+        return Err(TapectlError::Other(format!(
+            "snapshot v{version} of \"{unit_name}\" is purged: it was already released and its \
+             file list removed, so there is nothing left to mark reclaimable"
         )));
     }
 

@@ -38,10 +38,13 @@
 #   RESTORE.sh --restore --key K --to DIR --paths-from LIST
 #                                              the one repair: LIST is the
 #                                              .tapectl-damaged-files.txt of an
-#                                              earlier restore, and this tape is
-#                                              another copy of the same unit and
-#                                              version; only the listed paths are
-#                                              restored (and overwritten)
+#                                              earlier restore, DIR the unit's
+#                                              own folder (DIR/UNIT after a
+#                                              restore of several units), and
+#                                              this tape is another copy of the
+#                                              same unit and version; only the
+#                                              listed paths are restored (and
+#                                              overwritten)
 #   RESTORE.sh --where UNIT --key K            every version of a unit and the
 #   RESTORE.sh --where --all --key K           tapes that hold it; every unit
 #   RESTORE.sh --find TEXT --key K             paths containing TEXT, with their
@@ -124,6 +127,7 @@ WORK_ARG=""
 NO_SPACE_CHECK=0
 OVERWRITE=0
 NO_FILE_CHECK=0
+WITHOUT=""       # what "the same command" is given without, after --no-file-check
 ANY_FS=0
 
 WORK=""
@@ -165,6 +169,8 @@ DONE_NOT_MADE=0       # of them, read whole and not made in the destination
 DONE_UNSET=0          # of them, folders, links and special files tar was killed before it finished
 DONE_UNSET_UNIT_LIST=()
 DONE_OTHER_UNITS=""   # the units that left them, of the paths a decompressor did not
+DONE_REPAIR_UNITS=()  # the units whose way on repair_lines gives
+MISDIRECTED=""        # the unit's own folder, when a repair was given its list and a --to above it
 DONE_TAR_FAILED=""    # the units tar ended non-zero for under --no-file-check
 # Of them, the paths a decompressor that failed here left out, and their
 # units and decompressors (r25-delta heir-sh-1).
@@ -180,6 +186,7 @@ TAR_OPEN=0       # 1 while tar's input (fd 4) is open
 TAR_RAN=0        # 1 once tar was started on the destination: it may hold files of this run
 TAR_FROM=""      # the byte of the unit's stream the tar run is fed from
 FED_TO=0         # the byte up to which that run was given all it was fed
+TAR_FED=0        # 1 once that run was given anything: tar's words for an empty input ("This does not look like a tar archive", status 2) say nothing
 FEEDING=0        # the slice being prepared or fed
 SENT_K=()        # the slices of the unit open whose bytes this run began to give tar
 INFLIGHT_DEST="" # where, and from which table, a signal's cleanup looks for a partial member
@@ -284,7 +291,7 @@ tar_set_modes() {
   if tar_ended; then to=$FED_TO; fi
   for i in "${!SEALED[@]}"; do kept["=${SEALED[$i]}"]="${kept["=${SEALED[$i]}"]-} $i"; done
   while IFS=$'\t' read -r whole esc; do
-    case $esc in *\\*) unesc "$esc" ;; *) REPLY=$esc ;; esac
+    unesc "$esc"
     if [ "$REPLY" = . ]; then d=$INFLIGHT_DEST; else d=${INFLIGHT_DEST%/}/$REPLY; fi
     for i in ${kept["=$d"]-}; do
       if [ "$whole" = 0 ]; then
@@ -383,8 +390,8 @@ stopped_in_several() {
 rerun_words() {
   if [ "$MODE" != restore ] || [ "$TAR_RAN" = 0 ] || [ -n "$PATHS_FROM" ]; then
     printf 'run the same command again'
-  elif [ ${#PATHS[@]} -eq 0 ] && [ "$(head -n 1 "$TO/.tapectl-damaged-files.txt" 2>/dev/null || true)" = "$(list_header)" ]; then
-    printf 'run the same command again'
+  elif [ ${#PATHS[@]} -eq 0 ] && own_list "$TO"; then
+    printf 'run the same command again%s' "$WITHOUT"
   else
     printf 'run the same command again with --overwrite%s' "$(unit_for_all)"
   fi
@@ -482,7 +489,7 @@ die_usage() {
 
 # Spellings of Layout 2's script that Layout 3 does not have (item 255).
 removed_option() {
-  die_usage "$1 is not in this RESTORE.sh: Layout 3 has one repair, --paths-from LIST (LIST is the .tapectl-damaged-files.txt of an earlier restore, given on a tape that holds the same unit and version), and a unit across cartridges asks for the next cartridge at its own prompt."
+  die_usage "$1 is not in this RESTORE.sh: Layout 3 has one repair, --paths-from LIST --to DIR (LIST is the .tapectl-damaged-files.txt of an earlier restore and DIR the unit's own folder, given on a tape that holds the same unit and version), and a unit across cartridges asks for the next cartridge at its own prompt."
 }
 
 is_uint() { case ${1:-} in '' | *[!0-9]*) return 1 ;; *) return 0 ;; esac }
@@ -496,8 +503,14 @@ tape_uint() { # <text>
   REPLY=$((10#$1))
 }
 
-# Text that came off a tape, made safe to show.
-safe_str() { printf '%s' "${1:0:120}" | tr -c 'A-Za-z0-9 ._/:=,+-' '?'; }
+# Text that came off a tape, made safe to show. One longer than 120 bytes is
+# shown by its two ends with ... between them: a path's end names the file or
+# the unit it is.
+safe_str() {
+  local t=$1
+  [ "${#t}" -le 120 ] || t="${t:0:57}...${t: -60}"
+  printf '%s' "$t" | tr -c 'A-Za-z0-9 ._/:=,+-' '?'
+}
 
 # A word of a command this script prints, in REPLY, as a shell reads it back
 # (item 363, Q4): the word itself when every byte of it is one no shell reads
@@ -591,7 +604,7 @@ while [ $# -gt 0 ]; do
     ;;
   --no-space-check) NO_SPACE_CHECK=1 ;;
   --overwrite) OVERWRITE=1 ;;
-  --no-file-check) NO_FILE_CHECK=1 ;;
+  --no-file-check) NO_FILE_CHECK=1 WITHOUT=" without --no-file-check" ;;
   --any-filesystem) ANY_FS=1 ;;
   --slices-from | --swap-tapes | --fill-from | --stream-tapes)
     removed_option "$1"
@@ -1933,7 +1946,7 @@ do_info() {
 
 do_verify() {
   establish
-  local pos type size hash fails=0 passed=0 bound="" fi_hash last stop map="the front index"
+  local pos type size hash fails=0 passed=0 bound="" fi_hash last stop map="the front index" rows=0
   # The map the files are judged against, for a mismatch and for the last
   # line: File 3 itself, or the seal marker's copy of it when File 3 did not
   # read (establish).
@@ -1942,8 +1955,11 @@ do_verify() {
   stop=$last
   [ -z "$ENDED_AFTER" ] || stop=$ENDED_AFTER
   while IFS='|' read -r pos type size hash; do
-    [ "$pos" -le "$stop" ] || break
-    if [ "$type" = seal_marker ]; then break; fi
+    rows=$((rows + 1))
+    if ! [ "$pos" -le "$stop" ] || [ "$type" = seal_marker ]; then
+      rows=""
+      break
+    fi
     if [ "$type" = front_index ]; then
       fi_hash=$FRONT_INDEX_HASH
       local want
@@ -1987,10 +2003,12 @@ do_verify() {
       # the front index, after it, was read to get this map.
       if [ -z "$ENDED_AFTER" ] && [ "$pos" -gt "$FRONT_INDEX" ]; then
         printf 'NOTE  the tape has no seal, so its end is not known: nothing after file %d was tried.\n' "$pos"
+        rows=""
         break
       fi
     fi
   done <"$FILES_TXT"
+  [ -z "$rows" ] || rows_read "$rows" "$FILES_TXT" "the list of the files on the map"
   if [ -n "$ENDED_AFTER" ]; then
     if [ "$SEAL_STATE" = short ]; then not_on_tape_line "$last"; fi
     if [ "$SEAL_BINDS" = no ]; then bound=" (but it does not bind File 3)"; fi
@@ -2138,6 +2156,7 @@ try_envelope_at() { # <position of this copy> <primary position> <true bytes> <h
 }
 
 DAMAGED_ENVELOPES=0
+UNSEARCHED=0 # of them, the tenants', whose paths --find then does not see
 OPENED="" # positions of the primaries that opened, space separated
 
 # Walk the primaries; open each the key opens. A copy that is damaged is
@@ -2151,6 +2170,7 @@ open_envelopes() {
   [ -n "$list" ] || die "the front index lists no envelope: this tape has nothing a key can open."
   OPENED=""
   DAMAGED_ENVELOPES=0
+  UNSEARCHED=0
   while IFS='|' read -r pos type; do
     rc=3
     by=""
@@ -2175,7 +2195,11 @@ open_envelopes() {
     done
     case $rc in
     0) OPENED="$OPENED $pos" ;;
-    3) DAMAGED_ENVELOPES=$((DAMAGED_ENVELOPES + 1)) ;;
+    3)
+      DAMAGED_ENVELOPES=$((DAMAGED_ENVELOPES + 1))
+      # The operator's lists no path (index/paths.tsv): --find loses nothing.
+      [ "$type" = operator_envelope ] || UNSEARCHED=$((UNSEARCHED + 1))
+      ;;
     esac
   done <<EOF
 $list
@@ -2287,7 +2311,7 @@ do_find_envelope() {
 # units), a named unit that is lost is left to lost_units, which names it;
 # "path" is a restore of named paths.
 choose_units() { # listing|whole|path
-  local u
+  local u n
   : >"$WORK/want.txt"
   for u in ${UNITS[@]+"${UNITS[@]}"}; do printf '%s\n' "$u" >>"$WORK/want.txt"; done
   awk -F'|' -v ver="$VERSION" -v nw="${#UNITS[@]}" '
@@ -2322,7 +2346,8 @@ choose_units() { # listing|whole|path
   fi
   # A copy where a unit is lost is refused as a copy where it opens is: the
   # lost units count (item 363, Q108).
-  if [ "${1:-}" != listing ] && [ "$ALL" = 0 ] && [ ${#UNITS[@]} -eq 0 ] && [ "$(units_listed)" -gt 1 ]; then
+  n=$(units_listed) || die_io "could not count the units the envelopes list" "$WORK/chosen.txt"
+  if [ "${1:-}" != listing ] && [ "$ALL" = 0 ] && [ ${#UNITS[@]} -eq 0 ] && [ "$n" -gt 1 ]; then
     echo "FATAL: multiple units found; specify one with --unit NAME, or --all. Units:" >&2
     awk -F'|' '{ printf "         %s  version %s\n", $3, $4 }' "$WORK/chosen.txt" >&2
     while IFS= read -r u; do
@@ -2338,7 +2363,7 @@ choose_units() { # listing|whole|path
 # envelope, which both list it, and versions repeat a name). A damaged copy
 # counts what a good copy counts (item 363, Q108).
 units_listed() {
-  echo $(($(wc -l <"$WORK/chosen.txt") + $(wc -l <"$WORK/lost.units")))
+  cat "$WORK/chosen.txt" "$WORK/lost.units" | wc -l | tr -d ' '
 }
 
 # ---- --list ----
@@ -2354,8 +2379,9 @@ do_list() {
   collect_units
   collect_ranges
   choose_units listing
-  local pos name ver uuid comp sb ft idm ns table r
+  local pos name ver uuid comp sb ft idm ns table r rows=0
   while IFS='|' read -r pos _ name ver _ uuid comp sb ft idm ns; do
+    rows=$((rows + 1))
     table=$(unit_table_path "$pos" "$ft")
     [ -f "$table" ] || die "the envelope has no file table for unit $(safe_str "$name") at $(safe_str "$ft")"
     say "Unit $(safe_str "$name")  version $ver  ($ns slice(s), $sb bytes of stream${comp:+, compressed with $comp})"
@@ -2370,6 +2396,7 @@ do_list() {
       { printf "  %s  %5s  %s  %s%s\n", $1, $2, $5, vis($7), ($1 == "h" ? "  -> " vis($8) : "") }
     ' "$table"
   done <"$WORK/chosen.txt"
+  rows_read "$rows" "$WORK/chosen.txt" "the list of the units chosen"
 }
 
 # ---- the next cartridge of a unit (R5, R7, R8, R9; volume-format-v3.md 5.3, 7.4) ----
@@ -2843,7 +2870,7 @@ sweep_dead_work() { # <directory>
     fi
     chmod -R u+rwx -- "$d" 2>/dev/null || true
     if rm -rf -- "$d" 2>/dev/null; then
-      note "removed $(safe_str "$d"), the work directory of an earlier run that was killed before it could clean up (it held what that run decrypted; it was never part of the restore)."
+      note "removed $(safe_str "$d"), the work directory of an earlier run that was killed before it could clean up (it held what that run decrypted; it is no part of what was restored, unless the archive itself holds a folder of that name: then restore that again)."
     else
       warn "could not remove $(safe_str "$d"), the work directory of an earlier run that was killed: remove it yourself. It holds what that run decrypted and is never part of the restore."
     fi
@@ -2896,7 +2923,7 @@ check_destination() {
       TO_HELD_LIST=1
       return 0
     fi
-    die "--to $(safe_str "$TO") is not empty, and no damaged-file list is in it. Restore into an empty or new directory, or give --overwrite to replace files that are there. To finish a restore that stopped: of one unit, run the same command with --overwrite$(unit_for_all); of several, run the command its last lines printed (the same command with --overwrite restores again the units it finished)."
+    die "--to $(safe_str "$TO") is not empty, and no damaged-file list is in it. Restore into an empty or new directory, or give --overwrite to replace files that are there. To finish a restore that stopped: of one unit, run the same command with --overwrite$(unit_for_all); of several, run the command its last lines printed, or, where it was stopped (Ctrl-C, kill) and printed none, the same command with --overwrite (it restores again the units it finished)."
   fi
 }
 
@@ -3213,12 +3240,25 @@ $(continue_lines "       ")$(also=$(done_damage fatal 2>&1); [ -z "$also" ] || p
   return 0
 }
 
-# Give slice $1's plain cut to tar (our standard output). Returns 1 when tar
-# stopped reading.
+# A tool that gives tar a slice's bytes ended with status $1 and said $2. When
+# its reader stopped, it ends by SIGPIPE, or, where that is ignored (nohup),
+# with an error whose words are "Broken pipe" (GNU, uutils, BusyBox). Any other
+# error is of a part tar did not get, and tar would not know.
+only_unread() { # <status> <words>
+  case "$1:$2" in
+  0:* | 141:* | *": Broken pipe"*) ;;
+  *) die_io "could not read a slice back from the work directory" "${2:-status $1}" ;;
+  esac
+}
+
+# Give slice $1's plain cut to tar (our standard output). Returns non-zero
+# when tar stopped reading.
 send_slice() { # <slice number>
-  local rc=0
+  local rc=0 said
   SENT_K[$1]=1
-  cat "$WORK/slice.plain" >&4 || rc=$?
+  TAR_FED=1
+  said=$(cat "$WORK/slice.plain" 2>&1 >&4) || rc=$?
+  only_unread "$rc" "$said"
   [ "$rc" != 0 ] || FED_TO=$((SL_OFF[$1] + SL_SIZE[$1]))
   rm -f "$WORK/slice.plain"
   return "$rc"
@@ -3314,8 +3354,11 @@ BEGIN { hex = "0123456789abcdef" }
 
 # The name on disk of an escaped path: unesc <escaped text>; the result is in
 # REPLY. A sentinel byte is written after the bytes and taken off again, so a
-# name that ends in a newline survives the command substitution.
+# name that ends in a newline survives the command substitution. A path with no
+# backslash is its own bytes, and is given back with no process started: a unit
+# may have as many folders as it likes, and each is asked for.
 unesc() {
+  case $1 in *\\*) ;; *) REPLY=$1; return 0 ;; esac
   REPLY=$(
     printf '%s' "$1" | awk "$AWK_UNESC"
     printf x
@@ -3386,10 +3429,24 @@ write_held() { # <list> <what the list is> <command...>
   [ "$have" = "$n" ] || die_io "$what was cut short in the work directory" "it holds $have whole line(s) where the count is $n"
 }
 
+# A read error ends a `read` loop as the end of its list does: the lines the
+# loop read are held to the lines the list has.
+rows_read() { # <lines read> <list> <what the list is>
+  local n
+  n=$(wc -l <"$2" | tr -d ' ') || die_io "could not count $3" "$2"
+  [ "$1" = "$n" ] || die_io "could not read $3 to its end" "$1 of its $n line(s) were read"
+}
+
 # The paths a damaged-file list names: its lines after the header, the empty
 # ones left out. grep ends 1 when it names no path, and that alone passes.
 listed_lines() { # <damaged-file list>
   sed -n '2,$p' "$1" | { grep -v '^$' || [ "$?" -eq 1 ]; }
+}
+# How many they are, in LIST_LEFT. A list that cannot be read is never an
+# empty one.
+count_listed() { # <damaged-file list>
+  LIST_LEFT=$(listed_lines "$1" | wc -l | tr -d ' ') ||
+    die_io "could not count the paths the damaged-file list names" "the count ended with status $?"
 }
 
 # The paths (escaped) of every member of a table that begins in the slices
@@ -3676,7 +3733,10 @@ tar_extract() { # <destination>
   esac
   rm -f "$WORK/tar.room"
   if [ -n "$out" ]; then { printf '%s\n' "$out" >"$WORK/tar.err"; } 2>/dev/null || true; fi
-  { echo "$rc" >"$WORK/tar.rc"; } 2>/dev/null || true
+  # Its appearing says tar has ended, so it appears with the status in it: made
+  # under another name and moved. An empty one says the disk refused two bytes.
+  { echo "$rc" >"$WORK/tar.rc.new"; } 2>/dev/null || true
+  mv -f -- "$WORK/tar.rc.new" "$WORK/tar.rc" 2>/dev/null || { echo "$rc" >"$WORK/tar.rc"; } 2>/dev/null || true
 }
 
 # One tar run takes its input on fd 4, written by this shell: the prompt for a
@@ -3701,6 +3761,7 @@ tar_open() { # <destination> <the byte of the stream it is fed from, or nothing 
   TAR_RAN=1
   TAR_FROM=$2
   FED_TO=0
+  TAR_FED=0
   unseal "$1"
   # 64 KiB kept for tar's words and status, given back when tar ends
   # (tar_extract): bash's own printf, so no tool's failure stops the run. A
@@ -3746,7 +3807,7 @@ scrub_inflight() {
   # heir-sh-5). A partial file that cannot be removed is said.
   unseal "$INFLIGHT_DEST"
   # The slice numbers joined by spaces whatever IFS holds where the run ended.
-  local sz sha esc f IFS=' '
+  local sz sha esc f own IFS=' '
   awk -F'\t' -v at="$FEEDING" -v sent="${!SENT_K[*]}" '
     BEGIN { ns = split(sent, s, " "); for (i = 1; i <= ns; i++) given[s[i] + 0] = 1 }
     FILENAME == ARGV[1] { n++; off[$1 + 0] = $2 + 0; sz[$1 + 0] = $3 + 0; next }
@@ -3764,6 +3825,13 @@ scrub_inflight() {
       unesc "$esc"
       f="$INFLIGHT_DEST/$REPLY"
       [ -f "$f" ] || continue
+      # This run's list, where tar has not put the unit's own file yet.
+      # One that cannot be read may be it.
+      if [ "$esc" = .tapectl-damaged-files.txt ]; then
+        own=0
+        own_list "$INFLIGHT_DEST" || own=$?
+        [ "$own" = 1 ] || continue
+      fi
       if [ "$(wc -c <"$f" | tr -d ' ')" != "$sz" ] || [ "$(sha_of_file "$f" 2>/dev/null || true)" != "$sha" ]; then
         rm -f -- "$f" 2>/dev/null || true
         if [ -e "$f" ] || [ -L "$f" ]; then
@@ -3915,6 +3983,8 @@ function refused(p,    d, t, nd, np) {
 U_POS="" U_IDX="" U_NAME="" U_VER="" U_UUID="" U_COMP="" U_SB="" U_FT="" U_IDM="" U_NS="" U_TABLE=""
 U_REFUSED=""     # the words that refuse the unit open's file table, or nothing
 U_REFUSED_AWK=0  # 1 when awk failed on the table's paths: the table was not judged
+U_LIST_MEMBER=0  # 1 when the unit's own root holds a .tapectl-damaged-files.txt: this run's list lies over it and names it
+U_WORK_MEMBER=0  # 1 when its root holds a folder named as this script names its work directory
 TABLE_REFUSED="" # the units a whole restore refused by their tables
 AWK_REFUSED=""   # the units a whole restore refused because awk failed on their tables (HEIR-8)
 unit_open() { # <chosen row>
@@ -3926,10 +3996,15 @@ unit_open() { # <chosen row>
   # (#606 C-2): the caller says so and writes nothing of the unit.
   # An awk that fails here has judged nothing: the unit is refused, never
   # written unchecked (HEIR-8).
-  local bad rc=0
+  local bad own="" rc=0
   U_REFUSED=""
   U_REFUSED_AWK=0
-  bad=$(awk -F'\t' "$AWK_INDEX_COMMON $AWK_TABLE_PATHS" "$U_TABLE" 2>"$WORK/awk.err") || rc=$?
+  U_LIST_MEMBER=0
+  U_WORK_MEMBER=0
+  # own: d and w, where the unit's root holds a file or folder with one of
+  # this script's own two names (a folder archived after a restore stopped in it).
+  { bad=$(awk -F'\t' "$AWK_INDEX_COMMON $AWK_TABLE_PATHS" "$U_TABLE" 2>"$WORK/awk.err") &&
+    own=$(awk -F'\t' '!/^#/ && $7 ~ /^\.tapectl-(damaged-files\.txt|work\.[^\/]*)$/ { print substr($7, 10, 1) }' "$U_TABLE" 2>"$WORK/awk.err"); } || rc=$?
   if [ "$rc" != 0 ]; then
     U_REFUSED="awk could not check the paths of the file table of unit $(safe_str "$U_NAME") (it ended with status $rc: $(safe_str "$(head -n 1 "$WORK/awk.err" 2>/dev/null || true)")), so they are not known to stay inside the destination. Nothing of this unit was written. This is the awk of this computer, not the tape: put another awk (gawk, mawk or BusyBox awk) first on PATH and restore the unit again (--unit NAME --to DIR)."
     U_REFUSED_AWK=1
@@ -3939,6 +4014,8 @@ unit_open() { # <chosen row>
     U_REFUSED="the file table of unit $(safe_str "$U_NAME") holds a path this script will not write: $(visible_text "${bad#*$'\t'}") (${bad%%$'\t'*}). The envelope is damaged; try another copy of this tape. Nothing of this unit was written."
     return 0
   fi
+  case $own in *d*) U_LIST_MEMBER=1 ;; esac
+  case $own in *w*) U_WORK_MEMBER=1 ;; esac
   COMP=$U_COMP
   DECOMP=""
   if [ -n "$COMP" ]; then
@@ -3967,15 +4044,28 @@ unit_open() { # <chosen row>
 # 1.7): the header, then one path a line, escaped as the index escapes.
 # It is written beside the list and moved over it, so a run that ends inside
 # the write leaves the list that was there: what it names is known nowhere else.
-write_damaged_list() { # <destination> <name> <uuid> <version> <file of paths>
+# A unit archived after a restore stopped in it holds a file of that name
+# itself: the list lies over it and names it, so that the run that finishes the
+# list restores it.
+write_damaged_list() { # <destination> <file of paths>
   local list="$1/.tapectl-damaged-files.txt"
   rm -f -- "$list.new" 2>/dev/null || true
   {
     [ ! -d "$list" ] || { echo "Is a directory" >&2; false; } && {
-      printf '#tapectl-damaged-files\t1\tunit=%s\tuuid=%s\tversion=%s\n' "$2" "$3" "$4"
-      cat "$5"
+      list_header && echo && cat "$2" && { [ "$U_LIST_MEMBER" = 0 ] || grep -qxF .tapectl-damaged-files.txt "$2" || echo .tapectl-damaged-files.txt; }
     } >"$list.new" && mv -f -- "$list.new" "$list"
   } 2>"$WORK/list.err" || { rm -f -- "$list.new" 2>/dev/null || true; false; } || die_dest_io "cannot write the damaged-file list $(safe_str "$list")" "$(cat "$WORK/list.err" 2>/dev/null || true)" "$1"
+}
+
+# Nothing is left on the list of $1: it goes, and the unit's own file stays.
+LIST_GONE="is removed"
+drop_list() { # <destination>
+  if [ "$U_LIST_MEMBER" = 0 ]; then
+    LIST_GONE="is removed"
+    rm -f -- "$1/.tapectl-damaged-files.txt"
+  else
+    LIST_GONE="is finished with (the unit holds a file of that name itself, which stays)"
+  fi
 }
 
 print_damaged() { # <file of paths> <count> <list path>
@@ -3990,6 +4080,9 @@ print_damaged() { # <file of paths> <count> <list path>
   fi
   awk "$AWK_INDEX_COMMON"' NR <= 40 { print "  " vis($0) }' "$1"
   if [ "$2" -gt 40 ]; then say "  ... and $(($2 - 40)) more, in the list."; fi
+  if [ "$U_LIST_MEMBER" = 1 ]; then
+    note "the unit holds a file named .tapectl-damaged-files.txt itself. This run's list lies in its place and names it too: the run that finishes the list restores it."
+  fi
 }
 
 # Who the ids were: the id map of the staging, shown and never acted on.
@@ -4004,6 +4097,52 @@ print_id_map() { # <envelope position> <id map name>
 # The first line of the damaged-file list of the unit and version open.
 list_header() {
   printf '#tapectl-damaged-files\t1\tunit=%s\tuuid=%s\tversion=%s' "$U_NAME" "$U_UUID" "$U_VER"
+}
+
+# Does directory $1 hold the damaged-file list of the unit and version open?
+# Another unit's list there, or another version's, is none: no command that
+# goes on from it, and no repair of it, is this unit's. Nor is a list archived
+# in the unit's own root, once restored there: it says nothing of this restore.
+# 2 is "it could not be told", which no caller that writes or removes a list
+# takes for a no.
+own_list() { # <directory>
+  local list="$1/.tapectl-damaged-files.txt" sha first
+  [ -f "$list" ] || return 1
+  first=$(head -n 1 "$list" 2>/dev/null) || return 2
+  [ "$first" = "$(list_header)" ] || return 1
+  sha=$(awk -F'\t' '$7 == ".tapectl-damaged-files.txt" { print $6 }' "$U_TABLE") || return 2
+  [ -n "$sha" ] || return 0
+  first=$(sha_of_file "$list") || return 2
+  [ "$first" != "$sha" ]
+}
+
+# The same of any unit of this run, by its row of chosen.txt. In a restore of
+# several, a folder of a unit this run did not choose is judged by the name.
+
+# Does directory $1 hold the list of another restore, neither of the unit and
+# version open nor a file of the unit itself? Its words are in REPLY.
+other_list() { # <directory>
+  local first
+  first=$(head -n 1 "$1/.tapectl-damaged-files.txt" 2>/dev/null || true)
+  case $first in "#tapectl-damaged-files"$'\t'*) ;; *) return 1 ;; esac
+  [ "$first" != "$(list_header)" ] || return 1
+  [ "$(awk -F'\t' '$7 == ".tapectl-damaged-files.txt" { print $6 }' "$U_TABLE")" != "$(sha_of_file "$1/.tapectl-damaged-files.txt")" ] || return 1
+  first=${first#*$'\t'*$'\t'}
+  REPLY="the damaged-file list in it is not this unit's and version's, but another restore's ($(safe_str "${first//$'\t'/, }"))"
+}
+
+has_list() { # <unit>
+  local U_NAME=$1 U_UUID="" U_VER="" U_TABLE row p n v u ft dir=$TO
+  [ "$EACH_OWN" = 0 ] || dir=$TO/$1
+  while IFS= read -r row; do
+    IFS='|' read -r p _ n v _ u _ _ ft _ <<<"$row"
+    if [ "$n" = "$1" ]; then U_VER=$v U_UUID=$u U_TABLE=$(unit_table_path "$p" "$ft"); break; fi
+  done <"$WORK/chosen.txt"
+  if [ -n "$U_UUID" ]; then own_list "$dir"; return; fi
+  case $(head -n 1 "$dir/.tapectl-damaged-files.txt" 2>/dev/null || true) in
+  "#tapectl-damaged-files"$'\t'1$'\t'"unit=$1"$'\t'*) ;;
+  *) return 1 ;;
+  esac
 }
 
 # What a unit read in more than one run, or with some of its slices on other
@@ -4027,11 +4166,16 @@ ranges_of() { # <file of slice numbers>: 1-3, 5
 # repair have a continuation (the same command), and a restore of several units
 # refuses the directory of one that came out whole (it holds no list).
 absent_remedy() {
-  local l d
-  if qword "$ABSENT_DEST/.tapectl-damaged-files.txt"; then l=$REPLY; else l="LIST (the .tapectl-damaged-files.txt in the directory you gave)"; fi
-  if qword "$ABSENT_DEST"; then d=$REPLY; else d="DIR (the directory you gave)"; fi
+  local d
   case $ABSENT_HOW in
-  path) printf 'give the damaged-file list to --paths-from (--restore --paths-from %s --to %s): --path has no continuation, and the same command is refused, its files are already there. The files of those slices are on the damaged-file list.' "$l" "$d" ;;
+  path)
+    if [ "$NO_FILE_CHECK" = 0 ] && own_list "$ABSENT_DEST"; then
+      repair_command "$ABSENT_DEST" || true
+      printf 'give the damaged-file list to --paths-from (%s): --path has no continuation, and the same command is refused, its files are already there. The files of those slices are on the damaged-file list.' "$REPLY"
+    else
+      printf 'run the same command again%s with --overwrite: the named paths are restored again.' "${WITHOUT:+$WITHOUT and}"
+    fi
+    ;;
   repair) printf 'run the same command again: the paths of those slices are still on the damaged-file list, and the repair restores them.' ;;
   *)
     if [ "$RUN_UNITS" -gt 1 ]; then
@@ -4118,12 +4262,14 @@ report_absent() { # <damaged paths file>
 # 363, Q110 and C's gap), after a newline, or nothing: the units whose
 # directories under --to hold a damaged-file list (a unit that stopped short)
 # and, with "absent" (a restore of several, refused at a unit it finished),
-# the units this run chose whose directory does not exist yet (the units a
-# run that stopped did not begin). --unit NAME --to TO/NAME for one,
+# the units this run chose whose directory is empty or does not exist yet (the
+# units a run that stopped did not begin). --unit NAME --to TO/NAME for one,
 # --unit A --unit B --to TO for several.
+CHECKS="checks every file of the unit, on the list or not, and restores each that is missing or differs"
 units_left() { # [absent]
   local n row names=() shown=""
   while IFS= read -r n; do
+    has_list "$n" || continue
     names+=("$n")
     shown="${shown:+$shown, }$(safe_str "$n") (its directory holds a damaged-file list)"
   done < <(
@@ -4141,14 +4287,17 @@ units_left() { # [absent]
       n=${n#*|}
       n=${n%%|*}
       ! unit_name_refused "$n" || continue
-      [ ! -e "$TO/$n" ] && [ ! -L "$TO/$n" ] || continue
+      [ -z "$(ls -A -- "$TO/$n" 2>/dev/null)" ] && [ ! -L "$TO/$n" ] || continue
       names+=("$n")
       shown="${shown:+$shown, }$(safe_str "$n") (not begun)"
     done <"$WORK/chosen.txt"
   fi
   [ ${#names[@]} -gt 0 ] || return 0
-  continue_command 1 "${names[@]}" || true
+  local how=new
+  case $shown in *"holds a damaged-file list"*) how=list ;; esac
+  continue_command "$how" "${names[@]}" || true
   printf '\n       The unit(s) left to restore here: %s. To go on with them:\n       %s' "$shown" "$REPLY"
+  if [ "$how" = list ] && [ "$NO_FILE_CHECK" = 1 ]; then printf '\n       It is given without --no-file-check: it %s.' "$CHECKS"; fi
 }
 
 restore_one() { # <chosen row> <destination>
@@ -4174,16 +4323,15 @@ restore_one() { # <chosen row> <destination>
     if [ ! -w "$REPLY" ] || [ ! -x "$REPLY" ]; then die "cannot create $(safe_str "$dest") in $(safe_str "$REPLY"): $NOT_WRITABLE"; fi
     die "cannot create $(safe_str "$dest")"
   fi
-  local earlier="$dest/.tapectl-damaged-files.txt"
-  if [ -f "$earlier" ] && [ "$(head -n 1 "$earlier" 2>/dev/null || true)" = "$(list_header)" ]; then
+  if own_list "$dest"; then
     continue_unit "$dest"
     return 0
   fi
-  if [ "$OVERWRITE" = 0 ] && { { [ "$dest" != "$TO" ] && [ -n "$(ls -A -- "$dest" 2>/dev/null)" ]; } || { [ "$dest" = "$TO" ] && [ "$TO_HELD_LIST" = 1 ]; }; }; then
-    if [ -f "$earlier" ]; then
-      die "$(safe_str "$dest") is not empty, and the damaged-file list in it is not this unit's and version's. Restore into an empty or new directory, or give --overwrite to replace files that are there."
-    fi
-    die "$(safe_str "$dest") is not empty and holds no damaged-file list, so it is not an earlier run of this unit that stopped short. Restore into an empty or new directory, or give --overwrite to replace files that are there.$(units_left)"
+  if other_list "$dest"; then
+    [ "$OVERWRITE" = 1 ] || die "$(safe_str "$dest") is not empty, and $REPLY. Restore into an empty or new directory.$(units_left)"
+    warn "$(safe_str "$dest"): $REPLY. --overwrite puts version $ver of unit $(safe_str "$name") over it: that list is gone, and a file only that restore held stays among this unit's."
+  elif [ "$OVERWRITE" = 0 ] && { [ "$dest" = "$TO" ] && [ "$TO_HELD_LIST" = 1 ] || { [ "$dest" != "$TO" ] && [ -n "$(ls -A -- "$dest" 2>/dev/null)" ]; }; }; then
+    die "$(safe_str "$dest") is not empty and holds no damaged-file list of this unit and version. A run that restored a unit whole leaves none, and neither does one that was stopped (Ctrl-C, kill), or whose tar failed under --no-file-check: its unit is then only partly restored. Restore into an empty or new directory, or give --overwrite to replace files that are there.$(units_left)"
   fi
   # Space: the unit's files, and one slice twice (the cut, and its plain form).
   local files_bytes biggest=0 k
@@ -4214,7 +4362,7 @@ restore_one() { # <chosen row> <destination>
     state=$(cat "$WORK/feed.state" 2>/dev/null || echo "gone ?")
     tarrc=$(cat "$WORK/tar.rc" 2>/dev/null || echo "?")
     if [ "$tarrc" != 0 ]; then
-      tar_status_note "$tarrc"
+      [ "$TAR_FED" = 0 ] || tar_status_note "$tarrc"
       dest_full_check "$dest" "$tarrc"
     fi
     case $state in
@@ -4288,15 +4436,18 @@ restore_one() { # <chosen row> <destination>
   ndam=$(wc -l <"$WORK/damaged.paths" | tr -d ' ')
   local list="$dest/.tapectl-damaged-files.txt"
   if [ "$ndam" -gt 0 ]; then
-    write_damaged_list "$dest" "$name" "$uuid" "$ver" "$WORK/damaged.paths"
+    write_damaged_list "$dest" "$WORK/damaged.paths"
     print_damaged "$WORK/damaged.paths" "$ndam" "$list"
     DAMAGED_TOTAL=$((DAMAGED_TOTAL + ndam))
     decomp_tally whole "$WORK/damaged.paths"
     ABSENT_HOW=fresh ABSENT_DEST=$dest
     report_absent "$WORK/damaged.paths"
   else
-    rm -f -- "$list"
+    drop_list "$dest"
     if [ "$NO_FILE_CHECK" = 0 ]; then DEST_FULL=""; fi
+  fi
+  if [ "$U_WORK_MEMBER" = 1 ]; then
+    note "the unit holds a folder of its own named .tapectl-work.*, as this script names its work directory. A later run of this script straight into $dest may take it for the work directory of a run that was killed, and remove it (it says so when it does): give it another name before such a run."
   fi
   reseal
   print_id_map "$pos" "$idm"
@@ -4307,9 +4458,10 @@ restore_one() { # <chosen row> <destination>
 # their escaped paths, to $3. The per-file check hashes regular files alone;
 # these are judged by being there (HEIR-10: a file system that holds no
 # symbolic link drops one without a word from the check), a link by being a
-# link: a tar that was killed leaves an empty file for some (tar_unset).
+# link (a tar that was killed leaves an empty file for some, tar_unset), a FIFO
+# or a device by being one itself, not a link to one.
 others_missing() { # <table> <destination> <out> [named: the rows are the named paths']
-  local esc kind
+  local esc kind there rows=0
   if [ "${4:-}" = named ]; then
     write_held "$WORK/other.rows" "the list of the folders, links and special files named" \
       awk -F'\t' '$1 !~ /^[fh]$/ { print $1 "\t" $7 }' "$1"
@@ -4320,11 +4472,21 @@ others_missing() { # <table> <destination> <out> [named: the rows are the named 
   fresh_list "$3"
   : >"$3" || die_io "could not write the list of the folders, links and special files not made" "$3"
   while IFS=$'\t' read -r kind esc; do
+    rows=$((rows + 1))
     unesc "$esc"
-    if [ ! -L "$2/$REPLY" ] && { [ "$kind" = l ] || [ ! -e "$2/$REPLY" ]; }; then
+    there=1
+    case $kind in
+    l) [ -L "$2/$REPLY" ] || there=0 ;;
+    p) [ -p "$2/$REPLY" ] && [ ! -L "$2/$REPLY" ] || there=0 ;;
+    c) [ -c "$2/$REPLY" ] && [ ! -L "$2/$REPLY" ] || there=0 ;;
+    b) [ -b "$2/$REPLY" ] && [ ! -L "$2/$REPLY" ] || there=0 ;;
+    *) [ -e "$2/$REPLY" ] || [ -L "$2/$REPLY" ] || there=0 ;;
+    esac
+    if [ "$there" = 0 ]; then
       printf '%s\n' "$esc" >>"$3" || die_io "could not write the list of the folders, links and special files not made" "$3"
     fi
   done <"$WORK/other.rows"
+  rows_read "$rows" "$WORK/other.rows" "the list of the folders, links and special files"
 }
 
 # Of the paths in $1 (others_missing's), those not in $2 (the paths of slices
@@ -4344,7 +4506,7 @@ not_made() { # <others missing> <paths not read> <failed paths> <destination>
   [ "$n" -gt 0 ] || return 0
   NOT_MADE_N=$n
   NOT_MADE_TOTAL=$((NOT_MADE_TOTAL + n))
-  say "NOT MADE: $n folder(s), link(s) or special file(s) were read whole from the tape, but tar did not make them in $(safe_str "$4") (see tar's words above: a file system that holds no symbolic link, or a device file, which only root can make):"
+  say "NOT MADE: $n folder(s), link(s) or special file(s) were read whole from the tape, but tar did not make them in $(safe_str "$4") (see tar's words above: a file system that holds no symbolic link, a device file, which only root can make, or a folder that stands where one of them belongs):"
   awk "$AWK_INDEX_COMMON"' NR <= 10 { print "  " vis($0) }' "$WORK/notmade.paths"
   if [ "$n" -gt 10 ]; then say "  ... and $((n - 10)) more, in the damaged-file list."; fi
   if [ ${#PATHS[@]} -gt 0 ]; then
@@ -4381,32 +4543,25 @@ not_set() { # <failed paths> <destination>
 # one, by their offsets, as a path restore feeds them), so a file that passes
 # is never rewritten, and the list follows the merge rule of the repair.
 continue_unit() { # <destination>
-  local dest=$1 k
+  local dest=$1 asked="restored again (the cartridge a file needs is asked for, as the repair asks)" how
   # An earlier run's tar sealed what it was given (review 15 B10-1).
   unseal "$dest"
-  if [ "$NO_FILE_CHECK" = 1 ]; then
-    note "$(safe_str "$dest") holds the damaged-file list of an earlier run of unit $(safe_str "$U_NAME") version $U_VER: this run adds to it. With --no-file-check nothing says which files are whole, so every file the list names is restored again (the cartridge a file needs is asked for, as the repair asks)."
-  else
-    note "$(safe_str "$dest") holds the damaged-file list of an earlier run of unit $(safe_str "$U_NAME") version $U_VER: this run adds to it. Only the files that do not already pass the table's sha256 are restored (the cartridge a file needs is asked for, as the repair asks); a file that passes is left alone."
-  fi
+  how="Only the files that do not already pass the table's sha256 are ${asked/ again/}; a file that passes is left alone."
+  if [ "$NO_FILE_CHECK" = 1 ]; then how="With --no-file-check nothing says which files are whole, so every file the list names is $asked."; fi
+  note "$(safe_str "$dest") holds the damaged-file list of an earlier run of unit $(safe_str "$U_NAME") version $U_VER: this run adds to it. $how"
   : >"$WORK/failed.paths"
   NOT_MADE_N=0
-  if [ "$NO_FILE_CHECK" = 0 ]; then
-    file_check "$U_TABLE" "$dest" "$WORK/failed.paths"
-  else
-    # Nothing can say which of the files pass, so none is taken to: every path
-    # the list names is fed again, as the repair feeds them, and what this run
-    # does not read stays on the list (#574).
-    write_held "$WORK/failed.paths" "the list of the paths the damaged-file list names" listed_lines "$dest/.tapectl-damaged-files.txt"
-  fi
+  if [ "$NO_FILE_CHECK" = 0 ]; then file_check "$U_TABLE" "$dest" "$WORK/failed.paths"; fi
   # A folder, a link or a special file is wanted when it is not there; one the
   # list names is wanted though it is there: being there says nothing of the
   # mode, owner and time a folder was to be given (tar_unset), nor of which
-  # version a link is.
+  # version a link is. Without the check nothing says which files pass, so
+  # each the list names is fed again too, and what this run does not read stays
+  # on the list (#574).
   others_missing "$U_TABLE" "$dest" "$WORK/other.missing"
   fresh_list "$WORK/listed.others"
-  write_held "$WORK/listed.others" "the list of the folders, links and special files the damaged-file list names" \
-    awk -F'\t' 'FILENAME == ARGV[1] { if (FNR > 1) on[$0 ""] = 1; next } $1 ~ /^[dlpcb]$/ && (($7 "") in on) { print $7 }' "$dest/.tapectl-damaged-files.txt" "$U_TABLE"
+  write_held "$WORK/listed.others" "the list of the paths of the unit the damaged-file list names" \
+    awk -F'\t' -v all="$NO_FILE_CHECK" 'FILENAME == ARGV[1] { if (FNR > 1) on[$0 ""] = 1; next } (all + 0 || $1 ~ /^[dlpcb]$/) && (($7 "") in on) { print $7 }' "$dest/.tapectl-damaged-files.txt" "$U_TABLE"
   sort -u "$WORK/failed.paths" "$WORK/other.missing" "$WORK/listed.others" >"$WORK/want.paths"
   # With the check on, every listed file that passes it is whole whether or not this run fed it: it leaves the list.
   : >"$WORK/passes.paths"
@@ -4420,14 +4575,16 @@ continue_unit() { # <destination>
   fi
   if [ ! -s "$WORK/want.paths" ] && [ "$NO_FILE_CHECK" = 1 ]; then
     note "--no-file-check: the restored files were not checked against the file table, and the damaged-file list in $dest names no path to restore: it is kept."
+    count_listed "$dest/.tapectl-damaged-files.txt"
+    DAMAGED_TOTAL=$((DAMAGED_TOTAL + LIST_LEFT))
     reseal
     print_id_map "$U_POS" "$U_IDM"
     UNITS_DONE=$((UNITS_DONE + 1))
     return 0
   fi
   if [ ! -s "$WORK/want.paths" ]; then
-    rm -f -- "$dest/.tapectl-damaged-files.txt"
-    say "File check: every file the unit's table lists is here and passes; the damaged-file list in $dest is removed: nothing is left to restore."
+    drop_list "$dest"
+    say "File check: every file the unit's table lists is here and passes; the damaged-file list in $dest $LIST_GONE: nothing is left to restore."
     reseal
     print_id_map "$U_POS" "$U_IDM"
     UNITS_DONE=$((UNITS_DONE + 1))
@@ -4437,7 +4594,7 @@ continue_unit() { # <destination>
   # checked before a slice is read (item 359, Q96).
   command -v tail >/dev/null 2>&1 || die "missing required tool(s): tail"
   say_run_limits
-  restore_paths "$dest" continue
+  restore_listed "$dest" continue
 }
 
 # ---- named paths and the one repair (volume-format-v3.md 7.2 "One file", 1.7) ----
@@ -4473,6 +4630,7 @@ load_members() { # <rows file>
     M_LAST[$NM]=$last
     M_PATH[$NM]=$path
   done <"$1"
+  rows_read "$NM" "$1" "the list of the rows to feed"
 }
 
 # The slice a member's part is cut from, prepared and still in slice.plain.
@@ -4511,18 +4669,27 @@ next_wanted() { # <slice> <member>
 
 # Give tar the part of member $1 that lies in slice $2: bytes [from, to) of
 # the stream, cut from the slice's plain file by offset, as a pipeline of its
-# own. Returns 1 when tar stopped reading.
+# own (head stops tail: only_unread). Returns non-zero when tar stopped reading.
 emit_part() { # <member> <slice>
-  local j=$1 k=$2 off from to rc=0
+  local j=$1 k=$2 off from to rc=0 said st
   off=${SL_OFF[$k]}
   from=${M_START[$j]}
   to=${M_END[$j]}
   [ "$from" -ge "$off" ] || from=$off
   [ "$to" -le $((off + SL_SIZE[k])) ] || to=$((off + SL_SIZE[k]))
   SENT_K[$k]=1
-  { tail -c +$((from - off + 1)) "$WORK/slice.plain" || true; } | head -c $((to - from)) >&4 || rc=$?
-  [ "$rc" != 0 ] || FED_TO=$to
-  return "$rc"
+  TAR_FED=1
+  said=$({
+    tail -c +$((from - off + 1)) "$WORK/slice.plain" | head -c $((to - from)) >&4
+    echo "@${PIPESTATUS[*]}"
+  } 2>&1) || true
+  st=${said##*@}
+  rc=${st#* }
+  if [ "$rc" = 0 ]; then
+    only_unread "${st% *}" "${said%@*}"
+    FED_TO=$to
+  fi
+  return "${rc:-1}"
 }
 
 mark_left() { # <member>
@@ -4603,75 +4770,98 @@ keep_paths() { # <requested and brought paths file>
     awk 'FILENAME == ARGV[1] { drop[$0 ""] = 1; next } !(($0 "") in drop)' "$1" "$WORK/list.old"
   fi
 }
-# The paths on the destination's list $1, when it is this unit's, but for the
-# folders this run put there itself (list_ahead).
-old_paths() { # <damaged-file list>
-  [ "$LIST_EXISTED" = 1 ] || return 0
-  if [ ! -s "$WORK/ahead.folders" ]; then
-    listed_lines "$1"
-  else
-    listed_lines "$1" | OWN="$WORK/ahead.folders" awk '
-      BEGIN { while ((getline l < ENVIRON["OWN"]) > 0) mine[l ""] = 1 }
-      !(($0 "") in mine)'
-  fi
-}
-# The folders this run is about to give tar go on the damaged-file list of this
-# unit first, where there is one: tar makes each at 0700 and sets it only as it
-# ends, and a run that goes on from the list must find them there though this
-# one is killed whole, or the power fails. The merge at its end takes them off.
+# What the damaged-file list of this unit names is read before tar runs
+# (list.old): tar may write the unit's own file of that name over the list. The
+# folders this run is about to give tar go on the list first: tar makes each at
+# 0700 and sets it only as it ends, and a run that goes on from the list must
+# find them there though this one is killed whole, or the power fails. The merge
+# at its end takes them off.
 list_ahead() { # <destination>
   local list="$1/.tapectl-damaged-files.txt"
   fresh_list "$WORK/ahead.folders"
   : >"$WORK/ahead.folders"
-  [ -f "$list" ] && [ "$(head -n 1 "$list" 2>/dev/null || true)" = "$(list_header)" ] || return 0
+  fresh_list "$WORK/list.old"
+  : >"$WORK/list.old"
+  LIST_EXISTED=0
+  own_list "$1" || {
+    [ "$?" -eq 1 ] || die_io "could not read the damaged-file list" "$list"
+    return 0
+  }
+  LIST_EXISTED=1
+  write_held "$WORK/list.old" "the list of the paths the damaged-file list names" listed_lines "$list"
   write_held "$WORK/ahead.folders" "the list of the folders to give tar" \
     awk -F'\t' 'FILENAME == ARGV[1] { on[$0 ""] = 1; next } $1 == "d" && !(($7 "") in on) { print $7 }' "$list" "$WORK/wanted.rows"
-  [ -s "$WORK/ahead.folders" ] || return 0
-  fresh_list "$WORK/list.before"
-  write_held "$WORK/list.before" "the list of the paths the damaged-file list names" listed_lines "$list"
-  sort -u "$WORK/list.before" "$WORK/ahead.folders" >"$WORK/list.new" || die_io "could not write the damaged-file list with the folders to give tar" "$WORK/list.new"
-  unseal "$1"
-  write_damaged_list "$1" "$U_NAME" "$U_UUID" "$U_VER" "$WORK/list.new"
+  if [ -s "$WORK/ahead.folders" ]; then
+    sort -u "$WORK/list.old" "$WORK/ahead.folders" >"$WORK/list.new" || die_io "could not write the damaged-file list with the folders to give tar" "$WORK/list.new"
+    unseal "$1"
+    write_damaged_list "$1" "$WORK/list.new"
+  fi
 }
 # Merge this run into the destination's damaged-file list. The list keeps what
 # an earlier restore of THIS unit and version left damaged, less the paths this
 # run was asked for (whole now, or still damaged: the latter are in
-# damaged.paths), plus what is still damaged. Another unit's list is never
-# touched (returns 2). The list is removed when nothing is left.
+# damaged.paths), plus what is still damaged. Another unit's list, or a file of
+# that name that is the unit's own, is never touched where no list of this unit
+# was (returns 2). The list is removed when nothing is left.
 LIST_LEFT=0
-LIST_EXISTED=0 # 1 when the destination held this unit's list before the merge
+LIST_EXISTED=0 # 1 when the destination held this unit's list before the run
 ADD_ASKED=0    # 1 for a repair under --no-file-check: what it asked for was not checked, so it goes on the list
 merge_damaged_list() { # <destination> <requested and brought paths file>
-  local list="$1/.tapectl-damaged-files.txt" first
+  local list="$1/.tapectl-damaged-files.txt"
   # set -e is off here (the caller reads the 2): each list is made anew and
   # checked, never one the unit before left (fresh_list).
-  fresh_list "$WORK/list.old"
   fresh_list "$WORK/list.kept"
   fresh_list "$WORK/list.new"
-  LIST_EXISTED=0
-  if [ -f "$list" ]; then
-    first=$(head -n 1 "$list" 2>/dev/null || true)
-    case $first in
-    "#tapectl-damaged-files"$'\t'1$'\t'"unit=$U_NAME"$'\t'"uuid=$U_UUID"$'\t'"version=$U_VER")
-      LIST_EXISTED=1
-      ;;
-    *)
-      note "$list is the damaged-file list of another unit or version and is left alone; this run's damaged paths are only printed."
-      return 2
-      ;;
-    esac
+  if [ "$LIST_EXISTED" = 0 ] && [ -f "$list" ]; then
+    note "$list is the damaged-file list of another unit or version, or a file of the unit itself, and is left alone; this run's damaged paths are only printed."
+    return 2
   fi
-  write_held "$WORK/list.old" "the list of the paths the damaged-file list names" old_paths "$list"
   write_held "$WORK/list.kept" "the list of the paths the damaged-file list keeps" keep_paths "$2"
   sort -u "$WORK/list.kept" "$WORK/damaged.paths" >"$WORK/list.new" ||
     die_io "could not write the merged damaged-file list" "$WORK/list.new"
   if [ -s "$WORK/list.new" ]; then
-    write_damaged_list "$1" "$U_NAME" "$U_UUID" "$U_VER" "$WORK/list.new"
-    LIST_LEFT=$(wc -l <"$WORK/list.new" | tr -d ' ')
+    write_damaged_list "$1" "$WORK/list.new"
+    count_listed "$list"
   else
-    rm -f -- "$list"
+    drop_list "$1"
     LIST_LEFT=0
   fi
+}
+
+# restore_paths into $1, which may hold this unit's list where the unit's own
+# file of that name belongs: that file is given to tar last, when the list
+# names nothing else, so a run killed before that leaves the list whole.
+restore_listed() { # <destination> <how>
+  local own=.tapectl-damaged-files.txt named=0 d0=$DAMAGED_TOTAL ours=1
+  if [ "$U_LIST_MEMBER" = 1 ]; then
+    ours=0
+    own_list "$1" || ours=$?
+    [ "$ours" -le 1 ] || die_io "could not read the damaged-file list" "$1/$own"
+  fi
+  if [ "$ours" = 1 ]; then
+    restore_paths "$@"
+    return
+  fi
+  # grep ends 1 when it finds none, and that alone passes.
+  if grep -xF "$own" "$WORK/want.paths" >/dev/null; then named=1; elif [ "$?" -ne 1 ]; then
+    die_io "could not read the list of the named paths" "$WORK/want.paths"
+  fi
+  count_listed "$1/$own"
+  if grep -vxF "$own" "$WORK/want.paths" >"$WORK/want.rest"; then
+    mv -f -- "$WORK/want.rest" "$WORK/want.paths"
+    restore_paths "$@"
+    UNITS_DONE=$((UNITS_DONE - 1))
+    U_IDM="" # shown once
+  elif [ "$?" -ne 1 ]; then
+    die_io "could not write the list of the named paths" "$WORK/want.rest"
+  fi
+  if [ "$LIST_LEFT" -le 1 ]; then
+    printf '%s\n' "$own" >"$WORK/want.paths"
+    restore_paths "$@"
+    return
+  fi
+  UNITS_DONE=$((UNITS_DONE + 1))
+  if [ "$named" = 1 ] && [ "$DAMAGED_TOTAL" = "$d0" ]; then DAMAGED_TOTAL=$((d0 + 1)); fi
 }
 
 # A hard-linked name whose member was not read (its slices are on a cartridge
@@ -4727,17 +4917,20 @@ restore_paths() { # <destination> <how>
   if [ -s "$WORK/missing.paths" ]; then
     echo "FATAL: $(wc -l <"$WORK/missing.paths" | tr -d ' ') path(s) are not in the file table of unit $(safe_str "$U_NAME") version $U_VER on this tape (a path is written as '$0 --list' shows it, relative to the unit's root):" >&2
     sort "$WORK/missing.paths" | awk 'NR <= 10' | while IFS= read -r p; do printf '         %s\n' "$(safe_str "$p")" >&2; done
-    echo "       Nothing has been read from a slice and nothing was changed." >&2
+    echo "       Nothing has been read from a slice and nothing was changed.$(maybe_own)" >&2
     exit 1
   fi
+  local seen=0
   if [ "$how" = path ] && [ "$OVERWRITE" = 0 ]; then
     while IFS= read -r p; do
+      seen=$((seen + 1))
       unesc "$p"
       if [ -e "$dest/$REPLY" ] || [ -L "$dest/$REPLY" ]; then
         WANT_PATH="$p" awk -F'\t' '($7 "") == (ENVIRON["WANT_PATH"] "") && $1 == "d" { f = 1 } END { exit f ? 0 : 1 }' "$U_TABLE" ||
           die "$(visible_text "$p") is already in $(safe_str "$dest"). Give --overwrite to replace the named files (nothing has been read from a slice)."
       fi
     done <"$WORK/want.sorted"
+    rows_read "$seen" "$WORK/want.sorted" "the list of the named paths"
   fi
   # A hard-linked name brings the first name of its file, which is restored
   # first and replaces what is there. Without --overwrite a first name that is
@@ -4751,7 +4944,9 @@ restore_paths() { # <destination> <how>
     fresh_list "$WORK/brought.rows"
     write_held "$WORK/brought.rows" "the list of the first names brought" \
       awk -F'\t' 'FILENAME == ARGV[1] { b[$0 ""] = 1; next } (($7 "") in b) { print $1 "\t" $5 "\t" $6 "\t" $7 }' "$WORK/brought.paths" "$WORK/wanted.rows"
+    seen=0
     while IFS=$'\t' read -r bk bsz bsha p; do
+      seen=$((seen + 1))
       unesc "$p"
       [ -e "$dest/$REPLY" ] || [ -L "$dest/$REPLY" ] || continue
       if [ "$bk" != f ] || [ -L "$dest/$REPLY" ] || [ ! -f "$dest/$REPLY" ] ||
@@ -4761,6 +4956,7 @@ restore_paths() { # <destination> <how>
       fi
       printf '%s\n' "$p" >>"$WORK/skip.paths"
     done <"$WORK/brought.rows"
+    rows_read "$seen" "$WORK/brought.rows" "the list of the first names brought"
   fi
   # A folder names its own entry only: its mode, owner and times, nothing under it.
   nm=$(awk -F'\t' 'FILENAME == ARGV[1] { want[$0 ""] = 1; next } /^#/ { next } $1 == "d" && (($7 "") in want) { n++ } END { print n + 0 }' "$WORK/want.sorted" "$U_TABLE")
@@ -4816,7 +5012,7 @@ restore_paths() { # <destination> <how>
     state=$(cat "$WORK/feed.state" 2>/dev/null || echo "gone ?")
     tarrc=$(cat "$WORK/tar.rc" 2>/dev/null || echo "?")
     if [ "$tarrc" != 0 ]; then
-      tar_status_note "$tarrc"
+      [ "$TAR_FED" = 0 ] || tar_status_note "$tarrc"
       dest_full_check "$dest" "$tarrc"
     fi
     case $state in
@@ -4878,12 +5074,14 @@ restore_paths() { # <destination> <how>
     not_set "$WORK/failed.paths" "$dest"
     # A hard-linked name whose first name is not here is neither made nor
     # checked: nothing else would list it.
-    local hk hp
+    local hk hp rows=0
     while IFS=$'\t' read -r hk _ _ _ _ _ hp _; do
+      rows=$((rows + 1))
       [ "$hk" = h ] || continue
       unesc "$hp"
       if [ ! -e "$dest/$REPLY" ] && [ ! -L "$dest/$REPLY" ]; then printf '%s\n' "$hp" >>"$WORK/failed.paths"; fi
     done <"$WORK/wanted.rows"
+    rows_read "$rows" "$WORK/wanted.rows" "the list of the rows fed"
   fi
   INFLIGHT_TABLE=""
   # A name made from its first name is whole if the check passed it (a name it
@@ -4920,16 +5118,14 @@ restore_paths() { # <destination> <how>
   [ "$ndam" -eq 0 ] || decomp_tally paths "$WORK/damaged.paths"
   if [ "$ndam" -eq 0 ] && [ "$NO_FILE_CHECK" = 0 ]; then DEST_FULL=""; fi
   if [ "$NO_FILE_CHECK" = 1 ] && [ "$how" != path ] && [ "$merged" = 0 ] && [ "$LIST_LEFT" -gt 0 ]; then
-    if [ "$LIST_EXISTED" = 1 ]; then
-      say "The damaged-file list in $dest is kept with $LIST_LEFT path(s): --no-file-check judges nothing, so no path leaves it. The same run without --no-file-check (or the repair, --paths-from, on a tape that holds them) removes each path that passes."
-    else
-      say "The damaged-file list in $dest is written with $LIST_LEFT path(s): --no-file-check checked none of them, so none is known whole. The same run without --no-file-check removes each path that passes."
-    fi
+    held="written with $LIST_LEFT path(s): --no-file-check checked none of them, so none is known whole"
+    if [ "$LIST_EXISTED" = 1 ]; then held="kept with $LIST_LEFT path(s): --no-file-check judges nothing, so no path leaves it"; fi
+    say "The damaged-file list in $dest is $held. The same run without --no-file-check removes each path that passes."
   elif [ "$ndam" -eq 0 ] && [ "$how" != path ] && [ "$merged" = 0 ]; then
     if [ "$LIST_LEFT" -eq 0 ]; then
-      if [ "$LIST_EXISTED" = 1 ]; then say "The damaged-file list in $dest is removed: nothing is left to repair."; fi
+      if [ "$LIST_EXISTED" = 1 ]; then say "The damaged-file list in $dest $LIST_GONE: nothing is left to repair."; fi
     else
-      say "The damaged-file list in $dest is kept with the $LIST_LEFT path(s) this run did not name."
+      say "The damaged-file list in $dest is kept with the $LIST_LEFT path(s) this run did not restore."
     fi
   fi
   reseal
@@ -4966,11 +5162,11 @@ do_paths() {
 LIST_UNIT="" LIST_UUID="" LIST_VER=""
 read_repair_list() {
   local first tag fmt f1 f2 f3
-  [ -f "$PATHS_FROM" ] && [ -r "$PATHS_FROM" ] || die "--paths-from $(safe_str "$PATHS_FROM"): the file does not exist or cannot be read"
+  [ -f "$PATHS_FROM" ] && [ -r "$PATHS_FROM" ] || die "--paths-from $(safe_str "$PATHS_FROM"): the file does not exist or cannot be read$(maybe_own)"
   first=$(head -n 1 "$PATHS_FROM" 2>/dev/null || true)
   IFS=$'\t' read -r tag fmt f1 f2 f3 <<<"$first" || true
   [ "${tag:-}" = "#tapectl-damaged-files" ] ||
-    die "--paths-from $(safe_str "$PATHS_FROM") is not a damaged-file list: its first line is not '#tapectl-damaged-files' (the list a restore writes in the restored directory as .tapectl-damaged-files.txt). To restore named paths, give each with --path under --unit."
+    die "--paths-from $(safe_str "$PATHS_FROM") is not a damaged-file list: its first line is not '#tapectl-damaged-files' (the list a restore writes in the restored directory as .tapectl-damaged-files.txt). To restore named paths, give each with --path under --unit.$(maybe_own)"
   [ "${fmt:-}" = 1 ] || die "the damaged-file list $(safe_str "$PATHS_FROM") is of format $(safe_str "${fmt:-?}"), which this RESTORE.sh does not know."
   LIST_UNIT=${f1:-}
   LIST_UUID=${f2:-}
@@ -4979,7 +5175,7 @@ read_repair_list() {
   case $LIST_UUID in uuid=?*) LIST_UUID=${LIST_UUID#uuid=} ;; *) LIST_UUID="" ;; esac
   case $LIST_VER in version=?*) LIST_VER=${LIST_VER#version=} ;; *) LIST_VER="" ;; esac
   { [ -n "$LIST_UNIT" ] && [ -n "$LIST_UUID" ] && is_uint "$LIST_VER"; } ||
-    die "the damaged-file list $(safe_str "$PATHS_FROM") has a header this RESTORE.sh cannot read (it names the unit, its uuid and its version)."
+    die "the damaged-file list $(safe_str "$PATHS_FROM") has a header this RESTORE.sh cannot read (it names the unit, its uuid and its version).$(maybe_own)"
   LIST_VER=$((10#$LIST_VER))
   write_held "$WORK/want.paths" "the list of the paths the damaged-file list names" listed_lines "$PATHS_FROM"
 }
@@ -5002,8 +5198,40 @@ choose_repair_unit() {
   elif [ "$same" -gt 0 ]; then
     die "this tape holds a unit named $(safe_str "$LIST_UNIT"), but it is another unit than the list's (its uuid is not $(safe_str "$LIST_UUID")): the list is left as it is. Load a tape that holds the same unit."
   fi
-  die "unit $(safe_str "$LIST_UNIT") (uuid $(safe_str "$LIST_UUID")) is not in the envelope(s) your key opened on this tape: the list is left as it is. Is it the right key, and the right tape?"
+  die "unit $(safe_str "$LIST_UNIT") (uuid $(safe_str "$LIST_UUID")) is not in the envelope(s) your key opened on this tape: the list is left as it is. Is it the right key, and the right tape?$(maybe_own)"
 }
+
+# A repair stopped at its very end leaves the unit's own file, or none, where
+# the list was.
+maybe_own() {
+  [ "${PATHS_FROM##*/}" != .tapectl-damaged-files.txt ] || [ ! "$(dirname -- "$PATHS_FROM")" -ef "$TO" ] ||
+    printf '\n       If a repair of this folder was stopped at its end, the list may be finished with, and the unit hold a file of that name itself. To make sure, restore the unit into the folder once more: --restore --key KEY --unit NAME --to %s --overwrite (and --version N, if what you restored there was version N and not the newest on this tape)' "$(safe_str "$TO")"
+}
+
+# After a restore of several units each unit's list lies in its own folder,
+# DIR/NAME. Given with --to DIR, the folder above, the repair writes the listed
+# paths into DIR itself, and DIR/NAME stays as it was: said before the tape is
+# read, and again with the verdict. The folder is known by its name, the unit's,
+# and by the list in it, that unit's too: the list given may be a copy.
+look_above_list() {
+  [ -d "$TO" ] || return 0
+  local first name
+  first=$(head -n 1 "$PATHS_FROM" 2>/dev/null || true)
+  case $first in "#tapectl-damaged-files"$'\t'*) ;; *) return 0 ;; esac
+  name=${first#*$'\t'unit=}
+  name=${name%%$'\t'*}
+  ! unit_name_refused "$name" &&
+    [ "$(head -n 1 "${TO%/}/$name/.tapectl-damaged-files.txt" 2>/dev/null || true)" = "$first" ] || return 0
+  MISDIRECTED="${TO%/}/$name"
+  repair_command "$MISDIRECTED" || true
+  warn "the list given is the one of the folder $MISDIRECTED, and --to is $TO, the folder above it. This run writes the listed paths into $TO itself, and does NOT repair $MISDIRECTED. To repair it, stop this run (Ctrl-C) and run this instead:
+       $REPLY"
+}
+misdirected_words() {
+  repair_command "$MISDIRECTED" || true
+  printf 'The listed path(s) went into %s itself, NOT into the folder %s, which was NOT repaired: its damaged-file list still says what is missing there. To repair it:\n  %s' "$TO" "$MISDIRECTED" "$REPLY"
+}
+say_misdirected() { [ -z "$MISDIRECTED" ] || say "$(misdirected_words)"; }
 
 # --restore --paths-from LIST: the one repair.
 do_repair() {
@@ -5021,7 +5249,7 @@ do_repair() {
     say "The damaged-file list names no path: nothing to restore."
     return 0
   fi
-  restore_paths "$TO" repair
+  restore_listed "$TO" repair
 }
 
 # A restore of several units makes each unit's directory under --to of its
@@ -5062,7 +5290,7 @@ unit_name_refused() { # <name>
 # Q94; item 360, Q103). The same --unit and --version as choose_units.
 LOST_UNITS=""
 find_lost_units() {
-  local u
+  local u rows=0
   LOST_UNITS=""
   fresh_list "$WORK/lost.units"
   write_held "$WORK/lost.units" "the list of the units no envelope opened gives a file table for" awk -F'|' -v ver="$VERSION" -v nw="${#UNITS[@]}" '
@@ -5074,9 +5302,13 @@ find_lost_units() {
     { listed[name] = 1 }
     END { for (u in listed) if (!(u in has)) print u }
   ' "$WORK/want.txt" "$WORK/units.txt"
+  fresh_list "$WORK/lost.sorted"
+  write_held "$WORK/lost.sorted" "the list of the lost units" sort "$WORK/lost.units"
   while IFS= read -r u; do
+    rows=$((rows + 1))
     LOST_UNITS="${LOST_UNITS:+$LOST_UNITS, }$(safe_str "$u")"
-  done < <(sort "$WORK/lost.units")
+  done <"$WORK/lost.sorted"
+  rows_read "$rows" "$WORK/lost.sorted" "the list of the lost units"
 }
 
 # What is said of the units in LOST_UNITS, by the mode that meets them. A
@@ -5113,6 +5345,7 @@ do_restore() {
   if [ ${#PATHS[@]} -gt 0 ] || [ -n "$PATHS_FROM" ]; then
     # A named path or a repair goes into a directory a restore made.
     if [ -e "$TO" ] && [ ! -d "$TO" ]; then die "--to $(safe_str "$TO") exists and is not a directory"; fi
+    [ -z "$PATHS_FROM" ] || look_above_list
   else
     check_destination
   fi
@@ -5132,26 +5365,58 @@ do_restore() {
   else
     choose_units whole
     lost_units
-    n=$(wc -l <"$WORK/chosen.txt" | tr -d ' ')
-    RUN_UNITS=$n
+    RUN_UNITS=$(wc -l <"$WORK/chosen.txt" | tr -d ' ') || die_io "could not count the units chosen" "$WORK/chosen.txt"
+    n=$(units_listed) || die_io "could not count the units the envelopes list" "$WORK/chosen.txt"
     # Each unit goes to DIR/UNIT when the envelopes list more than one (the
     # units lost on this copy count, item 363, Q108), or more than one was
     # named: a unit that is lost does not move the others into --to itself
     # (item 361), and --all puts a unit where a good copy's --all does.
     EACH_OWN=0
-    if [ "$(units_listed)" -gt 1 ] || [ ${#UNITS[@]} -gt 1 ]; then EACH_OWN=1; fi
+    if [ "$n" -gt 1 ] || [ ${#UNITS[@]} -gt 1 ]; then EACH_OWN=1; fi
     # A unit directory that is not empty and holds no list is refused before
     # any unit is touched, while the lists of its siblings are still there to
-    # be named (a unit continued first would have removed its own).
+    # be named (a unit continued first would have removed its own). It is one
+    # an earlier run restored whole, was stopped in, or whose tar failed under
+    # --no-file-check: its files are hashed, with that flag or without, so that
+    # each that is short is named, with the command, and none that is whole is
+    # restored again.
     if [ "$EACH_OWN" = 1 ] && [ "$OVERWRITE" = 0 ]; then
+      local short=() held="" pos ft rows=0
       while IFS= read -r row; do
-        IFS='|' read -r _ _ name _ <<<"$row"
-        ! unit_name_refused "$name" || continue
-        dest="$TO/$name"
-        if [ ! -f "$dest/.tapectl-damaged-files.txt" ] && [ -n "$(ls -A -- "$dest" 2>/dev/null)" ]; then
-          die "$(safe_str "$dest") is not empty and holds no damaged-file list, so it is not an earlier run of this unit that stopped short. Restore into an empty or new directory, or give --overwrite to replace files that are there.$(units_left absent)"
+        rows=$((rows + 1))
+        IFS='|' read -r pos _ name U_VER _ U_UUID _ _ ft _ <<<"$row"
+        dest=$TO/$name U_NAME=$name
+        ! unit_name_refused "$name" && [ -n "$(ls -A -- "$dest" 2>/dev/null)" ] || continue
+        U_TABLE=$(unit_table_path "$pos" "$ft")
+        ! own_list "$dest" || continue
+        if other_list "$dest"; then
+          REPLY="$REPLY. It is left as it is: restore this unit into another directory"
+        else
+          say "Checking the files in $dest against the file table of unit $(safe_str "$name")..."
+          unseal "$dest"
+          file_check "$U_TABLE" "$dest" "$WORK/failed.paths"
+          others_missing "$U_TABLE" "$dest" "$WORK/other.missing"
+          reseal
+          REPLY="whole: every file passes its check"
+          if [ -s "$WORK/failed.paths" ] || [ -s "$WORK/other.missing" ]; then
+            short+=("$name")
+            REPLY="NOT whole: a run was stopped in it, or its tar failed, or it is another version"
+          fi
         fi
+        held="$held
+         $(safe_str "$name"): $REPLY"
       done <"$WORK/chosen.txt"
+      rows_read "$rows" "$WORK/chosen.txt" "the list of the units chosen"
+      if [ -n "$held" ]; then
+        REPLY=""
+        if [ ${#short[@]} -gt 0 ]; then
+          continue_command check "${short[@]}" || true
+          REPLY="
+       This restores what is not whole, over what is there (first move aside a directory that holds another version: this would mix the two):
+       $REPLY"
+        fi
+        die "$(safe_str "$TO") holds unit(s) of this restore in a directory that is not empty and holds no damaged-file list of this unit and version:$held$REPLY$(units_left absent)"
+      fi
     fi
     # fd 3, so that nothing a unit's restore runs can read the list from stdin.
     BEGUN=0
@@ -5170,7 +5435,7 @@ do_restore() {
       else
         dest="$TO/$name"
       fi
-      local d0=$DAMAGED_TOTAL m0=$NOT_MADE_TOTAL u0=$UNSET_TOTAL t0=$TAR_FAILED c0=$DECOMP_LEFT nm
+      local d0=$DAMAGED_TOTAL m0=$NOT_MADE_TOTAL u0=$UNSET_TOTAL t0=$TAR_FAILED c0=$DECOMP_LEFT nm nother=0
       restore_one "$row" "$dest"
       # A unit this run finished (not the one a full destination or a quit
       # stopped it in): what it left on its list is said again at the end, so
@@ -5191,13 +5456,26 @@ do_restore() {
             DONE_DECOMP_UNITS="${DONE_DECOMP_UNITS:+$DONE_DECOMP_UNITS, }$(safe_str "$name")"
             for nm in ${DECOMP_U_NAMES//,/ }; do DONE_DECOMP_NAMES=$(name_added "$DONE_DECOMP_NAMES" "$nm"); done
           fi
-          if [ $((DAMAGED_TOTAL - d0)) -gt $((DECOMP_LEFT - c0 + UNSET_TOTAL - u0)) ]; then
+          nother=$((DAMAGED_TOTAL - d0 - (DECOMP_LEFT - c0) - (UNSET_TOTAL - u0)))
+          if [ "$nother" -gt 0 ]; then
             DONE_OTHER_UNITS="${DONE_OTHER_UNITS:+$DONE_OTHER_UNITS, }$(safe_str "$name")"
           fi
         fi
-        if [ "$TAR_FAILED" -gt "$t0" ]; then DONE_TAR_FAILED="${DONE_TAR_FAILED:+$DONE_TAR_FAILED, }$(safe_str "$name")"; fi
+        # Paths read whole and not made are no other copy's to mend, and a unit
+        # with a way on of its own (a decompressor, a killed tar) names its
+        # repair at the end of that.
+        if [ "$TAR_FAILED" -gt "$t0" ]; then
+          DONE_TAR_FAILED="${DONE_TAR_FAILED:+$DONE_TAR_FAILED, }$(safe_str "$name")"
+          DONE_REPAIR_UNITS+=("$name")
+        elif [ "$nother" -gt $((NOT_MADE_TOTAL - m0)) ] &&
+          { [ "$NO_FILE_CHECK" = 1 ] || [ $((DECOMP_LEFT - c0 + UNSET_TOTAL - u0)) -eq 0 ]; }; then
+          DONE_REPAIR_UNITS+=("$name")
+        fi
       fi
     done 3<"$WORK/chosen.txt"
+    # Every unit chosen was begun, or the run was stopped.
+    [ "$QUIT" = 1 ] || [ -n "$DEST_FULL" ] || [ "$BEGUN" = "$RUN_UNITS" ] ||
+      die_io "could not read the list of the units chosen to its end" "$BEGUN of its $RUN_UNITS line(s) were read"
   fi
   say "The tar used: ${TAR_NAME:-unknown}. What it does not restore: $TAR_LOSES."
   if [ -n "$TABLE_REFUSED" ]; then
@@ -5221,26 +5499,33 @@ do_restore() {
       continue_lines "  "
     else
       say "RESTORE STOPPED at your request: the files restored and checked so far stay, a file tar had begun was removed, and what was left out is on the damaged-file list."
+      tar_failed_verdict verdict
     fi
     done_damage verdict
+    say_misdirected
     return 1
   fi
   if [ -n "$DEST_FULL" ]; then
     say_dest_full
     done_damage verdict
+    say_misdirected
     return 1
   fi
+  # Said first, and whether or not paths are listed: a file tar did not write
+  # is on no list, so a repair alone would end complete without it.
+  tar_failed_verdict verdict
   if [ "$DAMAGED_TOTAL" -gt 0 ]; then
     damage_verdicts verdict "$DAMAGED_TOTAL" "$NOT_MADE_TOTAL" "$DECOMP_LEFT" "$DECOMP_UNITS" "$DECOMP_NAMES" "" ${DECOMP_UNIT_LIST[@]+"${DECOMP_UNIT_LIST[@]}"}
+    say_misdirected
     return 1
   fi
   if [ "$TAR_FAILED" -gt 0 ]; then
-    say "RESTORE INCOMPLETE: tar ended with a status other than 0, and --no-file-check runs no check to say what it restored. Run the same command again without --no-file-check and with --overwrite$(unit_for_all) to learn which files are whole."
+    say_misdirected
     return 1
   fi
   [ -z "$TABLE_REFUSED" ] && [ -z "$NAME_REFUSED" ] && [ -z "$AWK_REFUSED" ] && [ -z "$LOST_UNITS" ] || return 1
   if [ ${#PATHS[@]} -gt 0 ] || [ -n "$PATHS_FROM" ]; then
-    say "RESTORE COMPLETE: the named path(s) of unit $(safe_str "$U_NAME") are restored into $TO."
+    say "RESTORE COMPLETE: the named path(s) of unit $(safe_str "$U_NAME") are restored into $TO.${MISDIRECTED:+ $(misdirected_words)}"
   else
     say "RESTORE COMPLETE: $UNITS_DONE unit(s) restored into $TO."
   fi
@@ -5252,16 +5537,22 @@ do_restore() {
 # paths again with --overwrite, and for several units the one that filled with
 # the units not begun after it (continue_lines).
 say_dest_full() {
-  local listed=0
+  local listed=0 of="" n full
   FULL_SAID=1
-  # A continuation goes by the list, and only a run with the file check
-  # writes every file it did not restore on it: under --no-file-check, or
-  # with no list, the unit is restored again over what is there.
-  if [ "$NO_FILE_CHECK" = 0 ] && [ -f "$DEST_FULL/.tapectl-damaged-files.txt" ]; then listed=1; fi
-  if [ "$EACH_OWN" = 1 ]; then
-    say "RESTORE INCOMPLETE: the destination $(safe_str "$DEST_FULL") is full: $(safe_str "$DEST_FULL_TEXT"). Nothing on the tape is wrong for unit $(safe_str "$CUR_UNIT"): its files not restored are not damaged on the tape, they found no room."
+  # With the unit's list there a run goes on from it (--overwrite or not), and
+  # with the file check that run restores every file that is missing, on the
+  # list or not; with none the unit is restored again over what is there.
+  if has_list "$U_NAME"; then listed=1; fi
+  if [ "$EACH_OWN" = 1 ]; then of=" for unit $(safe_str "$CUR_UNIT")"; fi
+  full="RESTORE INCOMPLETE: the destination $(safe_str "$DEST_FULL") is full: $(safe_str "$DEST_FULL_TEXT"). Nothing on the tape is wrong$of"
+  # The slices left out for a reason of their own, not because tar stopped.
+  n=$(awk -F'|' '$2 !~ /^tar stopped reading/ { n++ } END { print n + 0 }' "$WORK/bad.slices" 2>/dev/null || true)
+  if is_uint "$n" && [ "$n" -gt 0 ]; then
+    say "$full with the files that found no room. But $n slice(s) of the unit were left out for another reason (see the WARNING above): room alone does not bring back the files in them, which are listed above."
+  elif [ "$EACH_OWN" = 1 ]; then
+    say "$full: its files not restored are not damaged on the tape, they found no room."
   else
-    say "RESTORE INCOMPLETE: the destination $(safe_str "$DEST_FULL") is full: $(safe_str "$DEST_FULL_TEXT"). Nothing on the tape is wrong: the files not restored are not damaged on the tape, they found no room."
+    say "$full: the files not restored are not damaged on the tape, they found no room."
   fi
   say "Free space there: a unit of many small files takes more room than its bytes (allow at least 4 KiB more for each file). Then:"
   same_command_lines "$listed" "$DEST_FULL" || continue_lines "  "
@@ -5277,7 +5568,7 @@ same_command_lines() { # <listed 0|1> <directory>
   elif [ -n "$PATHS_FROM" ]; then
     say "  run the same command again: the repair restores again what the list names."
   elif [ "$EACH_OWN" = 0 ] && [ "$1" = 1 ]; then
-    say "  run the same command again: it continues from the damaged-file list in $(safe_str "$2"), and restores only what that list names."
+    say "  run the same command again$WITHOUT: it continues from the damaged-file list in $(safe_str "$2"), $CHECKS."
   elif [ "$EACH_OWN" = 0 ]; then
     say "  run the same command again with --overwrite$(unit_for_all): the unit is restored again over what is there (no damaged-file list names every file not restored)."
   else
@@ -5297,29 +5588,22 @@ same_command_lines() { # <listed 0|1> <directory>
 # Nothing is written: a full disk calls this.
 damage_verdicts() { # <verdict|finished|fatal> <damaged> <not made> <decompressor's> <its units, shown> <decompressors> <the other units, shown> [the decompressor's units]...
   local how=$1 dam=$2 made=$3 dl=$4 dshown=$5 dnames=$6 oshown=$7
-  local others when="" of="" other="" use made_too="" unchecked="" listed=0
-  local names_them="the damaged-file list names them" repair="the list is the one repair"
+  local others when="" of="" other="" use made_too="" listed=0
+  local names_them="the damaged-file list names them"
   shift 7
   [ "$dam" -gt 0 ] || return 0
   if [ "$how" != verdict ]; then
     when=", which this run finished before it stopped,"
-    names_them="the damaged-file list in each unit's directory names them"
-    repair="the list in each unit's directory is the one repair"
   fi
+  if [ "$EACH_OWN" = 1 ]; then names_them="the damaged-file list in each unit's directory names them"; fi
   if [ "$dl" -gt 0 ]; then
     case $dnames in
     *", "*) use="Use a working one of each ($dnames) here" ;;
     *) use="Use a $dnames that works here" ;;
     esac
     damage_line "$how" "$dl path(s) of unit(s) $dshown$when are left out because the decompressor ($dnames) failed on this computer (see the slice reasons above): the tape is not at fault for them, and another copy will not help. $use, then:"
-    case $how in
-    verdict)
-      if [ "$NO_FILE_CHECK" = 0 ] && [ -f "$TO/.tapectl-damaged-files.txt" ]; then listed=1; fi
-      same_command_lines "$listed" "$TO" || decomp_lines "  " "$@"
-      ;;
-    finished) decomp_lines "  " "$@" ;;
-    *) decomp_lines "       " "$@" >&2 ;;
-    esac
+    if has_list "$U_NAME"; then listed=1; fi
+    { [ "$how" = verdict ] && same_command_lines "$listed" "$TO"; } || way_lines "$how" decomp_lines "$@"
     other="other "
   fi
   local uns=$UNSET_TOTAL units=(${UNSET_UNIT_LIST[@]+"${UNSET_UNIT_LIST[@]}"})
@@ -5328,35 +5612,147 @@ damage_verdicts() { # <verdict|finished|fatal> <damaged> <not made> <decompresso
     units=(${DONE_UNSET_UNIT_LIST[@]+"${DONE_UNSET_UNIT_LIST[@]}"})
   fi
   if [ "$uns" -gt 0 ]; then
-    if [ "$NO_FILE_CHECK" = 1 ]; then unchecked=" With --no-file-check nothing says which files are whole: the command below, without it, does."; fi
-    damage_line "$how" "$uns folder(s), link(s) or special file(s)$when may not be as the archive records them: tar was killed before it finished them (NOT SET, above). The tape is not at fault for them, and another copy will not help.$unchecked To set them:"
-    if [ "$how" = fatal ]; then unset_lines "       " "${units[@]}" >&2; else unset_lines "  " "${units[@]}"; fi
+    use="To set them:"
+    if [ "$NO_FILE_CHECK" = 1 ]; then use="The run above sets them."; fi
+    damage_line "$how" "$uns folder(s), link(s) or special file(s)$when may not be as the archive records them: tar was killed before it finished them (NOT SET, above). The tape is not at fault for them, and another copy will not help. $use"
+    [ "$NO_FILE_CHECK" = 1 ] || way_lines "$how" unset_lines "${units[@]}"
     other="other "
   fi
   others=$((dam - dl - uns))
   [ "$others" -gt 0 ] || return 0
   [ "$how" = verdict ] || of=" of unit(s) $oshown$when"
   if [ "$made" -ge "$others" ]; then
-    damage_line "$how" "$others ${other}path(s)$of were read whole from the tape but could not be made in the destination (NOT MADE, above). Nothing on the tape is wrong, and another copy will not help: restore to a Linux file system (ext4 or xfs), as root for a device file; $names_them."
+    damage_line "$how" "$others ${other}path(s)$of were read whole from the tape but could not be made in the destination (NOT MADE, above). Nothing on the tape is wrong, and another copy will not help: restore to a Linux file system (ext4 or xfs), as root for a device file, and move away a folder that stands where one belongs; $names_them."
     return 0
   fi
   if [ "$made" -gt 0 ]; then made_too=" $made of them were read whole but could not be made in the destination (NOT MADE, above): another copy will not help those."; fi
-  damage_line "$how" "$others ${other}path(s)$of are damaged or left out; restore them from another copy ($repair: give it to --paths-from on a tape that holds the same version).$made_too"
+  damage_line "$how" "$others ${other}path(s)$of are damaged or left out; restore them from another copy$(repair_how $((dl + uns)))$made_too"
+  way_lines "$how" repair_lines
+}
+
+# The lines of a verdict's way on, by the function $2, each after an indent.
+way_lines() { # <verdict|finished|fatal> <function> [its units]...
+  local how=$1 way=$2
+  shift 2
+  if [ "$how" = fatal ]; then "$way" "       " "$@" >&2; else "$way" "  " "$@"; fi
+}
+
+# tar ended non-zero under --no-file-check (item 301): the files it did not
+# write are on no list. Said first, with the run that checks (checked_run).
+tar_failed_verdict() { # verdict|finished|fatal
+  local of=""
+  if [ "$EACH_OWN" = 1 ]; then
+    [ -n "$DONE_TAR_FAILED" ] || return 0
+    of=" for unit(s) $DONE_TAR_FAILED"
+    if [ "$1" != verdict ]; then of="$of, which this run finished before it stopped"; fi
+  fi
+  [ "$TAR_FAILED" -gt 0 ] || return 0
+  damage_line "$1" "tar ended with a status other than 0$of, and --no-file-check runs no check to say what it restored. $(checked_run)"
+  way_lines "$1" repair_lines
+  CHECKED_SAID=1
+}
+
+# The one way on from what a run under --no-file-check left short, whichever of
+# its verdicts comes first: a list written without the check does not name
+# every file that is missing, so its repair could end complete without them. No
+# repair is named: the run with the check names it.
+CHECKED_SAID=0
+checked_run() {
+  local it=$CHECKS
+  if [ ${#PATHS[@]} -gt 0 ]; then
+    it="restores the named paths again, and checks them"
+  elif [ -n "$PATHS_FROM" ]; then
+    it="restores again what the list names, and checks it"
+  fi
+  it="it $it. It then names the repair of what is still missing"
+  if [ "$EACH_OWN" = 1 ]; then
+    printf '%s' "Run this, without --no-file-check: $it:"
+  else
+    printf '%s' "Run the same command again without --no-file-check and with --overwrite$(unit_for_all): $it."
+  fi
+}
+
+# How another copy restores what this run left damaged: each unit's list, given
+# to --paths-from with that unit's own folder as --to (a restore of several
+# units has a command for each). Where no list of the unit was written (another
+# unit's lies in its folder), the way is the same command on another copy, and
+# where a way on is given above, that run comes first and names the repair.
+# Nothing is written: a full disk calls these.
+repair_how() { # <the paths with a way on above>
+  if [ -n "$MISDIRECTED" ]; then
+    printf '%s' ", by the last command below, on a tape that holds the same version."
+  elif [ "$NO_FILE_CHECK" = 1 ] && [ "$CHECKED_SAID" = 0 ]; then
+    printf '%s' " only if this leaves them. $(checked_run)"
+  elif [ "$NO_FILE_CHECK" = 1 ] || { [ "$1" -gt 0 ] && { [ "$EACH_OWN" = 0 ] || [ ${#DONE_REPAIR_UNITS[@]} -eq 0 ]; }; }; then
+    printf '%s' " only if the run above leaves them: it then names the repair."
+  elif [ "$EACH_OWN" = 1 ]; then
+    if [ "$1" -gt 0 ]; then REPLY=" (a unit named above: only if the run above leaves them)."; else REPLY="."; fi
+    printf '%s' ", each unit by its own command, on a tape that holds it at the same version$REPLY"
+  elif own_list "$TO"; then
+    printf '%s' ", by this command, on a tape that holds the same version."
+  elif [ -n "$PATHS_FROM" ]; then
+    printf '%s' " (the list you gave still names them): run the same command again on a tape that holds the same version."
+  else
+    printf '%s' " (no damaged-file list of them is written; they are printed above): run the same command again with --overwrite on a tape that holds the same version."
+  fi
+}
+repair_lines() { # <indent>
+  local u
+  if [ "$NO_FILE_CHECK" = 1 ]; then
+    [ "$EACH_OWN" = 1 ] && [ "$CHECKED_SAID" = 0 ] || return 0
+    continue_command check "${DONE_REPAIR_UNITS[@]}" || true
+    printf '%s%s\n' "$1" "$REPLY"
+  elif [ "$EACH_OWN" = 1 ]; then
+    for u in ${DONE_REPAIR_UNITS[@]+"${DONE_REPAIR_UNITS[@]}"}; do
+      if has_list "$u"; then repair_command "$TO/$u" || true; else continue_command over "$u" || true; fi
+      printf '%s%s\n' "$1" "$REPLY"
+    done
+  elif [ -z "$MISDIRECTED" ] && [ $((DECOMP_LEFT + UNSET_TOTAL)) -eq 0 ] && own_list "$TO"; then
+    repair_command "$TO" || true
+    printf '%s%s\n' "$1" "$REPLY"
+  fi
+}
+
+# The repair of the folder $1, which holds its unit's damaged-file list, in
+# REPLY, as continue_command prints a command. It carries no --no-file-check,
+# under which no path leaves the list.
+repair_command() { # <folder>
+  local cmd
+  if qword "$0" && qword "$DEVICE" && qword "${1%/}/.tapectl-damaged-files.txt"; then
+    cmd="$SELF --restore --key KEY --paths-from $REPLY"
+    if qword "$1"; then
+      cmd="$cmd --to $REPLY"
+      if run_options; then
+        REPLY="$cmd$REPLY"
+        return 0
+      fi
+    fi
+  fi
+  REPLY="(no command is printed: the path of this script, TAPE_DEVICE, --to or --work holds a control byte, which a terminal does not show as it was typed. Run this script with --restore --key KEY, --paths-from the .tapectl-damaged-files.txt in $(safe_str "$1"), --to that folder, and the other options of this run but --no-file-check.)"
+  return 1
+}
+
+# The options of this run that shape the next, but --version and those the
+# commands judge themselves, in REPLY; 1 when --work cannot be printed.
+run_options() {
+  local o=""
+  if [ -n "$WORK_ARG" ]; then
+    qword "$WORK_ARG" || return 1
+    o=" --work $REPLY"
+  fi
+  if [ "$NO_SPACE_CHECK" = 1 ]; then o="$o --no-space-check"; fi
+  if [ "$ANY_FS" = 1 ]; then o="$o --any-filesystem"; fi
+  REPLY=$o
 }
 
 # The command that gives tar again what of units $2... it was killed before it
-# finished: it is on the damaged-file list of each, which a run goes on from. It is given with the file check: only that takes a path off the list.
+# finished: it is on the damaged-file list of each, which a run goes on from.
 unset_lines() { # <indent> <unit>...
-  local ind=$1 nocheck=$NO_FILE_CHECK with=""
-  shift
   if [ "$EACH_OWN" = 1 ]; then
-    local NO_FILE_CHECK=0
-    decomp_lines "$ind" "$@"
-    return 0
+    decomp_lines "$@"
+  else
+    printf '%srun the same command again%s: it gives tar those again.\n' "$1" "$([ ${#PATHS[@]} -eq 0 ] || echo ' with --overwrite')"
   fi
-  if [ "$nocheck" = 1 ]; then with=" without --no-file-check"; fi
-  if [ ${#PATHS[@]} -gt 0 ]; then with="${with:+$with and} with --overwrite"; fi
-  printf '%srun the same command again%s: it gives tar those again.\n' "$ind" "$with"
 }
 
 # One verdict of damage_verdicts: a RESTORE INCOMPLETE line, or a FATAL's
@@ -5373,15 +5769,21 @@ damage_line() { # <verdict|finished|fatal> <text>
 # decompressor failed in (each in DIR/NAME), and what it does, by
 # continue_command, as continue_lines gives a stopped run's.
 decomp_lines() { # <indent> <unit>...
-  local ind=$1 listed=0
+  local ind=$1 how=list u
   shift
-  if [ "$NO_FILE_CHECK" = 0 ] && [ -f "$TO/$1/.tapectl-damaged-files.txt" ]; then listed=1; fi
-  continue_command "$listed" "$@" || true
+  for u; do has_list "$u" || how=over; done
+  continue_command "$how" "$@" || true
   printf '%s%s\n' "$ind" "$REPLY"
-  if [ "$listed" = 1 ]; then
-    printf '%sIt continues each of those units from the damaged-file list in its directory.\n' "$ind"
+  goes_on "$ind" "$how" "each of those units" ""
+}
+
+# What the command above does with units $3: goes on from a list, and restores
+# what comes after ($4), or restores them.
+goes_on() { # <indent> <list|over> <units> <more>
+  if [ "$2" = list ]; then
+    printf '%sIt continues %s from the damaged-file list in its directory%s.%s It %s.\n' "$1" "$3" "$4" "${WITHOUT:+ It is given$WITHOUT.}" "$CHECKS"
   else
-    printf '%sIt restores each of those units again over what is there (no damaged-file list names every file not restored).\n' "$ind"
+    printf '%sIt restores %s again over what is there%s. A unit that holds its damaged-file list is continued from it.\n' "$1" "$3" "$4"
   fi
 }
 
@@ -5393,10 +5795,8 @@ decomp_lines() { # <indent> <unit>...
 done_damage() { # verdict|fatal
   local how=finished
   [ "$1" = verdict ] || how=fatal
+  [ "$EACH_OWN" = 0 ] || tar_failed_verdict "$how"
   damage_verdicts "$how" "$DONE_DAMAGED" "$DONE_NOT_MADE" "$DONE_DECOMP_LEFT" "$DONE_DECOMP_UNITS" "$DONE_DECOMP_NAMES" "$DONE_OTHER_UNITS" ${DONE_DECOMP_UNIT_LIST[@]+"${DONE_DECOMP_UNIT_LIST[@]}"}
-  if [ -n "$DONE_TAR_FAILED" ]; then
-    damage_line "$how" "tar ended with a status other than 0 for unit(s) $DONE_TAR_FAILED, which this run finished before it stopped, and --no-file-check runs no check to say what it restored. Run each again without --no-file-check, --unit NAME --to DIR/NAME --overwrite, to learn which files are whole."
-  fi
 }
 
 # The units of a restore of several from the one it stopped in (CUR_UNIT,
@@ -5425,33 +5825,34 @@ stop_units() {
 # DIR/NAME) from the unit it stopped in, and what it does, each line after
 # $1 (item 363, Q110; R1): --unit NAME --to DIR/NAME when no unit is left
 # after that one, --unit A --unit B ... --to DIR for more. The first unit's
-# directory decides --overwrite: with this unit's damaged-file list in it (and
-# the file check on) the command continues from it, with none it restores the
-# unit again over what is there.
+# directory decides --overwrite: with this unit's damaged-file list in it the
+# command continues from it, with none it restores the unit again.
 continue_lines() { # <indent>
-  local ind=$1 listed=0 unit=$CUR_UNIT
+  local how=over
   stop_units
-  if [ "$NO_FILE_CHECK" = 0 ] && [ -f "$TO/$unit/.tapectl-damaged-files.txt" ]; then listed=1; fi
-  continue_command "$listed" "${STOP_UNITS[@]}" || true
-  printf '%s%s\n' "$ind" "$REPLY"
-  if [ "$listed" = 1 ]; then
-    printf '%sIt continues unit %s from the damaged-file list in its directory%s.\n' "$ind" "$(safe_str "$unit")" "${NOT_BEGUN:+, and restores the unit(s) after it, which this run did not begin}"
-  else
-    printf '%sIt restores unit %s again over what is there (no damaged-file list names every file not restored)%s.\n' "$ind" "$(safe_str "$unit")" "${NOT_BEGUN:+, and the unit(s) after it, which this run did not begin}"
-  fi
+  if has_list "$CUR_UNIT"; then how=list; fi
+  continue_command "$how" "${STOP_UNITS[@]}" || true
+  printf '%s%s\n' "$1" "$REPLY"
+  goes_on "$1" "$how" "unit $(safe_str "$CUR_UNIT")" "${NOT_BEGUN:+, and restores the unit(s) after it, which this run did not begin}"
 }
 
 # The command that restores units $2... of a restore of several, each in
 # DIR/NAME, in REPLY: --unit NAME --to DIR/NAME for one, --unit A --unit B
-# --to DIR for more (item 363, Q110). It carries the device (SELF),
-# every option of this run that shapes the next (--version, --work,
-# --no-space-check, --any-filesystem, --no-file-check), and --overwrite when $1 is 0 (the first
-# unit's directory holds no damaged-file list of it: it is restored again over
-# what is there) or this run was given it. Each word is quoted as a shell reads
-# it back (Q4). A word that holds a control byte is not printed: REPLY says
-# so instead, and it returns 1. It writes nothing: a full disk calls it.
-continue_command() { # <listed 0|1> <unit>...
-  local listed=$1 cmd u
+# --to DIR for more (item 363, Q110). It carries the device (SELF) and every
+# option of this run that shapes the next (--version, run_options). $1 says
+# what the units' folders hold, and so what else it carries:
+#   list   the damaged-file list of (at least) the first: it is gone on from,
+#          and without --no-file-check (checked_run);
+#   over   files, and no list or not in each: --overwrite, under which a list
+#          is gone on from all the same, and --no-file-check as given;
+#   new    nothing: --no-file-check as given;
+#   check  as over, without --no-file-check.
+# --overwrite is carried too when this run was given it. Each word is quoted
+# as a shell reads it back (Q4). A word that holds a control byte is not
+# printed: REPLY says so instead, and it returns 1. It writes nothing: a full
+# disk calls it.
+continue_command() { # <list|over|new|check> <unit>...
+  local how=$1 cmd u
   shift
   { qword "$0" && qword "$DEVICE"; } || { continue_unprintable "$@"; return 1; }
   cmd="$SELF --restore --key KEY"
@@ -5463,14 +5864,10 @@ continue_command() { # <listed 0|1> <unit>...
   qword "$u" || { continue_unprintable "$@"; return 1; }
   cmd="$cmd --to $REPLY"
   if [ -n "$VERSION" ]; then cmd="$cmd --version $VERSION"; fi
-  if [ -n "$WORK_ARG" ]; then
-    qword "$WORK_ARG" || { continue_unprintable "$@"; return 1; }
-    cmd="$cmd --work $REPLY"
-  fi
-  if [ "$NO_SPACE_CHECK" = 1 ]; then cmd="$cmd --no-space-check"; fi
-  if [ "$ANY_FS" = 1 ]; then cmd="$cmd --any-filesystem"; fi
-  if [ "$NO_FILE_CHECK" = 1 ]; then cmd="$cmd --no-file-check"; fi
-  if [ "$listed" = 0 ] || [ "$OVERWRITE" = 1 ]; then cmd="$cmd --overwrite"; fi
+  run_options || { continue_unprintable "$@"; return 1; }
+  cmd="$cmd$REPLY"
+  case $how in over | new) if [ "$NO_FILE_CHECK" = 1 ]; then cmd="$cmd --no-file-check"; fi ;; esac
+  case $how in over | check) cmd="$cmd --overwrite" ;; *) if [ "$OVERWRITE" = 1 ]; then cmd="$cmd --overwrite"; fi ;; esac
   REPLY=$cmd
 }
 
@@ -6212,6 +6609,16 @@ find_in_envelope() { # <position>
   fi
 }
 
+# A tenant's envelope no copy of which is whole was not searched, so what was
+# found, or not, is not the whole answer. Whether the key given would have
+# opened it is not known.
+note_unsearched() {
+  [ "$UNSEARCHED" -gt 0 ] || return 0
+  say ""
+  say "$UNSEARCHED envelope(s) on this tape are DAMAGED (see the WARNING and NOTE lines above), and the paths listed in them were"
+  say "NOT searched. If one of them may hold the unit you look for, run this again on another copy of this tape."
+}
+
 do_find() {
   local pos
   : >"$WORK/find.out"
@@ -6227,6 +6634,7 @@ do_find() {
     say ""
     say "No path in this index contains '$(visible_text "$FIND_TEXT")'. (The text is matched as it stands, not as a"
     say "pattern, and capitals matter. A path is relative to its unit's root.)"
+    note_unsearched
     exit 1
   fi
   say ""
@@ -6244,6 +6652,7 @@ do_find() {
   note_range_holders
   say "To restore one of these from the tape that holds it:"
   say "  $SELF --restore --key KEY --unit UNIT --path PATH --to /your/destination"
+  note_unsearched
 }
 
 # ---- main ----

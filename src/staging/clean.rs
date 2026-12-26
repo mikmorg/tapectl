@@ -626,8 +626,12 @@ pub fn clean_staging(
                 // (the crash came before its row); and, for either
                 // status, a `.age` whose path an older, interrupted clean
                 // nulled without unlinking it. The prefix carries the stage
-                // set id, so nothing live can match it, and the set is
-                // released below either way.
+                // set id, which `stage create` takes above every id a file
+                // in staging is already named for (review 16 CP-1), so
+                // nothing live and nothing of another catalog's making can
+                // match it, and the set is released below either way. A set
+                // a rebuild made took its id with no such look and never
+                // wrote under its name: nothing is matched by its prefix.
                 let plaintext_orphans: Vec<PathBuf> =
                     find_prefix_orphans(&tx, staging_dir, *stage_set_id)?
                         .into_iter()
@@ -678,7 +682,6 @@ pub fn clean_staging(
         },
     )?;
     report.held_by_live_session = held.held_by_live_session;
-    report.held_by_pending_rewrite = held.held_by_pending_rewrite;
     report.sets_cleaned += plans.len();
 
     // THEN unlink — the DB no longer points at any of these paths.
@@ -694,28 +697,17 @@ pub fn clean_staging(
     Ok(report)
 }
 
-/// `candidates` less the stage sets something holds whatever a release
-/// would otherwise decide, each held one named in `report` -- the two facts
-/// every release path keeps, the whole-set one of [`clean_staging`] and the
-/// per-slice one of [`release_covered_slices`] alike.
+/// `candidates` less the stage sets a live session holds, each held one
+/// named in `report`: the fact every release path keeps, the whole-set one of
+/// [`clean_staging`] and the per-slice one of [`release_covered_slices`]
+/// alike.
 ///
-/// - Issue #376: a stage set that a live session is writing (or resuming,
-///   or confirming) to some volume is never released, `force` or not — its
-///   staged slices are what that session reads next. The session's volume
-///   lock is the fact (ADR-0008 Tier 3), not a policy judgement, so this
-///   stays within the policy-free rule. Held sets are skipped and named in
-///   the report; every other candidate is still cleaned.
-/// - Issue #483 (ADR-0012 2026-10-19 item 106): a stage set a pending
-///   `volume rewrite` holds is never released, `force` or not. The window
-///   from the rewrite's erase until its new volume has passed a full
-///   readback is one in which these staged slices may be the ONLY copy of a
-///   unit; the hold is a fact about that window (the catalog's record of the
-///   rewrite and the absence of a fully read back copy elsewhere), not a
-///   policy judgement, so it sits beside the live-session check and inside
-///   the policy-free rule. Every release path funnels through here —
-///   `stage clean`, `release_if_covered` (so `volume write`, `volume
-///   resume` and `collection run`) — and so inherits it. One query for the
-///   whole call, not one per candidate.
+/// Issue #376: a stage set that a live session is writing (or resuming, or
+/// confirming) to some volume is never released, `force` or not — its staged
+/// slices are what that session reads next. The session's volume lock is the
+/// fact (ADR-0008 Tier 3), not a policy judgement, so this stays within the
+/// policy-free rule. Held sets are skipped and named in the report; every
+/// other candidate is still cleaned.
 fn drop_held<T>(
     conn: &Connection,
     candidates: Vec<(i64, T)>,
@@ -730,29 +722,13 @@ fn drop_held<T>(
             report.held_by_live_session.push((stage_set_id, live));
         }
     }
-    let candidates = candidates_free;
-
-    let held = if candidates.is_empty() {
-        Default::default()
-    } else {
-        crate::volume::rewrite::holds(conn)?
-    };
-    let mut candidates_free = Vec::with_capacity(candidates.len());
-    for (stage_set_id, item) in candidates {
-        match held.get(&stage_set_id) {
-            Some(hold) => report
-                .held_by_pending_rewrite
-                .push((stage_set_id, hold.clone())),
-            None => candidates_free.push((stage_set_id, item)),
-        }
-    }
     Ok(candidates_free)
 }
 
 /// The volumes of `stage_set_id`'s writes whose session lock another
 /// process (or open file description) holds right now (issue #376): a live
 /// writer, resume, confirm or verify, which reads these staged slices next.
-/// [`drop_held`]'s first fact, and `snapshot delete`'s (issue #540).
+/// [`drop_held`]'s fact, and `snapshot delete`'s (issue #540).
 pub(crate) fn live_session_labels(conn: &Connection, stage_set_id: i64) -> Result<Vec<String>> {
     let rows: Vec<(i64, String)> = conn
         .prepare(
@@ -767,15 +743,6 @@ pub(crate) fn live_session_labels(conn: &Connection, stage_set_id: i64) -> Resul
         .filter(|(volume_id, _)| crate::staging::lock::volume_session_live(conn, *volume_id))
         .map(|(_, label)| label)
         .collect())
-}
-
-/// The pending `volume rewrite` holding `stage_set_id`, if one does (issue
-/// #483): [`drop_held`]'s second fact, and `snapshot delete`'s (issue #540).
-pub(crate) fn pending_rewrite_hold(
-    conn: &Connection,
-    stage_set_id: i64,
-) -> Result<Option<crate::volume::rewrite::Hold>> {
-    Ok(crate::volume::rewrite::holds(conn)?.remove(&stage_set_id))
 }
 
 /// The first volume (by id) holding an `'aborted'` write of `stage_set_id`
@@ -1039,7 +1006,6 @@ pub(crate) fn release_covered_slices(
         },
     )?;
     report.held_by_live_session = held.held_by_live_session;
-    report.held_by_pending_rewrite = held.held_by_pending_rewrite;
 
     if !released.is_empty() {
         report.slices_released.push((
@@ -1072,6 +1038,41 @@ pub(crate) fn release_covered_slices(
         }
     }
     Ok(report)
+}
+
+/// The files `stage_set_id` has in staging: each its `stage_slices` rows
+/// name, and each named for it that no row names ([`find_prefix_orphans`]).
+/// `unit remove`'s, which drops the rows that are the only handle on them.
+pub(crate) fn files_of_set(
+    conn: &Connection,
+    config: &Config,
+    stage_set_id: i64,
+) -> Result<Vec<PathBuf>> {
+    let mut files: Vec<PathBuf> = conn
+        .prepare(
+            "SELECT staging_path FROM stage_slices
+             WHERE stage_set_id = ?1 AND staging_path IS NOT NULL ORDER BY slice_number",
+        )?
+        .query_map(params![stage_set_id], |r| r.get::<_, String>(0))?
+        .map(|p| p.map(PathBuf::from))
+        .collect::<std::result::Result<_, _>>()?;
+    let staging_dir = Path::new(&config.staging.directory);
+    for path in find_prefix_orphans(conn, staging_dir, stage_set_id)? {
+        if !files.contains(&path) {
+            files.push(path);
+        }
+    }
+    Ok(files)
+}
+
+/// Unlink staged `files` whose rows are gone, as [`clean_staging`] unlinks
+/// what it released: one that stays is in [`CleanReport::stranded`].
+pub(crate) fn unlink_staged_files(files: &[PathBuf]) -> CleanReport {
+    let mut report = CleanReport::default();
+    for path in files {
+        remove_and_account(path, &mut report);
+    }
+    report
 }
 
 fn remove_and_account(path: &Path, report: &mut CleanReport) {
@@ -1118,6 +1119,11 @@ fn remove_and_account(path: &Path, report: &mut CleanReport) {
 /// recorded at the second read's path, and the first read's file (the path
 /// a write session froze, perhaps rotted and marked) is left behind; the
 /// slice id is the set's own, so nothing live of another set can match.
+///
+/// Never by the name prefix for a set a rebuild made (`origin = 'rebuilt'`):
+/// the catalog that staged under that name is another one, its id is
+/// SQLite's own and not `stage create`'s, and no file was ever written under
+/// it here. What a recovery read brought back for it is named by slice id.
 fn find_prefix_orphans(
     conn: &Connection,
     staging_dir: &Path,
@@ -1127,7 +1133,8 @@ fn find_prefix_orphans(
         .query_row(
             "SELECT u.uuid, sn.version,
                     (SELECT group_concat(sl.id) FROM stage_slices sl
-                      WHERE sl.stage_set_id = ss.id)
+                      WHERE sl.stage_set_id = ss.id),
+                    ss.origin = 'staged'
              FROM stage_sets ss
              JOIN snapshots sn ON sn.id = ss.snapshot_id
              JOIN units u ON u.id = sn.unit_id
@@ -1138,12 +1145,13 @@ fn find_prefix_orphans(
                     row.get::<_, String>(0)?,
                     row.get::<_, i64>(1)?,
                     row.get::<_, Option<String>>(2)?,
+                    row.get::<_, bool>(3)?,
                 ))
             },
         )
         .ok();
 
-    let Some((uuid, version, slice_ids)) = resolved else {
+    let Some((uuid, version, slice_ids, staged_here)) = resolved else {
         return Ok(Vec::new());
     };
     // `slice_<id>.dat`, the name a recovery read gives each slice it stages.
@@ -1160,7 +1168,10 @@ fn find_prefix_orphans(
     if let Ok(entries) = fs::read_dir(staging_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with(&prefix) && name.ends_with(crate::staging::SLICE_SUFFIX) {
+            if staged_here
+                && name.starts_with(&prefix)
+                && name.ends_with(crate::staging::SLICE_SUFFIX)
+            {
                 found.push(entry.path());
             } else if name.starts_with("clone-") && entry.file_type().is_ok_and(|t| t.is_dir()) {
                 for slice in &read_back_names {
@@ -1185,7 +1196,7 @@ fn find_prefix_orphans(
 pub fn staging_status(conn: &Connection) -> Result<Vec<StagingInfo>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT ss.id, u.name, s.version, ss.status, ss.num_slices,
-                ss.total_encrypted_size, ss.staged_at,
+                ss.total_encrypted_size, {staged_at},
                 COUNT(w.id) as write_count
          FROM stage_sets ss
          JOIN snapshots s ON s.id = ss.snapshot_id
@@ -1195,6 +1206,7 @@ pub fn staging_status(conn: &Connection) -> Result<Vec<StagingInfo>> {
          WHERE ss.status IN ('staged', 'staging')
          GROUP BY ss.id
          ORDER BY ss.staged_at DESC",
+        staged_at = crate::db::version_dates::staged_at_sql("ss"),
         holds_w = crate::policy::coverage::holds_slices("w")
     ))?;
 
@@ -1447,12 +1459,6 @@ pub struct CleanReport {
     /// volume they are planned onto (issue #376), with those volumes'
     /// labels. `--force` does not release them; they wait for the session.
     pub held_by_live_session: Vec<(i64, Vec<String>)>,
-    /// Stage sets NOT released because a pending `volume rewrite` holds them
-    /// (issue #483, ADR-0012 2026-10-19 item 106): until the rewrite's new
-    /// volume has been fully read back, these staged slices may be the only
-    /// copy. `--force` does not release them; `volume rewrite --resume`
-    /// finishes the rewrite and lifts the hold.
-    pub held_by_pending_rewrite: Vec<(i64, crate::volume::rewrite::Hold)>,
     /// Slices released on their own from stage sets that hold a range
     /// (1.7.0, issue #478; ADR-0012 item 129; [`release_covered_slices`]):
     /// per stage set, the slice numbers this call released, ascending. A set
@@ -1483,8 +1489,6 @@ impl CleanReport {
         self.lockfiles_reclaimed += other.lockfiles_reclaimed;
         self.home_leftovers_reclaimed += other.home_leftovers_reclaimed;
         self.held_by_live_session.extend(other.held_by_live_session);
-        self.held_by_pending_rewrite
-            .extend(other.held_by_pending_rewrite);
         self.slices_released.extend(other.slices_released);
         self.slices_short.extend(other.slices_short);
     }
@@ -1568,9 +1572,16 @@ pub fn reclaim_session_dirs_and_lockfiles(
 /// prefix that no `stage_slices.staging_path` names (review 15 Q3, X2-2,
 /// ADR-0012 item 365): what a process killed between [`clean_staging`]'s
 /// commit and its unlinks (a second Ctrl-C, SIGKILL, a power loss) left
-/// behind, named by nothing. A cleaned set never gets new files under its
-/// own prefix (the prefix carries its id, and ids are never reused), so
+/// behind, named by nothing. A cleaned set `stage create` made never gets
+/// new files under its own prefix: the prefix carries its id, and `stage
+/// create` never hands out an id the catalog has used
+/// (`stage_set_id_high_water`) NOR one a file in staging is named for
+/// (`staging::highest_stage_set_id_named_in`; a catalog put back by `db
+/// import` has forgotten ids that files still carry, review 16 CP-1). So
 /// nothing live can match; a path a row names again (a read-back) is kept.
+/// Only such sets (`origin = 'staged'`): a set a rebuild made is `cleaned`
+/// from the start, under an id taken with no look at staging, and a file
+/// under its name is another catalog's staging.
 /// Clone directories keep their own age rule ([`reclaim_recovery_read_dirs`]).
 /// One read of the staging directory and one statement, then one lookup per
 /// file found.
@@ -1603,7 +1614,7 @@ fn reclaim_cleaned_sets_ciphertext(
             "SELECT u.uuid, sn.version, ss.id FROM stage_sets ss
                JOIN snapshots sn ON sn.id = ss.snapshot_id
                JOIN units u ON u.id = sn.unit_id
-              WHERE ss.status = 'cleaned'",
+              WHERE ss.status = 'cleaned' AND ss.origin = 'staged'",
         )?
         .query_map([], |r| {
             Ok(crate::staging::archive_base_prefix(
@@ -4065,6 +4076,51 @@ mod tests {
         assert!(named.exists(), "a row still names it");
         assert!(other_set.exists(), "no cleaned set has that prefix");
         assert!(in_clone.exists(), "clone directories keep their age rule");
+    }
+
+    /// The second delta review's item 1: a set a rebuild made has SQLite's
+    /// own id, so its name prefix can be the one another catalog staged
+    /// under in this directory. Neither pass deletes by it: not the release
+    /// of the set once a recovery read staged it again, not the sweep of
+    /// `cleaned` sets. Its own read-back copy still goes with it.
+    #[test]
+    fn a_rebuilt_sets_name_prefix_deletes_nothing() {
+        for status in ["staged", "cleaned"] {
+            let (conn, set, path, dir) = seed_stage_set_with_status(status);
+            conn.execute("UPDATE stage_sets SET origin = 'rebuilt'", [])
+                .unwrap();
+            let prefix = crate::staging::archive_base_prefix("u-uuid", 1, set);
+            let others: Vec<PathBuf> = (1..=2)
+                .map(|n| dir.path().join(format!("{prefix}{n}.tar.age")))
+                .collect();
+            for f in &others {
+                std::fs::write(f, b"another catalog staged this").unwrap();
+            }
+            let slice: i64 = conn
+                .query_row("SELECT id FROM stage_slices", [], |r| r.get(0))
+                .unwrap();
+            let clone = dir.path().join("clone-L1-uuid");
+            std::fs::create_dir(&clone).unwrap();
+            let read_back = clone.join(format!("slice_{slice}.dat"));
+            std::fs::write(&read_back, b"an earlier read-back").unwrap();
+
+            let config = config_for(dir.path());
+            let mut report = clean_staging(&conn, &config, true, CleanScope::Whole).unwrap();
+            let db_file = dir.path().join("tapectl.db");
+            reclaim_session_dirs_and_lockfiles(&conn, &config, &db_file, false, &mut report)
+                .unwrap();
+
+            for f in &others {
+                assert!(f.exists(), "{status}: {} was removed", f.display());
+            }
+            if status == "staged" {
+                assert!(!path.exists(), "the set's recorded slice is released");
+                assert!(!read_back.exists(), "and its own earlier read-back");
+                assert_eq!(report.files_removed, 2, "{report:?}");
+            } else {
+                assert_eq!(report.files_removed, 0, "{report:?}");
+            }
+        }
     }
 
     /// A `completed` write of the whole set on a new sealed volume `label`.

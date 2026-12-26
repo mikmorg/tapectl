@@ -219,7 +219,17 @@ fn probe_no_medium(device_tape: &str) -> bool {
 ///
 /// A physical fact, not a risk judgement: no `--force` reaches it — there is
 /// nothing for one to override.
+///
+/// **A drive that is not there is refused first, in its own words** (review
+/// 17 U1): with no node at `device_tape` the probe below cannot open
+/// anything, says "continuing", and the command went on to explain a drive
+/// that is switched off as a cartridge with no serial, or as a bare `os
+/// error 2`. [`crate::tape::drive_identity::ensure_drive_answers`] is asked
+/// here for every write path, and by `contact_runner::ReadCheck` for every
+/// read path, at the same point as this check: after the command's own fact
+/// checks, before anything is opened, read or recorded.
 pub fn ensure_medium_loaded(device_tape: &str) -> Result<()> {
+    crate::tape::drive_identity::ensure_drive_answers(device_tape)?;
     ensure_medium_loaded_with(device_tape, probe_no_medium)
 }
 
@@ -547,8 +557,8 @@ fn density_phrase(code: Option<u8>) -> String {
 // is a hard refusal `--force` does not override — a physical fact, not a
 // consent tier (ADR-0008). Until issue #178/#166, that refusal was checked
 // only at `volume_init`, inline. It now lives here, ONCE, so `volume_init`,
-// `volume_write` and `volume_resume` (and everything that delegates to
-// `volume_write`: `compact_write`, `collection run`) all
+// `volume_write` and `volume_resume` (and `collection run`,
+// which delegates to `volume_write`) all
 // reach the exact same message rather than three copies that could drift.
 // The read half (`check_drive_can_read`) is the mirror ADR-0010's own ruling
 // ("Read paths stay usable without a configured drive") extends the same
@@ -1245,8 +1255,7 @@ mod tests {
     /// The write paths reach the drive through their own `detect`, not
     /// through `check_read_contact`, so each carries the probe itself —
     /// `volume init` (issue #152), and since issue #355 `volume write` (and
-    /// with it compact-write, `volume compact`'s step 2 and `collection
-    /// run`, which all go through it) and `volume resume`.
+    /// with it `collection run`, which goes through it) and `volume resume`.
     ///
     /// Pinned by source: the real probe cannot answer "empty" with no drive
     /// attached, and every one of these functions needs a fully staged
@@ -1293,6 +1302,42 @@ mod tests {
         // One refusal text: `probe_no_medium` is private to this module, so
         // the compiler holds that no other file builds a refusal from the
         // bare probe.
+    }
+
+    /// Review 17 U1: the write family's first touch of the drive asks
+    /// whether a drive answers there before it probes for a cartridge, so a
+    /// drive that is off is said in one line, where
+    /// `every_write_path_probes_for_an_empty_drive_before_detect` holds each
+    /// write path to this function. Run for real on a path with no node,
+    /// and pinned by source for the order.
+    #[test]
+    fn a_write_paths_first_touch_asks_whether_a_drive_answers_before_the_probe() {
+        const NODE: &str = "/nonexistent/tapectl-first-touch-nst";
+        // Not the program: the probe alone, which cannot tell and goes on.
+        ensure_medium_loaded(NODE).expect("a library caller is asked nothing");
+        let _program = crate::tape::drive_identity::AsTheProgram::begin();
+        let err = ensure_medium_loaded(NODE).unwrap_err();
+        assert!(
+            matches!(&err, TapectlError::NoDriveAnswers { device, .. } if device == NODE),
+            "{err:?}"
+        );
+        // The probe alone, on the same path, cannot tell: it says "not
+        // empty" and the command went on (the positive control for why the
+        // question is asked first).
+        ensure_medium_loaded_with(NODE, probe_no_medium).expect("the probe continues");
+
+        const SRC: &str = include_str!("media_detect.rs");
+        let prod = crate::source_walk::production_text(SRC);
+        let f = "pub fn ensure_medium_loaded(";
+        let start = prod.find(f).unwrap_or_else(|| panic!("no {f}"));
+        let body = &prod[start..prod[start..].find("\n}\n").unwrap() + start];
+        let asks = body
+            .find("drive_identity::ensure_drive_answers(device_tape)?;")
+            .expect("asks whether a drive answers");
+        let probes = body
+            .find("ensure_medium_loaded_with(device_tape, probe_no_medium)")
+            .expect("runs the real probe");
+        assert!(asks < probes);
     }
 
     // ---- issue #482: the article, and the medium line's pure wording ----

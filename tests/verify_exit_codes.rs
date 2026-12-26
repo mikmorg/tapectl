@@ -25,7 +25,11 @@ fn initialised_home() -> TempDir {
     cli::init_home(&["--no-escrow"])
 }
 
+/// A drive that is off: no node at its path (review 17 U1).
 const NO_DRIVE: &str = "/nonexistent/tapectl-verify-exit-nst";
+/// A node that exists and is no tape drive: it opens, and nothing a drive
+/// is asked works on it.
+const NOT_A_DRIVE: &str = "/dev/null";
 
 /// An unknown label: the verify stopped before reading anything. Not a
 /// finding about any medium, so not 2.
@@ -75,18 +79,24 @@ fn a_verify_whose_drive_cannot_be_opened_exits_3_and_touches_nothing() {
         .unwrap();
     }
 
-    let out = tapectl(
-        home.path(),
-        &[
-            "volume", "verify", "L6-EXIT", "--device", NO_DRIVE, "--json",
-        ],
-    );
-    // Under --json the error is the JSON document on stdout (ADR-0012
-    // item 212), its exit_code the process's.
-    let stderr = String::from_utf8_lossy(&out.stdout);
-    assert!(stderr.contains("tape I/O error"), "stdout: {stderr}");
-    assert!(stderr.contains("\"exit_code\": 3"), "stdout: {stderr}");
-    assert_eq!(out.status.code(), Some(3), "stdout: {stderr}");
+    // A drive that is off is said by name (review 17 U1), and one that is
+    // there and cannot be driven fails at the transport: both are "no
+    // verdict".
+    for (device, says) in [
+        (NO_DRIVE, "no drive answers at"),
+        (NOT_A_DRIVE, "tape I/O error"),
+    ] {
+        let out = tapectl(
+            home.path(),
+            &["volume", "verify", "L6-EXIT", "--device", device, "--json"],
+        );
+        // Under --json the error is the JSON document on stdout (ADR-0012
+        // item 212), its exit_code the process's.
+        let stderr = String::from_utf8_lossy(&out.stdout);
+        assert!(stderr.contains(says), "{device}: stdout: {stderr}");
+        assert!(stderr.contains("\"exit_code\": 3"), "stdout: {stderr}");
+        assert_eq!(out.status.code(), Some(3), "stdout: {stderr}");
+    }
 
     let conn = tapectl::db::open(&db).unwrap();
     let (status, condition): (String, String) = conn
@@ -108,7 +118,10 @@ fn a_verify_whose_drive_cannot_be_opened_exits_3_and_touches_nothing() {
 /// the ssh warning, held until the first tape contact, is never printed for
 /// it. The positive control: a verify of the label the catalog holds
 /// reaches for the drive, and the warning comes before that open fails — so
-/// its absence above is the label failing first, not a warning gone.
+/// its absence above is the label failing first, not a warning gone. The
+/// drive of the control is a node that exists and is no drive: one that is
+/// off is refused before any tape work, and so before the warning (review
+/// 17 U1), which the last lines hold.
 #[test]
 fn a_mistyped_label_is_named_back_and_never_warned_about_ssh() {
     let home = initialised_home();
@@ -123,9 +136,9 @@ fn a_mistyped_label_is_named_back_and_never_warned_about_ssh() {
         )
         .unwrap();
     }
-    let over_ssh = |label: &str| {
+    let over_ssh = |label: &str, device: &str| {
         cli::tapectl(home.path())
-            .args(["volume", "verify", label, "--device", NO_DRIVE])
+            .args(["volume", "verify", label, "--device", device])
             .env("SSH_CONNECTION", "192.0.2.1 50000 192.0.2.2 22")
             .env_remove("TMUX")
             .env_remove("STY")
@@ -134,7 +147,7 @@ fn a_mistyped_label_is_named_back_and_never_warned_about_ssh() {
     };
     const WARNING: &str = "is running over ssh outside tmux or screen";
 
-    let out = over_ssh("l6-exit");
+    let out = over_ssh("l6-exit", NO_DRIVE);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("error: volume not found: l6-exit — did you mean \"L6-EXIT\"?"),
@@ -143,7 +156,7 @@ fn a_mistyped_label_is_named_back_and_never_warned_about_ssh() {
     assert_eq!(out.status.code(), Some(3), "stderr: {stderr}");
     assert!(!stderr.contains(WARNING), "stderr: {stderr}");
 
-    let out = over_ssh("L6-EXIT");
+    let out = over_ssh("L6-EXIT", NOT_A_DRIVE);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(3), "stderr: {stderr}");
     let warned = stderr
@@ -157,6 +170,13 @@ fn a_mistyped_label_is_named_back_and_never_warned_about_ssh() {
         "the warning precedes the tape work: {stderr}"
     );
     assert_eq!(stderr.matches(WARNING).count(), 1, "once: {stderr}");
+
+    // A drive that is off: no tape work starts, so nothing is warned about.
+    let out = over_ssh("L6-EXIT", NO_DRIVE);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "stderr: {stderr}");
+    assert!(stderr.contains("error: no drive answers at"), "{stderr}");
+    assert!(!stderr.contains(WARNING), "stderr: {stderr}");
 }
 
 /// Issue #435: a verify with no label reaches for the drive like any other
@@ -165,10 +185,15 @@ fn a_mistyped_label_is_named_back_and_never_warned_about_ssh() {
 #[test]
 fn a_verify_with_no_label_whose_drive_cannot_be_opened_exits_3() {
     let home = initialised_home();
-    let out = tapectl(home.path(), &["volume", "verify", "--device", NO_DRIVE]);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("tape I/O error"), "stderr: {stderr}");
-    assert_eq!(out.status.code(), Some(3), "stderr: {stderr}");
+    for (device, says) in [
+        (NO_DRIVE, "no drive answers at"),
+        (NOT_A_DRIVE, "tape I/O error"),
+    ] {
+        let out = tapectl(home.path(), &["volume", "verify", "--device", device]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(says), "{device}: stderr: {stderr}");
+        assert_eq!(out.status.code(), Some(3), "stderr: {stderr}");
+    }
 
     // The loaded-tape form accepts every flag the named form does.
     let out = tapectl(

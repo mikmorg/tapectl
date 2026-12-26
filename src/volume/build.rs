@@ -76,6 +76,9 @@ pub struct BuildUnit {
     /// The writer's `tar --version` first line (`stage_sets.tar_version`),
     /// for the manifest's `tar_version` (D6).
     pub tar_version: Option<String>,
+    /// What the catalog recorded of the version and its staging, for the
+    /// manifest's last head keys (§1.9): empty for one it recorded nothing of.
+    pub recorded: crate::volume::manifest::Recorded,
     /// The staging's tar stream's length (`stage_sets.stream_bytes`).
     pub stream_bytes: i64,
     /// The algorithm its slices were compressed with, `None` when they were
@@ -1147,6 +1150,7 @@ fn to_manifest_unit(
         file_table,
         id_map,
         tar_version: unit.tar_version.clone(),
+        recorded: unit.recorded.clone(),
         compression: unit.compression.clone(),
         slices,
     }
@@ -1497,6 +1501,7 @@ mod tests {
             unit_uuid: Uuid::new_v4().to_string(),
             tenant_id,
             tar_version: None,
+            recorded: Default::default(),
             stream_bytes: 0,
             compression: None,
             snapshot_version: 1,
@@ -2447,6 +2452,7 @@ mod tests {
             unit_uuid: Uuid::new_v4().to_string(),
             tenant_id: 1,
             tar_version: None,
+            recorded: Default::default(),
             stream_bytes: 0,
             compression: None,
             snapshot_version: 1,
@@ -2529,6 +2535,7 @@ mod tests {
             unit_uuid: Uuid::new_v4().to_string(),
             tenant_id: 1,
             tar_version: None,
+            recorded: Default::default(),
             stream_bytes: 0,
             compression: None,
             snapshot_version: 1,
@@ -2633,6 +2640,7 @@ mod tests {
             unit_uuid: "cccccccc-1111-4222-8333-444444444444".to_string(),
             tenant_id: 1,
             tar_version: None,
+            recorded: Default::default(),
             stream_bytes: 0,
             compression: None,
             snapshot_version: 3,
@@ -3131,6 +3139,7 @@ mod tests {
             unit_uuid: Uuid::new_v4().to_string(),
             tenant_id: 1,
             tar_version: None,
+            recorded: Default::default(),
             stream_bytes: 0,
             compression: None,
             snapshot_version: 1,
@@ -3279,6 +3288,7 @@ mod tests {
             unit_uuid: uuid.to_string(),
             tenant_id,
             tar_version: Some("tar (GNU tar) 1.35".to_string()),
+            recorded: Default::default(),
             stream_bytes: 10240,
             compression: None,
             snapshot_version: 2,

@@ -9,6 +9,9 @@
 //! otherwise byte-for-byte what it was), and that a cleaning that cannot be
 //! recorded records nothing.
 
+#[path = "common/stub.rs"]
+mod stub;
+
 use std::path::Path;
 use std::process::Output;
 
@@ -253,8 +256,9 @@ fn report_health_shows_each_drives_last_cleaning_and_each_cartridges_life() {
 
 /// A cleaning that cannot be recorded records nothing: an unregistered
 /// cartridge is refused with the command that registers it, whatever the
-/// drive is doing, and a drive that gives no serial (none exists here) is
-/// refused rather than recorded against nothing. `--dry-run` is accepted.
+/// drive is doing; a drive that is off is said to be off (review 17 U1);
+/// and a drive that is there and gives no serial is refused rather than
+/// recorded against nothing. `--dry-run` is accepted.
 #[test]
 fn a_cleaning_that_cannot_be_recorded_records_nothing() {
     let home = configured_home();
@@ -276,8 +280,45 @@ fn a_cleaning_that_cannot_be_recorded_records_nothing() {
         ),
         "add",
     );
+    // The configured drive's nodes are not there: the drive is off, and
+    // the remedy is not to check `device_sg`.
     for extra in [&[][..], &["--dry-run"][..]] {
         let mut args = vec!["drive", "cleaned", "--cartridge", "CLNU01"];
+        args.extend_from_slice(extra);
+        let out = run(home.path(), &args);
+        assert!(!out.status.success(), "{}", text(&out));
+        assert!(text(&out).contains("no drive answers at"), "{}", text(&out));
+        assert!(!text(&out).contains("device_sg"), "{}", text(&out));
+    }
+    // A second drive whose tape node exists (and is no drive) and whose sg
+    // node gives no serial: that is the refusal about the serial.
+    ok(
+        &run(
+            home.path(),
+            &[
+                "drive",
+                "add",
+                "--name",
+                "there",
+                "--device-tape",
+                "/dev/null",
+                "--device-sg",
+                SG,
+                "--generation",
+                "LTO-6",
+            ],
+        ),
+        "drive add",
+    );
+    for extra in [&[][..], &["--dry-run"][..]] {
+        let mut args = vec![
+            "drive",
+            "cleaned",
+            "--cartridge",
+            "CLNU01",
+            "--device",
+            "/dev/null",
+        ];
         args.extend_from_slice(extra);
         let out = run(home.path(), &args);
         assert!(!out.status.success(), "{}", text(&out));
@@ -301,4 +342,75 @@ fn a_cleaning_that_cannot_be_recorded_records_nothing() {
         "{}",
         text(&out)
     );
+}
+
+/// A drive that is on is recorded whatever became of its tape node: the st
+/// module not loaded, a by-id link gone, `device_tape` mistyped. The
+/// cleaning names the drive by its serial, read through `device_sg`, and
+/// never opens the tape node, so only a drive with neither node is off.
+#[test]
+fn a_cleaning_is_recorded_of_a_drive_whose_sg_node_answers_without_its_tape_node() {
+    let home = configured_home();
+    // The sg node: a file that is there, and an INQUIRY that answers for it.
+    let sg = home.path().join("sg7");
+    std::fs::write(&sg, b"").unwrap();
+    let bin = home.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    for (tool, body) in [
+        ("sg_inq", "echo '  Unit serial number: HUJTEST01'"),
+        ("sg_read_attr", "exit 5"),
+    ] {
+        let p = bin.join(tool);
+        stub::executable(&p, &format!("#!/bin/sh\n{body}\n"));
+    }
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    const OTHER: &str = "/nonexistent/tapectl-drive-cleaning-test/nst8";
+    ok(
+        &run(
+            home.path(),
+            &[
+                "drive",
+                "add",
+                "--name",
+                "on",
+                "--device-tape",
+                OTHER,
+                "--device-sg",
+                sg.to_str().unwrap(),
+                "--generation",
+                "LTO-6",
+            ],
+        ),
+        "drive add",
+    );
+    let out = cli::tapectl(home.path())
+        .env("PATH", &path)
+        .args(["drive", "cleaned", "--device", OTHER])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(text(&out).contains("HUJTEST01"), "{}", text(&out));
+    assert_eq!(
+        (
+            count(
+                home.path(),
+                "SELECT COUNT(*) FROM events WHERE action = 'cleaned'"
+            ),
+            count(
+                home.path(),
+                "SELECT COUNT(*) FROM drives WHERE serial = 'HUJTEST01'"
+            ),
+        ),
+        (1, 1),
+        "the cleaning is recorded against the drive"
+    );
+
+    // Control: the same tools, and a drive with neither node.
+    let off = cli::tapectl(home.path())
+        .env("PATH", &path)
+        .args(["drive", "cleaned", "--device", TAPE])
+        .output()
+        .unwrap();
+    assert_eq!(off.status.code(), Some(2), "{}", text(&off));
+    assert!(text(&off).contains("no drive answers at"), "{}", text(&off));
 }

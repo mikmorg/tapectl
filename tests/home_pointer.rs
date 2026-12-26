@@ -512,3 +512,134 @@ fn the_suite_runs_with_the_system_pointer_switched_off() {
         "TAPECTL_HOME_POINTER names {p:?}, which exists: the suite could read a real home"
     );
 }
+
+/// Review 17 P-3: the two ways back that the "not initialized" error names
+/// for a home that has lost its catalog, followed. `db import` of a `db
+/// backup` copy ends at a working `status`. With no backup, `init` with the
+/// archive's own escrow public key is refused, in the words of that error,
+/// while the old `keys/` is in
+/// the way, and makes the catalog once that is moved out, the escrow
+/// identity unchanged; without it `catalog rebuild` has no catalog to use.
+#[test]
+fn a_home_that_lost_its_catalog_comes_back_by_the_ways_the_error_names() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("arc");
+    let word = format!("tapectl --home {}", home.display());
+    let tapectl = |args: &[&str]| -> Output {
+        Command::new(env!("CARGO_BIN_EXE_tapectl"))
+            .arg("--home")
+            .arg(&home)
+            .args(args)
+            .env("HOME", tmp.path())
+            .env("TAPECTL_HOME_POINTER", tmp.path().join("no-pointer"))
+            .env_remove("TAPECTL_HOME")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let ok = |args: &[&str]| {
+        let out = tapectl(args);
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+    };
+    ok(&["init", "--operator", "op"]);
+    let backup = tmp.path().join("backup.db");
+    ok(&["db", "backup", backup.to_str().unwrap()]);
+    let lose = || {
+        for f in ["tapectl.db", "tapectl.db-wal", "tapectl.db-shm"] {
+            let _ = std::fs::remove_file(home.join(f));
+        }
+    };
+
+    lose();
+    let out = tapectl(&["unit", "list"]);
+    assert_eq!(out.status.code(), Some(2));
+    let said = stderr(&out);
+    assert!(
+        said.contains(&format!("`{word} db import BACKUP`")),
+        "{said}"
+    );
+    assert!(!said.contains("To start a new archive there"), "{said}");
+    ok(&["--yes", "db", "import", backup.to_str().unwrap()]);
+    ok(&["status"]);
+    ok(&["db", "fsck"]);
+
+    lose();
+    let named = format!("`{word} init --operator NAME --escrow-public-key KEY`");
+    assert!(said.contains(&named), "{said}");
+    let old = tmp.path().join("keys-of-arc");
+    let key = std::fs::read_dir(home.join("keys"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .find(|n| n.ends_with("-escrow.age.pub"))
+        .expect("the escrow public key is in keys/, as the error says");
+    let in_place = home.join("keys").join(&key);
+    let out = tapectl(&[
+        "init",
+        "--operator",
+        "op",
+        "--escrow-public-key",
+        in_place.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    let way_back = said
+        .trim()
+        .strip_prefix("error: ")
+        .expect("an error line")
+        .to_string();
+    assert!(
+        stderr(&out).contains(&way_back),
+        "one wording, not two:\n{way_back}\n{}",
+        stderr(&out)
+    );
+    // A plain `init`, another operator's name, a dry run and `setup`: the same.
+    for args in [
+        &["init"][..],
+        &["init", "--operator", "somebody-else"],
+        &["--dry-run", "init", "--operator", "op"],
+        &["--yes", "setup", "--mint-escrow"],
+        &["--dry-run", "setup"],
+        &["setup"],
+    ] {
+        let out = tapectl(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains(&way_back),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+        assert!(!home.join("tapectl.db").exists(), "{args:?}");
+    }
+    std::fs::rename(home.join("keys"), &old).unwrap();
+    ok(&[
+        "init",
+        "--operator",
+        "op",
+        "--escrow-public-key",
+        old.join(&key).to_str().unwrap(),
+    ]);
+    assert_eq!(
+        std::fs::read_to_string(home.join("keys").join(&key)).unwrap(),
+        std::fs::read_to_string(old.join(&key)).unwrap(),
+        "the archive's own escrow identity"
+    );
+    ok(&["status"]);
+    // The rebuild gets as far as the drive: one that is off, which it says
+    // at its first touch of it (review 17 U1; until then, the open's own
+    // `os error 2`).
+    let operator_key = old.join("op-primary.age.key");
+    let no_drive = tmp.path().join("no-drive");
+    let out = tapectl(&[
+        "catalog",
+        "rebuild",
+        "--from-volume",
+        "--key",
+        operator_key.to_str().unwrap(),
+        "--device",
+        no_drive.to_str().unwrap(),
+    ]);
+    assert!(
+        stderr(&out).contains(&format!("no drive answers at {}", no_drive.display())),
+        "{}",
+        stderr(&out)
+    );
+}

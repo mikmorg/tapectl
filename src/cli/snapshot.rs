@@ -73,8 +73,9 @@ pub enum SnapshotCommands {
     ///
     /// Refused for a version on tape (a completed write or a range), for one
     /// a write session holds (running now, interrupted, or aborted with its
-    /// seal recorded, which `volume resume` can still take up), and for one
-    /// with staged data unless --force.
+    /// seal recorded, which `volume resume` can still take up), for one a
+    /// `stage create` is staging now, and for one with staged data unless
+    /// --force.
     Delete {
         /// The unit
         name: String,
@@ -84,6 +85,8 @@ pub enum SnapshotCommands {
         /// Delete it though it is staged: its staged data goes too
         ///
         /// Never deletes a version on tape, nor one a write session holds.
+        /// It asks before it deletes staged slices that may be the only copy
+        /// of their data; `--yes` answers.
         #[arg(long)]
         force: bool,
     },
@@ -143,16 +146,18 @@ struct SnapshotRow {
     #[serde(rename = "total_size")]
     size: Option<i64>,
     /// Table-only until CTO decision 2026-09-11 (architecture review C2
-    /// follow-up, C2b). `created_at` is NOT NULL, so this stays a plain
-    /// `String` (not `Option`) -- renamed to match the DB column name.
-    /// RFC 3339 with `Z` in the JSON (ADR-0012 item 212; the stored value
-    /// is unchanged).
-    #[serde(rename = "created_at", serialize_with = "json_time")]
-    created: String,
-}
-
-fn json_time<S: serde::Serializer>(t: &str, s: S) -> std::result::Result<S::Ok, S::Error> {
-    s.serialize_str(&crate::render::json_time(t))
+    /// follow-up, C2b); RFC 3339 with `Z` in the JSON (ADR-0012 item 212).
+    /// When the version was taken (`db::version_dates`): null for a version
+    /// a rebuild made from a tape that does not say, never the rebuild's day.
+    #[serde(
+        rename = "created_at",
+        serialize_with = "crate::render::json_time_opt_ser"
+    )]
+    created: Option<String>,
+    /// `snapshots.created_at`, which for a rebuilt version is the day of the
+    /// rebuild: what the table says beside "not recorded".
+    #[serde(skip)]
+    in_catalog: String,
 }
 
 /// `snapshot list --json` shape. `files`/`size`/`created` were table-only
@@ -179,7 +184,7 @@ fn snapshot_table(rows: &[SnapshotRow], width: Option<usize>) -> String {
                     r.size
                         .map(crate::util::format_bytes_binary)
                         .unwrap_or_default(),
-                    crate::render::table_time(&r.created),
+                    crate::render::taken_time(r.created.as_deref(), &r.in_catalog),
                 ]
             })
             .collect(),
@@ -592,7 +597,11 @@ pub fn run(
             // checks `plan_delete` makes in its transaction, read here
             // without one, touching no row and no staged file.
             if dry_run {
-                crate::destructive::snapshot::delete_refusal(conn, name, *version, *force)?;
+                let only_copy =
+                    crate::destructive::snapshot::delete_refusal(conn, name, *version, *force)?;
+                if let Some(only_copy) = only_copy {
+                    eprintln!("warning: {}", only_copy.sentence());
+                }
                 if json_output {
                     crate::render::print_json(
                         &serde_json::json!({"unit": name, "version": version, "dry_run": true}),
@@ -602,7 +611,7 @@ pub fn run(
                 }
                 return Ok(());
             }
-            snapshot_delete(conn, name, *version, *force, json_output)?;
+            snapshot_delete(conn, name, *version, *force, globals.yes, json_output)?;
         }
 
         SnapshotCommands::Purge { name, version } => {
@@ -657,10 +666,11 @@ pub fn run(
                     return Err(TapectlError::UnitNotFound(name.clone()));
                 }
             }
-            let mut sql = String::from(
+            let mut sql = format!(
                 "SELECT s.id, u.name, s.version, s.status, s.file_count,
-                        s.total_size, s.created_at
+                        s.total_size, {}, s.created_at
                  FROM snapshots s JOIN units u ON u.id = s.unit_id WHERE 1=1",
+                crate::db::version_dates::taken_at_sql("s")
             );
             let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
 
@@ -688,6 +698,7 @@ pub fn run(
                         files: row.get::<_, Option<i64>>(4)?,
                         size,
                         created: row.get(6)?,
+                        in_catalog: row.get(7)?,
                     })
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -730,8 +741,23 @@ pub fn snapshot_delete(
     unit_name: &str,
     version: i64,
     force: bool,
+    assume_yes: bool,
     json_output: bool,
 ) -> Result<()> {
+    if let Some(only_copy) =
+        crate::destructive::snapshot::delete_refusal(conn, unit_name, version, force)?
+    {
+        // The owner's ruling of 2026-12-25: `--force` alone does not give up
+        // what may be the only copy.
+        crate::cli::consent::confirm(
+            &format!("delete snapshot \"{unit_name}\" v{version}"),
+            &[format!("{}.", only_copy.sentence())],
+            assume_yes,
+        )?;
+        if assume_yes {
+            eprintln!("warning: {}. Deleting them now", only_copy.fact());
+        }
+    }
     let delete = crate::destructive::snapshot::plan_delete(conn, unit_name, version, force)?;
     let status = crate::destructive::snapshot::apply_delete(conn, delete)?;
 
@@ -879,7 +905,7 @@ pub fn snapshot_diff(
                 // and mtime.
                 let differs = match (hash1, hash2) {
                     (Some(h1), Some(h2)) => h1 != h2 || size1 != size2,
-                    _ => size1 != size2 || mtime1 != mtime2,
+                    _ => size1 != size2 || !crate::db::files::mtime_agrees(*mtime1, *mtime2),
                 };
                 if differs {
                     modified.push((path.clone(), *size1, *size2));
@@ -1181,7 +1207,8 @@ mod tests {
                 size: Some(125_829_121),
                 // As SQLite's datetime('now') stores it; the JSON says it in
                 // RFC 3339 with `Z` (ADR-0012 item 212).
-                created: "2026-07-01 00:00:00".to_string(),
+                created: Some("2026-07-01 00:00:00".to_string()),
+                in_catalog: "2026-07-01 00:00:00".to_string(),
             },
             SnapshotRow {
                 id: 11,
@@ -1190,13 +1217,15 @@ mod tests {
                 status: "reclaimable".to_string(),
                 files: None,
                 size: None,
-                created: String::new(),
+                // A rebuilt version no tape dates.
+                created: None,
+                in_catalog: "2026-07-02 00:00:00".to_string(),
             },
         ];
         let value = snapshot_rows_to_json(&rows);
         assert_eq!(
             serde_json::to_string(&value).unwrap(),
-            r#"[{"created_at":"2026-07-01T00:00:00Z","file_count":42,"id":10,"status":"current","total_size":125829121,"unit":"backups","version":3},{"created_at":"","file_count":null,"id":11,"status":"reclaimable","total_size":null,"unit":"photos","version":1}]"#
+            r#"[{"created_at":"2026-07-01T00:00:00Z","file_count":42,"id":10,"status":"current","total_size":125829121,"unit":"backups","version":3},{"created_at":null,"file_count":null,"id":11,"status":"reclaimable","total_size":null,"unit":"photos","version":1}]"#
         );
 
         // The table (ADR-0012 item 212): borderless, one header case, the
@@ -1210,6 +1239,10 @@ mod tests {
         );
         assert!(
             lines[1].contains("120.0 MiB") && lines[1].contains("2026-07-01 00:00 UTC"),
+            "{table}"
+        );
+        assert!(
+            lines[2].contains("not recorded (rebuilt 2026-07-02 00:00 UTC)"),
             "{table}"
         );
         assert!(!table.contains('|') && !table.contains('+'), "{table}");
@@ -1628,6 +1661,41 @@ pub(crate) mod command_tests {
                 .expect("assess said Releasable, so the gate must accept");
         }
 
+        /// The superseding version's copies all came back with an import not
+        /// settled: the gate asks, with `assess`'s reason, and `--yes`
+        /// answers; settled, it does not ask.
+        #[test]
+        fn copies_an_import_brought_back_are_asked_about_until_it_is_settled() {
+            use crate::policy::reclaimable::tests::import_that_returned;
+            let world = || {
+                let (conn, unit) = setup("agree-back", 2, "sealed", "active");
+                import_that_returned(&conn, &["agree-back-SEALED", "agree-back-OTHER"], true);
+                (conn, unit)
+            };
+            let config = Config::default();
+            let mark = |conn: &Connection, globals| {
+                snapshot_mark_reclaimable(conn, &config, "agree-back", 1, false, globals)
+            };
+            let (conn, unit) = world();
+            let ReclaimVerdict::Blocked { reason, .. } = assess(&conn, &config, &unit, 1).unwrap()
+            else {
+                panic!("in doubt");
+            };
+            let msg = mark(&conn, Globals::default())
+                .expect_err("in doubt")
+                .to_string();
+            assert!(msg.contains(&format!("\n{reason}\n")), "{msg}");
+            assert!(msg.contains("refused: non-interactive session"), "{msg}");
+            crate::db::marks::settle_imports(&conn).unwrap();
+            mark(&conn, Globals::default()).expect("settled: nothing to ask");
+
+            let yes = Globals {
+                yes: true,
+                ..Globals::default()
+            };
+            mark(&world().0, yes).expect("Tier 2: --yes answers");
+        }
+
         /// Issue #425 (ADR-0012 2026-10-12 items 46 and 47): a tape-only
         /// unit whose superseding version holds 4 copies in ONE place meets
         /// the copy floor (2 x 2) and is short of `min_locations` 2, which
@@ -1747,6 +1815,60 @@ pub(crate) mod command_tests {
                 ),
                 2
             );
+        }
+
+        /// Review 16 CP-3 (ruled 2026-12-22): a purged version is not marked
+        /// reclaimable again. Its file list is gone, so the move gave
+        /// nothing and made `catalog list` read it as an empty version.
+        /// Refused (exit 2), with --force too; the row stays `purged` and no
+        /// event is written.
+        #[test]
+        fn mark_reclaimable_refuses_a_purged_version() {
+            let (conn, _db_file, _, _, _, _tmp) = world();
+            let config = Config::default();
+            let snap: i64 = conn
+                .query_row("SELECT id FROM snapshots", [], |r| r.get(0))
+                .unwrap();
+            crate::db::files::fixture::insert(&conn, snap, "a.txt", 5, "regular", None);
+            snapshot_mark_reclaimable(&conn, &config, "unitA", 1, true, Globals::default())
+                .unwrap();
+            snapshot_purge(&conn, "unitA", 1, false).unwrap();
+            assert_eq!(snapshot_status(&conn), "purged");
+            let events_before = events(&conn);
+
+            for force in [false, true] {
+                let err = snapshot_mark_reclaimable(
+                    &conn,
+                    &config,
+                    "unitA",
+                    1,
+                    force,
+                    Globals::default(),
+                )
+                .expect_err("a purged version is not marked again");
+                let msg = err.to_string();
+                assert!(msg.contains("v1") && msg.contains("purged"), "{msg}");
+                assert!(msg.contains("file list"), "it says what is gone: {msg}");
+                assert_eq!(
+                    exit_code_of(
+                        &[
+                            "tapectl",
+                            "--json",
+                            "snapshot",
+                            "mark-reclaimable",
+                            "unitA",
+                            "--version",
+                            "1",
+                            "--force"
+                        ],
+                        err
+                    ),
+                    crate::error::EXIT_ERROR,
+                    "refused, exit 2: {msg}"
+                );
+            }
+            assert_eq!(snapshot_status(&conn), "purged", "nothing changed");
+            assert_eq!(events(&conn), events_before, "no event");
         }
 
         /// `snapshot purge` deletes the version's file list before it writes
@@ -2015,7 +2137,7 @@ pub(crate) mod command_tests {
             assert!(f.exists(), "fixture slice should exist before delete");
         }
 
-        snapshot_delete(&conn, "unit1", 1, true, false).unwrap();
+        snapshot_delete(&conn, "unit1", 1, true, true, false).unwrap();
 
         for f in &slice_files {
             assert!(
@@ -2064,7 +2186,7 @@ pub(crate) mod command_tests {
                 seen.set(matches!(wrote, Ok(1)));
             }));
         });
-        let run = snapshot_delete(&conn, "unit1", 1, true, false);
+        let run = snapshot_delete(&conn, "unit1", 1, true, true, false);
         BEFORE_THE_COMMIT.with(|hook| hook.borrow_mut().take());
 
         let snapshot_there: bool = conn
@@ -2097,7 +2219,7 @@ pub(crate) mod command_tests {
         )
         .unwrap();
 
-        let err = snapshot_delete(&conn, "unit1", 1, true, false).unwrap_err();
+        let err = snapshot_delete(&conn, "unit1", 1, true, true, false).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("v1 has 1 range write:"), "{msg}");
         assert!(msg.contains("cannot delete"), "{msg}");
@@ -2140,7 +2262,7 @@ pub(crate) mod command_tests {
         .unwrap();
         conn.execute("DELETE FROM writes WHERE id = ?1", params![write_id])
             .unwrap();
-        snapshot_delete(&conn, "unit1", 1, true, false).unwrap();
+        snapshot_delete(&conn, "unit1", 1, true, true, false).unwrap();
     }
 
     /// The cascade must be all-or-nothing. Driven by a trigger that rejects
@@ -2164,7 +2286,7 @@ pub(crate) mod command_tests {
         )
         .unwrap();
 
-        let err = snapshot_delete(&conn, "unit1", 1, true, false).unwrap_err();
+        let err = snapshot_delete(&conn, "unit1", 1, true, true, false).unwrap_err();
         assert!(
             err.to_string().contains("reject for test"),
             "expected the trigger's abort, got: {err}"
@@ -2232,7 +2354,7 @@ pub(crate) mod command_tests {
             let volume_id = insert_volume(&conn, &format!("VOL-{status}"));
             insert_write(&conn, snap_id, volume_id, status, None);
 
-            snapshot_delete(&conn, "unit1", 1, true, false)
+            snapshot_delete(&conn, "unit1", 1, true, true, false)
                 .unwrap_or_else(|e| panic!("status '{status}' must not block delete: {e}"));
 
             let writes: i64 = conn
@@ -2296,7 +2418,7 @@ pub(crate) mod command_tests {
         )
         .unwrap();
 
-        snapshot_delete(&conn, "unit1", 1, true, false).unwrap();
+        snapshot_delete(&conn, "unit1", 1, true, true, false).unwrap();
 
         let vr: i64 = conn
             .query_row("SELECT COUNT(*) FROM verification_results", [], |row| {
@@ -2372,7 +2494,7 @@ pub(crate) mod command_tests {
 
         // Delete unit1's snapshot: unit2's sibling row and the shared
         // directory must both survive.
-        snapshot_delete(&conn, "unit1", 1, true, false).unwrap();
+        snapshot_delete(&conn, "unit1", 1, true, true, false).unwrap();
 
         assert!(
             session_dir.exists(),
@@ -2408,7 +2530,7 @@ pub(crate) mod command_tests {
 
         // Delete unit2's snapshot too: nothing references the directory
         // any more, so it goes.
-        snapshot_delete(&conn, "unit2", 1, true, false).unwrap();
+        snapshot_delete(&conn, "unit2", 1, true, true, false).unwrap();
         assert!(
             !session_dir.exists(),
             "session dir must be removed once no writes row references it"
@@ -2459,7 +2581,7 @@ pub(crate) mod command_tests {
         .unwrap();
         insert_write(&conn, snap_id, volume_id, "interrupted", None);
 
-        let msg = snapshot_delete(&conn, "unit1", 1, true, false)
+        let msg = snapshot_delete(&conn, "unit1", 1, true, true, false)
             .expect_err("a resumable write's slices must not be deleted")
             .to_string();
         assert!(
@@ -2481,7 +2603,7 @@ pub(crate) mod command_tests {
         assert!(slices.iter().all(|f| f.exists()));
 
         crate::volume::write::volume_abort(&conn, "VOL-INT", true).unwrap();
-        snapshot_delete(&conn, "unit1", 1, true, false)
+        snapshot_delete(&conn, "unit1", 1, true, true, false)
             .expect("once the write is given up, the delete goes through");
         assert_eq!(snapshot_rows(&conn, snap_id), 0);
     }
@@ -2507,7 +2629,7 @@ pub(crate) mod command_tests {
         let holder =
             crate::staging::lock::acquire_volume(&holder_conn, volume_id, "VOL-LIVE").unwrap();
 
-        let msg = snapshot_delete(&conn, "unit1", 1, true, false)
+        let msg = snapshot_delete(&conn, "unit1", 1, true, true, false)
             .expect_err("a live session's slices must not be deleted")
             .to_string();
         assert!(
@@ -2521,8 +2643,49 @@ pub(crate) mod command_tests {
         assert!(slices.iter().all(|f| f.exists()));
 
         drop(holder);
-        snapshot_delete(&conn, "unit1", 1, true, false)
+        snapshot_delete(&conn, "unit1", 1, true, true, false)
             .expect("with no session running, a planned row holds nothing");
+        assert_eq!(snapshot_rows(&conn, snap_id), 0);
+    }
+
+    /// Review 18 F3: a `stage create` of the version running now (its stage
+    /// set's lock held) keeps the snapshot, whatever `--force` says, in the
+    /// dry run as in the delete; one that crashed does not.
+    #[test]
+    fn delete_is_refused_while_a_stage_of_the_version_is_running() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_file = tmp.path().join("tapectl.db");
+        let conn = crate::db::open(&db_file).unwrap();
+        conn.execute(
+            "INSERT INTO tenants (name, is_operator, status) VALUES ('op', 1, 'active')",
+            [],
+        )
+        .unwrap();
+        let tid = conn.last_insert_rowid();
+        let (snap_id, _) = add_unit_snapshot(&conn, tid, "unit1", tmp.path());
+        conn.execute("UPDATE stage_sets SET status = 'staging'", [])
+            .unwrap();
+        let set: i64 = conn
+            .query_row("SELECT id FROM stage_sets", [], |r| r.get(0))
+            .unwrap();
+        let running = crate::staging::lock::acquire(&db_file, set).unwrap();
+
+        for force in [false, true] {
+            let msg = snapshot_delete(&conn, "unit1", 1, force, true, false)
+                .expect_err("its stage is running")
+                .to_string();
+            assert_eq!(
+                msg,
+                "cannot delete v1 of \"unit1\": a stage of it is running now. Stop that \
+                 `stage create` first, or let it finish"
+            );
+        }
+        let dry = delete_dry_run(&conn, tmp.path()).unwrap_err().to_string();
+        assert!(dry.contains("a stage of it is running now"), "{dry}");
+
+        drop(running);
+        snapshot_delete(&conn, "unit1", 1, false, true, false)
+            .expect("a crashed stage holds nothing");
         assert_eq!(snapshot_rows(&conn, snap_id), 0);
     }
 
@@ -2536,7 +2699,7 @@ pub(crate) mod command_tests {
         let volume_id = insert_volume(&conn, "VOL-DONE");
         insert_write(&conn, snap_id, volume_id, "completed", None);
 
-        let err = snapshot_delete(&conn, "unit1", 1, true, false).unwrap_err();
+        let err = snapshot_delete(&conn, "unit1", 1, true, true, false).unwrap_err();
         assert!(
             err.to_string().contains("completed write"),
             "expected the existing completed-write refusal, got: {err}"

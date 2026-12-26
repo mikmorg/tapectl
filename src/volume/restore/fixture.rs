@@ -462,8 +462,19 @@ pub(crate) fn copy_of(m: &MemStore) -> MemStore {
 
 /// What a folder holds, by path: a regular file by its hash, a link by its
 /// target, a folder as such. The unit's own dotfile is in it, as it is in
-/// the stream.
+/// the stream. A file and a folder also by their permission bits and their
+/// modification time in whole seconds (review 16 RR-5): what tar records
+/// and any user can set back. Not the owner (only root sets one), not a
+/// link's own time, and not `root` itself, which is no entry of the listing.
 pub(crate) fn listing(root: &Path) -> BTreeMap<String, String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    fn stat(meta: &fs::Metadata) -> String {
+        format!(
+            "mode {:o} mtime {}",
+            meta.permissions().mode() & 0o7777,
+            meta.mtime()
+        )
+    }
     fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
@@ -487,12 +498,16 @@ pub(crate) fn listing(root: &Path) -> BTreeMap<String, String> {
                     ),
                 );
             } else if meta.is_dir() {
-                out.insert(name.clone(), "dir".into());
+                out.insert(name.clone(), format!("dir {}", stat(&meta)));
                 walk(root, &path, out);
             } else {
                 out.insert(
                     name,
-                    format!("file {:x}", sha2::Sha256::digest(fs::read(&path).unwrap())),
+                    format!(
+                        "file {:x} {}",
+                        sha2::Sha256::digest(fs::read(&path).unwrap()),
+                        stat(&meta)
+                    ),
                 );
             }
         }

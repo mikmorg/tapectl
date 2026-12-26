@@ -375,14 +375,19 @@ impl FakeTape {
             )
             .map_err(|e| write_error("write", &e))?;
         }
-        // `TapeDevice::write_stream`: a refused filemark is a full medium.
+        // `TapeDevice::write_stream` (`filemark_error`, the page not armed):
+        // a filemark refused with ENOSPC is a full medium, any other errno a
+        // tape I/O error.
         s.end
             .write_filemark(before + bytes.len() as u64)
             .map_err(|e| {
                 let op = if sync { 5 } else { 35 };
-                TapectlError::MediumFull(
-                    TapectlError::TapeIo(format!("ioctl op={op} count=1: {e}")).to_string(),
-                )
+                let what = TapectlError::TapeIo(format!("ioctl op={op} count=1: {e}"));
+                if e.raw_os_error() == Some(nix::libc::ENOSPC) {
+                    TapectlError::MediumFull(what.to_string())
+                } else {
+                    what
+                }
             })
     }
 
@@ -835,6 +840,25 @@ mod tests {
             .collect();
         assert_eq!(fake.state().files, vec![expected]);
         assert_eq!(fake.early_warning().unwrap().refusals, 2);
+    }
+
+    /// Review 16 WP-14: a filemark the drive refuses comes back from st as
+    /// EIO, and the double answers as `TapeDevice::filemark_error` does with
+    /// the page not armed: a tape I/O error, not a full medium, and never
+    /// retried.
+    #[test]
+    fn a_filemark_refused_with_eio_is_a_tape_error_and_never_retried() {
+        let mut fake = FakeTape::with_files(Vec::new(), BS);
+        fake.state().end.filemarks_refused_from = Some(2 * BS as u64);
+        fake.state().end.filemarks_refused_with_eio = true;
+        write(&mut fake, &block_of(1, 1)).unwrap();
+        let err = write(&mut fake, &block_of(2, 1)).unwrap_err();
+        assert!(
+            matches!(err, TapectlError::TapeIo(ref m) if m.contains("ioctl op=35")
+                && m.contains("os error 5")),
+            "{err:?}"
+        );
+        assert_eq!(fake.early_warning(), None, "no refusal of a block");
     }
 
     /// A refused filemark is never retried (W3): the write fails as a full

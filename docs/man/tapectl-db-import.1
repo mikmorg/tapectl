@@ -11,6 +11,10 @@ Put a backup in the live catalog\*(Aqs place, keeping the one it replaces
 Runs when the live catalog is missing, empty, or damaged, as well as when it opens. The backup is checked first: it must pass SQLite\*(Aqs integrity check, be a catalog of tapectl\*(Aqs, and be of a schema version this tapectl can open (an older one is migrated by the next command; a newer one is refused). The catalog it replaces is kept beside it as `tapectl\-replaced\-<UTC stamp>.db`, and the output names it. Asks first (`\-\-yes` answers); run `db fsck` after it.
 .PP
 Refused, with nothing changed, while a tapectl command is running against the catalog (a write, a verify, a stage, anything in contact with a drive): it takes the locks every such session holds before it asks, and holds them until the new catalog is in place, so nothing goes on recording into the catalog it replaces. A tape written after the backup was made is not in it: `catalog rebuild \-\-from\-volume` puts each back from the tape.
+.PP
+An older backup undoes what the catalog has learned since. A volume retired, erased or quarantined after the backup was made is sealed in it, and counts as a copy again: before it asks, the import lists each volume it would return to service, and lists them again when it is done (`returned_to_service` under `\-\-json`). It can judge only the volumes the catalog it replaces has on record: the others, all of them after a fresh `init`, it names as not known. And a version made before the newer tapes are rebuilt can take a number a tape already holds. So rebuild from every tape written or changed since the backup BEFORE any `snapshot create`, `stage create`, `unit remove`, `volume retire` or `cartridge erase`.
+.PP
+The catalog it puts in place says that it was imported, from what file, and which volumes came back into service, until `db settle\-import`: `audit` warns on every run, `status` has a line, and a copy whose only others are on volumes that came back cannot be given up.
 .SH OPTIONS
 .TP
 \fB\-h\fR, \fB\-\-help\fR
@@ -23,7 +27,7 @@ The backup file to put in the catalog\*(Aqs place
 \fB\-\-json\fR
 Output in JSON format, errors included
 
-Under it an error is one JSON document on stdout, `{"error": …, "exit_code": N}`, and the exit code is the command\*(Aqs own.
+Under it an error is one JSON document on stdout, `{"error": …, "exit_code": N}`, and the exit code is the command\*(Aqs own. Two commands print their payload as it is, with or without the flag: `key export` (the public key, one line) and `completions` (the script).
 .TP
 \fB\-n\fR, \fB\-\-dry\-run\fR
 Show what would be done without making changes
@@ -38,7 +42,7 @@ Raises the log level to DEBUG (never lowers a `[logging] level` set higher); it 
 \fB\-q\fR, \fB\-\-quiet\fR
 No live progress on stderr
 
-Long operations still write their session log under <home>/logs/: stage create, stage for\-location, collection run, volume init, write, resume, verify, read\-slices, compact\-read, compact\-write, compact, rewrite, restore (not a dry run), and cartridge erase.
+Long operations still write their session log under <home>/logs/: stage create, stage for\-location, collection run, volume init, write, resume, verify, read\-slices, compact\-read, restore (not a dry run), and cartridge erase.
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Answer yes to the confirmation prompts of risks you may accept

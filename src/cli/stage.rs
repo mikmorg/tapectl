@@ -1,5 +1,5 @@
 use clap::Subcommand;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
 use crate::cli::Globals;
@@ -209,7 +209,8 @@ fn json_time_opt<S: serde::Serializer>(
 
 /// `stage list`'s table (ADR-0012 item 212): borderless, one header case,
 /// the size human (binary: a data size), the time in UTC. `-` is a figure
-/// not recorded yet (a set still being made).
+/// not recorded: yet (a set still being made), or at all (when a rebuilt
+/// set was staged, if its tape does not say).
 fn stage_table(rows: &[StageSetRow], width: Option<usize>) -> String {
     crate::render::table_with(
         &[
@@ -243,6 +244,89 @@ fn stage_table(rows: &[StageSetRow], width: Option<usize>) -> String {
     )
 }
 
+/// What a staging's reread proved (`stage_sets.decrypt_proof`).
+struct Reread {
+    /// The public keys whose files opened every slice; `None` when nothing
+    /// records that the slices were read back.
+    opened_by: Option<Vec<String>>,
+    /// Of the keys the slices are sealed to, the aliases of the others: the
+    /// escrow key among them always, and said to be it. `None` when the
+    /// catalog does not know what they are sealed to (rebuilt from a tape
+    /// that does not say).
+    not_by: Option<Vec<String>>,
+}
+
+impl Reread {
+    fn of(conn: &Connection, stage_set_id: i64) -> Result<Self> {
+        let (proof, sealed_to): (Option<String>, Option<String>) = conn.query_row(
+            "SELECT decrypt_proof, key_fingerprints FROM stage_sets WHERE id = ?1",
+            params![stage_set_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let list =
+            |json: Option<String>| json.and_then(|j| serde_json::from_str::<Vec<String>>(&j).ok());
+        let opened_by = list(proof);
+        let mut not_by = None;
+        if let (Some(opened), Some(sealed_to)) = (&opened_by, list(sealed_to)) {
+            let not_by = not_by.insert(Vec::new());
+            for key in sealed_to {
+                if opened.contains(&key) {
+                    continue;
+                }
+                let row: Option<(String, bool)> = conn
+                    .query_row(
+                        "SELECT alias, is_escrow FROM encryption_keys WHERE public_key = ?1",
+                        params![key],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                not_by.push(match row {
+                    Some((alias, true)) => {
+                        format!("{alias} (the escrow key: its secret is on paper)")
+                    }
+                    Some((alias, false)) => alias,
+                    None => crate::crypto::recipient::shorten(&key),
+                });
+            }
+        }
+        Ok(Reread { opened_by, not_by })
+    }
+
+    fn line(&self) -> String {
+        let Some(opened) = &self.opened_by else {
+            return "  Reread:    not recorded".to_string();
+        };
+        let n = opened.len();
+        let checked = "  Reread:    every slice decrypted and checked; opened with";
+        match &self.not_by {
+            None => format!(
+                "{checked} {n} of its keys; the others are not recorded, and the escrow key is \
+                 never proved here"
+            ),
+            Some(not_by) if not_by.is_empty() => format!("{checked} each of its {n} keys"),
+            Some(not_by) => format!(
+                "{checked} {n} of its {} keys; not proved: {}",
+                n + not_by.len(),
+                not_by.join(", ")
+            ),
+        }
+    }
+}
+
+/// `stage info`'s line for when the set was staged: none for one that never
+/// finished, and "not recorded" for one a rebuild made from a tape that does
+/// not say.
+fn staged_at_line(staged_at: Option<&str>, rebuilt: bool) -> Option<String> {
+    match staged_at {
+        Some(t) => Some(format!("  Staged at: {}", crate::render::table_time(t))),
+        None if rebuilt => Some(format!(
+            "  Staged at: {} (rebuilt from a tape that does not say)",
+            crate::render::NOT_RECORDED
+        )),
+        None => None,
+    }
+}
+
 /// Which stage sets [`stage_set_rows`] selects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Shown<'a> {
@@ -273,9 +357,10 @@ pub(crate) fn stage_set_rows(
         Shown::Status(_) => "WHERE ss.status = ?1",
         Shown::All => "",
     };
+    let staged_at = crate::db::version_dates::staged_at_sql("ss");
     let sql = format!(
         "SELECT ss.id, u.name, s.version, ss.status, ss.num_slices,
-                ss.total_encrypted_size, ss.staged_at, {copies}
+                ss.total_encrypted_size, {staged_at}, {copies}
          FROM stage_sets ss
          JOIN snapshots s ON s.id = ss.snapshot_id
          JOIN units u ON u.id = s.unit_id
@@ -525,15 +610,30 @@ pub fn run(
                 Option<i64>,
                 Option<i64>,
                 Option<String>,
+                bool,
             );
-            let (ss_id, status, tar_ver, tar_cmd, num_slices, stream_size, enc_size, staged_at): Row =
-                conn.query_row(
-                    "SELECT ss.id, ss.status, ss.tar_version, ss.tar_command,
-                            ss.num_slices, ss.stream_bytes, ss.total_encrypted_size, ss.staged_at
+            let (
+                ss_id,
+                status,
+                tar_ver,
+                tar_cmd,
+                num_slices,
+                stream_size,
+                enc_size,
+                staged_at,
+                rebuilt,
+            ): Row = conn
+                .query_row(
+                    &format!(
+                        "SELECT ss.id, ss.status, ss.tar_version, ss.tar_command,
+                            ss.num_slices, ss.stream_bytes, ss.total_encrypted_size, {},
+                            ss.origin = 'rebuilt'
                      FROM stage_sets ss
                      JOIN snapshots s ON s.id = ss.snapshot_id
                      WHERE s.unit_id = ?1 AND s.version = ?2
                      ORDER BY ss.created_at DESC, ss.id DESC LIMIT 1",
+                        crate::db::version_dates::staged_at_sql("ss")
+                    ),
                     params![unit.id, version],
                     |row| {
                         Ok((
@@ -545,6 +645,7 @@ pub fn run(
                             row.get(5)?,
                             row.get(6)?,
                             row.get(7)?,
+                            row.get(8)?,
                         ))
                     },
                 )
@@ -572,6 +673,7 @@ pub fn run(
                 params![ss_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
+            let reread = Reread::of(conn, ss_id)?;
 
             // Get slices
             let mut stmt = conn.prepare(
@@ -609,6 +711,7 @@ pub fn run(
                     "num_slices": num_slices, "stream_bytes": stream_size,
                     "total_encrypted_size": enc_size, "slices": slice_json,
                     "stage_set_count": stage_set_count,
+                    "decrypt_proof": reread.opened_by,
                 }));
             } else {
                 println!("Stage set for {name} v{version} (id={ss_id})");
@@ -638,8 +741,11 @@ pub fn run(
                     "  encrypted: {}",
                     crate::util::format_bytes_binary(enc_size.unwrap_or(0))
                 );
-                if let Some(sa) = &staged_at {
-                    println!("  Staged at: {}", crate::render::table_time(sa));
+                if let Some(line) = staged_at_line(staged_at.as_deref(), rebuilt) {
+                    println!("{line}");
+                }
+                if num_slices.is_some() {
+                    println!("{}", reread.line());
                 }
                 if !slices.is_empty() {
                     println!("  Slices:");
@@ -880,7 +986,7 @@ fn write_in_flight_remedy(label: Option<&str>, status: Option<String>) -> String
 /// The snapshot `stage create NAME [--version V]` stages: the unit's latest
 /// unstaged snapshot, or version `V` when no stage set of it has live slices
 /// (issue #53's re-stage, with the refusals that name what to do instead).
-fn snapshot_to_stage(
+pub(crate) fn snapshot_to_stage(
     conn: &Connection,
     config: &Config,
     name: &String,
@@ -1094,7 +1200,14 @@ fn snapshot_to_stage(
                         )
                     }
                 };
-                return Err(TapectlError::Other(msg));
+                // Every one of these names a command that releases the
+                // slices.
+                let only =
+                    crate::policy::only_copy::staged_only_copies(conn, Some(unit.id), Some(v))?;
+                let only = crate::policy::only_copy::sentences(&only)
+                    .map(|said| format!(". {said}"))
+                    .unwrap_or_default();
+                return Err(TapectlError::Other(format!("{msg}{only}")));
             }
 
             snapshot_id
@@ -1116,6 +1229,38 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    /// A set 2.4.0 rebuilt carries the day of that rebuild in `staged_at`:
+    /// it is shown as not recorded, in the list, its JSON and `stage info`.
+    #[test]
+    fn a_rebuilt_set_is_not_dated_by_its_rebuild() {
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO tenants (name) VALUES ('t');
+             INSERT INTO units (id, uuid, name, tenant_id) VALUES (1, 'a', 'a', 1);
+             INSERT INTO snapshots (id, unit_id, version, status, source_path)
+             VALUES (1, 1, 1, 'current', '/a');
+             INSERT INTO stage_sets (snapshot_id, status, origin, slice_size, staged_at,
+                                     tapectl_version)
+             VALUES (1, 'cleaned', 'rebuilt', 1, '2024-01-01 00:00:00', NULL),
+                    (1, 'cleaned', 'rebuilt', 1, '2021-01-01 00:00:00', '2.5.0'),
+                    (1, 'cleaned', 'staged', 1, '2022-01-01 00:00:00', NULL);",
+        )
+        .unwrap();
+        let rows = stage_set_rows(&conn, &Config::default(), Shown::All).unwrap();
+        let dates: Vec<Option<&str>> = rows.iter().map(|r| r.staged_at.as_deref()).collect();
+        assert_eq!(
+            dates,
+            [
+                None,
+                Some("2021-01-01 00:00:00"),
+                Some("2022-01-01 00:00:00")
+            ]
+        );
+        assert!(serde_json::to_value(&rows[0]).unwrap()["staged_at"].is_null());
+        assert_eq!(staged_at_line(None, false), None);
+        assert!(staged_at_line(None, true).unwrap().contains("not recorded"));
+    }
 
     /// Issue #171 / ADR-0012: `stage list --status` must be a usage error
     /// naming the accepted set for anything outside `stage_sets.status`'s
@@ -2351,6 +2496,64 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    /// `stage info` says what the reread proved and what it did not: the
+    /// escrow key is named as not proved, on a host that holds every other
+    /// key; and a staging nothing records a reread of says that, never a
+    /// proof.
+    #[test]
+    fn info_says_which_keys_the_reread_proved() {
+        let (conn, paths, config, _tmp) = setup();
+        let snap = crate::staging::snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        let set = crate::staging::stage_create(&conn, &paths, &config, snap, false).unwrap();
+        let reread = Reread::of(&conn, set).unwrap();
+        let recorded: String = conn
+            .query_row(
+                "SELECT key_fingerprints FROM stage_sets WHERE id = ?1",
+                params![set],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let sealed_to: Vec<String> = serde_json::from_str(&recorded).unwrap();
+        let (escrow, escrow_alias): (String, String) = conn
+            .query_row(
+                "SELECT public_key, alias FROM encryption_keys WHERE is_escrow = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let opened = reread.opened_by.clone().expect("recorded");
+        assert!(!opened.contains(&escrow), "never proved on a host");
+        assert_eq!(opened.len() + 1, sealed_to.len());
+        assert_eq!(
+            reread.line(),
+            format!(
+                "  Reread:    every slice decrypted and checked; opened with {} of its {} keys; \
+                 not proved: {escrow_alias} (the escrow key: its secret is on paper)",
+                opened.len(),
+                sealed_to.len()
+            )
+        );
+
+        // Rebuilt from a tape that gives the proof and not the recipients.
+        conn.execute("UPDATE stage_sets SET key_fingerprints = NULL", [])
+            .unwrap();
+        let line = Reread::of(&conn, set).unwrap().line();
+        assert!(
+            line.ends_with(&format!(
+                "opened with {} of its keys; the others are not recorded, and the escrow key is \
+                 never proved here",
+                opened.len()
+            )),
+            "{line}"
+        );
+
+        conn.execute("UPDATE stage_sets SET decrypt_proof = NULL", [])
+            .unwrap();
+        let reread = Reread::of(&conn, set).unwrap();
+        assert_eq!(reread.opened_by, None, "null in the JSON");
+        assert_eq!(reread.line(), "  Reread:    not recorded");
     }
 
     /// Issue #354 (b): a staging directory that may be too small is ASKED

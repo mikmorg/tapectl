@@ -8,7 +8,7 @@ tapectl\-report\-compaction\-candidates \- Volumes flagged for compaction
 .SH DESCRIPTION
 Volumes flagged for compaction
 .PP
-With `\-\-plan`, also groups the flagged volumes whose live data fits one destination tape, largest reclaim first, and says how to compact each group (`volume rewrite` for one volume, in place; `\-\-with\-staged` to carry the others onto its cartridge).
+With `\-\-plan`, also groups the flagged volumes whose live data fits one destination tape, largest reclaim first, and prints the commands that compact each group onto one cartridge.
 .SH OPTIONS
 .TP
 \fB\-\-plan\fR
@@ -26,7 +26,7 @@ Print help (see a summary with \*(Aq\-h\*(Aq)
 \fB\-\-json\fR
 Output in JSON format, errors included
 
-Under it an error is one JSON document on stdout, `{"error": …, "exit_code": N}`, and the exit code is the command\*(Aqs own.
+Under it an error is one JSON document on stdout, `{"error": …, "exit_code": N}`, and the exit code is the command\*(Aqs own. Two commands print their payload as it is, with or without the flag: `key export` (the public key, one line) and `completions` (the script).
 .TP
 \fB\-n\fR, \fB\-\-dry\-run\fR
 Show what would be done without making changes
@@ -41,7 +41,7 @@ Raises the log level to DEBUG (never lowers a `[logging] level` set higher); it 
 \fB\-q\fR, \fB\-\-quiet\fR
 No live progress on stderr
 
-Long operations still write their session log under <home>/logs/: stage create, stage for\-location, collection run, volume init, write, resume, verify, read\-slices, compact\-read, compact\-write, compact, rewrite, restore (not a dry run), and cartridge erase.
+Long operations still write their session log under <home>/logs/: stage create, stage for\-location, collection run, volume init, write, resume, verify, read\-slices, compact\-read, restore (not a dry run), and cartridge erase.
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Answer yes to the confirmation prompts of risks you may accept

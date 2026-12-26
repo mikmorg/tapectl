@@ -43,7 +43,7 @@ pub(crate) fn retire_impacts_json(impacts: &[RetireImpact]) -> Vec<serde_json::V
             let last_copy_versions: Vec<i64> = impact
                 .at_stake
                 .iter()
-                .filter(|v| v.copies_after == 0)
+                .filter(|v| v.is_last_copy())
                 .map(|v| v.version)
                 .collect();
             serde_json::json!({

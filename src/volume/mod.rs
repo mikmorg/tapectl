@@ -20,9 +20,10 @@ pub mod rebuild;
 pub mod recorded;
 pub mod recovery;
 pub mod request;
+#[cfg(test)]
+pub(crate) mod restaged_proofs;
 pub mod restore;
 pub mod restore_record;
-pub mod rewrite;
 pub mod session;
 pub mod slice_holders;
 #[cfg(test)]

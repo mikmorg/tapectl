@@ -824,6 +824,391 @@ pub(crate) mod every_write_restates_the_status_it_read {
     }
 }
 
+/// ADR-0008 Tier 3 has no exception (`volume rewrite` was the last, removed
+/// in 2.5.0). Each command that gives a volume up refuses the one that holds
+/// a version's only copy, `--yes` and `--force` both given, and changes
+/// nothing. `tests/last_copy_floor.rs` holds that these are all of them.
+#[test]
+fn every_command_that_gives_a_volume_up_refuses_the_only_copy() {
+    let yes = || Globals {
+        yes: true,
+        ..Globals::default()
+    };
+    let config = Config::default();
+    type Run<'a> = &'a dyn Fn(&Connection) -> crate::error::Result<()>;
+    let commands: [(&str, Run<'_>); 4] = [
+        ("volume retire", &|c| {
+            volume_retire(c, &config, "L6-CART", yes())
+        }),
+        ("volume compact-finish", &|c| {
+            crate::volume::recovery::compact_finish(c, &config, "L6-CART", true).map(|_| ())
+        }),
+        ("cartridge retire", &|c| {
+            cartridge_retire(c, &config, "BC-RET", None, true, yes())
+        }),
+        ("cartridge mark-erased", &|c| {
+            cartridge_mark_erased(c, &config, "BC-RET", true, yes())
+        }),
+    ];
+    for (command, run) in commands {
+        let statuses = |c: &Connection| -> (String, String) {
+            c.query_row(
+                "SELECT (SELECT status FROM volumes WHERE label = 'L6-CART'), status
+                   FROM cartridges WHERE barcode = 'BC-RET'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        let sealed = |other_copy: bool| {
+            let (conn, _, _) = cartridge_retire::setup(other_copy);
+            conn.execute("UPDATE volumes SET status = 'sealed'", [])
+                .unwrap();
+            conn
+        };
+        let conn = sealed(false);
+        let before = statuses(&conn);
+        let said = run(&conn).expect_err("the only copy").to_string();
+        assert!(said.contains("LAST eligible copy"), "{command}: {said}");
+        assert_eq!(statuses(&conn), before, "{command}");
+        // The positive control: with a copy elsewhere it gives the volume up.
+        let conn = sealed(true);
+        run(&conn).unwrap_or_else(|e| panic!("{command}: {e}"));
+        assert_ne!(statuses(&conn), before, "{command}");
+    }
+}
+
+/// The owner's ruling of 2026-12-23: while an import is not settled, no
+/// command gives up a volume whose version's only other copies are on
+/// volumes that import brought back into service. Each of the four asks the
+/// one floor; `--yes` and `--force` given, it refuses with nothing changed,
+/// and each way out its words name is followed to its end.
+mod while_an_import_is_not_settled {
+    use super::*;
+    use crate::db::marks::{record_import, settle_imports, ImportRecord, ReturnedVolume};
+
+    type Command = fn(&Connection) -> crate::error::Result<()>;
+
+    fn yes() -> Globals {
+        Globals {
+            yes: true,
+            ..Globals::default()
+        }
+    }
+
+    fn retire(c: &Connection, label: &str) -> crate::error::Result<()> {
+        volume_retire(c, &Config::default(), label, yes())
+    }
+
+    /// `L6-CART` on cartridge `BC-RET` and `OTHER-VOL`, sealed, a copy of
+    /// unitA v1 each; `returned` were brought back by an import.
+    fn world(returned: &[&str]) -> Connection {
+        let (conn, _, _) = cartridge_retire::setup(true);
+        conn.execute("UPDATE volumes SET status = 'sealed'", [])
+            .unwrap();
+        let returned = returned
+            .iter()
+            .map(|label| ReturnedVolume {
+                volume_id: conn
+                    .query_row("SELECT id FROM volumes WHERE label = ?1", [label], |r| {
+                        r.get(0)
+                    })
+                    .unwrap(),
+                label: label.to_string(),
+                was: "retired".into(),
+            })
+            .collect();
+        let record = ImportRecord {
+            compared: true,
+            detail: "kept".into(),
+            newest_record: None,
+            replaced_newest_record: None,
+            returned,
+        };
+        record_import(&conn, "S1", "/b/old.db", &record).unwrap();
+        conn
+    }
+
+    fn statuses(c: &Connection) -> Vec<String> {
+        c.prepare(
+            "SELECT label || '=' || status FROM volumes UNION ALL
+             SELECT barcode || '=' || status FROM cartridges ORDER BY 1",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect()
+    }
+
+    fn holds(command: &str, run: Command) {
+        let conn = world(&["OTHER-VOL"]);
+        let before = statuses(&conn);
+        let said = run(&conn).expect_err("in doubt").to_string();
+        for part in [
+            "every other copy of unit \"unitA\" v1 is in doubt",
+            "from /b/old.db, and that import is not settled",
+            "volume \"OTHER-VOL\" (retired in the catalog the import replaced)",
+            "There is no --force for this, and --yes does not reach it. Nothing was changed.",
+            "    tapectl volume verify OTHER-VOL --device <DEVICE>\n",
+            "    tapectl db settle-import\n",
+            "    tapectl volume retire OTHER-VOL\n",
+            "\"L6-CART\" then holds the last copy",
+        ] {
+            assert!(said.contains(part), "{command}: {part}\n{said}");
+        }
+        assert_eq!(statuses(&conn), before, "{command}");
+
+        // The first way out: the tapes read, the import settled.
+        settle_imports(&conn).unwrap();
+        run(&conn).unwrap_or_else(|e| panic!("{command}: {e}"));
+        assert_ne!(statuses(&conn), before, "{command}");
+
+        // The second: the doubtful one given up first. This one is then the
+        // last copy, and is refused as one, whose own words name a new copy.
+        let conn = world(&["OTHER-VOL"]);
+        retire(&conn, "OTHER-VOL").expect("L6-CART is sound");
+        let said = run(&conn).expect_err("the last copy").to_string();
+        assert!(said.contains("LAST eligible copy"), "{command}: {said}");
+
+        // Brought back itself, its copies elsewhere sound: it goes.
+        let conn = world(&["L6-CART"]);
+        run(&conn).unwrap_or_else(|e| panic!("{command}: {e}"));
+
+        // Both brought back: giving the other up first is no way out, and
+        // is not offered. A copy found on a tape written since is.
+        let conn = world(&["L6-CART", "OTHER-VOL"]);
+        let said = run(&conn).expect_err("both in doubt").to_string();
+        assert!(
+            !said.contains("tapectl volume retire OTHER-VOL")
+                && said.contains("tapectl catalog rebuild --from-volume --device <DEVICE>"),
+            "{command}: {said}"
+        );
+        let other = retire(&conn, "OTHER-VOL")
+            .expect_err("circular")
+            .to_string();
+        assert!(other.contains("is in doubt"), "{other}");
+        conn.execute_batch(
+            "INSERT INTO volumes (label, backend_type, backend_name, media_type,
+                                  capacity_bytes, status)
+                 VALUES ('LATER', 'lto', 'lto0', 'LTO-6', 2500000000000, 'sealed');
+             INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+                 SELECT stage_set_id, snapshot_id, last_insert_rowid(), 'completed'
+                   FROM writes LIMIT 1;",
+        )
+        .unwrap();
+        run(&conn).unwrap_or_else(|e| panic!("{command}: {e}"));
+        retire(&conn, "OTHER-VOL").expect("LATER is sound");
+    }
+
+    #[test]
+    fn volume_retire_refuses_the_last_copy_not_in_doubt() {
+        holds("volume retire", |c| retire(c, "L6-CART"));
+    }
+
+    #[test]
+    fn volume_compact_finish_refuses_the_last_copy_not_in_doubt() {
+        holds("volume compact-finish", |c| {
+            crate::volume::recovery::compact_finish(c, &Config::default(), "L6-CART", true)
+                .map(|_| ())
+        });
+    }
+
+    #[test]
+    fn cartridge_retire_refuses_the_last_copy_not_in_doubt() {
+        holds("cartridge retire", |c| {
+            cartridge_retire(c, &Config::default(), "BC-RET", None, true, yes())
+        });
+    }
+
+    #[test]
+    fn cartridge_mark_erased_refuses_the_last_copy_not_in_doubt() {
+        holds("cartridge mark-erased", |c| {
+            cartridge_mark_erased(c, &Config::default(), "BC-RET", true, yes())
+        });
+    }
+
+    /// Marking a unit tape-only is what permits deleting its source: with
+    /// every policy met, copies that rest on a volume the import brought back
+    /// are still asked about, in the give-up family's words; where every copy
+    /// does, it is refused, and no flag answers that.
+    #[test]
+    fn mark_tape_only_asks_about_copies_in_doubt_and_refuses_when_all_are() {
+        let mut met = Config::default();
+        met.defaults.min_copies = 1;
+        met.defaults.min_locations = 0;
+        met.compaction.tape_only_safety_multiplier = 1;
+        let mark = |c: &Connection, yes| unit_mark_tape_only(c, &met, "unitA", yes, false);
+        let some = "copies of this unit that may not be there: v1 on volume \"OTHER-VOL\" \
+                    (retired in the catalog the import replaced)";
+        let every = "every copy of unit \"unitA\" is on a volume an import not settled brought \
+                     back, and may not be there: v1 on volume \"L6-CART\" (retired in the \
+                     catalog the import replaced), volume \"OTHER-VOL\"";
+        for (returned, says, not) in [
+            (&["OTHER-VOL"][..], some, "every copy"),
+            (&["L6-CART", "OTHER-VOL"], every, "non-interactive session"),
+        ] {
+            let conn = world(returned);
+            let said = mark(&conn, false).expect_err("it asks").to_string();
+            for part in [
+                "the catalog was imported on",
+                "the import is not settled",
+                "tapectl db settle-import",
+                says,
+            ] {
+                assert!(said.contains(part), "{returned:?}: {part}\n{said}");
+            }
+            assert!(!said.contains(not), "{returned:?}: {said}");
+            assert_eq!(status_of_unit(&conn, "unitA"), "active");
+            // Of some copies it asks; of every one it refuses, flag or not.
+            if returned.len() == 1 {
+                mark(&conn, true).unwrap();
+                assert_eq!(status_of_unit(&conn, "unitA"), "tape_only");
+            } else {
+                let still = mark(&conn, true).expect_err("no flag").to_string();
+                assert_eq!(still, said);
+                assert!(said.contains("not by --force, not by --yes"), "{said}");
+                assert_eq!(status_of_unit(&conn, "unitA"), "active");
+            }
+            // Settled, there is nothing to ask.
+            let conn = world(returned);
+            settle_imports(&conn).unwrap();
+            mark(&conn, false).unwrap();
+        }
+
+        // An import that brought back no copy of this unit asks nothing;
+        // one that was compared with nothing cannot say so.
+        let conn = world(&[]);
+        mark(&conn, false).unwrap();
+        let conn = world(&[]);
+        let record = ImportRecord {
+            compared: false,
+            detail: "there was no catalog here to replace".into(),
+            newest_record: None,
+            replaced_newest_record: None,
+            returned: vec![],
+        };
+        record_import(&conn, "S1", "/b/older.db", &record).unwrap();
+        let said = mark(&conn, false).expect_err("not known").to_string();
+        assert!(
+            said.contains("may be no copy any more (there was no catalog here to replace)"),
+            "{said}"
+        );
+        mark(&conn, true).unwrap();
+    }
+
+    /// A version whose every copy is in doubt beside one with a sound copy:
+    /// the unit has a copy, so it asks, and names the version. Released, that
+    /// sound copy counts for nothing here, and it is refused.
+    #[test]
+    fn mark_tape_only_asks_while_another_version_has_a_sound_copy() {
+        let mut met = Config::default();
+        met.defaults.min_copies = 1;
+        met.defaults.min_locations = 0;
+        met.compaction.tape_only_safety_multiplier = 1;
+        let mark = |c: &Connection, yes| unit_mark_tape_only(c, &met, "unitA", yes, false);
+        let conn = world(&["L6-CART", "OTHER-VOL"]);
+        conn.execute_batch(
+            "INSERT INTO snapshots (unit_id, version, snapshot_type, status, source_path)
+                 SELECT unit_id, 2, 'full', 'current', source_path FROM snapshots LIMIT 1;
+             INSERT INTO stage_sets (snapshot_id, status, slice_size, num_slices)
+                 SELECT MAX(id), 'staged', 1, 0 FROM snapshots;
+             INSERT INTO volumes (label, backend_type, backend_name, media_type,
+                                  capacity_bytes, status)
+                 VALUES ('SOUND', 'lto', 'l', 'LTO-6', 1, 'sealed');
+             INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+                 SELECT (SELECT MAX(id) FROM stage_sets), (SELECT MAX(id) FROM snapshots),
+                        (SELECT MAX(id) FROM volumes), 'completed';",
+        )
+        .unwrap();
+        let said = mark(&conn, false).expect_err("it asks").to_string();
+        for part in [
+            "non-interactive session",
+            "every copy this catalog knows of a version may not be there: v1 on volume",
+        ] {
+            assert!(said.contains(part), "{part}\n{said}");
+        }
+        conn.execute(
+            "UPDATE snapshots SET status = 'reclaimable' WHERE version = 2",
+            [],
+        )
+        .unwrap();
+        let said = mark(&conn, true).expect_err("no flag").to_string();
+        assert!(said.contains("every copy of unit \"unitA\""), "{said}");
+    }
+
+    /// The one sound copy given up while the prompt waited: the refusal is
+    /// read again where the change commits (ADR-0012 item 331).
+    #[test]
+    fn mark_tape_only_reads_the_import_again_before_it_commits() {
+        let conn = world(&["OTHER-VOL"]);
+        let plan =
+            crate::destructive::unit::plan_mark_tape_only(&conn, &Config::default(), "unitA")
+                .unwrap();
+        conn.execute(
+            "UPDATE volumes SET status = 'retired' WHERE label = 'L6-CART'",
+            [],
+        )
+        .unwrap();
+        let commit = crate::destructive::unit::apply_mark_tape_only(&conn, &plan.change).unwrap();
+        assert!(matches!(commit, crate::destructive::Commit::FloorMoved(_)));
+        assert_eq!(status_of_unit(&conn, "unitA"), "active");
+    }
+
+    /// Runbook C to its end: the kit's catalog imported into the home `init`
+    /// has just made, which cannot say whether a volume of the kit was given
+    /// up since. `unit mark-tape-only` and `volume retire` of what may be the
+    /// last real copy, at a floor of 1, both ask; once the import is settled
+    /// neither does.
+    #[test]
+    fn after_runbook_c_giving_up_the_last_real_copy_asks() {
+        let mut met = Config::default();
+        met.defaults.min_copies = 1;
+        met.defaults.min_locations = 0;
+        met.compaction.tape_only_safety_multiplier = 1;
+        let tmp = tempfile::tempdir().unwrap();
+        let kit = tmp.path().join("catalog.db");
+        let (conn, _, _) = cartridge_retire::setup(true);
+        conn.execute("UPDATE volumes SET status = 'sealed'", [])
+            .unwrap();
+        conn.execute("VACUUM INTO ?1", [kit.to_str().unwrap()])
+            .unwrap();
+        for settled in [false, true] {
+            let paths = crate::config::TapectlPaths::new(tmp.path().join(format!("h-{settled}")));
+            paths.ensure_dirs().unwrap();
+            drop(crate::db::open(&paths.db_file).unwrap());
+            crate::db::maintenance::db_import(
+                &paths,
+                kit.to_str().unwrap(),
+                false,
+                &mut |_: &str, _: &[String]| Ok(()),
+            )
+            .unwrap();
+            let conn = crate::db::open(&paths.db_file).unwrap();
+            if settled {
+                settle_imports(&conn).unwrap();
+                unit_mark_tape_only(&conn, &met, "unitA", false, false).expect("nothing to ask");
+                volume_retire(&conn, &met, "L6-CART", Globals::default()).expect("nor here");
+                continue;
+            }
+            let marking = unit_mark_tape_only(&conn, &met, "unitA", false, false);
+            let retiring = volume_retire(&conn, &met, "L6-CART", Globals::default());
+            for (what, asked) in [("mark-tape-only", marking), ("retire", retiring)] {
+                let said = asked.expect_err(what).to_string();
+                for part in [
+                    "refused: non-interactive session",
+                    "the import is not settled",
+                    "what it brought back into service may be no copy any more",
+                ] {
+                    assert!(said.contains(part), "{what}: {part}\n{said}");
+                }
+            }
+            // It asks, and does not refuse.
+            volume_retire(&conn, &met, "L6-CART", yes()).unwrap();
+        }
+    }
+}
+
 mod cartridge_mark_erased_consent {
     use super::*;
     use crate::cli::cartridge::command_tests::cartridge_mark_erased_consent::{
@@ -905,8 +1290,8 @@ pub(crate) mod volume_unretire_inverse {
         refused(&conn, "is erased");
     }
 
-    /// Retired by another path: `cartridge retire`, `volume rewrite`,
-    /// `volume compact-finish`, or with no record at all.
+    /// Retired by another path: `cartridge retire`, `volume compact-finish`,
+    /// `volume rewrite` (until 2.4.0), or with no record at all.
     #[test]
     fn a_volume_retired_by_another_path_is_refused_naming_it() {
         let (conn, _, _) = setup("sealed");
@@ -950,6 +1335,10 @@ pub(crate) mod volume_unretire_inverse {
         )
         .unwrap();
         refused(&conn, "`volume rewrite`");
+        refused(
+            &conn,
+            &format!("`tapectl volume compact-read {LABEL}` stages them again"),
+        );
 
         // No record: a catalog rebuilt from tape keeps no history.
         let (conn, v, _) = setup("sealed");
@@ -1057,7 +1446,7 @@ fn delete_is_refused_while_an_aborted_write_can_be_reconfirmed() {
         "the fixture is a re-confirmable aborted session"
     );
 
-    let msg = snapshot_delete(&conn, "unit1", 1, true, false)
+    let msg = snapshot_delete(&conn, "unit1", 1, true, true, false)
         .expect_err("a re-confirmable write's slices must not be deleted")
         .to_string();
     assert!(
@@ -1087,7 +1476,7 @@ fn delete_is_refused_while_an_aborted_write_can_be_reconfirmed() {
         },
     )
     .unwrap();
-    snapshot_delete(&conn, "unit1", 1, true, false)
+    snapshot_delete(&conn, "unit1", 1, true, true, false)
         .expect("once that tape is given up, the delete goes through");
     assert_eq!(snapshot_rows(&conn, snap_id), 0);
 }

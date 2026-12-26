@@ -65,7 +65,7 @@
 # sudoers line), and tapectl-drive-poll.service gets Nice= and
 # IOSchedulingClass=/IOSchedulingPriority= from the same two knobs. The tape
 # commands are the ones that move or read the tape: volume write, resume, verify,
-# rewrite, compact-write, compact, read-slices, compact-read, init, identify; restore
+# read-slices, compact-read, init, identify; restore
 # unit, file, volume, raw-volume; cartridge erase; collection run; catalog
 # rebuild; drive poll, eject (ADR-0012 items 58 and 196).
 # Everything else runs exactly as before. --tape-nice '' turns the raise off:

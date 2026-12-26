@@ -5917,3 +5917,211 @@ clean (one medium, the rest low or nit). The coordinator put six questions to th
        path under `--no-file-check` again; the script of an older tape, going on from this one's list,
        judges a folder or link by its being there; tapectl's own root step only warns when its tar is
        killed, and its "Run again without --no-file-check" does not name `--overwrite`.
+369. **Review round 16; Q-PIN5, Q-IMP, Q-CON.** (2026-12-22; the CTO ratified all three.)
+     - **The round:** eight finders over the whole code, each finding then put to a verifier told to
+       refute it. About 50 defects, none refuted, none called a release blocker. Not a clean round, so
+       another follows the fixes.
+     - **Q-PIN5:** yes. RESTORE.sh and File 1 (LTO-8, LTO-6) move once more, beyond item 368's "final
+       move", for the three false COMPLETEs, the smaller RESTORE.sh findings and File 1's four wrong
+       statements. File 0, RECOVERY.md and the recorded tapes do not move. Made in one
+       commit, 7024a17f, after item 370's additions: RESTORE.sh sha256 `57a841d9`, File 1 `3e10a038`
+       (LTO-8) and `a9173d0e` (LTO-6).
+     - **Q-IMP:** yes. (a) `db import` lists, before it replaces a catalog it can open, every volume the
+       import would return to service. (b) `catalog rebuild` compares a tape's file list with the
+       catalog's for the same version; where they differ the tape is no copy of that version, the
+       conflict is named, exit 1. The rebuild compares the two versions' counts
+       and the tape's file list with the catalog's rows, both ways: kind, size, link target, sha256 (the
+       unit's own dotfile by kind alone). SAME is recorded as before. DIFFER, and UNKNOWN (a hash that is
+       missing with a moved time, or a list that one side lacks), get no stage set, no write and no file
+       row, so such a tape is never counted as a copy; the rest of it rebuilds. Each leaves a mark on the
+       volume, which `audit` names until the volume is given up or a later rebuild finds the version the
+       same. `volume retire`, `volume compact-finish`, `cartridge retire` and `cartridge mark-erased` state
+       an open mark as a Tier 2 fact; `cartridge erase` erases only what is given up already.
+     - **Q-CON:** yes to five. `volume rewrite --resume` that wrote nothing is not `completed` in JSON;
+       `volume resume --json` and `collection run --json` carry a short seal's ending keys; a file whose
+       mtime moved after the snapshot is DIRTY on a version's first stage too (exit 0 to 2);
+       `snapshot mark-reclaimable` refuses a purged version (0 to 2); a restore that ends whole applies
+       the root's recorded metadata though a tar run ended non-zero (a broader reading of item 303).
+     - **Built without a ruling (told to the CTO):** `cartridge erase` frees a
+       serial-less row whose volume is given up; `collection run` stopped after its batch was staged names
+       the write; the setup and status commands carry `--home` when it was given; exit 0 to 2 for a barcode
+       that is another row's chip serial and for a bad label in `volume import`; `collection sync`
+       refuses a nested unit (a warning, exit 1) and names the `unit_depth` that ends it; `stage create`'s cleanup removes only what its run made;
+       two items of item 368's filed list, carried by the pin move.
+     - **Filed, not built:** WP-4, a seal block with no filemark (a crash between the two) blocks
+       `volume resume` (from reading); WP-13, one unit's stage failure ends `collection run`, as
+       documented; ARCH-1 to ARCH-8, after the release; WP-14's third
+       bullet; a scoped `stage clean --force`; `cartridge unretire`'s next step.
+     - **Filed:** `collection status` counts Never Archived units as under-copied and `status` does not: two definitions, each tested; one of them changes a JSON value (#762).
+     - **Proof:** with item 371's, at 925a9fff.
+370. **The comprehensive review of 2026-12-22; the stop rule; what goes in before 2.5.0.** (2026-12-23; the
+     CTO's words: "Ratify Q 1, 2, 3, 4. Q5 I think we should just go for that before the version cut, q6
+     ignore this threat as temporary".)
+     - **The review:** seven lenses (design, schema, UX, crypto bugs, I/O bugs, gaps, pragmatic use) and two
+       verifiers; 30 claims tested, 24 confirmed, 6 partly true, none refuted
+       (`docs/audits/2026-12-22-comprehensive-review.md`). Its verdict: the archive is sound (format,
+       pipeline, crypto, catalog durability); the way to production is not.
+     - **Q1, the stop rule (amends item 346):** the fixes in progress are finished, then ONE bounded review
+       pass. Only three classes of finding block the release: (1) a false COMPLETE, or a copy counted that
+       is not there; (2) a state with no way out; (3) a sound tape refused. After the pin move of item 369,
+       RESTORE.sh and File 1 change only for a sound tape restored wrong, or for what the drill finds.
+     - **Q2:** two File 1 corrections ride item 369's pin move, text only: "When no envelope reads" gives
+       the last resort (the front index, a key, `age`, `tar`), held by `tests/file1_as_written.rs` on the
+       recorded 2.2.0 tape and run with the real age in CI's heir job; and the sentence "same uuid and
+       version = same content" is corrected. A slice of a unit continued from another tape carries no uuid,
+       so File 1 tells such slices by position, not by uuid.
+     - **Q3, into 2.5.0 with no new flag, JSON key or exit code:** one "no drive answers" message (U1); one
+       fix per missing copy in `audit --action-plan` (U3); tar's own error line in the refusal (IO-4);
+       `stage create`'s quadratic last step (IO-2); a line when a command's health sweep found a drive
+       alert (IO-1); `first-run.sh` step 13 never defaults to a sealed label (FR-1) and step 7 waits for
+       the word `written` (FR-2), asked again on a re-run that was stopped at the question; `--locked` in
+       the build line; the pings and the drill's pass criteria in `docs/handoff.md`; a home with keys and no
+       catalog is told `db import` first (P-3).
+     - **Q4, the drill:** a second person restores from the paper alone; one tape is read in a second drive
+       (#549); `docs/before-tape-only.md` is ticked before any unit becomes tape-only. Until then the
+       originals stay on disk. The page asks four copies at the default 2x multiplier.
+     - **Q5, against the recommendation:** the deeper changes are built BEFORE 2.5.0 is cut, not after the
+       drill. Ruled piece by piece the same day ("are there any downsides ... if not, accept them. if so, ask
+       them and explain"; then "accept q1,5,8" and, on the last, "agree, remove it now"):
+       migration 002, additive only, with mtimes to the nanosecond and `db backup` exit 0 when only its event
+       fails; the import mark with `db settle-import`, an audit check and a `status` line, AND the last-copy
+       floor refuses (in `coverage::versions_at_stake`, with no `--force`) when the only other copies are on returned, unsettled volumes; the rebuild-conflict mark
+       moves into the same table; `db fsck` judges the catalog's own invariants (exit 1) and `--repair` asks;
+       `audit` checks each key file (a wrong key a violation, a missing one a warning, no off switch: every
+       private key stays on the host); the extra facts on tape with ONE `MANIFEST.toml` pin; every slice
+       decrypted once at staging (`pass_budget` stage pin 3 to 4; asked again if staging slows by more than a
+       tenth); the dump reader waits for 2.5.1; the first cut of the command surface and the layered help
+       (amends 209, 211, 339 RV-5); exit codes and JSON keys stable within 2.x; `volume rewrite` removed
+       before the tag (amends 365 Q24), the by-hand way on the same cartridge proven on mhvtl first.
+     - **RESTORE.sh, before the pin:** three changed refusals accepted (a restore of several checks every
+       folder and names the short ones before it writes; a folder with only the unit's own file of the list's
+       name is not an earlier run; under `--no-file-check` a listed path the table lacks is INCOMPLETE). Two
+       hints completed first: `--version` in the words after a repair stopped at its end, and those words at
+       two more refusals (review point R1, no longer filed).
+     - **RESTORE.sh, a read that fails is never the end of a list** (class 1; the CTO's "Yes" of 2026-12-24
+       to the pin of this script, the new stops included). The Ubuntu 26.04 leg was red where this host's
+       `rm` wrapper had hidden it: what was left on a damaged-file list was counted by a read whose failure
+       was 0. A sweep that fails one tool or one read at a time then found ten more, most of them older
+       than this item: bash's `read` ends a loop on a read error as at end of file (the unit loop, the row
+       loops, `--verify`: PASSED on a tape with two bad slices), `own_list` took a list it could not read
+       for another restore's, and a slice `tail` or `cat` could not read back was a file tar never got.
+       Each ended in COMPLETE, PASSED or "whole" over missing files, or left a damaged file off its list;
+       each now ends the run (`rows_read`, `own_list`'s status 2, `only_unread`, which knows a stopped
+       reader by SIGPIPE or by the words "Broken pipe" of GNU, uutils and BusyBox). Nothing changes on a run
+       where every read succeeds: 27 kinds of restore gave the same output and tree before and after.
+       By reading only: the clean-up of a stopped run (`scrub_inflight`).
+     - **`tapectl unit remove`** (new): a unit no tape holds, Tier 2, never a file of the source.
+     - **`init` and `setup`** refuse a home with key files and no catalog.
+     - **Q6:** the development machine's access to home2 is temporary; the threat model does not change.
+     - **The three rules left out of `db fsck`:** a sticker that is another cartridge's chip serial, a sealed
+       volume with no seal date, and a volume and its cartridge in two places. Ordinary commands make all
+       three, so each would have failed a sound catalog, and the daily backup with it.
+     - **`key_files`, narrower than designed:** a missing private half is named only where the catalog
+       recorded that this home wrote it (from 2.5.0); a key rotated out that no tape in service is sealed to
+       is not named, since rotating is the way out of a lost file. The escrow key is left out.
+     - **`volume rewrite` removed:** its two tables go in migration 002, an unfinished one leaving an event;
+       the JSON key `held_by_pending_rewrite` goes with it. On the same cartridge the way is by hand, and is
+       a scenario of the lifecycle suite (`in-place-compaction`).
+     - **On tape, "not recorded" is never guessed:** a tape states a version's day, what it left out and the
+       tapectl that staged it only where the writer's catalog recorded them. A version snapshotted before
+       2.5.0 and staged anew by it states the tapectl alone. `staged_at` and `tar_command` go to the on-tape
+       `catalog.db` only beside a `tapectl_version`, because rebuilds up to 2.4.0 invented `staged_at`.
+     - **Every slice decrypted at staging (Q10):** in memory, from the same blocks that go to the slice's
+       file, on one thread for the stage; a slice that does not come back as its cut is removed and the stage
+       fails. `decrypt_proof` names the keys whose files opened every slice; the escrow key's never can, its
+       secret being on paper. A key file that is another key refuses the stage before the source is read, the
+       operator's for every tenant. `pass_budget`'s stage pin moved 3 to 4 in that commit. **Cost, release
+       build, 4 GiB in 4,003 files, eight pairs run in turn, a settled disk:** 5.1% more time on the mean,
+       7.6% on the median, single pairs from 4% less to 16% more; under the tenth at which the CTO was to be
+       asked. A first five pairs, one of them spoilt by a cold start, agree (6% over the other four).
+     - **The one bounded review (Q1), at 7482f74b:** three reviewers (the catalog and copies; staging, tape and
+       restore; the operator's way through), the three classes only. Five findings, each run or read back in
+       the code, all built with a failing test; no further round.
+       (a) `db import` over a catalog that never held the backup's volumes (runbook C: `init`, then the
+       import) was recorded as compared, "none came back": a tape erased since counted again and, at a floor
+       of one, the last real copy could be given up unasked. A volume the replaced catalog has no row for now
+       makes the import "not compared in full", and names it.
+       (b) `key rotate` and `tenant reassign` advised `stage clean --force` for a set whose source was gone.
+       They advise it only where the version can be staged again.
+       (c) `snapshot mark-reclaimable` and `report reclaimable` trusted a superseding version whose copies all
+       came back with an unsettled import. It is a blocker, so the command asks.
+       (d) `catalog rebuild` refused a whole sound tape that holds two stagings of one version, which
+       compacting two copies onto one tape makes (since 1.1.0). A block is matched by its ciphertext first,
+       and by the volume only when the set is no other block's of that tape. tapectl's restore picks the
+       staging the tape holds whole.
+       (e) A rebuild after `snapshot purge` called the sound tape a conflict and advised retiring it. A purged
+       version is judged by its figures and stays purged.
+     - **Filed from it:** RESTORE.sh takes the later of two stagings of one version, so where a tape holds the
+       earlier whole and the later as a range it asks for other tapes (never a mix, never COMPLETE over a
+       gap); `stage clean`'s line that names `--force` does not say the slices may be the only copy; after a
+       settled import `audit` may name the good tape as a compaction candidate; a purged version whose size
+       alone differs is not marked.
+     - **Built under the three-class rule after the last reviews:** an empty version staged twice is the
+       same on its second tape (it read `unknown` for ever); a path only the catalog's version lists is a
+       difference; a refused and a merged mark say how they end; `volume compact-finish --json` carries
+       `version_conflicts`.
+     - **Taken out again:** `status` and `audit` no longer name a folder inside a `tape_only` unit (they
+       named it beside `collection sync`, which refuses it). New content under a tape-only unit's folder
+       is archived by `snapshot create` and `stage create` on that unit, and nothing names it. Filed.
+     - **Filed, not built (the script is frozen):** RESTORE.sh R2 (a refusal where every unit is whole has no closing sentence), R3 (the
+       folder check runs under `--no-file-check`), R4 (`kill -9` during the check leaves a read-only
+       folder writable), R5 (File 1 does not say tar may be silent after a gap), N1-N7 of
+       the last review; and from the sweep, one folder's permissions, never a file's bytes: a `tar --version`
+       that fails leaves tar without its permission options (the run says it does not know this tar), a
+       `chmod` that fails as the run ends leaves a read-only folder writable; a `tar.room` that cannot be
+       removed makes the run wait up to ten minutes and end INCOMPLETE. From the review itself: C-2, C-4, C-6, IO-5, P-10, U2, G5, DA-7.
+       From the catalog work: slices left on disk by a stop between `unit remove`'s commit and its delete;
+       a stray file in `keys/` sets off the `init` refusal; the lost-catalog message for an X25519 escrow or
+       `--no-escrow`; after a compaction whose destination sealed short, "still staged" may be said of slices
+       the release took; `stage clean` and the automatic release count returned volumes as copies;
+       `--repair --dry-run --json` puts the rows on stderr only; `stage create --json` and `collection status
+       --json` give `[]` for a left-out list that is not recorded.
+     - **Proof:** with item 371's, at 925a9fff. The final RESTORE.sh (`57a841d9`) in the Ubuntu 26.04 container
+       as uid 1000, with the real age: 457 passed, 0 failed (2026-12-24, at 161318e4).
+371. **The comprehensive review of 2026-12-25; the owner's ten answers.** (2026-12-25; the owner's words:
+     "Ratify both", then "Ratify all except defer second drive indefinitely,", then "Q9 yes".)
+     - **The review:** seven lenses and two verifiers over 1dd8a505; 32 points tested, 29 confirmed, 3 partly
+       true, none refuted (`docs/audits/2026-12-25-comprehensive-review.md`). Four were of item 370's
+       blocking classes.
+     - **The four, built with a failing test each:** `restore --overwrite` wrote through a file's other names
+       (below); `db import` brought back, unsaid, a warehouse deposit removed since the backup, and a tape's
+       older place; `unit remove`'s and `audit`'s words led to deleting staged slices that were the only
+       copy. One judgement now says "may be the only copy" (`src/policy/only_copy.rs`), and every command
+       that deletes such slices or names the deletion says it, the write first.
+     - **Built without a ruling (told to the owner):** `first-run.sh` never walks past an unconfirmed escrow
+       secret; a secret key given where a key file belongs is refused and never repeated, in an old log's
+       line too; a symbolic link that leads elsewhere is DIRTY (exit 0 to 2); `snapshot delete` refuses while
+       a stage of that version runs (0 to 2); an answer typed after a Ctrl-C is not consent; an import's way
+       on begins with the rebuilds; `unit remove` no longer reads the file records once per path;
+       `mark-tape-only` says that no command undoes it; the drill's text in two parts.
+     - **The morning's two:** `catalog locate`'s budget is pinned at no full scan; `unit mark-tape-only`
+       refuses, with no `--force`, where every copy came back with an unsettled import.
+     - **Q1, `--overwrite` replaces and never writes into a file** (volume-format-v3 7.1, `restore unit` and
+       `restore volume`). tar gets neither its `--overwrite` nor `--keep-old-files`. An ordinary user
+       can now replace a read-only file and restore into a folder without owner write. No tape byte moves.
+     - **Q2:** the candidate writes and restores one small tape on home2's real drive before the tag (home2's
+       hold is lifted for that alone), and part 1 of the drill passes on copy 1 before L6-0002 is erased
+       (amends item 268's order).
+     - **Q3, against the recommendation:** no second drive is bought; #549 is put off without a date.
+       **Q9:** the line of `docs/before-tape-only.md` that asks for one stays, so no unit becomes tape-only
+       and the originals stay on disk until a tape has been read in a second drive. The drill runs with the
+       one drive there is.
+     - **Q4:** no review round and no feature until the drill's result; the automatic suites go on.
+     - **Q5:** a third recorded tape, `recorded-2.5.0`, before the tag: two tapes with one unit across them,
+       and a file a pattern left out. `scripts/record-recorded-tape.sh` makes both.
+     - **Q6:** `TAPECTL_WARNINGS_HEALTHCHECK_URL`, a second check of the weekly audit, red on warnings and on
+       violations until the audit is clean. A warning is still no failure, and the run's result is as it was.
+     - **Q7:** `stage clean --force` and `snapshot delete --force` ask where they delete what may be the only
+       copy; `--yes` answers; with neither they delete nothing (0 to 2).
+     - **Q8, for 2.5.1:** `unit mark-active`; `setup` waits for the escrow secret; a plan after a lost tape;
+       reading the envelopes back; `location rename`; a test of the static program; the dump reader; the
+       rest of the review's list.
+     - **Proof:** at 925a9fff (2026-12-26). GitHub's CI green, the heir suites with the real age. The full suite
+       on the development machine at 881e0b1a, whose program is the same: 6,084 passed; 5 tests with a
+       stand-in `rm` failed only under that shell's `rm` wrapper, and pass in CI. On mhvtl: the gate 85
+       of 85 (run-20261225-235707), first-run re-entry 35 checks, the upgrade from v2.4.0 30, the
+       lifecycle suite 453 passed, 17 skipped, 0 failed, all GREEN. In the Ubuntu 26.04 container as uid
+       1000, with the real age: 468 passed, 0 failed (heir_restore 291, heir_restore_s6 123,
+       file1_as_written 20, heir_orphans 4, the recorded tapes 8, 12 and 10). The recorded pair was
+       written at 881e0b1a. Each new test was seen to fail on the code before its fix. Not yet run: the
+       real-drive test of Q2.

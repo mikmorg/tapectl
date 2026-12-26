@@ -120,7 +120,9 @@ because tape punishes surprises.
   tape short, and the slices it did not write stay staged for the next cartridge. If
   the drive hits the physical end of tape anyway, the write aborts cleanly and leaves
   an unsealed tape. It never salvages a partial tape.
-  [`volume plan`](cli/volume.md#tapectl-volume-plan) shows you the same arithmetic:
+  [`volume plan`](cli/volume.md#tapectl-volume-plan) shows you the same arithmetic. Its
+  `estimated tapes` is all the copies' bytes over one tape; two copies never share a
+  cartridge, so the two copies below take two:
 
   ```text
   $ tapectl volume plan
@@ -214,18 +216,13 @@ stage, restore, and count copies of. Every unit belongs to exactly one tenant.
 A unit cannot sit inside another unit: `unit init` and `snapshot create` both
 refuse nested units.
 
-[`unit init`](cli/unit.md#tapectl-unit-init) registers one directory, and
-[`unit init-bulk`](cli/unit.md#tapectl-unit-init-bulk) registers each immediate
-subdirectory of a parent (hidden directories are skipped):
+[`unit init`](cli/unit.md#tapectl-unit-init) registers one directory. For a folder
+whose every subfolder is to be a unit, make it a [collection](#collection) instead:
+`collection sync` registers what is there now and what is added later.
 
 ```text
 $ tapectl unit init /media/family/letters --tenant family --tag letters
 unit "family/letters" initialized (id=1)
-
-$ tapectl unit init-bulk /media/family/photos --tenant family --tag photos
-  ok: /media/family/photos/2020-garden (id=2)
-  ok: /media/family/photos/2019-italy (id=3)
-2 units created, 0 skipped
 ```
 
 **How names are made.** Unless you pass `--name`, the unit's name is its
@@ -482,7 +479,7 @@ the factory, and no drive can use it again.
   session finishes and the readback confirm passes. It is then never written
   again: there is no append. A later `volume write` to a sealed label is refused,
   and no flag overrides that. The cost is that a half-full tape stays half-full.
-  Batch your writes, and use `volume compact` later to consolidate underused
+  Batch your writes, and [compact](operator-guide.md#compaction) later to consolidate underused
   tapes. The rule's benefit is that every claim about a sealed tape is a claim
   about an object that can no longer change, which is the simplest thing to hand
   to an heir. See [ADR-0003](adr/0003-sealed-volumes-immutable-no-append.md).
@@ -602,12 +599,13 @@ Marking a unit **tape-only**
 say "the tapes are now the only copy, and I may delete the disk copy". Because
 that is irreversible in practice, the command is gated:
 
-- A unit that was **never archived** (it has no snapshot at all) is refused
-  outright. No flag overrides this. The check reads the unit's directory, so
-  it works only while that directory is still at the unit's recorded path. If
-  the directory has moved or is gone, a never-archived unit falls through to
-  the four facts below, and its zero copies become a shortfall that `--force`
-  or `--yes` confirms. Check `snapshot list` before you confirm.
+- A unit that **no tape holds** is refused outright, and no flag overrides
+  this: not `--force`, not `--yes` (ADR-0008 Tier 3). That is a unit never
+  archived, one snapshotted or staged but never written, one whose every copy
+  is on a volume that is retired, erased or quarantined, and one whose only
+  copies are of versions given up (`reclaimable` or `purged`). The check reads
+  the catalog, so it holds whether or not the unit's directory is still at its
+  recorded path. The refusal names the write to make first.
 - A unit whose policy cannot be resolved (for example, a malformed dotfile) is
   refused. The gate does not guess at a policy.
 - Otherwise the command checks the unit against four facts: its copies against
@@ -756,13 +754,13 @@ The commands that take a copy out of service (`volume retire`,
 `volume compact-finish`, `cartridge retire` and `cartridge mark-erased`) also
 have a floor. Removing the last eligible copy of a live version is refused
 outright, and no flag reaches it. `unit mark-tape-only` and
-`snapshot mark-reclaimable` remove no copy, so they have no such floor. With
-consent, `unit mark-tape-only` marks a unit that has no copy on tape.
-`snapshot mark-reclaimable` releases a version even when the newer version
-that replaces it has no eligible copy. Their hard stops are different: a unit
-that was never archived is refused outright while its directory is still at
-its recorded path, and a version with no newer current version needs an
-explicit `--force`. See
+`snapshot mark-reclaimable` remove no copy, so their hard stops are different.
+`unit mark-tape-only` refuses a unit that no tape holds, whatever the flags,
+and one whose every copy is on tapes that a `db import` not yet settled brought
+back; once one other tape holds it, a shortfall below the floor is a question that consent
+answers. `snapshot mark-reclaimable` releases a version even when the newer
+version that replaces it has no eligible copy, and a version with no newer
+current version needs an explicit `--force`. See
 [Tape-only units](#tape-only-units),
 [Snapshot and Version](#snapshot-and-version) and
 [ADR-0008](adr/0008-destructive-consent-tiers.md).
@@ -876,7 +874,6 @@ stateDiagram-v2
     created --> reclaimable : snapshot mark-reclaimable
     staged --> reclaimable : snapshot mark-reclaimable
     reclaimable --> purged : snapshot purge
-    purged --> reclaimable : snapshot mark-reclaimable (status only)
     created --> [*] : snapshot delete
     staged --> [*] : snapshot delete (needs --force while its slices are staged; refused while a write session holds them)
 ```
@@ -894,9 +891,10 @@ way out of `current`, and only you set it.
 [`snapshot mark-reclaimable`](cli/snapshot.md#tapectl-snapshot-mark-reclaimable)
 also takes a version that never reached a tape (`created` or `staged`), under
 the same gate as a current one (see [Snapshot and Version](#snapshot-and-version)).
-It refuses only a version that is already `reclaimable`. Given a `purged`
-version, it sets the status back to `reclaimable`, but the per-file rows stay
-deleted.
+It refuses a version that is already `reclaimable`, and a `purged` one: a
+purged version stays purged, since its file list is gone and nothing is left
+to release (2.5.0; before, the status went back to `reclaimable` and the
+version then listed as empty).
 
 [`snapshot delete`](cli/snapshot.md#tapectl-snapshot-delete) removes a snapshot
 that has no completed write to any volume, and refuses one that has. It goes by

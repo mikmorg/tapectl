@@ -31,18 +31,22 @@ use std::ffi::OsString;
 use anyhow::{bail, Context};
 
 use cli::{Cli, Commands, ConfigCommands, Globals};
-use config::{Config, TapectlPaths};
+use config::Config;
 
 fn main() {
     // Review 15 delta w2-core-1: whether stdout is a terminal is decided
     // here, before any write, and kept: asked after a hangup it says no.
     tapectl::output::stdout_is_terminal();
+    // Review 17 U1: this is the program, and its device paths are real
+    // drives': one with no node is a drive that is off, said in one line at
+    // a command's first touch of it.
+    tapectl::tape::drive_identity::the_program_drives_real_drives();
     let args: Vec<OsString> = std::env::args_os().collect();
     // ADR-0012 item 212 (OQ7): under `--json` every error is one JSON
     // document on stdout, those raised before clap has parsed the line
     // included, so whether it was asked for is read from the line first.
     let json = cli::json_requested(&args);
-    // The grouped top-level help (ADR-0012 item 211) is `cli::command()`'s.
+    // The layered help (ADR-0012 item 211) is `cli::command()`'s.
     let cli = match cli::try_parse_from(&args) {
         Ok(cli) => cli,
         Err(err) => {
@@ -350,7 +354,7 @@ fn run(
     } = cli.command
     {
         return cmd_init(
-            &paths,
+            &home,
             operator.as_deref(),
             no_escrow,
             escrow_public_key.as_deref(),
@@ -601,8 +605,9 @@ fn run(
     // `.foreign_key_check()`'s whole-database check abort `migrate()` the
     // instant any pending migration carrying it runs (003/012/013/017),
     // which otherwise made `db::open` fail for every command — including
-    // `db fsck --repair`, the one command that can fix it. Only that exact
-    // invocation, and only for this named, repairable condition (never a
+    // `db fsck --repair`, the one command that can fix it. Only `db fsck`,
+    // with it or without (which shows what is wrong and writes nothing),
+    // and only for this named, repairable condition (never a
     // generic migration failure — see `db::migrate`), is let in through
     // `db::open_for_repair`, a connection that never calls `migrate()`.
     let conn = match db::open(&paths.db_file) {
@@ -611,7 +616,7 @@ fn run(
             if matches!(
                 cli.command,
                 Commands::Db {
-                    command: cli::DbCommands::Fsck { repair: true }
+                    command: cli::DbCommands::Fsck { .. }
                 }
             ) =>
         {
@@ -689,7 +694,14 @@ fn run(
         } => {
             // 0 clean, 1 warnings, 2 violations — its ERRORS exit 70
             // (`cli::error_contract`, issue #408), so 2 is only ever a verdict.
-            let exit_code = cli::audit::run(&conn, &cfg, unit.as_deref(), action_plan, cli.json)?;
+            let exit_code = cli::audit::run(
+                &conn,
+                &cfg,
+                &paths.keys_dir,
+                unit.as_deref(),
+                action_plan,
+                cli.json,
+            )?;
             exit_if_nonzero(exit_code);
         }
         Commands::Report { ref command } => {
@@ -723,7 +735,7 @@ fn run(
 
 /// `tapectl init` — bootstrap everything.
 fn cmd_init(
-    paths: &TapectlPaths,
+    home: &startup::Startup,
     operator_name: Option<&str>,
     no_escrow: bool,
     escrow_public_key_arg: Option<&str>,
@@ -735,9 +747,11 @@ fn cmd_init(
         dry_run,
         ..
     } = globals;
+    let paths = &home.paths;
     if paths.is_initialized() {
         bail!("tapectl is already initialized at {}", paths.home.display());
     }
+    startup::refuse_a_lost_catalog(home)?;
 
     // #139: parse a supplied --escrow-public-key before any side effect below
     // (directories, config, database) so a bad value leaves nothing behind —
@@ -773,20 +787,6 @@ fn cmd_init(
         std::env::var("USER").ok().as_deref(),
         nix::unistd::geteuid().as_raw(),
         tenant::system_uid_min(),
-    )?;
-
-    // #424 review: a key file left in keys/ where the operator's key would be
-    // written is refused here, ahead of the dry-run branch and of every side
-    // effect, so the dry run refuses it too and a refused init leaves no
-    // catalog or config behind (the tenant code repeats the check later).
-    tenant::refuse_stray_key_files(
-        paths,
-        &op_name,
-        if adopted_operator_key.is_some() {
-            tenant::ADOPTED_ALIASES
-        } else {
-            tenant::MINTED_ALIASES
-        },
     )?;
 
     // Issue #538: a config.toml already in the home (restored before `init`

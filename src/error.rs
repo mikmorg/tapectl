@@ -75,8 +75,8 @@ pub const EXIT_CATALOG_BUSY: i32 = 75;
 pub const EXIT_AUDIT_ERROR: i32 = 70;
 
 /// The write family's exit table (ADR-0012, the 2026-10-07 amendment, item
-/// 20; issue #408): `volume write`, `volume resume`, `collection run`,
-/// `volume compact-write` and `volume compact` all exit
+/// 20; issue #408): `volume write`, `volume resume` and `collection run` all
+/// exit
 ///
 /// - 0 sealed and confirmed;
 /// - 2 an error with the medium untouched — refused before anything was
@@ -160,10 +160,11 @@ pub const EXIT_CODE_TABLE: &[ExitCodeRow] = &[
          repaired or not); `collection sync`, `status`, `plan` and `run` (an entry outside any \
          unit, a folder refused, a unit marked missing or refused); `drive poll` (a TapeAlert or \
          an unrecovered error); `drive cleaned` (the cleaning cartridge at or past its rated \
-         life); `unit check-integrity` (a damaged or missing file); `unit init-bulk` and `unit \
-         discover` (a folder refused or failed); `restore raw-volume` (a \
+         life); `unit check-integrity` (a damaged or missing file); `unit discover` (a folder \
+         refused or failed); `restore raw-volume` (a \
          damaged tape, every file named dumped and checked); `catalog rebuild` (a unit's \
-         name or owner disagrees with the catalog's, left as it is)",
+         name or owner disagrees with the catalog's, left as it is, or a version on the tape \
+         is not the catalog's version of that number)",
     ),
     exit_row(
         EXIT_ERROR,
@@ -180,8 +181,7 @@ pub const EXIT_CODE_TABLE: &[ExitCodeRow] = &[
     exit_row(
         EXIT_ERROR,
         "refused, the medium untouched",
-        "the commands that write a tape (`volume write`, `volume resume`, `volume rewrite`, \
-         `volume compact-write`, `volume compact`, `collection run`) and \
+        "the commands that write a tape (`volume write`, `volume resume`, `collection run`) and \
          `cartridge erase`",
     ),
     exit_row(
@@ -413,8 +413,8 @@ pub enum TapectlError {
     /// it never calls `migrate()`, so it is unaffected by this check.
     #[error(
         "database has foreign-key violations that block migration: {0}\n\
-         run `tapectl db fsck --repair` to remove the orphaned rows, then retry the command \
-         that failed."
+         run `tapectl db fsck` to see them, then `tapectl db fsck --repair`, which names what \
+         it would delete and asks before it does, then retry the command that failed."
     )]
     DatabaseNeedsRepair(String),
 
@@ -529,8 +529,8 @@ pub enum TapectlError {
         "volume \"{label}\" is {status} and is not a write target (ADR-0012): only a volume \
          that `volume init` left `initialized` can be written, and a sealed volume is never \
          written again (ADR-0003). `--force` does not apply — this is a fact about the catalog \
-         row, not a risk judgement. To write this cartridge again, run `tapectl volume init \
-         <new-label>` on it; the File 0 check is the consent point (ADR-0010)."
+         row, not a risk judgement. {}",
+        write_target_way_on(.label, .status)
     )]
     VolumeNotWriteTarget { label: String, status: String },
 
@@ -686,6 +686,20 @@ pub enum TapectlError {
     /// The text is the one `volume init` has printed since #152; keep it.
     #[error("no cartridge loaded in {device}")]
     NoCartridgeLoaded { device: String },
+
+    /// No device node is where the drive should be: the drive is switched
+    /// off, unplugged, or at another path (review 17 U1). Raised at a
+    /// command's first touch of the drive, before anything is opened, read
+    /// or recorded (`tape::drive_identity::ensure_drive_answers`), so that a
+    /// drive left off is said one way and not as a configuration error, a
+    /// cartridge with no serial or a bare `os error 2`.
+    ///
+    /// Its own variant, as [`TapectlError::NoCartridgeLoaded`] is: nothing
+    /// was read or written, so each contract gives it the code it gives any
+    /// error raised before the drive was reached (2; `volume verify`'s 3).
+    /// `why` is the operating system's word for the missing node.
+    #[error("{}", crate::tape::drive_identity::no_drive_answers(.device, .why))]
+    NoDriveAnswers { device: String, why: String },
 
     // The write family's classified failures (ADR-0012, 2026-10-07 item 20;
     // issue #408). Each is raised only once the write path KNOWS which
@@ -1248,8 +1262,8 @@ pub fn exit_reporting_with(
 /// command does not exit 2. It names the copy, the `step` that did not
 /// finish and why, and `finish` — the command that finishes that step on
 /// its own — or says that none does. One wording for every such step:
-/// `volume compact`'s retirement of the source, `collection run`'s release
-/// of staging, and recording what followed a sealed copy.
+/// `collection run`'s release of staging, the move after a write, and recording
+/// what followed a sealed copy.
 pub fn unfinished_after_seal(
     volume: &str,
     step: &str,
@@ -1288,9 +1302,100 @@ fn x25519_refusal(what: &str, shown: &str, home: bool) -> String {
     }
 }
 
+/// What [`TapectlError::VolumeNotWriteTarget`] names as the way on, by the
+/// volume's status (review 16 WP-11). `volume init` takes the cartridge of an
+/// erased volume at once, that of a retired one only after its erase, and
+/// refuses a sealed tape whatever the flags: a sealed volume is a recorded
+/// copy, so the write goes to another cartridge, and reusing this one starts
+/// with giving the volume up.
+fn write_target_way_on(label: &str, status: &str) -> String {
+    const INIT: &str = "`tapectl volume init <new-label>` on it; the File 0 check is the \
+                        consent point (ADR-0010)";
+    match status {
+        "erased" => format!("To write this cartridge again, run {INIT}."),
+        // The status is all this error knows: the cartridge's own status and
+        // the volume's condition are named as cases (review 16 nits).
+        "retired" => format!(
+            "To write this cartridge again, erase it first (`tapectl cartridge erase`, with it \
+             in the drive), then run {INIT}. The init refuses a cartridge retired for good \
+             (`retired_permanent`) until `tapectl cartridge unretire <BARCODE>` says it is \
+             usable after all."
+        ),
+        _ => format!(
+            "It is a recorded copy (a quarantined one counts as no copy, and is still never \
+             written again): leave it as it is and write what is staged to another \
+             cartridge (`tapectl volume write <NEW-LABEL> --init`). To reuse this cartridge \
+             instead, give the volume up first (`tapectl volume retire {label}`, which refuses \
+             while it holds the only copy of a unit), erase it (`tapectl cartridge erase`, with \
+             it in the drive), then run {INIT}."
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review 16 WP-11: the refusal of a volume that is not a write target
+    /// names a way on its status allows. `volume init` on a sealed tape is
+    /// refused, and on a retired one until it is erased; only an erased
+    /// cartridge takes the init at once.
+    #[test]
+    fn a_volume_that_is_not_a_write_target_names_a_remedy_its_status_allows() {
+        let text = |status: &str| {
+            TapectlError::VolumeNotWriteTarget {
+                label: "L6-0001".into(),
+                status: status.into(),
+            }
+            .to_string()
+        };
+        let at = |msg: &str, what: &str| {
+            msg.find(what)
+                .unwrap_or_else(|| panic!("{what:?} is not in: {msg}"))
+        };
+        for status in ["sealed", "active"] {
+            let msg = text(status);
+            assert!(
+                msg.contains(&format!("is {status} and is not a write target")),
+                "{msg}"
+            );
+            let retire = at(&msg, "`tapectl volume retire L6-0001`");
+            let erase = at(&msg, "`tapectl cartridge erase`");
+            let init = at(&msg, "`tapectl volume init <new-label>`");
+            assert!(
+                retire < erase && erase < init,
+                "{status}: in that order: {msg}"
+            );
+            assert!(
+                msg.contains("`tapectl volume write <NEW-LABEL> --init`"),
+                "{status}: the write goes to another cartridge: {msg}"
+            );
+        }
+        let msg = text("retired");
+        assert!(!msg.contains("volume retire"), "{msg}");
+        assert!(
+            at(&msg, "`tapectl cartridge erase`") < at(&msg, "`tapectl volume init <new-label>`"),
+            "{msg}"
+        );
+        // The init's own refusal of a cartridge retired for good, and its
+        // way back (`binding::refuse_retired`).
+        at(&msg, "`tapectl cartridge unretire <BARCODE>`");
+        assert!(text("sealed").contains("a quarantined one counts as no copy"));
+        let msg = text("erased");
+        assert!(
+            !msg.contains("cartridge erase") && !msg.contains("volume retire"),
+            "{msg}"
+        );
+        at(&msg, "`tapectl volume init <new-label>`");
+        for status in ["sealed", "active", "retired", "erased"] {
+            let msg = text(status);
+            let named = crate::cli::remedy_commands::named_commands(&msg, &[]);
+            assert!(!named.is_empty(), "{msg}");
+            for command in named {
+                crate::cli::remedy_commands::assert_parses(&command);
+            }
+        }
+    }
 
     /// Review 15 X3-3: `.at` names the step and the path, keeps the kind,
     /// and prints the OS's words once.

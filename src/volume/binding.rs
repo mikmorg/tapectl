@@ -505,24 +505,46 @@ pub(crate) fn refuse_unwitnessed_displacement(
     // (`refuse_last_eligible_copy`), so where a live volume holds the LAST
     // copy of a version the remedy has a step before it.
     let mut only_copies: Vec<String> = Vec::new();
+    let mut in_doubt: Vec<String> = Vec::new();
     for (volume_id, label) in &live_rows {
         for impact in retire_impacts(conn, *volume_id)? {
-            for version in impact.at_stake.iter().filter(|v| v.copies_after == 0) {
-                only_copies.push(format!(
-                    "\"{label}\" holds the only copy of unit \"{}\" v{}",
-                    impact.unit_name, version.version
-                ));
+            for version in &impact.at_stake {
+                if version.is_last_copy() {
+                    only_copies.push(format!(
+                        "\"{label}\" holds the only copy of unit \"{}\" v{}",
+                        impact.unit_name, version.version
+                    ));
+                } else if let Some(volumes) = version.in_doubt() {
+                    in_doubt.push(format!(
+                        "every other copy of unit \"{}\" v{} than \"{label}\"'s is on {}",
+                        impact.unit_name,
+                        version.version,
+                        crate::destructive::named_in_doubt(volumes)
+                    ));
+                }
             }
         }
     }
-    let copy_first = if only_copies.is_empty() {
+    let settle_first = if in_doubt.is_empty() {
         String::new()
+    } else {
+        format!(
+            "Right now {}, which an import that is not settled brought back into service: \
+             those two commands refuse (ADR-0008 Tier 3) until `tapectl db settle-import`, \
+             and running either one says what to look at first.\n\
+             \n",
+            in_doubt.join(" and ")
+        )
+    };
+    let copy_first = if only_copies.is_empty() {
+        settle_first
     } else {
         format!(
             "Right now {}, so those two commands refuse (ADR-0008 Tier 3: no --force, \
              and --yes does not reach it) until another cartridge holds a copy. \
              Running either one prints the steps that make it.\n\
-             \n",
+             \n\
+             {settle_first}",
             only_copies.join(" and ")
         )
     };
@@ -737,12 +759,11 @@ pub(crate) fn chip_blank_proof(mam: &MamInfo) -> Option<BlankProof> {
 /// default -- the catalog proof counts a contact that WROTE as the end of
 /// the erase's word.
 ///
-/// `volume write` is also the operation `volume compact-write` and
-/// `collection run` record. `volume compact`'s first step reads;
-/// its second is a `volume write` contact. A later `cartridge erase` is not
-/// a write here: a verified one is itself the newest proof, and one that
-/// found the tape already EMPTY (or only identified it) wrote nothing. A
-/// `drive eject` reads the chip and unloads: it writes nothing either.
+/// `volume write` is also the operation `collection run` records. A later
+/// `cartridge erase` is not a write here: a verified one is itself the newest
+/// proof, and one that found the tape already EMPTY (or only identified it)
+/// wrote nothing. A `drive eject` reads the chip and unloads: it writes nothing
+/// either.
 fn operation_may_write_the_medium(op: Operation) -> bool {
     match op {
         Operation::VolumeInit | Operation::VolumeWrite | Operation::VolumeResume => true,
@@ -750,8 +771,6 @@ fn operation_may_write_the_medium(op: Operation) -> bool {
         | Operation::VolumeIdentify
         | Operation::VolumeReadSlices
         | Operation::VolumeCompactRead
-        | Operation::VolumeCompact
-        | Operation::VolumeRewrite
         | Operation::RestoreUnit
         | Operation::RestoreVolume
         | Operation::RestoreRawVolume
@@ -1161,7 +1180,7 @@ pub(crate) fn give_first_barcode_because(
 }
 
 /// The `cartridges` row with id `id`, as [`select_cartridge`] reads one.
-fn cartridge_row_by_id(conn: &Connection, id: i64) -> Result<Option<CartridgeRow>> {
+pub(crate) fn cartridge_row_by_id(conn: &Connection, id: i64) -> Result<Option<CartridgeRow>> {
     Ok(conn
         .query_row(
             "SELECT id, barcode, media_type, nominal_capacity, status, serial_number, operator_serial
@@ -2532,6 +2551,7 @@ mod tests {
     #[test]
     fn live_volumes_on_serial_names_only_live_open_mounted_volumes() {
         let conn = db::open_memory().unwrap();
+        db::allow_two_open_mounts(&conn);
         register(&conn, "C1", "LTO-6", Some("SER-1"), "in_use");
         let cid: i64 = conn
             .query_row("SELECT id FROM cartridges WHERE barcode = 'C1'", [], |r| {

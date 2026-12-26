@@ -544,14 +544,6 @@ impl DestinationBudget {
 /// second retained batch's `Layout` is never built until its own `volume
 /// write` runs.
 pub(super) fn already_staged_on_tape_bytes(conn: &Connection) -> Result<u64> {
-    staged_on_tape_bytes_excluding(conn, &[])
-}
-
-/// [`already_staged_on_tape_bytes`] leaving out the named stage sets: `volume
-/// rewrite --with-staged` sizes what rides along beside the live slices, which
-/// are already counted (item 355 Q72, W2). One query, so the two cannot count
-/// differently.
-pub(crate) fn staged_on_tape_bytes_excluding(conn: &Connection, exclude: &[i64]) -> Result<u64> {
     // Padding is applied per-slice, not to the aggregate sum: summing first
     // and padding once would round a batch of small slices up only a single
     // time instead of once per slice, understating the total in a way
@@ -559,17 +551,16 @@ pub(crate) fn staged_on_tape_bytes_excluding(conn: &Connection, exclude: &[i64])
     // summing). So this reads every live slice's raw bytes and pads each
     // individually before adding it in.
     let mut stmt = conn.prepare(
-        "SELECT ss.id, sl.encrypted_bytes
+        "SELECT sl.encrypted_bytes
          FROM stage_sets ss
          JOIN stage_slices sl ON sl.stage_set_id = ss.id
          WHERE ss.status = 'staged' AND sl.staging_path IS NOT NULL",
     )?;
     let total: u64 = stmt
-        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
+        .query_map([], |r| r.get::<_, i64>(0))?
         .collect::<std::result::Result<Vec<_>, _>>()?
         .into_iter()
-        .filter(|(id, _)| !exclude.contains(id))
-        .map(|(_, bytes)| pad_to_blocks(bytes.max(0) as u64, BLOCK_SIZE))
+        .map(|bytes| pad_to_blocks(bytes.max(0) as u64, BLOCK_SIZE))
         .sum();
     Ok(total)
 }
@@ -1710,6 +1701,7 @@ mod tests {
     /// the state between a batch's first and second copy.
     fn retained_copy_fixture(dest_cart: &str, dest_location: &str) -> Connection {
         let conn = db::open_memory().unwrap();
+        db::allow_two_open_mounts(&conn);
         conn.execute_batch(
             "INSERT INTO tenants (id, name, is_operator, status) VALUES (1, 'media', 0, 'active');
              INSERT INTO units (id, uuid, name, tenant_id, checksum_mode, encrypt, status)

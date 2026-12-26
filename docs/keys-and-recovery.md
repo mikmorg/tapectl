@@ -141,13 +141,21 @@ A rotation does not re-encrypt what is already staged. A staged set still holdin
 slices to write keeps the recipients it was staged for, so a later `volume write`
 puts it on tape encrypted to the keys just retired. `key rotate` names each such
 set (and `--json` lists them as `affected_staged_sets`, each with its `unit`,
-`version` and `stage_set_id`); it does not refuse. If the rotation was because a
-key leaked, re-stage each one before it is written:
+`version` and `stage_set_id`); it does not refuse. A `stage create` still running
+is named too, as one being staged now: it finishes with the keys it began with, and
+says so when it ends, on the terminal and in its stage report. If the rotation was
+because a key leaked, re-stage each one that can be, before it is written:
 
 ```bash
 tapectl stage clean --unit photos --version 3 --force
 tapectl stage create photos --version 3
 ```
+
+It names those two commands only for a version that can be staged again: the unit
+is active, its folder is there and its files have the sizes and times the snapshot
+recorded (from 2.5.0). For any other its slices may be the only copy, and it says so,
+with why. Do not clean that one: write it to tape as it is. The old keys, whose files
+stay in `keys/`, still open it.
 
 `tenant reassign` names the same way the staged sets none of the new tenant's
 keys opens, with the same JSON key.
@@ -277,13 +285,13 @@ Rules that follow from "one identity, forever":
 
 A sealed tape has plaintext navigation at the front, encrypted envelopes, the
 encrypted data, and a plaintext seal marker at the end
-([volume-format-v2.md §1](design/volume-format-v2.md)). The recipients of each
+([volume-format-v3.md §1](design/volume-format-v3.md)). The recipients of each
 file:
 
 | Tape file | Encrypted to | Contains |
 |---|---|---|
 | File 0 ID thunk, File 1 guide, File 2 `RESTORE.sh`, File 3 front index, last-file seal marker | nobody (plaintext) | label, layout, sizes and ciphertext hashes. No names, no content |
-| Tenant envelope, one per tenant on the tape | that tenant's active keys **+** operator's active keys **+** escrow (keys active when the volume was written) | `MANIFEST.toml` (units, slice positions, plain and encrypted hashes), `RECOVERY.md`, each unit's file table (every file's path, slice and sha256) and id map, and the index of the archive |
+| Tenant envelope, one per tenant on the tape | that tenant's active keys **+** operator's active keys **+** escrow (keys active when the volume was written) | `MANIFEST.toml` (units, slice positions, plain and encrypted hashes; from 2.5.0, when each version was taken and what it left out), `RECOVERY.md`, each unit's file table (every file's path, slice and sha256) and id map, and the index of the archive |
 | Operator envelope and its backup | operator's active keys **+** escrow | the same for *every* tenant on the tape, plus `PLAN.toml` and `catalog.db` (ownership and escrow receipts, used by `catalog rebuild`) |
 | Tenant envelope backup, one per tenant envelope (tapes from 1.1.0) | as the tenant envelope | the same bytes as the tenant envelope it copies; `RESTORE.sh` and `catalog rebuild` read it only when that envelope is damaged or will not read; a tenant envelope unreadable in both copies does not stop a rebuild when the operator envelope's catalog.db names each unit's owner |
 | Data slice | owning tenant's active keys **+** operator's active keys **+** escrow (keys active when the unit was staged) | one slice: whole members of a unit's tar stream, compressed first if the unit is |
@@ -534,8 +542,8 @@ heir kit written to ~/heir-kit
   COVER.txt        the printable cover sheet (print this)
   escrow-kit.html  same content with a QR, for a browser's print dialog
   catalog.db.age   encrypted catalog, 776.5 KiB, covering 1 sealed volume
-  RESTORE.sh       this build's restore script, as file 2 of every tape it writes, 207.8 KiB, sha256 d0d56082ef54… (named on the sheet)
-  tapectl-2.2.0    the program that made this kit, <its size>, sha256 <its sha256> (named on the sheet)
+  RESTORE.sh       this build's restore script, as file 2 of every tape it writes, 306.8 KiB, sha256 57a841d94044… (named on the sheet)
+  tapectl-<version>  the program that made this kit (named for the version that ran), <its size>, sha256 <its sha256> (named on the sheet)
   age              age v1.3.2, static, for the heir, 6.7 MiB, sha256 eb7dd1b518f0a307c99cd97782623c5321da049154b04acd2d98d21aa7bc9b2c (named on the sheet)
   age-keygen       age-keygen v1.3.2, static, 3.9 MiB, sha256 0a0009db842259d6717f7eeb30acb6b90d2a2eb924c6acd0a0db0ca1f1537899 (named on the sheet)
   age-LICENSE      age's licence (BSD 3-Clause), which goes with every copy
@@ -756,11 +764,16 @@ to `tar`. A slice that is not on this tape or fails a check is left out, and **n
 ever filled in with zeros**: its files are listed in `.tapectl-damaged-files.txt` in the
 restored directory, the rest is restored, and the run ends `RESTORE INCOMPLETE`. The one
 repair is `--restore --paths-from THAT_LIST --to THE_SAME_DIR` against another tape that
-holds the same unit and version, which restores only the listed paths. Only the same unit
+holds the same unit and version, which restores only the listed paths; the run prints that
+command (after a run with `--no-file-check` it first says to run the restore again without
+that flag and with `--overwrite`). Only the same unit
 and version is a copy: another version is never used. Every restored file is checked against
 the sha256 recorded for it (`--no-file-check` skips that); that check, never `tar`'s exit
 status, decides what was restored. A unit that continues on another cartridge asks for the
-next one at a prompt (see step 5).
+next one at a prompt (see step 5). When no envelope reads, in any copy you have, the
+slices may still be whole and your key still opens them: the way by hand is "When no
+envelope reads" in the tape's recovery guide (File 1), at the end of its section "If All
+Else Fails".
 
 1. **Read the tape's identity** (File 0) to confirm you have the right cartridge:
    ```bash
@@ -847,13 +860,22 @@ next one at a prompt (see step 5).
 
    **`--to` must be empty or new, for a fresh run.** The script refuses a directory with
    anything in it, except one that holds the damaged-file list an earlier run of the same
-   unit left. To finish a restore that stopped part way (a full destination, for one), free
-   the space and run the same command again, without `--overwrite`: it continues from that
-   list and restores only what it names. If the full destination left no list, the script
-   says so and `--overwrite` restores the unit again over what is there; with several units
-   in one run, `--overwrite` would restore the finished ones again too, so follow the
-   command the script prints: the unit it stopped in and the units after it, quoted for
-   the shell, with `--overwrite` only where that unit left no list.
+   unit and version left. To finish a restore of one unit that stopped part way (a full
+   destination, for one), free the space and run the same command again, without
+   `--overwrite` (and without `--no-file-check`): it continues from that list, checks every
+   file of the unit, on the list or not, and restores each that is missing or differs. If
+   the run left no list (a full destination under `--no-file-check`, a Ctrl-C), the script
+   says so, and `--overwrite` restores the unit again over what is there.
+
+   With several units in one run, `--overwrite` would restore the finished ones again too,
+   so follow the command the script prints: the unit it stopped in and the units after it,
+   quoted for the shell, with `--overwrite` only where that unit left no list. A restore of
+   several units into a directory that already holds one of them without such a list is
+   refused before anything is touched, when an earlier run left a list anywhere in it: the
+   script hashes the files that are there (under `--no-file-check` too, and it can take as
+   long as reading them), says which units are whole, and prints the commands for those that
+   are not. When all are whole, it prints no command: nothing is left to restore. With no
+   list anywhere under `--to` the refusal comes at once and checks nothing.
 
    **Several units, or one file.** `--all` restores every unit of the envelope, and
    `--unit` may repeat; each goes to `--to/UNIT`, in one pass along the tape. `--list --key
@@ -867,6 +889,10 @@ next one at a prompt (see step 5).
    RESTORE.sh tells you to eject it, names the cartridge that holds the slice and waits.
    Load it and press ENTER; type `done` and ENTER if you do not have it (the restore goes
    on with what it has and lists the rest with the tapes that hold it), or `quit` to stop.
+   For a unit over three or more tapes the prompt can name the very tape you started on, or
+   none: load the next tape of the set then, in the order they were written, since any that
+   holds the slice is taken. If you do not know which that is, stop and ask the newest tape
+   you have: `./RESTORE.sh --where UNIT --key family-primary.age.key` lists what each tape holds.
    A restore may start on any tape of a span and takes the files that tape holds whole; a
    later run into the same `--to`, from another tape of the same unit, adds that tape's
    files and leaves alone those that already pass.
@@ -874,6 +900,28 @@ next one at a prompt (see step 5).
    **Who owns the files.** Files come back by number, as the stream recorded them; as a
    non-root user `tar` makes them yours. The id map in the envelope (`tables/*.ids.tsv`)
    says which name the writing host gave each id; a restore shows it and never acts on it.
+
+   **How old is it, and is it the whole folder?** The envelope's `MANIFEST.toml` says, on a
+   tape written by 2.5.0 or later. RESTORE.sh does not print it: open the envelope by hand, as
+   File 1 on the tape shows, into a folder `env`. In the unit's block, `snapshot_taken_at` is when the
+   version was taken (UTC), `staged_by_tapectl` the tapectl that made its slices, and
+   `left_out_files` and `left_out_bytes` what the snapshot did not archive, with one
+   `[[units.left_out]]` table for each exclusion pattern. `left_out_files = 0` means that nothing
+   was left out. **A line that is not there means the tape does not say**, never that nothing was
+   left out: an older tape has none of them, and a version that was snapshotted before 2.5.0 has no
+   day and no left-out lines on any tape.
+
+   **Do two tapes hold the same version?** Two copies of one staging have the same
+   `sha256_encrypted` lines in that block. Two stagings do not, even of the same files. To
+   compare what is in them, open both envelopes and run this on each unit's file table
+   (`tables/`, the file named by `file_table`):
+
+   ```bash
+   grep -v '^#' env/tables/NAME.tsv | cut -f1,5,6,7,8 | LC_ALL=C sort | sha256sum
+   ```
+
+   It takes each entry's kind, size, sha256, path and link target, and leaves out where the
+   entry lies on the tape. The same sum is the same content, on a tape of any age.
 
 The same steps work with the operator key or the escrow secret, which open every
 tenant's envelope. `--unit` then picks the right one, or `--list` first and
@@ -909,7 +957,10 @@ is the same procedure for a service-user host.
 3. **Create the home with the ORIGINAL escrow identity.** Never run a plain
    `init` here. It would mint a new identity that none of your tapes know, and
    no command can undo that (you would have to delete the new home and start
-   again).
+   again). If the home is there and only its catalog is gone, first move its
+   `keys/` out and keep it (`catalog rebuild --key` takes the operator's file
+   from there): `init` and `setup` refuse a home that holds key files and no
+   catalog, whoever they belong to.
    ```bash
    tapectl init --operator alice --escrow-public-key escrow.pub
    ```
@@ -986,6 +1037,25 @@ is the same procedure for a service-user host.
    step 3 made) beside it as `tapectl-replaced-<UTC stamp>.db`; runbook D says
    what it refuses.
 
+   Step 3's catalog holds no record of the kit's volumes, so it cannot say which
+   of them were retired, erased or quarantined since the kit was made: the import
+   says so, with the first labels and how many more, before it asks and after it
+   is done (from 2.5.0). Every one of them counts as a copy (`tapectl volume list`
+   shows them all). Your own record of what left the shelf is what knows;
+   say each again with `tapectl volume retire <label>`, once step 7 is done. Until
+   you settle the import (step 8) `audit` warns, and a command that gives a copy
+   up, or marks a unit tape-only, says so and asks.
+
+   The kit's catalog is as old as the kit. Until step 7 is done for every tape
+   written since, and every volume retired, erased or quarantined since has
+   been given up again, run no `snapshot create`, `stage create`, `collection
+   run`, `unit remove`, `volume retire` or `cartridge erase`: a tape given up since the kit
+   counts as a live copy again, a new snapshot can take a version number a
+   newer tape already holds, and a unit on such a tape alone looks like one no
+   tape holds
+   ([runbook D](#d-restore-the-catalog-from-a-db-backup-copy), "An older backup
+   forgets").
+
 7. **Rebuild from each tape.** Without the kit, that means every tape. With the
    kit imported, it means every tape sealed after the kit was made, and neither
    `volume list` nor `audit` can name those, because the kit's catalog has no
@@ -1003,6 +1073,11 @@ is the same procedure for a service-user host.
    (done, with warnings: under `--json` it prints its report, with no `error`
    key, as every exit-1 command does; a refused unit's exit 2 is the error
    document).
+   A version the catalog already holds under that number with other content
+   is not recorded from the later tape either (`conflict:`, `--json`
+   `version_conflicts`, exit 1): the tape rebuilt first owns the number, and
+   [troubleshooting](troubleshooting.md#catalog-rebuild-conflict-a-version-on-this-tape-is-not-the-catalogs)
+   says how to read the other.
    Settle each by hand, by the newer tape. `--label` is a wrong-tape guard:
    ```bash
    tapectl catalog rebuild --from-volume --key escrow.key --device "$TAPE" --label L8-0002
@@ -1061,6 +1136,13 @@ is the same procedure for a service-user host.
    or read error): the volume is left as it was, so check the drive and verify
    again.
 
+   After an import (step 6), when every tape written since is rebuilt and every
+   volume that is gone is given up again, say that you have looked; `audit` warns
+   until you do (`catalog_imported`):
+   ```bash
+   tapectl db settle-import
+   ```
+
    `audit` reports what is actually true. One rebuilt cartridge is one copy, and
    if your policy asks for two, `audit` exiting 2 is the correct answer.
 
@@ -1103,13 +1185,22 @@ is the same procedure for a service-user host.
 9. **Rotate what needs it, before staging anything new.** Everything staged is
    encrypted to the active keys of its tenant and of the operator, plus the
    escrow recipient. A tenant, the operator included, needs a rotation when one
-   of its active keys has no private half anyone holds. Nothing warns you:
-   neither `audit` nor `config check` reports it, and `stage create` encrypts
-   to the lost key without a word.
+   of its active keys has no private half anyone holds. `tapectl audit` compares
+   each key's row with its file in `<home>/keys/` (from 2.5.0) and names what does
+   not agree, as `key_files`:
+   ```bash
+   tapectl audit
+   ```
+   A file that is another key than the row's is a violation, and a private half
+   this home wrote and no longer has is a warning. It cannot name a missing file
+   for a key registered before 2.5.0: the catalog did not record then whether the
+   private half was here. `stage create` refuses while a file of the unit's tenant or
+   of the operator is another key; with one missing it stages, sealed to that key all
+   the same, and a NOTE names it.
 
-   **If step 5 put key files back**, compare each tenant's rows with its files,
-   the operator included, both ways. Match by exact alias, as in
-   [Tenant keys](#tenant-keys):
+   **If step 5 put key files back** and the catalog has keys from before 2.5.0,
+   compare each tenant's rows with its files yourself as well, the operator
+   included, both ways. Match by exact alias, as in [Tenant keys](#tenant-keys):
    ```bash
    tapectl key list --tenant family
    ls <home>/keys/
@@ -1151,15 +1242,18 @@ is the same procedure for a service-user host.
    tapectl key rotate --tenant mike
    tapectl key rotate --tenant family
    ```
-   Old tapes are then readable only with the escrow secret, through
-   [runbook B](#b-a-tenant-holding-only-their-key-files-and-a-tape). tapectl's
-   `restore` cannot use it.
+   Old tapes are then readable only with the escrow secret: tapectl's
+   `restore unit`, `restore file` and `restore volume` take it with
+   `--key escrow.key` (step 8), and so does RESTORE.sh
+   ([runbook B](#b-a-tenant-holding-only-their-key-files-and-a-tape)).
 
    **If you skipped step 6** (no kit), rotate the operator even when its key
    files came back. `init` in step 3 gave the operator a new key pair with
    catalog rows, and step 5 copied the old files over those names, so the rows
-   now name public keys whose private halves are gone. `restore` still reads old
-   tapes with the old files, but new data would be encrypted to the lost keys.
+   now name public keys whose private halves are gone: `audit` reports each as a
+   violation (`key_files`). `restore` still reads old tapes with the old files, so
+   keep them, but new data would be encrypted to the lost keys. The rotation is what
+   answers `audit`: no tape is sealed to that pair, so it asks for it no longer.
    If the old machine ever rotated the operator, register its rotated files
    first, as above:
    ```bash
@@ -1217,7 +1311,8 @@ What a catalog rebuilt from tapes alone (step 7 without step 6) **does not have*
 
 ### D. Restore the catalog from a `db backup` copy
 
-The home and its `keys/` survive, but the database is damaged or lost. Its
+The home and its `keys/` survive, but the database is damaged or lost (a command
+then says the home's `catalog is missing` and names this way back). Its
 `config.toml` is still there, and `db import` leaves it alone. Use the
 newest copy (on a service-user install, the daily timer writes them to
 `/var/backups/tapectl/`):
@@ -1241,17 +1336,93 @@ tapectl audit
   catalog (a write, a verify, a stage, anything in contact with a drive),
   naming the lock it found held and the process holding it, and changes
   nothing: run it again once that command has finished.
-- `db import` copies the backup as it is and checks no foreign keys, which is
-  why `db fsck` follows. If `db fsck` reports that the integrity check fails,
+- `db import` copies the backup as it is, faults included: it shows what `db fsck`
+  would find in it before it asks, and names it again once it is done. It also
+  names each key whose file is not in `keys/`, or is another key there (from 2.5.0):
+  put the files back as the next bullet says. If `db fsck` reports that the integrity check fails,
   `db fsck --repair` refuses and deletes nothing: import an older backup
   instead.
 - If `keys/` was lost too, copy the files from the backup's key directory
   (`tapectl-20260924T030000Z.keys/` beside the file above, present only if keys
   were included) into `<home>/keys/`, keeping the private key files at mode 0600.
   The backup carries the key rows, so `restore` knows whose each file is.
+- **An older backup forgets what happened after it, in both directions. Put that
+  back before anything else: before any `snapshot create`, `stage create`,
+  `collection run`, `unit remove`, `volume retire`, `cartridge retire`, `cartridge erase` or
+  `cartridge mark-erased`.** From 2.5.0 the import lists what it brings back (item 2),
+  before it asks and after it is done, and the catalog it puts in place says that it was
+  imported until you settle it (item 3). What it cannot list is item 1, since no catalog here
+  knows a tape written since, and any volume of the backup that the catalog it replaces has no
+  record of (a home made anew, or a backup newer than the catalog): it names those apart, as
+  volumes it cannot judge.
+  1. *Tapes written since the backup are missing from it.* Rebuild each one
+     (next bullet). Until that is done the catalog is also behind on version
+     numbers: a unit snapshotted and written to tape after the backup has, on
+     that tape, a version the imported catalog has never heard of. A `snapshot
+     create` of that unit made before the tape is rebuilt gives whatever the
+     source holds now the same number, and the later rebuild then counts the
+     tape as a copy of a version whose content it does not hold. Rebuilt first,
+     the tape's version is known and the next snapshot gets the next number.
+     And `unit remove`, which refuses a unit the catalog has a tape of, takes
+     one whose only tapes the backup does not know: `audit` can name it for a
+     unit whose folder is gone. The rebuild of such a tape puts the unit back,
+     without its tags and archive set, which no tape holds.
+  2. *What you gave up since the backup is back.* A volume retired, erased or
+     quarantined after the backup was taken reads `sealed` and `ok` again and
+     counts as a live copy: `report copies` and `audit` count it, and a `volume
+     retire` of another tape of the same units passes its copy floor on a copy
+     that is gone. Restate each: `tapectl volume retire <label>` for a volume
+     retired since, and a full `tapectl volume verify <label>` for a volume
+     quarantined since, which quarantines it again if the medium is bad. A
+     version given up since (`snapshot mark-reclaimable`) is in service again
+     too, and `volume retire` refuses a volume that holds its last copy: mark
+     it reclaimable again (`tapectl snapshot mark-reclaimable <unit> --version
+     <N>`) before you retire the volumes that held it.
+     After the retire, run `tapectl cartridge mark-erased <barcode>` only for
+     a cartridge that was erased **and not written again since**:
+     `mark-erased` records as erased whatever volume the catalog has on that
+     cartridge, so on a cartridge that carries a newer tape it would declare
+     that tape gone. Such a cartridge needs neither command for its old
+     volume: the rebuild of the newer tape (item 1) finds the old volume on
+     the same cartridge and records it as erased, and says so (`cartridge
+     <barcode> previously held volume "<label>"; it is now marked erased`).
+     The catalog the import replaced is kept as `tapectl-replaced-<UTC
+     stamp>.db`; when it still opens, it lists them (`sqlite3
+     tapectl-replaced-<UTC stamp>.db "SELECT label, status, observed_condition
+     FROM volumes"`). When it does not, go by your own records of what left the
+     shelf.
+     *A warehouse deposit you removed since is back too*, and counts as a copy and a
+     place. The import names each one the catalog it replaced did not have (one whose
+     warehouse was only renamed is not named): if the bytes are gone, say so again with
+     `tapectl volume deposit remove <label> --from <place>`. *A volume you moved since* is at
+     its older place again; the import names both places: `tapectl volume move <label> --to
+     <place>`. With no catalog to compare with it can name neither: check `tapectl volume
+     deposit list` and `tapectl location info <place>` against the shelf.
+  3. *Say that you have looked.* Until you do, `audit` warns on every run
+     (`catalog_imported`) with the volumes that came back by name, `status` has a line,
+     and `volume retire`, `volume compact-finish`, `cartridge retire` and `cartridge
+     mark-erased` refuse to give up a copy when every other copy of a version is on such
+     a volume: its tape may be gone, and the one you are giving up the last real copy.
+     Where the catalog that was replaced could not judge every volume, had not a deposit the
+     backup has, or there was none, they say that before they ask instead.
+     When each is rebuilt, read or given up again:
+
+     ```bash
+     tapectl db settle-import
+     ```
+
+     It lists what it settles and asks. It reads no tape; it is your word. From then on
+     those volumes are like any other. Importing again settles nothing.
+
+  The daily backup makes that window hours. The Heir Kit's catalog (runbook C,
+  step 6) is as old as the last `key escrow-kit`, so both lists can be long.
 - **A backup is only as new as the last copy taken.** For each volume sealed
   after the backup was taken, run `catalog rebuild --from-volume` as in runbook C,
-  step 7. When the backup still holds that write's staging (the version reads
+  step 7. A tape whose version of a unit is other content than the version of
+  that number the backup holds (a snapshot taken again after the import, then
+  an older tape rebuilt) is not recorded under it: the rebuild prints
+  `conflict:`, exits 1 and marks the volume
+  ([troubleshooting](troubleshooting.md#catalog-rebuild-conflict-a-version-on-this-tape-is-not-the-catalogs)). When the backup still holds that write's staging (the version reads
   `staged` and `stage list` shows its set), run a full `tapectl volume verify
   <label>` on the rebuilt volume before `stage clean` or the next write's
   release frees that staging: the rebuild records the volume as sealed from its
@@ -1476,4 +1647,4 @@ tapectl, needs to know this:
   [init](cli/init.md)
 - Decisions: [ADR-0005 the permanent escrow recipient](adr/0005-permanent-escrow-recipient.md),
   [ADR-0009 the Heir Kit](adr/0009-heir-kit-contents-and-staleness.md),
-  [the on-tape format](design/volume-format-v2.md)
+  [the on-tape format](design/volume-format-v3.md)

@@ -258,22 +258,23 @@ pub fn run(
             // ADR-0012 item 365 (Q20, review 15 B8-2): the staged sets the
             // destination's keys cannot open, read before the move. Named,
             // never refused: a write puts them on tape as staged.
-            let affected = crate::policy::tenancy::staged_sets_unreadable_after_reassign(
-                conn, src.id, dst.id,
-            )?;
-            let affected_json = affected
-                .as_deref()
-                .map(crate::policy::tenancy::staged_sets_json);
-            let affected_lines = affected
-                .as_deref()
-                .map(|sets| {
-                    crate::policy::tenancy::staged_sets_lines(
-                        sets,
-                        &format!("encrypted without any of \"{to}\"'s keys"),
-                    )
-                })
-                .unwrap_or_default();
+            let affected = |conn: &Connection| {
+                crate::policy::tenancy::staged_sets_unreadable_after_reassign(conn, src.id, dst.id)
+            };
+            let affected_json = |sets: &Option<Vec<_>>| {
+                sets.as_deref()
+                    .map(crate::policy::tenancy::staged_sets_json)
+            };
+            // Read apart from the move's transaction: it looks at the sources.
+            let affected_lines = |sets: &Option<Vec<_>>| -> Result<Vec<String>> {
+                crate::policy::tenancy::staged_sets_lines(
+                    conn,
+                    sets.as_deref().unwrap_or_default(),
+                    &format!("encrypted without any of \"{to}\"'s keys"),
+                )
+            };
             if dry_run {
+                let affected = affected(conn)?;
                 let would_move: i64 = conn.query_row(
                     "SELECT COUNT(*) FROM units WHERE tenant_id = ?1",
                     rusqlite::params![src.id],
@@ -283,7 +284,7 @@ pub fn run(
                     crate::render::print_json(&serde_json::json!({"from": source, "to": to,
                                            "units_moved": would_move, "dry_run": true,
                                            "copies_unreadable_by_destination": unreadable,
-                                           "affected_staged_sets": affected_json}));
+                                           "affected_staged_sets": affected_json(&affected)}));
                 } else {
                     println!(
                         "would reassign {} from \"{source}\" to \"{to}\" \
@@ -293,7 +294,7 @@ pub fn run(
                     if let Some(note) = &unreadable_note {
                         println!("  {note}");
                     }
-                    for line in &affected_lines {
+                    for line in affected_lines(&affected)? {
                         println!("  {line}");
                     }
                 }
@@ -303,8 +304,12 @@ pub fn run(
                 .prepare("SELECT current_path FROM units WHERE tenant_id = ?1")?
                 .query_map(rusqlite::params![src.id], |r| r.get(0))?
                 .collect::<std::result::Result<_, _>>()?;
-            // A-4 (#613): the move and its audit row in one transaction.
-            let tx = conn.unchecked_transaction()?;
+            // A-4 (#613): the move and its audit row in one transaction, and
+            // (C-3) the staged sets read in it: a staging that begins
+            // meanwhile is among them, or begins after it, with the new
+            // tenant's keys.
+            let tx = crate::db::busy::immediate_tx(conn)?;
+            let affected = affected(&tx)?;
             let moved: usize = tx.execute(
                 "UPDATE units SET tenant_id = ?1 WHERE tenant_id = ?2",
                 rusqlite::params![dst.id, src.id],
@@ -337,7 +342,7 @@ pub fn run(
                 crate::render::print_json(
                     &serde_json::json!({"from": source, "to": to, "units_moved": moved,
                                        "copies_unreadable_by_destination": unreadable,
-                                       "affected_staged_sets": affected_json}),
+                                       "affected_staged_sets": affected_json(&affected)}),
                 );
             } else {
                 println!(
@@ -347,7 +352,7 @@ pub fn run(
                 if let Some(note) = &unreadable_note {
                     println!("  {note}");
                 }
-                for line in &affected_lines {
+                for line in affected_lines(&affected)? {
                     println!("  {line}");
                 }
             }

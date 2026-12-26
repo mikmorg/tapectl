@@ -16,7 +16,7 @@ Print help (see a summary with \*(Aq\-h\*(Aq)
 \fB\-\-json\fR
 Output in JSON format, errors included
 
-Under it an error is one JSON document on stdout, `{"error": …, "exit_code": N}`, and the exit code is the command\*(Aqs own.
+Under it an error is one JSON document on stdout, `{"error": …, "exit_code": N}`, and the exit code is the command\*(Aqs own. Two commands print their payload as it is, with or without the flag: `key export` (the public key, one line) and `completions` (the script).
 .TP
 \fB\-n\fR, \fB\-\-dry\-run\fR
 Show what would be done without making changes
@@ -31,7 +31,7 @@ Raises the log level to DEBUG (never lowers a `[logging] level` set higher); it 
 \fB\-q\fR, \fB\-\-quiet\fR
 No live progress on stderr
 
-Long operations still write their session log under <home>/logs/: stage create, stage for\-location, collection run, volume init, write, resume, verify, read\-slices, compact\-read, compact\-write, compact, rewrite, restore (not a dry run), and cartridge erase.
+Long operations still write their session log under <home>/logs/: stage create, stage for\-location, collection run, volume init, write, resume, verify, read\-slices, compact\-read, restore (not a dry run), and cartridge erase.
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Answer yes to the confirmation prompts of risks you may accept
@@ -64,7 +64,7 @@ tapectl\-volume\-abort(1)
 Abandon a volume\*(Aqs unfinished write session for good
 .TP
 tapectl\-volume\-verify(1)
-Verify volume contents via the keyless chain walk (seal \-> front index \-> content)
+Verify volume contents against its seal and front index (no key needed)
 .TP
 tapectl\-volume\-identify(1)
 Identify the loaded tape: print its File 0 and what this catalog makes of it
@@ -84,20 +84,11 @@ Read encrypted slices from a volume into staging (then use `volume write` to wri
 tapectl\-volume\-compact\-read(1)
 Read live encrypted slices from a volume to staging (compaction step 1)
 .TP
-tapectl\-volume\-compact\-write(1)
-Write everything staged, compact\-read\*(Aqs slices included (compaction step 2)
-.TP
 tapectl\-volume\-plan(1)
 Show bin\-packing plan for pending staged data
 .TP
 tapectl\-volume\-compact\-finish(1)
 Retire source volume after compaction (compaction step 3)
-.TP
-tapectl\-volume\-compact(1)
-Interactive compaction: read + write + finish in one flow
-.TP
-tapectl\-volume\-rewrite(1)
-Compact a volume IN PLACE, on its own cartridge (stage, retire, erase, write back)
 .TP
 tapectl\-volume\-deposit(1)
 Record and inspect WAREHOUSE DEPOSITS of sealed volumes (ADR\-0006)

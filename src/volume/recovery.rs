@@ -1,6 +1,7 @@
 //! The recovery reader and compaction: `volume read-slices` and `volume
-//! compact-read` (slices off a tape into staging), `volume compact-write`
-//! and `volume compact-finish`. Moved unchanged out of `volume/write.rs` (finding A5).
+//! compact-read` (slices off a tape into staging) and `volume
+//! compact-finish`; what stands between them is `volume write`. Moved unchanged
+//! out of `volume/write.rs` (finding A5).
 
 use crate::error::IoAt;
 use std::collections::HashSet;
@@ -10,7 +11,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, Connection};
 use tracing::{info, warn};
 
-use crate::config::{Config, TapectlPaths};
+use crate::config::Config;
 use crate::db::queries;
 use crate::error::{Result, TapectlError};
 use crate::policy::coverage;
@@ -22,8 +23,6 @@ use crate::tape::contact_runner::{Plain, Timings};
 use crate::util::{HashingWriter, TruncatingWriter};
 
 use super::binding;
-use super::request::{WriteDrive, WriteFlags, WriteRequest};
-use super::write::volume_write;
 
 /// The log target the moved events keep: they were `volume::write`'s before
 /// finding A5 moved them here, and an operator's log filter names that
@@ -88,9 +87,9 @@ fn stream_verify_slice_to_staging(
 
     if expected_hashes.iter().any(|h| *h == actual) {
         // A-1 (#613): durable, with its directory entry, before it is called
-        // verified, as `stage create` makes each slice (#409). `volume
-        // rewrite` erases the source once its staged slices verify, and a
-        // read-back the page cache serves proves nothing after a power loss.
+        // verified, as `stage create` makes each slice (#409): the operator
+        // may give the source up once its slices are staged, and a read-back
+        // the page cache serves proves nothing after a power loss.
         if let Err(e) = crate::staging::make_durable(&file, dest_path) {
             drop(file);
             let _ = fs::remove_file(dest_path);
@@ -107,14 +106,14 @@ fn stream_verify_slice_to_staging(
 /// One slice a recovery read (`read-slices`, `compact-read`) is to pull off
 /// a tape, as the catalog records it.
 #[derive(Debug)]
-pub(crate) struct RecoverySlice {
+struct RecoverySlice {
     /// The tape file position (`write_positions.position`, text in the catalog).
     position: String,
     sha_on_volume: String,
-    pub(crate) encrypted_bytes: i64,
+    encrypted_bytes: i64,
     sha_encrypted: String,
-    pub(crate) stage_set_id: i64,
-    pub(crate) slice_id: i64,
+    stage_set_id: i64,
+    slice_id: i64,
     /// The snapshot version this slice belongs to.
     version: i64,
 }
@@ -157,14 +156,9 @@ impl RecoverySlice {
 }
 
 /// The live slices of `volume_id`, in tape order: those of a completed write
-/// whose snapshot is neither `reclaimable` nor `purged`. The one selection
-/// `compact-read` stages and `volume rewrite` plans against (issue #483), so
-/// the rewrite's preflight and the read it then runs cannot disagree about
-/// what is live.
-pub(crate) fn live_recovery_slices(
-    conn: &Connection,
-    volume_id: i64,
-) -> Result<Vec<RecoverySlice>> {
+/// whose snapshot is neither `reclaimable` nor `purged`: what `compact-read`
+/// stages.
+fn live_recovery_slices(conn: &Connection, volume_id: i64) -> Result<Vec<RecoverySlice>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT wp.position, wp.sha256_on_volume,
                 ss.encrypted_bytes, ss.sha256_encrypted, ss.stage_set_id, ss.id as slice_id,
@@ -248,14 +242,12 @@ impl StagedRun {
 /// Unlink each slice file a staging read wrote and put each slice's
 /// `staging_path` and `released_at` back to what they were before the read
 /// recorded it: `NULL` and the release for a slice the per-slice release had
-/// released, which is the case that matters. The one undo of a staging
-/// read's rows, for a read that fails ([`StagedRun::undo`]) and for a
-/// `volume rewrite` that refuses after its read (review 14 W1: an undo that
+/// released, which is the case that matters (review 14 W1: an undo that
 /// put back the path alone left a released slice with neither, and its set
 /// read as one with a staged file missing). Best-effort and silent about
 /// what it cannot do beyond a warning: it runs on an error path, and the
 /// error that got it here is the one the operator needs to read.
-pub(crate) fn unstage(conn: &Connection, staged: &[StagedSlice]) {
+fn unstage(conn: &Connection, staged: &[StagedSlice]) {
     for f in staged {
         match fs::remove_file(&f.path) {
             Ok(()) => {}
@@ -295,7 +287,7 @@ fn remove_dir_if_empty(dir: &Path) {
 /// this is a refusal naming the figures, not the "may not fit" question
 /// `stage create` asks about an estimate. Checked before the first slice is
 /// read, so a full staging directory costs no tape time.
-pub(crate) fn check_recovery_read_space(
+fn check_recovery_read_space(
     staging_dir: &Path,
     slice_dir: &Path,
     slices: &[RecoverySlice],
@@ -595,9 +587,9 @@ enum OnMismatch<'a> {
         unit_name: &'a str,
         version: Option<i64>,
     },
-    /// `volume compact-read` (and `volume compact`'s step 1, and `volume
-    /// rewrite`'s read): the slice is skipped and counted, and the caller
-    /// judges each set by what was read of it.
+    /// `volume compact-read`: the slice is
+    /// skipped and counted, and the caller judges each set by what was read of
+    /// it.
     SkipAndJudge,
 }
 
@@ -754,28 +746,19 @@ pub struct CompactReadReport {
     pub slices_read: i64,
     pub bytes_read: i64,
     pub slices_skipped: i64,
-    /// The stage sets this read promoted to `staged` (every slice of each
-    /// was read and verified), ascending — the set `volume rewrite` holds
-    /// and writes (issue #483).
-    pub staged_sets: Vec<i64>,
-    /// Every slice file this read wrote, with the `staging_path` it replaced
-    /// — what `volume rewrite` re-reads from the staging disk before it
-    /// destroys anything, and puts back if it then refuses (issue #483).
-    pub staged: Vec<StagedSlice>,
 }
 
 /// One slice file a staging read (`compact-read`, `read-slices`) wrote
 /// into staging, and what its `stage_slices` row said before the read
 /// recorded it: what [`unstage`] puts back.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StagedSlice {
-    pub slice_id: i64,
-    pub stage_set_id: i64,
-    pub path: PathBuf,
+struct StagedSlice {
+    slice_id: i64,
+    stage_set_id: i64,
+    path: PathBuf,
     /// `stage_slices.staging_path` before this read recorded `path`.
-    pub prior: Option<String>,
+    prior: Option<String>,
     /// `stage_slices.released_at` before this read cleared it (#478).
-    pub prior_released_at: Option<String>,
+    prior_released_at: Option<String>,
 }
 
 /// Compact-read: read live encrypted slices from a volume to staging.
@@ -791,21 +774,11 @@ pub fn compact_read(
     store: &mut dyn Store,
     site: ContactSite<'_>,
 ) -> Result<CompactReadReport> {
-    // The operation travels with the SITE, not as a constant here: this one
-    // function serves two commands. `volume compact-read` records
-    // `Operation::VolumeCompactRead`; the interactive `volume compact`
-    // records `Operation::VolumeCompact` for its step 1, and makes a second,
-    // separate contact through `volume_write` for step 2 — which is
-    // physically what happens, because the read-only store must close before
-    // the same device can be opened for writing.
     let volume_id: Option<i64> = queries::volume_id(conn, label)?;
-    // The post-command health reading (issue #320), on every outcome — for
-    // `volume compact` this is step 1's contact; step 2's write contact
-    // takes its own through `volume_write`. Issue #386: this read's phases,
-    // on every outcome, recorded when the volume resolved — under the
-    // command this contact is, as its row names it (`volume compact-read`,
-    // `volume compact`, `volume rewrite`; issue #650 D2) — and drained when
-    // it did not (issue #650 D3).
+    // The post-command health reading (issue #320), on every outcome.
+    // Issue #386: this read's phases, on every outcome, recorded when the
+    // volume resolved — under the command this contact is, as its row names
+    // it (issue #650 D2) — and drained when it did not (issue #650 D3).
     site.run(
         conn,
         volume_id,
@@ -839,7 +812,6 @@ fn compact_read_contacted(
 
     refuse_runs_that_do_not_join(conn, config, label, &live_slices)?;
 
-    // `volume compact`'s step 1 is this same read (SIMPLIFY-1).
     let compact_dir = recovery_dir(
         config,
         &format!("compact-{label}"),
@@ -917,14 +889,14 @@ fn compact_read_contacted(
         let mut message = if tally.slices_skipped > 0 {
             format!(
                 "compact-read \"{label}\": {} slice(s) skipped due to checksum mismatch \
-                 ({} read successfully) — investigate before proceeding with compact-write.",
+                 ({} read successfully) — investigate before writing what is staged.",
                 tally.slices_skipped, tally.slices_read,
             )
         } else {
             format!(
                 "compact-read \"{label}\": {} stage set(s) were not read in full from the \
-                 slices this volume holds of them — investigate before proceeding with \
-                 compact-write.",
+                 slices this volume holds of them — investigate before \
+                 writing what is staged.",
                 left_alone.len(),
             )
         };
@@ -950,14 +922,10 @@ fn compact_read_contacted(
         "compact-read complete"
     );
 
-    let mut staged_sets = whole;
-    staged_sets.sort_unstable();
     Ok(CompactReadReport {
         slices_read: tally.slices_read,
         bytes_read: tally.bytes_read,
         slices_skipped: tally.slices_skipped,
-        staged_sets,
-        staged: run.files,
     })
 }
 
@@ -1094,38 +1062,6 @@ fn unpromoted_set_line(
     Ok(format!(
         "\n  {unit_name} v{version} (stage set {stage_set_id}):\n    remedy: {remedy}"
     ))
-}
-
-/// Compact-write: write staged compaction slices to destination volume.
-/// Reuses the normal write pipeline — staged data from compact-read is
-/// treated the same as any other staged data. `flags.assume_yes` answers
-/// `volume_write`'s quiet-host pre-flight; `flags.force` is cleared.
-pub fn compact_write<'c>(
-    conn: &'c Connection,
-    paths: &TapectlPaths,
-    config: &Config,
-    dest_label: &str,
-    flags: WriteFlags,
-    drive: WriteDrive<'c, '_>,
-) -> Result<()> {
-    // The normal volume_write picks up all staged data. `force` is not
-    // exposed here (out of scope for #27, which is narrowly about
-    // `VolumeCommands::Init`/`Write`) — a compaction destination that fails
-    // contact discipline hard-refuses, same as `collection run`, which
-    // passes `force: false` too.
-    volume_write(
-        conn,
-        paths,
-        config,
-        WriteRequest::new(
-            dest_label,
-            WriteFlags {
-                force: false,
-                ..flags
-            },
-        ),
-        drive,
-    )
 }
 
 /// One unit affected by `compact_finish`'s retirement: its remaining
@@ -1668,9 +1604,9 @@ mod tests {
     }
 
     /// A-1 (#613): a slice a recovery read stages is synced, with its
-    /// directory entry, before it is called verified. `volume rewrite`
-    /// erases its source once the staged slices verify; the page cache alone
-    /// would hold the only copy until writeback.
+    /// directory entry, before it is called verified: the source may be given
+    /// up once its slices are staged, and the page cache alone would hold
+    /// them until writeback.
     #[test]
     fn a_verified_staged_slice_is_synced_with_its_directory() {
         let mut store = MemStore::new(4096);
@@ -2514,9 +2450,8 @@ mod tests {
         assert_eq!(slice_staging_path(&conn, slice_id), None);
     }
 
-    /// SIMPLIFY-1 (ADR-0012 item 339, RV-6): `volume compact-read`, and
-    /// `volume compact`'s step 1 through the same function, check the
-    /// staging directory before the first slice is read, with the check
+    /// SIMPLIFY-1 (ADR-0012 item 339, RV-6): `volume compact-read`
+    /// checks the staging directory before the first slice is read, with the check
     /// `read-slices` makes (#474): a refusal naming both figures, the tape
     /// not read and nothing staged.
     #[test]
@@ -2647,11 +2582,10 @@ mod tests {
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
 
-    /// Issue #483: `compact-read` reports the stage sets it promoted and the
-    /// slice files it wrote, with the `staging_path` each replaced — what
-    /// `volume rewrite` re-reads from the disk and puts back if it refuses.
+    /// `compact-read` stages a released set again: its slice's bytes in a
+    /// file under `compact-LABEL`, the row naming it, and the set `staged`.
     #[test]
-    fn compact_read_reports_the_sets_and_files_it_staged() {
+    fn compact_read_stages_a_released_set_under_the_sources_label() {
         let conn = crate::db::open_memory().unwrap();
         let data = b"compact_read report fixture plaintext, repeated. ".repeat(10);
         let slice_id = seed_one_slice_fixture(
@@ -2671,33 +2605,19 @@ mod tests {
         let mut config = Config::default();
         config.staging.directory = tmp.path().to_string_lossy().into_owned();
         let mut store = mem_store_with_slice_at(4, &data);
-        let report = compact_read(
+        compact_read(
             &conn,
             &config,
             "CRREPORT",
             &mut store,
-            site(Operation::VolumeRewrite),
+            site(Operation::VolumeCompactRead),
         )
         .unwrap();
 
-        assert_eq!(report.staged_sets, vec![set_id]);
-        assert_eq!(report.staged.len(), 1);
-        let staged = &report.staged[0];
-        assert_eq!(staged.slice_id, slice_id);
-        assert_eq!(staged.stage_set_id, set_id);
-        assert_eq!(staged.prior, None, "the set was released: no path before");
-        assert_eq!(std::fs::read(&staged.path).unwrap(), data);
-        assert!(staged.path.starts_with(tmp.path().join("compact-CRREPORT")));
-        let (path, status): (Option<String>, String) = conn
-            .query_row(
-                "SELECT sl.staging_path, ss.status FROM stage_slices sl
-                 JOIN stage_sets ss ON ss.id = sl.stage_set_id WHERE sl.id = ?1",
-                params![slice_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(path.as_deref(), Some(staged.path.to_str().unwrap()));
-        assert_eq!(status, "staged");
+        let path = PathBuf::from(slice_staging_path(&conn, slice_id).expect("the row names it"));
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        assert!(path.starts_with(tmp.path().join("compact-CRREPORT")));
+        assert_eq!(stage_set_status(&conn, set_id), "staged");
     }
 
     /// #478 (`layout-session.md` "Per-slice release"): a recovery read that
@@ -2790,7 +2710,14 @@ mod tests {
             .expect("a range's slices are read");
             assert_eq!(report.slices_read, 1);
             assert!(fake.ops().contains(&Op::Read(4)), "{:?}", fake.ops());
-            assert_eq!(report.staged_sets.len(), 1, "the set is promoted");
+            assert_eq!(
+                stage_set_status(
+                    &conn,
+                    conn.query_row("SELECT id FROM stage_sets", [], |r| r.get(0))
+                        .unwrap()
+                ),
+                "staged"
+            );
             let staged: Vec<Option<String>> = conn
                 .prepare("SELECT staging_path FROM stage_slices ORDER BY slice_number")
                 .unwrap()
@@ -3056,91 +2983,83 @@ mod tests {
             assert_eq!(outcome.as_deref(), Some("failed"));
         }
 
-        /// `volume compact-read` and `volume compact` share ONE function and
-        /// differ only in the operation their site carries. Both halves are
-        /// asserted, because a constant inside `compact_read` would pass the
-        /// first and silently mislabel every step 1 of the interactive
-        /// command.
+        /// `volume compact-read` records its contact under its own name.
         #[test]
-        fn compact_read_records_the_operation_its_site_carries_not_a_constant() {
-            for (operation, expected) in [
-                (Operation::VolumeCompactRead, "volume compact-read"),
-                (Operation::VolumeCompact, "volume compact"),
-                // Issue #483: `volume rewrite`'s read is its own command.
-                (Operation::VolumeRewrite, "volume rewrite"),
-            ] {
-                let conn = crate::db::open_memory().unwrap();
-                let data = b"compact-read contact fixture bytes, repeated. ".repeat(4);
-                seed_one_slice_fixture(
-                    &conn,
-                    "CRC-OK",
-                    "crc-unit",
-                    4,
-                    &data,
-                    "completed",
-                    "current",
-                );
-                let mut store = mem_store_v2_tape("CRC-OK", &data, &data);
-                let tmp = tempfile::TempDir::new().unwrap();
-                let mut config = Config::default();
-                config.staging.directory = tmp.path().to_string_lossy().into_owned();
+        fn compact_read_records_its_contact() {
+            let conn = crate::db::open_memory().unwrap();
+            let data = b"compact-read contact fixture bytes, repeated. ".repeat(4);
+            seed_one_slice_fixture(
+                &conn,
+                "CRC-OK",
+                "crc-unit",
+                4,
+                &data,
+                "completed",
+                "current",
+            );
+            let mut store = mem_store_v2_tape("CRC-OK", &data, &data);
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut config = Config::default();
+            config.staging.directory = tmp.path().to_string_lossy().into_owned();
 
-                compact_read(&conn, &config, "CRC-OK", &mut store, site(operation)).unwrap();
+            compact_read(
+                &conn,
+                &config,
+                "CRC-OK",
+                &mut store,
+                site(Operation::VolumeCompactRead),
+            )
+            .unwrap();
 
-                assert_eq!(contact_count(&conn), 1);
-                let (recorded, outcome, _) = only_contact(&conn);
-                assert_eq!(
-                    recorded, expected,
-                    "the operation must come from the SITE: `volume compact` step 1 and \
-                     `volume compact-read` are different commands through one function"
-                );
-                assert_eq!(outcome.as_deref(), Some("ok"));
-            }
+            assert_eq!(contact_count(&conn), 1);
+            let (recorded, outcome, _) = only_contact(&conn);
+            assert_eq!(recorded, "volume compact-read");
+            assert_eq!(outcome.as_deref(), Some("ok"));
         }
 
         /// Issue #650 D2 (ADR-0012 item 345): the phases a compact-read
         /// records go under the command its contact is, as the contact row
-        /// does: `volume compact` and `volume rewrite` record theirs as
-        /// themselves, not as "volume compact-read".
+        /// does.
         #[test]
-        fn compact_read_records_its_phases_under_the_command_its_site_carries() {
-            for (operation, expected) in [
-                (Operation::VolumeCompactRead, "volume compact-read"),
-                (Operation::VolumeCompact, "volume compact"),
-                (Operation::VolumeRewrite, "volume rewrite"),
-            ] {
-                let conn = crate::db::open_memory().unwrap();
-                let data = b"compact-read phase label fixture, repeated. ".repeat(4);
-                seed_one_slice_fixture(
-                    &conn,
-                    "CRP-OK",
-                    "crp-unit",
-                    4,
-                    &data,
-                    "completed",
-                    "current",
-                );
-                let v = volume_id(&conn, "CRP-OK");
-                let mut store = mem_store_v2_tape("CRP-OK", &data, &data);
-                let tmp = tempfile::TempDir::new().unwrap();
-                let mut config = Config::default();
-                config.staging.directory = tmp.path().to_string_lossy().into_owned();
-                let _capture = crate::progress::start_capture();
+        fn compact_read_records_its_phases_under_its_own_command() {
+            let conn = crate::db::open_memory().unwrap();
+            let data = b"compact-read phase label fixture, repeated. ".repeat(4);
+            seed_one_slice_fixture(
+                &conn,
+                "CRP-OK",
+                "crp-unit",
+                4,
+                &data,
+                "completed",
+                "current",
+            );
+            let v = volume_id(&conn, "CRP-OK");
+            let mut store = mem_store_v2_tape("CRP-OK", &data, &data);
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut config = Config::default();
+            config.staging.directory = tmp.path().to_string_lossy().into_owned();
+            let _capture = crate::progress::start_capture();
 
-                compact_read(&conn, &config, "CRP-OK", &mut store, site(operation)).unwrap();
+            compact_read(
+                &conn,
+                &config,
+                "CRP-OK",
+                &mut store,
+                site(Operation::VolumeCompactRead),
+            )
+            .unwrap();
 
-                let labels: std::collections::BTreeSet<String> =
-                    crate::db::phase_timings::latest_for_volume(&conn, v)
-                        .unwrap()
-                        .into_iter()
-                        .map(|p| p.operation)
-                        .collect();
-                assert_eq!(
-                    labels,
-                    std::collections::BTreeSet::from([expected.to_string()]),
-                    "{operation:?}: the phases are recorded, under the contact's own command"
-                );
-            }
+            let labels: std::collections::BTreeSet<String> =
+                crate::db::phase_timings::latest_for_volume(&conn, v)
+                    .unwrap()
+                    .into_iter()
+                    .map(|p| p.operation)
+                    .collect();
+            assert_eq!(
+                labels,
+                std::collections::BTreeSet::from(["volume compact-read".to_string()]),
+                "the phases are recorded, under the contact's own command"
+            );
         }
 
         #[test]

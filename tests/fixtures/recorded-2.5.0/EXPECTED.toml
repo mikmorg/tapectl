@@ -1,0 +1,313 @@
+# What tests/fixtures/recorded-2.5.0 holds, made from the source trees by
+# scripts/record-recorded-tape.sh and never from tapectl's own catalog.
+# kind: file | dir | symlink.  A hard link's second name is a file of the same bytes
+# (`hardlink_of` names the first).  `sha256` is of a file's bytes; `target` is a symlink's, and
+# a symlink's size is its target's length, as lstat gives it.
+
+[tape]
+label = "REC-0001"
+operator = "rec-operator"
+tenants = ["rec-alpha", "rec-bravo"]
+
+[[unit]]
+name = "alpha-main"
+tenant = "rec-alpha"
+version = 1
+compression = "none"
+root_mode = 0o750
+
+[[unit.path]]
+path = ".tapectl-unit.toml"
+kind = "file"
+size = 178
+sha256 = "8af3992063b52f3285d74a0b58ddceaab855946106211624251e9083a2e5e956"
+
+[[unit.path]]
+path = "a b.txt"
+kind = "file"
+size = 20
+sha256 = "ef74fb330de9985464940157c134286c71a252a4f5f469424524e4e16138d373"
+
+[[unit.path]]
+path = "café.txt"
+kind = "file"
+size = 16
+sha256 = "72ef7765842795b68e6eade7a07ebb18187028917fe3e7db0535f4f2edfa8d23"
+
+[[unit.path]]
+path = "data"
+kind = "dir"
+size = 0
+
+[[unit.path]]
+path = "data/big-1.bin"
+kind = "file"
+size = 28000
+sha256 = "a373a6c39d6a8b297c0c54b4b768e599425530b11641574403cea4def5033a0d"
+
+[[unit.path]]
+path = "data/big-2.bin"
+kind = "file"
+size = 28000
+sha256 = "8bd9348989509804917e2ba6443d8bcc32f8560ce3915a640ccfdf5459e2e9c3"
+
+[[unit.path]]
+path = "data/big-3.bin"
+kind = "file"
+size = 28000
+sha256 = "20fcf110c9c3e9c4497e41495c4d7a2ceff1074d30187ffc21bcc4473bc54cc7"
+
+[[unit.path]]
+path = "data/big-4.bin"
+kind = "file"
+size = 28000
+sha256 = "134dc930f2221130755c0bc322f005402061ff4ecee0e17a11bd6d340cbce8d2"
+
+[[unit.path]]
+path = "docs"
+kind = "dir"
+size = 0
+
+[[unit.path]]
+path = "docs/deep"
+kind = "dir"
+size = 0
+
+[[unit.path]]
+path = "docs/deep/er"
+kind = "dir"
+size = 0
+
+[[unit.path]]
+path = "docs/deep/er/leaf.txt"
+kind = "file"
+size = 28
+sha256 = "62aedb4f05317204d575bee784c255b066b6735380cca2c7e967f81e89976357"
+
+[[unit.path]]
+path = "docs/empty-dir"
+kind = "dir"
+size = 0
+
+[[unit.path]]
+path = "docs/notes.txt"
+kind = "file"
+size = 3000
+sha256 = "7810e8697ab0d6db039e35251be3fb3d0039f60d13e5e56637beba3fee5d643f"
+
+[[unit.path]]
+path = "empty.dat"
+kind = "file"
+size = 0
+sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+[[unit.path]]
+path = "hard-a.txt"
+kind = "file"
+size = 2000
+sha256 = "26f9d4e44ea2c82dd81c7eaec6165c8db20a22cae62e32b689904cd4228e1063"
+
+[[unit.path]]
+path = "hard-b.txt"
+kind = "file"
+size = 2000
+sha256 = "26f9d4e44ea2c82dd81c7eaec6165c8db20a22cae62e32b689904cd4228e1063"
+hardlink_of = "hard-a.txt"
+
+[[unit.path]]
+path = "it's.txt"
+kind = "file"
+size = 26
+sha256 = "baa702b3e6bb9ac64dd231b73c714925cdec801ecc2e7cfe7ad7980ccc772c8c"
+
+[[unit.path]]
+path = "link-to-notes"
+kind = "symlink"
+size = 14
+target = "docs/notes.txt"
+
+[[unit.path]]
+path = "semi;c"
+kind = "file"
+size = 24
+sha256 = "dbe1c04cd709f5d44b66433ceb61c6684da1a5bfc400b560144c1723c74eb4df"
+
+[[unit]]
+name = "bravo-gzip"
+tenant = "rec-bravo"
+version = 1
+compression = "gzip"
+root_mode = 0o755
+
+[[unit.path]]
+path = ".tapectl-unit.toml"
+kind = "file"
+size = 203
+sha256 = "3db6f92308f31ce6f1fbfdab9bb9457a48f9ca25ec9164a6b679dd23af6b3b6a"
+
+[[unit.path]]
+path = "report.txt"
+kind = "file"
+size = 20000
+sha256 = "e6f22e8d19a48fe1c6ba0c9325285b5337760c714d3a2bcc1d51e9715b6cd029"
+
+[[unit.path]]
+path = "sub"
+kind = "dir"
+size = 0
+
+[[unit.path]]
+path = "sub/more.txt"
+kind = "file"
+size = 5000
+sha256 = "36ea63476c2ac9fa7a4943587609cf940be3410795180095aa683aa87229df35"
+
+[[unit.path]]
+path = "tiny.txt"
+kind = "file"
+size = 11
+sha256 = "cbf2f14e60a616f8de7cf7fb57b614ee1a3c6894d146eb8c3179f653b3827616"
+
+[[unit]]
+name = "bravo-zstd"
+tenant = "rec-bravo"
+version = 1
+compression = "zstd"
+root_mode = 0o755
+
+[[unit.path]]
+path = ".tapectl-unit.toml"
+kind = "file"
+size = 203
+sha256 = "5bc93a58698d98ba8fcb5e99d56b4d26d309ba0c1ca0c182381680075d98625a"
+
+[[unit.path]]
+path = "report.txt"
+kind = "file"
+size = 20000
+sha256 = "e9c9fc09cad8252b94d5caa89dc44710f8bdd7b6cf0117418a36402f93eeea55"
+
+[[unit.path]]
+path = "sub"
+kind = "dir"
+size = 0
+
+[[unit.path]]
+path = "sub/more.txt"
+kind = "file"
+size = 5000
+sha256 = "7e2237b6ce2b4e7a775eee5ed10a3a659f120825a75f6f5d6f33690ac78890ac"
+
+[[unit.path]]
+path = "tiny.txt"
+kind = "file"
+size = 11
+sha256 = "af02168eee67d3bcce3a87a3912c1169f675487af76b795315d06344a7671b96"
+
+[[spanning_unit]]
+name = "charlie-span"
+tenant = "rec-alpha"
+version = 1
+compression = "none"
+root_mode = 0o755
+
+[[spanning_unit.path]]
+path = ".tapectl-unit.toml"
+kind = "file"
+size = 180
+sha256 = "c4ad9d31c1db9396bcb54064d30afadab730753e8348290675d7097f16039843"
+
+[[spanning_unit.path]]
+path = "part-01.bin"
+kind = "file"
+size = 40000
+sha256 = "cb82a6fe0a822d666bd81683feb19c30e4bf6f04c115894e41515cace5c2bd13"
+
+[[spanning_unit.path]]
+path = "part-02.bin"
+kind = "file"
+size = 40000
+sha256 = "a1c9a7c23b6c5000bff326ca2bc55a71e9e4f931958a64d6f4c50f77947f7f2b"
+
+[[spanning_unit.path]]
+path = "part-03.bin"
+kind = "file"
+size = 40000
+sha256 = "ba6407ab42d6b36d63c8af7455cffd4279d706a02125fe05cee887690eec8484"
+
+[[spanning_unit.path]]
+path = "part-04.bin"
+kind = "file"
+size = 40000
+sha256 = "41ccdc8f70d12ac0070139c01b6110aade262dc5e4116cbee9f316e0c4882fa6"
+
+[[spanning_unit.path]]
+path = "part-05.bin"
+kind = "file"
+size = 40000
+sha256 = "e7a380342932c5feee61f6a749d9879ae0be343509c5c707ae8380b22be0dc6a"
+
+[[spanning_unit.path]]
+path = "part-06.bin"
+kind = "file"
+size = 40000
+sha256 = "af8fedf0cb3e703afbf91e06744679ef056717d15c6f461c7667edfd8526d218"
+
+[[spanning_unit.path]]
+path = "part-07.bin"
+kind = "file"
+size = 40000
+sha256 = "99bde47464bb3bdc8f5f555eead57dbc9920e53868c6cec25479adbe1795d897"
+
+[[spanning_unit.path]]
+path = "part-08.bin"
+kind = "file"
+size = 40000
+sha256 = "b14c978fbad104e0b29ce211c0127fb3a69ce9a454dca44726b778c0050a7257"
+
+[[spanning_unit.path]]
+path = "part-09.bin"
+kind = "file"
+size = 40000
+sha256 = "b629d7a0fae6db2298689fc733075ae06fb3dfdd992e60eed67c34b465ff03ae"
+
+[[spanning_unit.path]]
+path = "part-10.bin"
+kind = "file"
+size = 40000
+sha256 = "a280c17bd9f92cf8672639137bd742f89ed3b5b1f3e54622da6a3970f109ee25"
+
+[[spanning_unit.path]]
+path = "part-11.bin"
+kind = "file"
+size = 40000
+sha256 = "a8ff7a2baa9c14f23993d4cdf17f8449ddf261e990b8634c7867dbc7d327baab"
+
+[[spanning_unit.path]]
+path = "part-12.bin"
+kind = "file"
+size = 40000
+sha256 = "163488e9e2e416c142c13a04a990891891d3250123ae01c45d2e8d79d8545ab7"
+
+[[spanning_unit.path]]
+path = "part-13.bin"
+kind = "file"
+size = 40000
+sha256 = "9cf28900ced94874f6782a0fde57e03e3a63795a6a0f0aa6dd0ea2fcfaec671a"
+
+[[spanning_unit.path]]
+path = "part-14.bin"
+kind = "file"
+size = 40000
+sha256 = "e5918c7e38cf2c3124f80a0c855787c7bded6fa8f76bb11b83baed1c75c83d09"
+
+[[spanning_unit.path]]
+path = "zz"
+kind = "dir"
+size = 0
+
+[[spanning_unit.path]]
+path = "zz/last.txt"
+kind = "file"
+size = 46
+sha256 = "a10511ad00f9a138a69596b4580c8ec7862808c54d58177945d06624bbf39bcb"

@@ -110,7 +110,76 @@ impl Stderr {
         }
         text
     }
+
+    /// tar's first [`STDERR_LINES_QUOTED`] lines for a refusal that is not
+    /// tar's own (review 17 IO-4), each ending in a newline, then a line
+    /// counting what was left out; `None` when tar said nothing.
+    ///
+    /// Foreign text, so nothing a terminal would act on is passed through:
+    /// a control character, or a byte that is not UTF-8, is shown as `\xHH`
+    /// (one line stays one line), and a line longer than
+    /// [`STDERR_LINE_CHARS`] loses its middle, never its end, where tar says
+    /// why. tar's own backslashes are left as it wrote them: under
+    /// `LC_ALL=C` it has already escaped the names it quotes, each byte
+    /// outside ASCII as four characters.
+    pub fn quoted(&self) -> Option<String> {
+        let mut lines = self
+            .kept
+            .split(|b| *b == b'\n')
+            .filter(|l| l.iter().any(|b| !b.is_ascii_whitespace()));
+        let mut out = String::new();
+        for line in lines.by_ref().take(STDERR_LINES_QUOTED) {
+            // One entry per character shown, an escape counting as one.
+            let mut shown: Vec<String> = Vec::new();
+            for chunk in line.utf8_chunks() {
+                for c in chunk.valid().chars() {
+                    if c.is_control() {
+                        let mut utf8 = [0u8; 4];
+                        let bytes = c.encode_utf8(&mut utf8).bytes();
+                        shown.push(bytes.map(|b| format!("\\x{b:02X}")).collect());
+                    } else {
+                        shown.push(c.to_string());
+                    }
+                }
+                shown.extend(chunk.invalid().iter().map(|b| format!("\\x{b:02X}")));
+            }
+            if shown.len() > STDERR_LINE_CHARS {
+                let tail = shown.len() - STDERR_LINE_TAIL;
+                shown.splice(
+                    STDERR_LINE_CHARS - STDERR_LINE_TAIL..tail,
+                    [" [line cut] ".to_string()],
+                );
+            }
+            out.push_str(&shown.concat());
+            out.push('\n');
+        }
+        if out.is_empty() {
+            return None;
+        }
+        let more = lines.count();
+        match (more, self.dropped) {
+            (0, 0) => {}
+            (more, 0) => out.push_str(&format!(
+                "[{} of tar's not shown]\n",
+                crate::render::plural(more as i64, "more line", "more lines")
+            )),
+            (more, dropped) => out.push_str(&format!(
+                "[{} of tar's not shown, and {dropped} more bytes not kept]\n",
+                crate::render::plural(more as i64, "more line", "more lines")
+            )),
+        }
+        Some(out)
+    }
 }
+
+/// How many of tar's lines [`Stderr::quoted`] gives.
+pub const STDERR_LINES_QUOTED: usize = 5;
+
+/// How many characters of each line [`Stderr::quoted`] gives.
+pub const STDERR_LINE_CHARS: usize = 400;
+
+/// How many of those are the line's last, when it is cut: tar's reason.
+const STDERR_LINE_TAIL: usize = 80;
 
 /// Read `pipe` to its end on a thread, keeping at most `cap` bytes.
 fn drain<R: Read + Send + 'static>(pipe: Option<R>, cap: usize) -> JoinHandle<Stderr> {
@@ -214,5 +283,45 @@ mod tests {
             .unwrap();
         assert_eq!(all.kept, data);
         assert_eq!(all.dropped, 0);
+    }
+
+    /// tar's reason is at the END of its line, and in the C locale it writes
+    /// each byte of a name outside ASCII as four characters, so an ordinary
+    /// Cyrillic path passes the cut: the middle goes, never the reason.
+    #[test]
+    fn a_long_line_of_tars_is_cut_in_the_middle_and_keeps_its_reason() {
+        let quoted = |line: &[u8]| {
+            Stderr {
+                kept: line.to_vec(),
+                dropped: 0,
+            }
+            .quoted()
+            .unwrap()
+        };
+        let name: String = "Фотографии/Отпуск на море, лето 2019 года/Закат над заливом.jpg"
+            .bytes()
+            .map(|b| match b {
+                b if b.is_ascii() => (b as char).to_string(),
+                b => format!("\\{b:03o}"),
+            })
+            .collect();
+        let line = format!("/usr/bin/tar: ./{name}: Cannot open: Permission denied\n");
+        assert!(line.chars().count() > STDERR_LINE_CHARS, "positive control");
+        let said = quoted(line.as_bytes());
+        assert!(
+            said.starts_with("/usr/bin/tar: ./\\320\\244"),
+            "the start is kept: {said}"
+        );
+        assert!(
+            said.ends_with(".jpg: Cannot open: Permission denied\n"),
+            "the reason is kept: {said}"
+        );
+        assert!(said.contains(" [line cut] "), "and the cut is said: {said}");
+        assert_eq!(said.lines().count(), 1, "{said}");
+        assert!(said.chars().count() < STDERR_LINE_CHARS + 20, "{said}");
+
+        // A line of the limit's length is whole.
+        let whole = "a".repeat(STDERR_LINE_CHARS);
+        assert_eq!(quoted(whole.as_bytes()), format!("{whole}\n"));
     }
 }

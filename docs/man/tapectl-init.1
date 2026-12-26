@@ -8,7 +8,7 @@ tapectl\-init \- Make a new archive: catalog, config, operator tenant, keys, esc
 .SH DESCRIPTION
 Make a new archive: catalog, config, operator tenant, keys, escrow
 .PP
-Creates the database, config.toml, the operator tenant with its keys, and the permanent escrow recipient (ADR\-0005), whose secret it prints once. A config.toml already in the home (restored before init in a recovery) is kept as it is and never replaced; one that does not load is refused before anything is made. \-\-no\-escrow skips the escrow recipient; \-\-escrow\-public\-key adopts an existing one instead of minting a new identity. It ends with the next steps.
+Creates the database, config.toml, the operator tenant with its keys, and the permanent escrow recipient (ADR\-0005), whose secret it prints once. A config.toml already in the home (restored before init in a recovery) is kept as it is and never replaced; one that does not load is refused before anything is made. A home whose keys/ holds key files and that has no catalog is refused too: its catalog is missing, and the refusal names the ways to put it back. \-\-no\-escrow skips the escrow recipient; \-\-escrow\-public\-key adopts an existing one instead of minting a new identity. It ends with the next steps.
 .SH OPTIONS
 .TP
 \fB\-\-operator\fR \fI<OPERATOR>\fR
@@ -38,7 +38,7 @@ Print help (see a summary with \*(Aq\-h\*(Aq)
 \fB\-\-json\fR
 Output in JSON format, errors included
 
-Under it an error is one JSON document on stdout, `{"error": …, "exit_code": N}`, and the exit code is the command\*(Aqs own.
+Under it an error is one JSON document on stdout, `{"error": …, "exit_code": N}`, and the exit code is the command\*(Aqs own. Two commands print their payload as it is, with or without the flag: `key export` (the public key, one line) and `completions` (the script).
 .TP
 \fB\-n\fR, \fB\-\-dry\-run\fR
 Show what would be done without making changes
@@ -53,7 +53,7 @@ Raises the log level to DEBUG (never lowers a `[logging] level` set higher); it 
 \fB\-q\fR, \fB\-\-quiet\fR
 No live progress on stderr
 
-Long operations still write their session log under <home>/logs/: stage create, stage for\-location, collection run, volume init, write, resume, verify, read\-slices, compact\-read, compact\-write, compact, rewrite, restore (not a dry run), and cartridge erase.
+Long operations still write their session log under <home>/logs/: stage create, stage for\-location, collection run, volume init, write, resume, verify, read\-slices, compact\-read, restore (not a dry run), and cartridge erase.
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Answer yes to the confirmation prompts of risks you may accept

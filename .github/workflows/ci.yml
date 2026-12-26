@@ -166,12 +166,12 @@ jobs:
           cargo build --locked --example heir_age
           cargo test --locked --test heir_restore lint_
 
-      - name: The heir suites and the recorded 2.2.0 tape, with the real age
+      - name: The heir suites and the recorded 2.2.0 and 2.5.0 tapes, with the real age
         env:
           TAPECTL_REQUIRE_HEIR_TOOLS: "1"
         run: |
           age --version
-          cargo test --locked --test heir_restore --test heir_restore_s6 --test recorded_tape_2_2_0 -- --skip lint_
+          cargo test --locked --test heir_restore --test heir_restore_s6 --test recorded_tape_2_2_0 --test recorded_tape_2_5_0 --test file1_as_written -- --skip lint_
 
   static-asset:
     name: Static binary runs without AVX

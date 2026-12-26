@@ -95,7 +95,9 @@ The path back when the database is gone and there is no backup.
 
 A unit is its uuid. A unit on the tape whose name this catalog gives a unit of another uuid is another unit: it is refused, by name, nothing of it is recorded and no copy is counted for it, while the rest of the tape is rebuilt; the run then exits 2. Rename the catalog's unit (`tapectl unit rename`) and rebuild the tape again to record it. A unit the catalog gives another name or owner than the tape does is reported and left as it is; with none refused, the run then exits 1.
 
-Exit status: 0 = done; 1 = done, a unit's name or owner disagrees with the catalog's, left as it is; 2 = an error or a refusal, of the tape or of one of its units; 75 = the catalog was busy.
+A version on the tape that the catalog already holds under that number with other content, or that cannot be told from it, is not recorded and counts as no copy; the rest of the tape is rebuilt and the run exits 1. It is reported (`conflict:`), with how to read the tape, and marked: `audit` and the commands that give the volume up name it until a later rebuild of the tape finds it the same.
+
+Exit status: 0 = done; 1 = done, a unit's name or owner disagrees with the catalog's, left as it is, or a version on the tape is not the catalog's version of that number; 2 = an error or a refusal, of the tape or of one of its units; 75 = the catalog was busy.
 
 ```text
 tapectl catalog rebuild [OPTIONS] --from-volume --key <FILE>

@@ -6,7 +6,7 @@
 #
 # What it proves, each with its own PASS/FAIL line:
 #
-#   raised     every tape command (volume write/resume/verify/rewrite/..., restore ...,
+#   raised     every tape command (volume write/resume/verify/..., restore ...,
 #              cartridge erase, collection run, drive poll) runs
 #              at the knobs' nice value and best-effort/realtime/idle I/O class,
 #              wherever the global options stand (--home X, --home=X, -qy,
@@ -149,8 +149,7 @@ expect() {
 echo "raised: every tape command, with global options anywhere before the subcommand"
 for args in \
   "volume write L1 --device /dev/x --yes" \
-  "volume resume L1" "volume verify L1 --full --json" "volume rewrite L1 --label L1b" \
-  "volume compact-write L2" "volume compact L1 --to L2" \
+  "volume resume L1" "volume verify L1 --full --json" \
   "volume read-slices u --from L1" "volume compact-read L1" \
   "volume init L1 --device /dev/x" "volume init write" "volume identify --device /dev/x" \
   "restore unit u" "restore file u f" "restore volume L1" "restore raw-volume L1 /out" \
@@ -238,7 +237,7 @@ if [ -n "$BIN" ]; then
   commands_of() {
     "$BIN" "$@" --help 2>&1 | awk '
       /^Usage:/ { usage = 1; next }
-      usage && /^[A-Z][A-Za-z ]*:$/ { on = ($0 != "Arguments:" && $0 != "Options:" && $0 != "Global options:" && $0 != "Examples:"); next }
+      usage && /^[A-Z][A-Za-z ,]*:$/ { on = ($0 != "Arguments:" && $0 != "Options:" && $0 != "Global options:" && $0 != "Examples:"); next }
       on && /^  [a-z]/ { print $1 }'
   }
   top="$(commands_of)"
@@ -251,7 +250,7 @@ if [ -n "$BIN" ]; then
   # parse finds a command that is there, so an empty list cannot pass.
   printf '%s\n' "$top" | grep -x volume >/dev/null && pass "names: volume is a top-level command (the parse's positive control)" || fail "names: no top-level volume: the command list did not parse"
   printf '%s\n' "$top" | grep -x quick-archive >/dev/null && fail "names: quick-archive is still a top-level command" || pass "names: quick-archive is not a command"
-  for pair in "volume write" "volume resume" "volume verify" "volume rewrite" "volume compact-write" "volume compact" "volume read-slices" "volume compact-read" \
+  for pair in "volume write" "volume resume" "volume verify" "volume read-slices" "volume compact-read" \
               "volume init" "volume identify" "restore unit" "restore file" "restore volume" "restore raw-volume" "cartridge erase" "collection run" \
               "catalog rebuild" "drive poll" "drive eject"; do
     set -- $pair

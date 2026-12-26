@@ -45,7 +45,8 @@ This page is the entry. Everything it names holds the detail, and is not repeate
   to write from it. Its chain is green (`docs/runs/2026-12-08-2.2.0-chain-be6ebfd4.md`, with
   the first-run fix `5f34d10e`): the real age v1.3.2 decrypted tapectl's files in the gate and
   in the Ubuntu 26.04 container, as item 336 asks. A second recorded tape,
-  `tests/fixtures/recorded-2.2.0`, sits beside 2.0.0's under the same rule. The CTO ruled
+  `tests/fixtures/recorded-2.2.0`, sits beside 2.0.0's under the same rule, and from 2.5.0 `recorded-2.5.0`, two tapes with one unit
+  across them (item 371). The CTO ruled
   the fence's pins inside item 336 (item 338): `pq` lands on `master` (PR #630) and is tagged
   `v2.2.0`. The review of 2.2.0 (#631) put its fixes ahead of home2 (item 339): 2.3.0
   carries them, its chain is green (`docs/runs/2026-12-09-2.3.0-chain-02474db5.md`), and
@@ -158,7 +159,7 @@ an older item, an issue body or a paragraph of `CLAUDE.md` misleads when read al
 | Item 264: readers feed tar whole members by byte range | Its two prohibitions stand. A reader leaves a bad slice out and gives tar the good ones. Byte ranges stay inside tapectl's own reader (283, D10). |
 | Items 9, 99, 112: units are never split; the `cut` unit | Every unit continues on the next cartridge at the early warning (288). |
 | Items 82 to 84, 94, 95, 123 to 125, 147, and the second half of 122's order: spanning by opt-in | No opt-in, one class in the plan, one bound, the queue filled to the warning (288, 289, D19, D20). Item 122's first rule (owed slices first) stands. |
-| Item 133: `volume rewrite` and compaction refuse a range | They carry it (288, D21). |
+| Item 133: `volume rewrite` and compaction refuse a range | Compaction carries it (288, D21); `volume rewrite` was removed in 2.5.0. |
 | Item 258(a): `spanning` is `requires`' one entry | `requires` was empty on every tape 2.0 and 2.1 wrote (D1); from 2.2.0 it is `["mlkem768x25519"]` (item 336). |
 | Items 88, 132: the heir joins a span in scratch space | Withdrawn by item 267: one stream across the swap. Items 131, 266 and 267 stand. |
 | Item 143: a range is never a source | Amended by item 260: a range is a source for the files it holds whole. |

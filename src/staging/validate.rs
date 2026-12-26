@@ -69,7 +69,8 @@ impl SourcePlan {
 
 /// Check the source against the snapshot's file list by metadata alone
 /// (issue #364). This is what refuses before tar starts: a manifest file
-/// gone from disk (MISSING), at another size (DIRTY), or excluded since the
+/// gone from disk (MISSING), at another size (DIRTY), with a moved mtime on
+/// a version never staged (DIRTY; review 16 WP-12), or excluded since the
 /// snapshot (issue #464). Content (BITROT, and a file changing while
 /// staging reads it) is checked as the stream passes and after tar.
 ///
@@ -181,6 +182,24 @@ pub(crate) fn plan(
         if let Some((size, baseline, mtime)) = regular.remove(entry.path.as_str()) {
             let mtime_moved =
                 check_source_size(&base.join(on_disk(&entry.path)), &entry.path, size, mtime)?;
+            // Review 16 WP-12 (ruled 2026-12-22): on a version's first
+            // stage no sha256 is recorded, so [`judge_against_baselines`]
+            // has nothing to hold the stream against, and an edit at the
+            // same size would be staged under the snapshot's version with
+            // the edited bytes. The moved mtime is the only mark there is:
+            // it refuses here, before tar, as a size change does. (With a
+            // baseline the stream's hash decides, and a file only touched
+            // still stages.)
+            if mtime_moved && baseline.is_none() {
+                return Err(TapectlError::Other(format!(
+                    "DIRTY: source file changed since the snapshot: {} — its mtime moved, \
+                     and this version has never been staged, so no sha256 is recorded to \
+                     tell an edit at the same size ({size} bytes) from a file only touched. \
+                     Take a new snapshot (`tapectl snapshot create <unit>`) and stage that \
+                     instead.",
+                    entry.path
+                )));
+            }
             files.push(PlannedFile {
                 rel_path: entry.path.clone(),
                 expected_size: size,
@@ -216,6 +235,66 @@ pub(crate) fn plan(
     Ok(SourcePlan { files })
 }
 
+/// Where the symbolic link at `path` leads, never followed, in the escaped
+/// form a snapshot records.
+pub(crate) fn link_target(path: &Path) -> std::io::Result<String> {
+    Ok(crate::volume::index::escape_os(std::fs::read_link(path)?.as_os_str()).into_owned())
+}
+
+/// The first entry of version `snapshot_id` that is not at `source_path` as
+/// the version recorded it, by metadata alone, and how; `None` where all are.
+/// What [`plan`] and the baselines would refuse, for a caller that only
+/// advises: a moved modified time is a change here, whether or not the
+/// content is the same.
+pub(crate) fn first_change(
+    conn: &Connection,
+    snapshot_id: i64,
+    source_path: &str,
+) -> Result<Option<String>> {
+    let base = Path::new(source_path);
+    let mut stmt = conn.prepare(&format!(
+        "SELECT p.path, fv.size_bytes, fv.kind, fv.mtime_ns, fv.link_target FROM {}
+         WHERE fv.snapshot_id = ?1 AND fv.kind <> 0
+         ORDER BY fv.path_id",
+        crate::db::files::VERSION_FILES
+    ))?;
+    let mut rows = stmt.query(params![snapshot_id])?;
+    while let Some(row) = rows.next()? {
+        let path: String = row.get(0)?;
+        if crate::unit::dotfile::is_unit_dotfile(&path) {
+            continue;
+        }
+        let (size, kind): (i64, FileKind) = (row.get(1)?, row.get(2)?);
+        let mtime: Option<i64> = row.get(3)?;
+        let full = base.join(on_disk(&path));
+        let meta = match std::fs::symlink_metadata(&full) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Some(format!("{path} is not there")));
+            }
+            Err(e) => return Ok(Some(format!("{path} cannot be looked at: {e}"))),
+        };
+        // A link by its target alone, where the version recorded one.
+        let recorded_target: Option<String> = row.get(4)?;
+        if kind == FileKind::Symlink
+            && recorded_target.is_some_and(|was| link_target(&full).ok() != Some(was))
+        {
+            return Ok(Some(format!("{path} is not a link to where it led")));
+        }
+        if kind != FileKind::Regular {
+            continue;
+        }
+        if !meta.is_file() || i64::try_from(meta.len()).ok() != Some(size) {
+            return Ok(Some(format!("{path} has another size")));
+        }
+        let now = crate::db::files::mtime_ns_of(&meta);
+        if mtime.is_some() && !crate::db::files::mtime_agrees(mtime, now) {
+            return Ok(Some(format!("{path} has another modified time")));
+        }
+    }
+    Ok(None)
+}
+
 /// `1 file`, `3 files`.
 fn count_of_files(n: usize) -> String {
     format!("{n} file{}", if n == 1 { "" } else { "s" })
@@ -244,7 +323,9 @@ fn named_files<S: AsRef<str>>(paths: &[S]) -> String {
 /// here is content drift at a constant size — BITROT suspected, not an
 /// edit — and refuses the stage:
 ///
-///   - no baseline yet                  -> fine: `stage create` establishes
+///   - no baseline yet                  -> fine here ([`plan`] has refused a
+///     file whose mtime moved since the snapshot, review 16 WP-12):
+///     `stage create` establishes
 ///     it from the file table (`staging::backfill_checksums`, whose own
 ///     `sha256 IS NULL` guard is what prevents overwriting a baseline)
 ///   - baseline matches                 -> fine
@@ -348,8 +429,8 @@ pub(crate) const RACY_WINDOW_NS: i128 = 2_000_000_000;
 ///     conflated — full dirty-detection machinery (`unit info --dirty`,
 ///     `mark-tape-only`'s guard) is issue #36's scope, not this one's.
 ///
-/// Returns whether the file's mtime moved since `recorded_mtime_ns` (whole
-/// seconds, as the walk records it; review 15 B6-4). A size change whose
+/// Returns whether the file's mtime moved since `recorded_mtime_ns`
+/// ([`crate::db::files::mtime_agrees`]; review 15 B6-4). A size change whose
 /// mtime did not move is no edit's mark: it is not called DIRTY but sent to
 /// `unit check-integrity`, as that command calls it SIZE_MISMATCH (ADR-0012
 /// item 224). With no recorded mtime a size change stays DIRTY.
@@ -367,8 +448,9 @@ fn check_source_size(
         }
     })?;
 
-    let mtime_moved = recorded_mtime_ns
-        .is_some_and(|then| crate::db::files::mtime_ns_from_secs(metadata.mtime()) != Some(then));
+    let now = crate::db::files::mtime_ns_of(&metadata);
+    let mtime_moved =
+        recorded_mtime_ns.is_some() && !crate::db::files::mtime_agrees(recorded_mtime_ns, now);
     if metadata.len() as i64 != expected_size && recorded_mtime_ns.is_some() && !mtime_moved {
         return Err(TapectlError::Other(format!(
             "source file size changed at its recorded mtime: {rel_path} (expected \
@@ -746,6 +828,28 @@ mod tests {
         assert!(!msg.contains("BITROT"), "{msg}");
         assert!(msg.contains("tapectl snapshot create"), "{msg}");
         assert!(msg.contains("a.txt"), "{msg}");
+    }
+
+    /// ...in the same second as well, where the version recorded the
+    /// fraction: the file was edited, not damaged.
+    #[test]
+    fn a_same_second_edit_is_dirty_not_bitrot() {
+        let tmp = TempDir::new().unwrap();
+        let f = tmp.path().join("a.txt");
+        std::fs::write(&f, b"HELLO").unwrap();
+        let now = crate::db::files::mtime_ns_of(&std::fs::metadata(&f).unwrap()).unwrap();
+        let second = now - now.rem_euclid(1_000_000_000);
+        for (recorded, edited) in [(second + 1, now != second + 1), (second, false)] {
+            let (conn, sid) = snapshot_with_mtime("a.txt", 5, b"hello", 0);
+            conn.execute("UPDATE file_versions SET mtime_ns = ?1", [recorded])
+                .unwrap();
+            let plan = plan(&conn, sid, tmp.path().to_str().unwrap(), &[]).unwrap();
+            let msg = judge_against_baselines(&plan, &[streamed("a.txt", b"HELLO")])
+                .unwrap_err()
+                .to_string();
+            assert_eq!(msg.contains("DIRTY"), edited, "{recorded}: {msg}");
+            assert_eq!(msg.contains("BITROT"), !edited, "{recorded}: {msg}");
+        }
     }
 
     /// ...and at the recorded mtime it stays BITROT suspected.

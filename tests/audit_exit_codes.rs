@@ -58,7 +58,6 @@ fn a_report_of_a_unit_that_does_not_exist_exits_2() {
     let home = initialised_home();
     for args in [
         &["report", "copies", "--unit", "nope"][..],
-        &["report", "tape-only", "--unit", "nope"],
         &["report", "dirty", "--unit", "nope"],
         &["report", "age", "--unit", "nope"],
         &["--json", "report", "copies", "--unit", "nope"],

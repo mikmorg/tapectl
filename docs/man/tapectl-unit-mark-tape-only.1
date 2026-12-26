@@ -8,13 +8,15 @@ tapectl\-unit\-mark\-tape\-only \- Mark a unit tape\-only: its tapes are all the
 .SH DESCRIPTION
 Mark a unit tape\-only: its tapes are all there is, its source may go
 .PP
-Refused while the unit is short of its copies or locations, or dirty, unless confirmed (\-\-force, \-\-yes, or a terminal\*(Aqs prompt); a unit that was never archived is refused whatever the flags.
+Refused while the unit is short of its copies or locations, or dirty, unless confirmed (\-\-force, \-\-yes, or a terminal\*(Aqs prompt). A unit that no tape holds is refused whatever the flags, and so is one whose every copy is on tapes a `db import` brought back, until `tapectl db settle\-import`.
+.PP
+No command marks the unit active again, and `audit` and `report dirty` no longer say when its folder changes.
 .SH OPTIONS
 .TP
 \fB\-\-force\fR
 Mark it though it is short of copies or locations, or dirty
 
-Confirms in advance, as the global \-\-yes does: mark the unit even though it is short of its copy floor (the larger of its policy\*(Aqs min_copies and the sum of its copies_at targets), the copy target at each location of its copies_at map (an archive set\*(Aqs required_locations counts as one copy at each name), both times [compaction] tape_only_safety_multiplier, the tape\-only floor, or the [defaults] min_locations count of places (never multiplied), or is dirty (changed since its last snapshot). Without either flag a terminal asks, and a non\-interactive run refuses, naming each shortfall. It never overrides the refusal of a unit that no tape holds.
+Confirms in advance, as the global \-\-yes does: mark the unit even though it is short of its copy floor (the larger of its policy\*(Aqs min_copies and the sum of its copies_at targets), the copy target at each location of its copies_at map (an archive set\*(Aqs required_locations counts as one copy at each name), both times [compaction] tape_only_safety_multiplier, the tape\-only floor, or the [defaults] min_locations count of places (never multiplied), or is dirty (changed since its last snapshot). Without either flag a terminal asks, and a non\-interactive run refuses, naming each shortfall. It never overrides the refusal of a unit that no tape holds, or of one whose every copy an import not settled brought back.
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help (see a summary with \*(Aq\-h\*(Aq)
@@ -26,7 +28,7 @@ The unit
 \fB\-\-json\fR
 Output in JSON format, errors included
 
-Under it an error is one JSON document on stdout, `{"error": …, "exit_code": N}`, and the exit code is the command\*(Aqs own.
+Under it an error is one JSON document on stdout, `{"error": …, "exit_code": N}`, and the exit code is the command\*(Aqs own. Two commands print their payload as it is, with or without the flag: `key export` (the public key, one line) and `completions` (the script).
 .TP
 \fB\-n\fR, \fB\-\-dry\-run\fR
 Show what would be done without making changes
@@ -41,7 +43,7 @@ Raises the log level to DEBUG (never lowers a `[logging] level` set higher); it 
 \fB\-q\fR, \fB\-\-quiet\fR
 No live progress on stderr
 
-Long operations still write their session log under <home>/logs/: stage create, stage for\-location, collection run, volume init, write, resume, verify, read\-slices, compact\-read, compact\-write, compact, rewrite, restore (not a dry run), and cartridge erase.
+Long operations still write their session log under <home>/logs/: stage create, stage for\-location, collection run, volume init, write, resume, verify, read\-slices, compact\-read, restore (not a dry run), and cartridge erase.
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Answer yes to the confirmation prompts of risks you may accept

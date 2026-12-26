@@ -184,8 +184,13 @@ pub struct VolumeLock(Option<Flock<File>>);
 /// `stage-*` files), and that is deliberate: every session on a volume
 /// reuses its id, so unlinking the file while a holder has it open would let
 /// the next session lock a fresh inode at the same path while the old holder
-/// still believes it holds the lock — two "exclusive" holders. Stage-set ids
-/// are never reused, which is why only their files may go.
+/// still believes it holds the lock — two "exclusive" holders. A stage-set id
+/// is never handed out twice by one catalog, and a stage set's lockfile goes
+/// only once the set is terminal (no stage holds it then), which is why only
+/// their files may go. (A catalog put back by `db import` can hand out an id
+/// the catalog it replaced had used, when no file in staging is named for
+/// it; `db import` runs with no stage alive, so a lockfile left under that
+/// id is held by no one.)
 pub fn volume_lock_path(db_file: &Path, volume_id: i64) -> PathBuf {
     let dir = db_file.parent().unwrap_or_else(|| Path::new("."));
     dir.join("locks").join(format!("volume-{volume_id}.lock"))
@@ -197,6 +202,13 @@ pub fn volume_lock_path(db_file: &Path, volume_id: i64) -> PathBuf {
 /// `Some("")`, which must never become `./locks/...`.
 pub fn db_file_of(conn: &Connection) -> Option<PathBuf> {
     conn.path().filter(|p| !p.is_empty()).map(PathBuf::from)
+}
+
+/// Whether a `stage create` holds stage set `stage_set_id` right now, for the
+/// catalog `conn` is attached to: [`is_crashed`] the other way round, by the
+/// same conservative rule. An in-memory catalog has no other process.
+pub(crate) fn stage_live(conn: &Connection, stage_set_id: i64) -> bool {
+    db_file_of(conn).is_some_and(|db_file| !is_crashed(&db_file, stage_set_id))
 }
 
 /// Acquire volume `volume_id`'s session lock for the catalog `conn` is
@@ -349,8 +361,7 @@ pub fn volume_session_live(conn: &Connection, volume_id: i64) -> bool {
 // `/dev/nstN` it points at are one lock). Held in a process-wide registry
 // rather than a guard on the stack: the contact that takes it and the sweep
 // that must run under it live in different frames on several paths, and a
-// process that contacts the drive twice (`volume compact`'s two steps,
-// `collection run`'s copies) must not try to lock it against itself — two
+// process that contacts the drive twice (`collection run`'s copies) must not try to lock it against itself — two
 // `flock`s on two open file descriptions conflict even inside one process.
 // The kernel releases it when the process exits, however it exits.
 

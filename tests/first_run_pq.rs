@@ -10,7 +10,9 @@
 //! - Step 2 requires `age` and `age-keygen` 1.3.0 or newer, names what it
 //!   found, and installs the pinned release when they are older (item 336).
 
-use std::os::unix::fs::PermissionsExt;
+#[path = "common/stub.rs"]
+mod stub;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -55,24 +57,43 @@ impl Rig {
     }
     fn stub(&self, rel: &str, body: &str) -> PathBuf {
         let path = self.p(rel);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        stub::executable(&path, &format!("#!/bin/sh\n{body}\n"));
         path
     }
     fn calls(&self) -> String {
         std::fs::read_to_string(self.p("calls")).unwrap_or_default()
     }
     fn run(&self, args: &[&str], install_bin: Option<&Path>) -> Output {
+        let mut c = Command::new("bash");
+        c.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/first-run.sh"))
+            .args(["--no-service-user", "--auto", "--work-dir"])
+            .arg(self.p("work"))
+            .args(args);
+        self.spawn(c, install_bin)
+    }
+    /// The command line `line`, typed on a terminal, its questions answered:
+    /// yes, the default, and `words` in turn to "type WORD to proceed".
+    fn on_a_terminal(&self, line: &str, words: &[&str]) -> Output {
+        let rules = serde_json::json!([
+            [r"type \S+ to proceed: $", words],
+            [r"\[y/N\] $", ["y"]],
+            [r"mint a new one: $", [""]],
+            [r"\[[^\]\n]*\]: $", [""]],
+        ]);
+        let mut c = Command::new("python3");
+        c.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/common/first_run_tty.py"))
+            .arg(rules.to_string())
+            .args(["bash", "-c", line]);
+        self.spawn(c, None)
+    }
+    /// `c` with this rig's environment, from the repository.
+    fn spawn(&self, mut c: Command, install_bin: Option<&Path>) -> Output {
         let path = format!(
             "{}:{}",
             self.p("bin").display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        let mut c = Command::new("bash");
-        c.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/first-run.sh"))
-            .args(["--no-service-user", "--auto", "--work-dir"])
-            .arg(self.p("work"))
-            .args(args)
+        c.current_dir(env!("CARGO_MANIFEST_DIR"))
             .env("PATH", path)
             .env("HOME", self.p("h"))
             .env("USER", "fr-tester")
@@ -268,6 +289,231 @@ fn step_2_takes_an_age_of_1_3_or_newer_and_names_it() {
     }
 }
 
+/// Review 2 of r31-a, S1: the stop is remembered. Ctrl-C at the question (a
+/// dropped terminal is the same to the script), then a plain re-run: the home
+/// is there, so nothing is minted, and the question comes again before
+/// anything goes on. Answered, the next run asks nothing. Under `--auto`,
+/// which cannot ask, the re-run stops and names the run without it.
+#[test]
+fn step_7_asks_for_written_again_after_an_interrupted_run() {
+    const ASKED: &str = "type written to proceed: ";
+    let rig = Rig::new();
+    let step7 = format!(
+        "scripts/first-run.sh --no-service-user --work-dir {} --from 7 --to 7 --home {} \
+         --tapectl {} --staging {}",
+        rig.p("work").display(),
+        rig.p("home/a").display(),
+        env!("CARGO_BIN_EXE_tapectl"),
+        rig.p("work").display(),
+    );
+    let o = rig.on_a_terminal(&step7, &["\u{3}"]);
+    let out = redacted(&o);
+    assert!(!o.status.success(), "{out}");
+    assert!(out.contains("<SECRET>"), "{out}");
+    assert_eq!(out.matches(ASKED).count(), 1, "{out}");
+    assert!(!out.contains("$ tc config check"), "{out}");
+    assert!(rig.p("home/a/tapectl.db").exists(), "the home was made");
+
+    // Unattended, nobody can be asked: a stop, and the command to go on
+    // with, which is the plain re-run.
+    let o = rig.on_a_terminal(&format!("{step7} --auto"), &["no"]);
+    let out = redacted(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(!out.contains(ASKED), "{out}");
+    assert!(!out.contains("$ tc config check"), "{out}");
+    let stop = &out[out.find("--auto cannot ask").expect("the stop")..];
+    let named = stop.split('`').nth(1).expect("the command it names");
+    let words = |line: &str| {
+        let mut w: Vec<String> = line.split_whitespace().map(String::from).collect();
+        w.sort();
+        w
+    };
+    assert_eq!(words(named), words(&step7), "{stop}");
+
+    let o = rig.on_a_terminal(named, &["", "written"]);
+    let out = redacted(&o);
+    assert!(o.status.success(), "{out}");
+    assert!(out.contains("already initialised"), "{out}");
+    assert!(!out.contains("<SECRET>"), "a second secret: {out}");
+    let asked: Vec<usize> = out.match_indices(ASKED).map(|(at, _)| at).collect();
+    assert_eq!(
+        asked.len(),
+        2,
+        "asked again, and Enter is not the word: {out}"
+    );
+    let next = out.find("$ tc config check").expect("the step goes on");
+    assert!(asked[1] < next, "{out}");
+
+    let o = rig.on_a_terminal(&step7, &["written"]);
+    let out = redacted(&o);
+    assert!(o.status.success(), "{out}");
+    assert!(!out.contains(ASKED), "asked once it was answered: {out}");
+}
+
+/// Review 18 K1: a run that starts after step 7, or an `--upgrade`, does not
+/// walk past a secret nobody confirmed: the question comes before anything
+/// else, `--auto` stops, and once answered it is not asked again. Refused five
+/// times, the home may be set aside only while its catalog has no write.
+#[test]
+fn a_run_that_skips_step_7_asks_for_written_first() {
+    const ASKED: &str = "type written to proceed: ";
+    const NO: &[&str] = &["no"; 5];
+    let rig = Rig::new();
+    let home = rig.p("home/a");
+    let line = |from: &str| {
+        format!(
+            "scripts/first-run.sh --no-service-user --work-dir {} --from {from} --home {} \
+             --tapectl {} --staging {}",
+            rig.p("work").display(),
+            home.display(),
+            env!("CARGO_BIN_EXE_tapectl"),
+            rig.p("work").display(),
+        )
+    };
+    let o = rig.on_a_terminal(&line("7 --to 7"), &["\u{3}"]);
+    assert!(redacted(&o).contains("<SECRET>"), "{}", redacted(&o));
+    let mark = rig.p("state/tapectl/escrow-not-confirmed");
+    assert!(mark.exists());
+    let step10 = line("10 --to 10 --location shelf");
+
+    // Nobody to ask: a stop, naming this run without `--auto`.
+    let o = rig.on_a_terminal(&format!("{step10} --auto"), &["no"]);
+    let out = redacted(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(!out.contains("== Step"), "{out}");
+    let stop = &out[out.find("--auto cannot ask").expect("the stop")..];
+    let named = stop.split('`').nth(1).expect("the command it names");
+    assert!(
+        named.contains("--from 10 ") && !named.contains("--auto"),
+        "{stop}"
+    );
+    let bin = rig.stub("inst/tapectl", "echo 'tapectl 2.4.0 (v2.4.0, 0123abcd)'");
+    let upgrade = ["--upgrade", "--home", home.to_str().unwrap()];
+    let o = rig.run(&upgrade, Some(&bin));
+    let (out, err) = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}{err}");
+    assert!(
+        err.contains("--auto cannot ask") && !out.contains("== Upgrade step"),
+        "{out}{err}"
+    );
+
+    // Not on paper. Nothing written: the home may go. A write in the
+    // catalog: it may not, and what still opens those tapes is said.
+    let o = rig.on_a_terminal(&step10, NO);
+    let out = redacted(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(
+        out.contains("nothing is written to it yet, so move the home aside")
+            && out.contains("`mv "),
+        "{out}"
+    );
+    assert!(!out.contains("== Step"), "{out}");
+    let written = |sql: &str| {
+        let conn = rusqlite::Connection::open(home.join("tapectl.db")).unwrap();
+        conn.execute_batch(&format!("PRAGMA foreign_keys = OFF; {sql}"))
+            .unwrap();
+    };
+    written(
+        "INSERT INTO writes (id, stage_set_id, snapshot_id, volume_id, status)
+              VALUES (1, 1, 1, 1, 'completed')",
+    );
+    let o = rig.on_a_terminal(&step10, NO);
+    let out = redacted(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(
+        !out.contains("nothing is written") && !out.contains("`mv "),
+        "{out}"
+    );
+    for part in [
+        "its catalog records writes to tape",
+        "open with the key files in",
+        "do not delete this home",
+    ] {
+        assert!(out.contains(part), "{part}: {out}");
+    }
+    written("DELETE FROM writes");
+    assert!(mark.exists(), "still not confirmed");
+
+    // Answered, before the first step; and then never again.
+    let o = rig.on_a_terminal(&step10, &["", "written"]);
+    let out = redacted(&o);
+    assert!(o.status.success(), "{out}");
+    let asked = out.rfind(ASKED).expect("asked");
+    assert!(asked < out.find("== Step 1 ").expect("the steps"), "{out}");
+    let o = rig.on_a_terminal(&step10, &["no"]);
+    let out = redacted(&o);
+    assert!(o.status.success() && !out.contains(ASKED), "{out}");
+}
+
+/// An `init` that refuses has minted nothing, so it leaves no "not confirmed"
+/// mark: followed as its words say (the backup imported), the re-run finds the
+/// home initialised and goes on, with no question about a secret that never
+/// was, and no advice to set the archive's home aside. An `init` that failed
+/// after it made the catalog may have printed one: the mark stays.
+#[test]
+fn step_7_forgets_the_escrow_question_of_an_init_that_made_nothing() {
+    let rig = Rig::new();
+    let step7 = |tapectl: &str| {
+        format!(
+            "scripts/first-run.sh --no-service-user --work-dir {} --from 7 --to 7 --home {} \
+             --tapectl {tapectl} --staging {}",
+            rig.p("work").display(),
+            rig.p("home/a").display(),
+            rig.p("work").display(),
+        )
+    };
+    let real = env!("CARGO_BIN_EXE_tapectl");
+    let mark = rig.p("state/tapectl/escrow-not-confirmed");
+    let tapectl = |args: &[&str]| {
+        let mut c = Command::new(real);
+        c.arg("--home").arg(rig.p("home/a")).args(args);
+        let o = rig.spawn(c, None);
+        assert!(o.status.success(), "{args:?}: {:?}", text(&o));
+    };
+    // The archive's home, its backup, and then its catalog lost.
+    tapectl(&["init", "--operator", "fr-tester"]);
+    let backup = rig.p("backup.db");
+    tapectl(&["db", "backup", backup.to_str().unwrap()]);
+    for file in ["tapectl.db", "tapectl.db-wal", "tapectl.db-shm"] {
+        let _ = std::fs::remove_file(rig.p("home/a").join(file));
+    }
+
+    let o = rig.on_a_terminal(&step7(real), &["no"]);
+    let out = redacted(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(
+        out.contains("db import") && out.contains("init did not finish"),
+        "init's own refusal, and the stop: {out}"
+    );
+    assert!(!out.contains("<SECRET>"), "{out}");
+    assert!(!mark.exists(), "nothing was minted: {out}");
+
+    tapectl(&["--yes", "db", "import", backup.to_str().unwrap()]);
+    let o = rig.on_a_terminal(&step7(real), &["no"]);
+    let out = redacted(&o);
+    assert!(o.status.success(), "{out}");
+    assert!(out.contains("already initialised"), "{out}");
+    assert!(
+        !out.contains("An earlier run minted") && !out.contains("move the home aside"),
+        "{out}"
+    );
+
+    // The control: a catalog made, then a failure.
+    std::fs::remove_dir_all(rig.p("home/a")).unwrap();
+    let failing = rig.stub(
+        "inst/tapectl",
+        &format!(
+            "case \"$*\" in *' init '*) mkdir -p {home} && : > {home}/tapectl.db; exit 1;; esac\n\
+             exec {real} \"$@\"",
+            home = rig.p("home/a").display()
+        ),
+    );
+    let o = rig.on_a_terminal(&step7(failing.to_str().unwrap()), &["no"]);
+    let out = redacted(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(mark.exists(), "the secret may have been printed: {out}");
+}
+
 /// Item 337: step 7 refuses an X25519 escrow public key (ESCROW_PUBLIC_KEY,
 /// `--escrow-public-key`) with the binary's own refusal, from init's dry run,
 /// before the paper is asked for and before anything is created. A
@@ -327,4 +573,103 @@ fn step_7_refuses_an_x25519_escrow_public_key_before_the_paper() {
             assert!(home.join("tapectl.db").exists(), "init did not run\n{all}");
         }
     }
+}
+
+/// `out`'s text, with each secret key in it replaced.
+fn redacted(o: &Output) -> String {
+    let (out, _) = text(o);
+    out.lines()
+        .map(|l| match l.find("AGE-SECRET-KEY") {
+            Some(at) => format!("{}<SECRET>\n", &l[..at]),
+            None => format!("{l}\n"),
+        })
+        .collect()
+}
+
+/// FR-2: once step 7 has printed a minted escrow secret, nothing more is
+/// asked or run until the operator types that it is on paper. Never typed,
+/// the step stops, and both ways on that it names are followed: the home
+/// kept, when the secret is on paper after all, and a new home with a new
+/// escrow when it is not. Under `--auto`, `--mint-escrow` was the consent
+/// (ADR-0012 item 188) and nothing waits.
+#[test]
+fn step_7_stops_after_the_escrow_secret_until_it_is_on_paper() {
+    const ASKED: &str = "type written to proceed: ";
+    let rig = Rig::new();
+    let step7 = |home: &str| {
+        format!(
+            "scripts/first-run.sh --no-service-user --work-dir {} --from 7 --to 7 --home {} \
+             --tapectl {} --staging {}",
+            rig.p("work").display(),
+            rig.p(home).display(),
+            env!("CARGO_BIN_EXE_tapectl"),
+            rig.p("work").display(),
+        )
+    };
+    let o = rig.on_a_terminal(&step7("home/a"), &["", "y", "written"]);
+    let out = redacted(&o);
+    assert!(o.status.success(), "{out}");
+    let secret = out.find("<SECRET>").expect("the secret is printed");
+    let asked: Vec<usize> = out.match_indices(ASKED).map(|(at, _)| at).collect();
+    assert_eq!(asked.len(), 3, "Enter and y are not the word: {out}");
+    let next = out.find("$ tc config check").expect("the step goes on");
+    assert!(secret < asked[0] && asked[2] < next, "{out}");
+    assert!(out[secret..].contains("shown this once"), "{out}");
+    assert!(
+        out[secret..].contains("stored nowhere on this machine"),
+        "{out}"
+    );
+
+    // Never typed.
+    let o = rig.on_a_terminal(&step7("home/b"), &["no"]);
+    let out = redacted(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(!out.contains("$ tc config check"), "{out}");
+    let stop = &out[out.find("was not confirmed").expect("the stop")..];
+    let named: Vec<&str> = stop.split('`').skip(1).step_by(2).collect();
+    assert_eq!(named.len(), 3, "{stop}");
+    let escrow = |home: &str| {
+        std::fs::read_to_string(rig.p(home).join("keys/fr-tester-escrow.age.pub")).unwrap()
+    };
+    for rerun in [named[0], named[2]] {
+        assert!(
+            rerun.contains(&format!("--staging {}", rig.p("work").display())),
+            "a flag of the run is dropped: {rerun}"
+        );
+    }
+    let first = escrow("home/b");
+    let o = rig.on_a_terminal(named[0], &["written"]);
+    let out = redacted(&o);
+    assert!(o.status.success(), "{}: {out}", named[0]);
+    assert!(!out.contains("<SECRET>"), "{out}");
+    assert_eq!(escrow("home/b"), first);
+    let o = rig.on_a_terminal(&format!("{} && {}", named[1], named[2]), &["written"]);
+    let out = redacted(&o);
+    assert!(o.status.success(), "{} && {}: {out}", named[1], named[2]);
+    assert!(out.contains("<SECRET>"), "{out}");
+    assert_ne!(escrow("home/b"), first, "a new escrow");
+    assert_eq!(escrow("home/b-unused"), first, "the old home is kept");
+
+    // Unattended.
+    let home = rig.p("home/c");
+    let o = rig.run(
+        &[
+            "--mint-escrow",
+            "--from",
+            "7",
+            "--to",
+            "7",
+            "--home",
+            home.to_str().unwrap(),
+            "--tapectl",
+            env!("CARGO_BIN_EXE_tapectl"),
+            "--staging",
+            rig.p("work").to_str().unwrap(),
+        ],
+        None,
+    );
+    let out = redacted(&o);
+    assert!(o.status.success(), "{out}");
+    assert!(!out.contains(ASKED), "{out}");
+    assert!(out.contains("--auto does not wait for it"), "{out}");
 }

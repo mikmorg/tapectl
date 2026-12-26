@@ -406,7 +406,9 @@ use tapectl::volume::layout::{
     generate_recovery_guide_for_media, generate_recovery_md_at, generate_seal_marker_requiring_at,
     generate_short_seal_marker_requiring_at, File0Params, FrontIndexFile, REQUIRES,
 };
-use tapectl::volume::manifest::{ManifestSlice, ManifestUnit};
+use tapectl::volume::manifest::{
+    LeftOutGroup, LeftOutSummary, ManifestSlice, ManifestUnit, Recorded,
+};
 
 /// Compare a generated document with its pinned text. On a difference the generated text
 /// is written under the target directory and the failure names the file.
@@ -544,6 +546,16 @@ stream_bytes = 40960
 file_table = "tables/11111111_v7_s42.tsv"
 id_map = "tables/11111111_v7_s42.ids.tsv"
 tar_version = "tar (GNU tar) 1.35"
+staged_by_tapectl = "2.5.0"
+snapshot_taken_at = "2026-11-20T09:15:02Z"
+left_out_files = 1
+left_out_bytes = 4
+
+[[units.left_out]]
+reason = "pattern"
+pattern = "*.iso"
+files = 1
+bytes = 4
 
 [[units.slices]]
 number = 1
@@ -609,6 +621,16 @@ fn layout3_manifest_whole_units() {
             file_table: Some("tables/11111111_v7_s42.tsv".to_string()),
             id_map: Some("tables/11111111_v7_s42.ids.tsv".to_string()),
             tar_version: Some("tar (GNU tar) 1.35".to_string()),
+            recorded: Recorded {
+                staged_by_tapectl: Some("2.5.0".to_string()),
+                snapshot_taken_at: Some("2026-11-20T09:15:02Z".to_string()),
+                left_out: Some(LeftOutSummary::of(vec![LeftOutGroup {
+                    reason: "pattern".to_string(),
+                    pattern: Some("*.iso".to_string()),
+                    files: 1,
+                    bytes: 4,
+                }])),
+            },
             compression: None,
             slices: vec![
                 slice(1, Some(9), (20_480, 20_512), ("a", "b"), false),
@@ -625,6 +647,7 @@ fn layout3_manifest_whole_units() {
             file_table: Some("tables/66666666_v1_s43.tsv".to_string()),
             id_map: Some("tables/66666666_v1_s43.ids.tsv".to_string()),
             tar_version: Some("tar (GNU tar) 1.35".to_string()),
+            recorded: Default::default(),
             compression: Some("zstd".to_string()),
             slices: vec![
                 slice(1, Some(11), (20_480, 4_100), ("e", "f"), false),
@@ -694,6 +717,7 @@ fn layout3_manifest_range_block() {
         file_table: Some("tables/11111111_v7_s42.tsv".to_string()),
         id_map: Some("tables/11111111_v7_s42.ids.tsv".to_string()),
         tar_version: Some("tar (GNU tar) 1.35".to_string()),
+        recorded: Default::default(),
         compression: Some("xz".to_string()),
         slices: vec![
             slice(1, None, (20_480, 9_000), ("1", "4"), false),
@@ -769,6 +793,7 @@ fn layout3_manifest_operator_envelope() {
             file_table: None,
             id_map: None,
             tar_version: Some("tar (GNU tar) 1.35".to_string()),
+            recorded: Default::default(),
             compression: None,
             slices: vec![
                 slice(1, Some(9), (20_480, 20_512), ("a", "b"), false),
@@ -785,6 +810,7 @@ fn layout3_manifest_operator_envelope() {
             file_table: None,
             id_map: None,
             tar_version: None,
+            recorded: Default::default(),
             compression: None,
             slices: vec![slice(1, Some(11), (10_240, 10_272), ("e", "f"), false)],
         },
@@ -1383,9 +1409,10 @@ Unit, envelope, index, cover sheet: "Words this guide uses" says what each is.
    tape that holds it. `--find-envelope` lists the units on this tape.
    They decrypt into `$TMPDIR` (default `/tmp`; if `/tmp` is small, set
    `TMPDIR` to a directory on a real disk first: "Disk space").
-   Those listings give each unit's size, so choose the disk now: a Linux
-   filesystem (ext4 or xfs; not FAT, exFAT or NTFS) with room for the units
-   you will restore: "Disk space". If the newest tape needs a drive you do
+   Choose the disk now: a Linux filesystem (ext4 or xfs; not FAT, exFAT or
+   NTFS) with room for the units you will restore: "Disk space" says how to
+   count it. (The size `--where` prints is the bytes on tape: a compressed
+   unit takes more on disk.) If the newest tape needs a drive you do
    not have, start from the newest your drive reads, and know that the
    newest index is out of reach: get that drive, or say what may be missing
    ("The rest of the box").
@@ -1540,7 +1567,9 @@ escrow key (a tenant's key has no route around it).
   writes in a unit's restored directory when it left a file out or a file
   failed its check: one path a line, with a header line that names the unit
   and version. It is the one repair's input ("If a slice or a file is
-  damaged").
+  damaged"). A unit can hold a file of that name itself: the list then lies
+  in its place until it is finished, and after `RESTORE COMPLETE` the file
+  there is the unit's own and no list.
 
 ## Which file is your key
 
@@ -1585,8 +1614,8 @@ key file as "unknown identity type", and RESTORE.sh refuses such an age by
 name). Then check the key as above; then try the operator key and every
 tenant key you hold, one after another or together (`--key` may be
 repeated); then ask whether this tape was written by another installation,
-whose escrow is a different key. The keys that opened an envelope are
-printed with it.
+whose escrow is a different key. RESTORE.sh says which envelope opened, not
+which key opened it: to learn which key opens what, give one key at a time.
 
 Nothing on a tape says which keys it was written for. `./RESTORE.sh --info`,
 File 0 and the front index name no recipient (the plaintext parts of a tape
@@ -1903,9 +1932,12 @@ and names any that is missing: `--info` and `--verify` need only `mt`, `dd`, `sh
 
 `/destination` in this guide is a placeholder for an empty directory (or
 one that does not exist yet: RESTORE.sh makes it) on a disk with room.
-Choose the disk once you have listed the units you will restore
-(`--find-envelope` and `--where --all` print each unit's size), not
+Choose the disk once you have listed the units you will restore, not
 before: how much room you need depends on which units you restore.
+`--find-envelope` and `--list` print a unit's size on disk ("bytes of
+stream"), for the units of the tape in the drive. `--where` prints another
+number, the bytes the unit takes on tape: a compressed unit takes more than
+that on disk, and it may be many times more.
 
 The disk needs a filesystem that keeps what the archive holds: file names
 exactly as they were, files of 4 GiB and more, symbolic links and Unix
@@ -2201,16 +2233,20 @@ for as long as you take, and reads your answer from its input, one line:
 The restore across cartridges is one tar run: nothing is kept on disk between
 cartridges but the one slice being read. Ctrl-C, a closed terminal or a lost
 connection to the computer, and `kill` end it too, and leave no work
-directory behind: a restore across tapes can take hours of cartridge
-changes, so run it inside `screen` or `tmux`.
+directory behind (`kill -9` and a power cut do: the next run there removes
+it): a restore across tapes can take hours of cartridge changes, so run it
+inside `screen` or `tmux`.
 
 A LATER RUN into the same destination, from another tape of the same unit,
 adds to the earlier run. Give the same command with the next tape in the
 drive and the same `--to`: where `--to` holds the damaged-file list of the
 same unit and version, RESTORE.sh restores only the files that tape holds
 whole and that do not already pass their sha256 in the unit's file table.
-A file that passes is never written again, and the list is rewritten with
-what is still missing, or removed. Two limits, both measured: a folder's
+(A restore of several units that finds one of them there without a list
+stops before it writes, says of each such unit whether it is whole, and
+prints the commands for what is left.) A file that passes is never written
+again, and the list is rewritten with what is still missing, and is gone
+when nothing is. Two limits, both measured: a folder's
 modification time is the one it got in the last run that touched it, and a
 hard-linked name whose first name was not read in the same run is not made
 by that run (the repair, "If a slice or a file is damaged", makes it once
@@ -2408,7 +2444,7 @@ The whole box, in short:
    - A unit whose every copy in the box is damaged counts once it is
    restored as far as its copies allow ("If a slice or a file is
    damaged": RESTORE.sh's one repair, then tapectl's own restore if your
-   key allows it), its `.tapectl-damaged-files.txt` is kept beside it,
+   key allows it), the damaged-file list that leaves is kept beside it,
    and you have written down that the files on that list are lost. An
    older version, restored into a directory of its own, may hold older
    copies of them.
@@ -2492,8 +2528,13 @@ turn, run `./RESTORE.sh --info` (its label and whether it was sealed) and
 `./RESTORE.sh --find-envelope --key YOUR_KEY.age.key` (its units, their
 versions, slices and sizes), and write them down. A unit that appears at
 the same version AND with the same unit uuid on two tapes has two copies
-only when each of the two tapes holds that version WHOLE: then they are the
-same content, and either restores it alone. A tape that holds only part of
+only when each of the two tapes holds that version WHOLE: then either
+restores it alone. The two are the same content, unless the archive's
+database was once put back from an older backup: a later, different version
+can then bear a number already used. `./RESTORE.sh --list` prints each
+file's size and path. Where the two tapes' lists differ, or to be sure,
+restore each tape's into a directory of its own, compare them with
+`diff -r`, and keep both if they differ. A tape that holds only part of
 a unit across tapes ("A unit on more than one cartridge") is not a copy:
 two tapes that each hold part of a unit are ONE copy, and restore it only
 together. To tell, run `./RESTORE.sh --list --key YOUR_KEY.age.key --unit
@@ -2586,6 +2627,10 @@ tape as a whole:
 - "present ... the tape is complete, every planned file is on it": the seal
   marker (the last file) is there and agrees with the front index. The
   write finished and the two ends of the tape match. Carry on.
+  Under a WARNING that the front index (file 3) is unreadable or
+  inconsistent, the map was read from the seal marker's own copy of it, and
+  the two ends were not compared. Carry on then too: each file is still
+  checked against its hash, and `--verify` shows which files read well.
 - "present ... this tape ended EARLY, after file N": a SEALED tape that ended
   early, which every tape may do. A unit with a slice after file N is on
   this tape in part only: "Where the tape ended".
@@ -2597,11 +2642,11 @@ tape as a whole:
   last data slices. What was written before the break is intact and checks
   against the index.
 - "present but NOT TRUSTED": a seal marker is there, but it does not match
-  the front index (or counts more files than File 0's plan), or the front
-  index will not read. One of the plain-text files was damaged or replaced
-  since the write, and neither can vouch for the other. The tape is read as
-  unsealed, and what you can check yourself is each file against the hash
-  the front index lists for it, which is what follows.
+  the front index (or counts more files than File 0's plan). One of the
+  plain-text files was damaged or replaced since the write, and neither can
+  vouch for the other. The tape is read as unsealed, and what you can check
+  yourself is each file against the hash the front index lists for it, which
+  is what follows.
 
 In both cases go file by file, because each file is checked against its
 own recorded hash: `./RESTORE.sh --verify` prints PASS or FAIL for every
@@ -2681,10 +2726,11 @@ to its end.
 A restore went right only if all of these hold:
 
 1. RESTORE.sh ended with `RESTORE COMPLETE` and exit status 0 (`echo $?`
-   straight after it). It prints that only when no file was left out and
-   every restored file passed its check. `RESTORE INCOMPLETE` (exit status
-   1) means some files were left out or failed the check: they are listed,
-   and "If a slice or a file is damaged" says how to fill them.
+   straight after it), run without `--no-file-check`. It prints that only
+   when no file was left out and every restored file passed its check.
+   `RESTORE INCOMPLETE` (exit status 1) means some files were left out or
+   failed the check: they are listed (with `--no-file-check` perhaps not
+   all), and "If a slice or a file is damaged" says how to fill them.
    `RESTORE STOPPED` is a restore you stopped at the prompt. Any other
    ending: read its message, and do not trust what was written.
 2. For each unit, its "File check" line says all of its regular files match
@@ -2694,9 +2740,10 @@ A restore went right only if all of these hold:
    what tar said and decides by the hashes. A restore with `--no-file-check`
    has no verdict.
 3. The count matches the file table. The regular files a unit's table lists
-   are the lines of `--list` whose kind is `f`; that number should equal the
-   N of "File check: all N". For a few files, compare sizes and a checksum
-   with any record of your own.
+   are the lines of `--list` whose kind is `f` or `h` (a hard link is a
+   second name of a regular file, and is checked too); that number should
+   equal the N of "File check: all N". For a few files, compare sizes and a
+   checksum with any record of your own.
 4. After `--all`, every unit your key opens was restored: "RESTORE COMPLETE:
    N unit(s) restored" names N, and every unit that `./RESTORE.sh
    --find-envelope --key YOUR_KEY.age.key` lists (once for each unit and
@@ -2741,7 +2788,7 @@ directory of that unit:
 It reads only the slices that hold the listed files, restores exactly them,
 over their damaged copies, and nothing else in the directory, and checks each
 against the file table. The list is then rewritten with whatever is still
-damaged (from yet another copy, run it again) and removed when nothing is. A
+damaged (from yet another copy, run it again) and is gone when nothing is. A
 hard-linked name whose first name is on the list is made from its first name
 once that is restored. Only a tape whose envelope lists the same unit, with
 the same uuid, at the same version is used; any other is refused by name,
@@ -3253,15 +3300,66 @@ the tape was written, and the operator and escrow keys open every one.
    "Manual Recovery Steps" does.
 
 **When no envelope reads.** If every copy of every envelope (each one and
-its backup) is damaged, the data slices may be intact, but nothing else on
-the tape says which of them belong to which unit or in what order: that map
-is the envelope's MANIFEST.toml, and this guide gives no way to assemble the
-slices without it. Something that holds the same map can supply it: another
-copy of this tape (its envelopes carry it), or the Heir Kit's catalogue
-("The Heir Kit's catalogue"), whose tables `stage_slices` and
+its backup) is damaged, the data slices may be intact. What is lost is the
+map, the envelope's MANIFEST.toml: which slices belong to which unit, their
+numbers and compression, and every file's sha256. Something else may hold
+it: another copy of this tape (its envelopes carry it), or the Heir Kit's
+catalogue ("The Heir Kit's catalogue"), whose tables `stage_slices` and
 `write_positions` record each slice's number and its tape file, if the kit
 was made after this tape was written. With a map, read the slices as step 7
-of "Manual Recovery Steps" does.
+of "Manual Recovery Steps" does. Without one, the front index (step 3 there)
+still gives the `position`, `type`, `size_bytes` and `sha256_encrypted` of
+each file, and your key still opens the slices:
+
+1. Read and decrypt every entry of type `data_slice` (on a tape that ended
+   early, up to the seal marker's `ended_after`: step 4 there), with its
+   POSITION, SIZE_BYTES and SHA256_ENCRYPTED:
+
+       mt -f /dev/nst0 rewind
+       mt -f /dev/nst0 fsf POSITION
+       dd if=/dev/nst0 bs=512k of=slice.POSITION.age
+       truncate -s SIZE_BYTES slice.POSITION.age
+       echo "SHA256_ENCRYPTED  slice.POSITION.age" | sha256sum -c - && age -d -i YOUR_KEY.age.key slice.POSITION.age > slice.POSITION.dec && rm slice.POSITION.age
+
+   "no identity matched" is a slice of a unit your key does not open.
+2. Find the slices that begin a unit. The first bytes of a slice show its
+   compression: `1f 8b` is gzip, `fd 37 7a 58` xz, `28 b5 2f fd` zstd.
+   UNPACK is then `gzip -dc`, `xz -dc` or `zstd -dc`, and `cat` for
+   anything else:
+
+       head -c 4 slice.POSITION.dec | od -An -tx1
+       UNPACK < slice.POSITION.dec | tar -tf - | head -n 1
+
+   A slice whose first name is `././` begins a unit, and the slices after it
+   on the tape, up to the next that begins one, are the rest of that unit in
+   order. (tar calls a slice from the middle of a long file no tar archive:
+   it belongs there all the same.) Slices before the first that begins a unit
+   are the rest of one that another tape of the set begins, as a rule the
+   last on that tape: read that tape's into the same folder with a letter
+   before POSITION in each file name (`slice.a10.age`), and give step 3 the
+   earlier tape's first. A unit's name and uuid are in its file
+   `.tapectl-unit.toml`, as a rule in its first slice:
+
+       UNPACK < slice.POSITION.dec | tar -xOf - ./.tapectl-unit.toml
+
+   Two units with one uuid are two versions of it.
+3. Restore each unit, or version, from all its slices in ONE tar run, into an
+   empty directory of its own. POSITIONS are the positions of its slices in
+   order, with a space between them, and UNPACK is that of its first slice:
+
+       mkdir -p /destination/UNIT
+       for p in POSITIONS; do UNPACK < slice.$p.dec; done | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls --delay-directory-restore -f - -C /destination/UNIT
+
+   Where a slice is missing (it failed step 1), another unit may have begun
+   in it: run this once for the slices before the gap and once, into another
+   directory and with the UNPACK those slices show, for those after it. tar
+   may then say `Unexpected EOF`: the last file of the run before the gap is
+   cut short (`tar -tf - | tail -n 1` in place of the last tar names it).
+   `Skipping to next header` is the rest of a file that began before: it is
+   left out. `NAME: Cannot hard link to 'OTHER'`: NAME is another name of
+   OTHER. If OTHER came out whole before the gap, copy it; if not, NAME is
+   lost too. The others are whole. Nothing checks the files after this: the
+   sha256 of step 1 is the only check left.
 
 
 ## Total files on this tape: 9
@@ -3360,9 +3458,10 @@ Unit, envelope, index, cover sheet: "Words this guide uses" says what each is.
    tape that holds it. `--find-envelope` lists the units on this tape.
    They decrypt into `$TMPDIR` (default `/tmp`; if `/tmp` is small, set
    `TMPDIR` to a directory on a real disk first: "Disk space").
-   Those listings give each unit's size, so choose the disk now: a Linux
-   filesystem (ext4 or xfs; not FAT, exFAT or NTFS) with room for the units
-   you will restore: "Disk space". If the newest tape needs a drive you do
+   Choose the disk now: a Linux filesystem (ext4 or xfs; not FAT, exFAT or
+   NTFS) with room for the units you will restore: "Disk space" says how to
+   count it. (The size `--where` prints is the bytes on tape: a compressed
+   unit takes more on disk.) If the newest tape needs a drive you do
    not have, start from the newest your drive reads, and know that the
    newest index is out of reach: get that drive, or say what may be missing
    ("The rest of the box").
@@ -3517,7 +3616,9 @@ escrow key (a tenant's key has no route around it).
   writes in a unit's restored directory when it left a file out or a file
   failed its check: one path a line, with a header line that names the unit
   and version. It is the one repair's input ("If a slice or a file is
-  damaged").
+  damaged"). A unit can hold a file of that name itself: the list then lies
+  in its place until it is finished, and after `RESTORE COMPLETE` the file
+  there is the unit's own and no list.
 
 ## Which file is your key
 
@@ -3562,8 +3663,8 @@ key file as "unknown identity type", and RESTORE.sh refuses such an age by
 name). Then check the key as above; then try the operator key and every
 tenant key you hold, one after another or together (`--key` may be
 repeated); then ask whether this tape was written by another installation,
-whose escrow is a different key. The keys that opened an envelope are
-printed with it.
+whose escrow is a different key. RESTORE.sh says which envelope opened, not
+which key opened it: to learn which key opens what, give one key at a time.
 
 Nothing on a tape says which keys it was written for. `./RESTORE.sh --info`,
 File 0 and the front index name no recipient (the plaintext parts of a tape
@@ -3880,9 +3981,12 @@ and names any that is missing: `--info` and `--verify` need only `mt`, `dd`, `sh
 
 `/destination` in this guide is a placeholder for an empty directory (or
 one that does not exist yet: RESTORE.sh makes it) on a disk with room.
-Choose the disk once you have listed the units you will restore
-(`--find-envelope` and `--where --all` print each unit's size), not
+Choose the disk once you have listed the units you will restore, not
 before: how much room you need depends on which units you restore.
+`--find-envelope` and `--list` print a unit's size on disk ("bytes of
+stream"), for the units of the tape in the drive. `--where` prints another
+number, the bytes the unit takes on tape: a compressed unit takes more than
+that on disk, and it may be many times more.
 
 The disk needs a filesystem that keeps what the archive holds: file names
 exactly as they were, files of 4 GiB and more, symbolic links and Unix
@@ -4178,16 +4282,20 @@ for as long as you take, and reads your answer from its input, one line:
 The restore across cartridges is one tar run: nothing is kept on disk between
 cartridges but the one slice being read. Ctrl-C, a closed terminal or a lost
 connection to the computer, and `kill` end it too, and leave no work
-directory behind: a restore across tapes can take hours of cartridge
-changes, so run it inside `screen` or `tmux`.
+directory behind (`kill -9` and a power cut do: the next run there removes
+it): a restore across tapes can take hours of cartridge changes, so run it
+inside `screen` or `tmux`.
 
 A LATER RUN into the same destination, from another tape of the same unit,
 adds to the earlier run. Give the same command with the next tape in the
 drive and the same `--to`: where `--to` holds the damaged-file list of the
 same unit and version, RESTORE.sh restores only the files that tape holds
 whole and that do not already pass their sha256 in the unit's file table.
-A file that passes is never written again, and the list is rewritten with
-what is still missing, or removed. Two limits, both measured: a folder's
+(A restore of several units that finds one of them there without a list
+stops before it writes, says of each such unit whether it is whole, and
+prints the commands for what is left.) A file that passes is never written
+again, and the list is rewritten with what is still missing, and is gone
+when nothing is. Two limits, both measured: a folder's
 modification time is the one it got in the last run that touched it, and a
 hard-linked name whose first name was not read in the same run is not made
 by that run (the repair, "If a slice or a file is damaged", makes it once
@@ -4385,7 +4493,7 @@ The whole box, in short:
    - A unit whose every copy in the box is damaged counts once it is
    restored as far as its copies allow ("If a slice or a file is
    damaged": RESTORE.sh's one repair, then tapectl's own restore if your
-   key allows it), its `.tapectl-damaged-files.txt` is kept beside it,
+   key allows it), the damaged-file list that leaves is kept beside it,
    and you have written down that the files on that list are lost. An
    older version, restored into a directory of its own, may hold older
    copies of them.
@@ -4469,8 +4577,13 @@ turn, run `./RESTORE.sh --info` (its label and whether it was sealed) and
 `./RESTORE.sh --find-envelope --key YOUR_KEY.age.key` (its units, their
 versions, slices and sizes), and write them down. A unit that appears at
 the same version AND with the same unit uuid on two tapes has two copies
-only when each of the two tapes holds that version WHOLE: then they are the
-same content, and either restores it alone. A tape that holds only part of
+only when each of the two tapes holds that version WHOLE: then either
+restores it alone. The two are the same content, unless the archive's
+database was once put back from an older backup: a later, different version
+can then bear a number already used. `./RESTORE.sh --list` prints each
+file's size and path. Where the two tapes' lists differ, or to be sure,
+restore each tape's into a directory of its own, compare them with
+`diff -r`, and keep both if they differ. A tape that holds only part of
 a unit across tapes ("A unit on more than one cartridge") is not a copy:
 two tapes that each hold part of a unit are ONE copy, and restore it only
 together. To tell, run `./RESTORE.sh --list --key YOUR_KEY.age.key --unit
@@ -4563,6 +4676,10 @@ tape as a whole:
 - "present ... the tape is complete, every planned file is on it": the seal
   marker (the last file) is there and agrees with the front index. The
   write finished and the two ends of the tape match. Carry on.
+  Under a WARNING that the front index (file 3) is unreadable or
+  inconsistent, the map was read from the seal marker's own copy of it, and
+  the two ends were not compared. Carry on then too: each file is still
+  checked against its hash, and `--verify` shows which files read well.
 - "present ... this tape ended EARLY, after file N": a SEALED tape that ended
   early, which every tape may do. A unit with a slice after file N is on
   this tape in part only: "Where the tape ended".
@@ -4574,11 +4691,11 @@ tape as a whole:
   last data slices. What was written before the break is intact and checks
   against the index.
 - "present but NOT TRUSTED": a seal marker is there, but it does not match
-  the front index (or counts more files than File 0's plan), or the front
-  index will not read. One of the plain-text files was damaged or replaced
-  since the write, and neither can vouch for the other. The tape is read as
-  unsealed, and what you can check yourself is each file against the hash
-  the front index lists for it, which is what follows.
+  the front index (or counts more files than File 0's plan). One of the
+  plain-text files was damaged or replaced since the write, and neither can
+  vouch for the other. The tape is read as unsealed, and what you can check
+  yourself is each file against the hash the front index lists for it, which
+  is what follows.
 
 In both cases go file by file, because each file is checked against its
 own recorded hash: `./RESTORE.sh --verify` prints PASS or FAIL for every
@@ -4658,10 +4775,11 @@ to its end.
 A restore went right only if all of these hold:
 
 1. RESTORE.sh ended with `RESTORE COMPLETE` and exit status 0 (`echo $?`
-   straight after it). It prints that only when no file was left out and
-   every restored file passed its check. `RESTORE INCOMPLETE` (exit status
-   1) means some files were left out or failed the check: they are listed,
-   and "If a slice or a file is damaged" says how to fill them.
+   straight after it), run without `--no-file-check`. It prints that only
+   when no file was left out and every restored file passed its check.
+   `RESTORE INCOMPLETE` (exit status 1) means some files were left out or
+   failed the check: they are listed (with `--no-file-check` perhaps not
+   all), and "If a slice or a file is damaged" says how to fill them.
    `RESTORE STOPPED` is a restore you stopped at the prompt. Any other
    ending: read its message, and do not trust what was written.
 2. For each unit, its "File check" line says all of its regular files match
@@ -4671,9 +4789,10 @@ A restore went right only if all of these hold:
    what tar said and decides by the hashes. A restore with `--no-file-check`
    has no verdict.
 3. The count matches the file table. The regular files a unit's table lists
-   are the lines of `--list` whose kind is `f`; that number should equal the
-   N of "File check: all N". For a few files, compare sizes and a checksum
-   with any record of your own.
+   are the lines of `--list` whose kind is `f` or `h` (a hard link is a
+   second name of a regular file, and is checked too); that number should
+   equal the N of "File check: all N". For a few files, compare sizes and a
+   checksum with any record of your own.
 4. After `--all`, every unit your key opens was restored: "RESTORE COMPLETE:
    N unit(s) restored" names N, and every unit that `./RESTORE.sh
    --find-envelope --key YOUR_KEY.age.key` lists (once for each unit and
@@ -4718,7 +4837,7 @@ directory of that unit:
 It reads only the slices that hold the listed files, restores exactly them,
 over their damaged copies, and nothing else in the directory, and checks each
 against the file table. The list is then rewritten with whatever is still
-damaged (from yet another copy, run it again) and removed when nothing is. A
+damaged (from yet another copy, run it again) and is gone when nothing is. A
 hard-linked name whose first name is on the list is made from its first name
 once that is restored. Only a tape whose envelope lists the same unit, with
 the same uuid, at the same version is used; any other is refused by name,
@@ -5230,15 +5349,66 @@ the tape was written, and the operator and escrow keys open every one.
    "Manual Recovery Steps" does.
 
 **When no envelope reads.** If every copy of every envelope (each one and
-its backup) is damaged, the data slices may be intact, but nothing else on
-the tape says which of them belong to which unit or in what order: that map
-is the envelope's MANIFEST.toml, and this guide gives no way to assemble the
-slices without it. Something that holds the same map can supply it: another
-copy of this tape (its envelopes carry it), or the Heir Kit's catalogue
-("The Heir Kit's catalogue"), whose tables `stage_slices` and
+its backup) is damaged, the data slices may be intact. What is lost is the
+map, the envelope's MANIFEST.toml: which slices belong to which unit, their
+numbers and compression, and every file's sha256. Something else may hold
+it: another copy of this tape (its envelopes carry it), or the Heir Kit's
+catalogue ("The Heir Kit's catalogue"), whose tables `stage_slices` and
 `write_positions` record each slice's number and its tape file, if the kit
 was made after this tape was written. With a map, read the slices as step 7
-of "Manual Recovery Steps" does.
+of "Manual Recovery Steps" does. Without one, the front index (step 3 there)
+still gives the `position`, `type`, `size_bytes` and `sha256_encrypted` of
+each file, and your key still opens the slices:
+
+1. Read and decrypt every entry of type `data_slice` (on a tape that ended
+   early, up to the seal marker's `ended_after`: step 4 there), with its
+   POSITION, SIZE_BYTES and SHA256_ENCRYPTED:
+
+       mt -f /dev/nst0 rewind
+       mt -f /dev/nst0 fsf POSITION
+       dd if=/dev/nst0 bs=512k of=slice.POSITION.age
+       truncate -s SIZE_BYTES slice.POSITION.age
+       echo "SHA256_ENCRYPTED  slice.POSITION.age" | sha256sum -c - && age -d -i YOUR_KEY.age.key slice.POSITION.age > slice.POSITION.dec && rm slice.POSITION.age
+
+   "no identity matched" is a slice of a unit your key does not open.
+2. Find the slices that begin a unit. The first bytes of a slice show its
+   compression: `1f 8b` is gzip, `fd 37 7a 58` xz, `28 b5 2f fd` zstd.
+   UNPACK is then `gzip -dc`, `xz -dc` or `zstd -dc`, and `cat` for
+   anything else:
+
+       head -c 4 slice.POSITION.dec | od -An -tx1
+       UNPACK < slice.POSITION.dec | tar -tf - | head -n 1
+
+   A slice whose first name is `././` begins a unit, and the slices after it
+   on the tape, up to the next that begins one, are the rest of that unit in
+   order. (tar calls a slice from the middle of a long file no tar archive:
+   it belongs there all the same.) Slices before the first that begins a unit
+   are the rest of one that another tape of the set begins, as a rule the
+   last on that tape: read that tape's into the same folder with a letter
+   before POSITION in each file name (`slice.a10.age`), and give step 3 the
+   earlier tape's first. A unit's name and uuid are in its file
+   `.tapectl-unit.toml`, as a rule in its first slice:
+
+       UNPACK < slice.POSITION.dec | tar -xOf - ./.tapectl-unit.toml
+
+   Two units with one uuid are two versions of it.
+3. Restore each unit, or version, from all its slices in ONE tar run, into an
+   empty directory of its own. POSITIONS are the positions of its slices in
+   order, with a space between them, and UNPACK is that of its first slice:
+
+       mkdir -p /destination/UNIT
+       for p in POSITIONS; do UNPACK < slice.$p.dec; done | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls --delay-directory-restore -f - -C /destination/UNIT
+
+   Where a slice is missing (it failed step 1), another unit may have begun
+   in it: run this once for the slices before the gap and once, into another
+   directory and with the UNPACK those slices show, for those after it. tar
+   may then say `Unexpected EOF`: the last file of the run before the gap is
+   cut short (`tar -tf - | tail -n 1` in place of the last tar names it).
+   `Skipping to next header` is the rest of a file that began before: it is
+   left out. `NAME: Cannot hard link to 'OTHER'`: NAME is another name of
+   OTHER. If OTHER came out whole before the gap, copy it; if not, NAME is
+   lost too. The others are whole. Nothing checks the files after this: the
+   sha256 of step 1 is the only check left.
 
 
 ## Total files on this tape: 9
@@ -5753,6 +5923,7 @@ fn layout3_recovery_md_tenant_envelope() {
             file_table: Some(format!("tables/{short}_v{version}_s{set}.tsv")),
             id_map: Some(format!("tables/{short}_v{version}_s{set}.ids.tsv")),
             tar_version: Some("tar (GNU tar) 1.35".to_string()),
+            recorded: Default::default(),
             compression: comp.map(str::to_string),
             slices: Vec::new(),
         }
@@ -6131,6 +6302,7 @@ fn layout3_recovery_md_operator_envelope() {
             file_table: None,
             id_map: None,
             tar_version: Some("tar (GNU tar) 1.35".to_string()),
+            recorded: Default::default(),
             compression: None,
             slices: vec![
                 slice(1, Some(9), (20_480, 20_512), ("a", "b"), false),
@@ -6147,6 +6319,7 @@ fn layout3_recovery_md_operator_envelope() {
             file_table: None,
             id_map: None,
             tar_version: None,
+            recorded: Default::default(),
             compression: Some("zstd".to_string()),
             slices: vec![slice(1, Some(11), (10_240, 4_100), ("e", "f"), false)],
         },
@@ -6182,7 +6355,7 @@ fn layout3_recovery_md_operator_catalog_db_section() {
 /// by its hash, not its text (it is long, and the file in the tree is the text): a change to
 /// it is a change to every tape's heir path, a CTO decision, and proved in the `tapectl-u26`
 /// container as uid 1000 and by the gate's heir legs before this moves.
-const RESTORE_SH_SHA256: &str = "eabe1268272238c5038dc7b73ab3553e63bbef04cf10bf6dc3bc891c33206ab5";
+const RESTORE_SH_SHA256: &str = "57a841d94044bbd183ef923536bc46127d71d60b08add58706c7f48b0cf14824";
 
 #[test]
 fn layout3_restore_sh_sha256() {

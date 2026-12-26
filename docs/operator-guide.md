@@ -424,8 +424,9 @@ tapectl report dirty
 tapectl snapshot create family/letters photos/2019-italy photos/2020-garden work/invoices-2024
 tapectl stage create family/letters photos/2019-italy photos/2020-garden work/invoices-2024
 
-# 2. What will go on tape, and how many cartridges?
-tapectl volume plan
+# 2. What will go on tape, and how many cartridges? Two copies never share one, so
+#    count those of one copy, times the copies (volume plan's own figure does not)
+tapectl volume plan --copies 1
 
 # 3. First copy: load a blank cartridge. One command initialises it, writes the
 #    volume, reads every file back, and moves it to the shelf once it is confirmed
@@ -458,7 +459,7 @@ staged: photos/2019-italy (1 slice, 1.1 MiB stream, 1.1 MiB encrypted)
 staged: photos/2020-garden (1 slice, 600.0 KiB stream, 600.8 KiB encrypted)
 staged: work/invoices-2024 (1 slice, 10.0 KiB stream, 10.7 KiB encrypted)
 
-$ tapectl volume plan
+$ tapectl volume plan            # with both copies: its "estimated tapes" divides their bytes together, so here it is 2 cartridges, not 1
 volume write plan (2 copies: the copy floor of photos/2019-italy, the largest among the staged units; --copies plans another number):
   photos/2019-italy v1: 1 slice, 1.1 MiB
   photos/2020-garden v1: 1 slice, 600.8 KiB
@@ -556,7 +557,7 @@ heir kit written to ~/heir-kit
   COVER.txt        the printable cover sheet (print this)
   escrow-kit.html  same content with a QR, for a browser's print dialog
   catalog.db.age   encrypted catalog, 776.5 KiB, covering 1 sealed volume
-  RESTORE.sh       this build's restore script, as file 2 of every tape it writes, 287.8 KiB, sha256 eabe1268272238c5038dc7b73ab3553e63bbef04cf10bf6dc3bc891c33206ab5 (named on the sheet)
+  RESTORE.sh       this build's restore script, as file 2 of every tape it writes, 306.8 KiB, sha256 57a841d94044bbd183ef923536bc46127d71d60b08add58706c7f48b0cf14824 (named on the sheet)
   tapectl-2.4.0    the program that made this kit, <its size>, sha256 <its sha256> (named on the sheet)
   age              age v1.3.2, static, for the heir, 6.7 MiB, sha256 eb7dd1b518f0a307c99cd97782623c5321da049154b04acd2d98d21aa7bc9b2c (named on the sheet)
   age-keygen       age-keygen v1.3.2, static, 3.9 MiB, sha256 0a0009db842259d6717f7eeb30acb6b90d2a2eb924c6acd0a0db0ca1f1537899 (named on the sheet)
@@ -684,7 +685,7 @@ What changes during the run, and what does not:
   living source after the snapshot was taken is not the stage's business.
 - Every path tapectl **records** stays the real one: `units.current_path`,
   `snapshots.source_path`, the file lists, and the directory in the stage set's `tar_command`,
-  which MANIFEST.toml carries to tape. The tar create report keeps the command exactly as
+  which the operator envelope's `catalog.db` carries to tape. The tar create report keeps the command exactly as
   tar ran it, so it shows the snapshot's path.
 - `release_command` needs `snapshot_command`; the key alone is refused. It runs when the
   run's staging is over, whether the staging worked or not, and **before any tape is
@@ -783,9 +784,8 @@ tape: one rewind, then every file in a single forward pass ending on the seal
 marker) and `health-sweep`; a resume has `drive-open`, `revalidate`, `identify` (the File 0
 and seal checks) and `positioning` in place of the build and pre-write steps,
 and the log names each file as it is written. Every read of a tape in a command named
-above (`volume verify`, `volume read-slices`, `volume compact-read` and `volume compact`'s
-read, `restore`, `volume rewrite`'s read) has a `drive-open` phase, the drive's load and
-rewind; so does `volume identify`'s read inside `volume write --loaded` or `volume resume
+above (`volume verify`, `volume read-slices`, `volume compact-read`,
+`restore`) has a `drive-open` phase, the drive's load and rewind; so does `volume identify`'s read inside `volume write --loaded` or `volume resume
 --loaded`. `stage create` has `check` (the source against
 the snapshot, by metadata), `archive` (tar, the stream's checks and hashing, slicing, compression and encryption
 in one pass), `recheck` (every file unchanged since) and `finalize`.
@@ -965,19 +965,16 @@ becomes `tv/breaking-bad/s01`); `--name` overrides it.
 # Single directory
 tapectl unit init /media/tv/breaking-bad/s01 --tenant family --tag tv
 
-# Every immediate subdirectory becomes its own unit (s01, s02, …)
-tapectl unit init-bulk /media/tv/breaking-bad --tenant family --tag tv
+# Every immediate subdirectory its own unit (s01, s02, …), later ones too
+tapectl collection add breaking-bad /media/tv/breaking-bad --tenant family
+tapectl collection sync
 
 # Re-register units whose .tapectl-unit.toml dotfiles already exist under watch_roots
 tapectl unit discover
 ```
 
-```text
-$ tapectl unit init-bulk /media/family/photos --tenant family --tag photos
-  ok: /media/family/photos/2020-garden (id=2)
-  ok: /media/family/photos/2019-italy (id=3)
-2 units created, 0 skipped
-```
+A collection names its units after itself (`breaking-bad/s01`);
+[Adding a collection](#adding-a-collection) has the rest.
 
 `unit init` writes a `.tapectl-unit.toml` dotfile into the directory, which is
 why the service user needs write on each unit's top directory. `unit discover`
@@ -985,12 +982,32 @@ does not invent new units; it finds directories that already carry a dotfile,
 registering any the catalog does not know and updating the path of any that
 moved (for example after the catalog was lost, or on a new host).
 
-Both exit 1 when something was left out, so a script sees it (2.5.0): `init-bulk`
-when a folder was refused or failed (a folder already registered as the unit at
-its path, as on a re-run, is not a refusal), `discover` when a folder was refused
-or failed. A watch root `discover` skips (not a directory, as when its disk is
+`unit discover` exits 1 when a folder was refused or failed, so a script sees it
+(2.5.0). A watch root it skips (not a directory, as when its disk is
 unmounted) is named but does not change the exit status. Each is named in the
 output; the rest are registered either way.
+
+**Taking a unit back out.** A unit that never reached a tape, registered by
+mistake or its folder deleted since, leaves the catalog with:
+
+```bash
+tapectl unit remove tv/breaking-bad/s01
+```
+
+It drops the unit, its snapshots and its staged slices, says so, and asks first
+(`--dry-run` only says; without a terminal it needs `--yes`). It refuses a unit any
+write put on a tape, whatever became of the tape since: the catalog is the record of
+what that tape holds. It can only answer for the tapes it knows, so on a catalog put back
+from a backup or a Heir Kit, `catalog rebuild --from-volume` of each tape written since
+comes first. It also refuses while a staged slice of the unit is not where the
+catalog has it, naming the file: mount the staging disk, or, if the slices are gone for
+good, `tapectl stage clean --unit <unit> --version <n> --force` first. A write that was
+given up or never begun, with none of the unit's slices on tape, is refused too, and the
+refusal names the commands that end it (`volume abort`, `snapshot delete`, then `unit
+remove` again). It never touches the unit's folder or the `.tapectl-unit.toml` in
+it, so a folder that is still there under a collection's root is registered again by the
+next `collection sync`. Outside one, remove the dotfile first: `unit init` refuses a
+folder that has one (under a watch root, `unit discover` reads it instead).
 
 **Leaving files out.** Exclude patterns come from `[defaults] global_excludes`
 in config.toml (`init` writes an empty list: nothing is left out by default, ADR-0012 item 252)
@@ -1169,6 +1186,26 @@ At its peak staging holds the unit's slices, about the unit's stream size. The s
 is read once, by tar: each file's sha256 is taken from the stream as it passes, with no
 second read and no hashing threads.
 
+**Every slice is read back before it is kept.** As a slice's ciphertext goes to staging,
+the same bytes are decrypted in memory, decompressed if the unit is compressed, and
+compared with what was encrypted. A slice that does not come back as it went in is
+removed and the stage fails, naming the slice: run it again, and if it fails again write
+no tapes from that machine or that build until the cause is known. There is nothing to
+turn on, and no plaintext touches the disk. Each secret key file in the home's `keys/`
+that belongs to the unit's tenant or to the operator is also proved to open every slice.
+`stage info` says the outcome:
+
+```
+  Reread:    every slice decrypted and checked; opened with 4 of its 5 keys; not proved: op-escrow (the escrow key: its secret is on paper)
+```
+
+The escrow key is never proved here, because its secret is on paper: only a use of the
+paper key proves it, such as the drill or a `catalog rebuild` with it. A host that keeps no
+file of some other key stages all the same, with a NOTE naming the key. A file that is
+there and is a different key refuses the stage before anything is read: put the key's own
+file back, or, when no copy of it is left, `tapectl key rotate --tenant <tenant>`. A
+staging made before 2.5.0, or rebuilt from a tape that does not say, reads `not recorded`.
+
 **The writer's tar.** `stage create` refuses to run with a tar below GNU tar 1.35 built
 with ACL support, and says what it found and what the floor is (`config check` says the
 same beforehand); see [install.md](install.md#the-writers-tar) for building one. It
@@ -1238,7 +1275,9 @@ select a subset: if the list is not what you want, stop and read
 `stage list --owing`. Everything on it still owes a copy, since a write
 releases each unit it brings to its copy floor; `stage clean --unit <UNIT>
 --force` drops a unit's staged data you do not mean to write, and then start
-again. (`volume write` may
+again. It says so first when that data may be the only copy: no tape in service
+holds the version, and its folder is gone or no longer matches. (`stage create`
+makes the slices again only from a folder that does.) (`volume write` may
 still ask one question — the quiet-host check below — which `--yes` answers.)
 
 **Integrity while writing.** Every staged slice is hashed as it streams to the
@@ -1253,9 +1292,8 @@ each staged slice exists at its recorded size. `--prewrite-hash` adds a full
 hash of every staged slice from disk first, so a rotted slice is refused before
 any tape I/O, at the cost of one extra full read of the batch (hours for a
 full LTO-6). It is off by default (ADR-0012, 2026-09-30) because the streaming
-hash already keeps a bad slice off a sealed tape; `volume resume`,
-`volume compact-write`, `volume compact` and `collection run`
-take the same flag.
+hash already keeps a bad slice off a sealed tape; `volume resume`
+and `collection run` take the same flag.
 
 **The fill ceiling.** A write fills at most 97% of the cartridge's capacity by
 default (`fill_ceiling` in the drive's `[[backends.lto]]` block; ADR-0012,
@@ -1391,7 +1429,11 @@ discard the cheap route to a copy your own policy requires — while everything
 already safely on tape is freed. `--unit` (and `--version`) narrow what is
 considered. `--force` releases the retained ones too, and is wider than the
 gate it overrides: it also drops staged data for sets never written to any
-tape. Without `--unit`, `--force` keeps a set an interrupted write session
+tape. Before it deletes slices that may be the only copy of their data (no tape
+in service holds the version, and it may not be stageable again) it warns, `THE
+STAGED FILES MAY BE THE ONLY COPY of <unit> v<n>`, with the reason, and asks; `--yes`
+answers, and without either it deletes nothing. A bare `stage clean` names each set it kept, why, and the write that
+releases it, and says the same beside any `--force` it prints. Without `--unit`, `--force` keeps a set an interrupted write session
 still needs (`volume resume` continues from it) and one a span in progress
 continues from, and names each with the scoped command that releases it
 (`tapectl stage clean --unit <UNIT> --version <N> --force`).
@@ -1461,10 +1503,8 @@ host check: quiet — nothing listed above is running or over its limit
 ```
 
 `volume write` runs the same check after its own fact checks and before it
-touches the drive (so do `volume compact-write` and `collection run`,
-which write through it, and `volume resume`; `volume rewrite`
-asks it once, before its read or, with `--resume`, before it goes on): when
-anything trips it prints each
+touches the drive (so do `collection run`,
+which writes through it, and `volume resume`): when anything trips it prints each
 finding — what, what was measured, the limit — and asks. `--yes` answers the
 question (the findings are still printed); a session with no terminal and no
 `--yes` declines, as every ADR-0008 Tier-2 question does, rather than hang. It
@@ -1726,7 +1766,10 @@ was restored. Without it nothing says what `tar` made, so under `--no-file-check
 RESTORE.sh (a run tapectl itself closed at a damaged slice does not count: its lost
 member stays in the lost list, and the restore stays INCOMPLETE when no copy can fill it). RESTORE.sh, on the heir path, has the same one repair: its
 `--paths-from LIST` takes the list a restore left and restores those paths from
-another tape of the same unit and version. It cannot read around a damaged chunk,
+another tape of the same unit and version. After a run with `--no-file-check` it names no
+repair at first: it says to run the restore again without that flag and with
+`--overwrite`, which checks every file and then names the repair of what is still
+missing. It cannot read around a damaged chunk,
 because it runs the `age` program, so a slice with one is left out whole.
 
 **A unit across cartridges.** A restore may start on any tape that holds part of a
@@ -1760,7 +1803,9 @@ tape, and refuses with nothing read
 - **The destination.** `restore unit` wants an empty or new `--to`
   (`restore volume`, an empty or new `DIR/<unit name>` for each unit), and
   `restore file` refuses when a file of the same name is already there.
-  `--overwrite` restores anyway and replaces what collides.
+  `--overwrite` restores anyway and replaces what collides: each file is made anew
+  under its name, so another name of the old one (a hard link, as `cp -al` makes)
+  keeps the old bytes. Folders without owner write are opened for it.
 - **A key that is not in the home.** `--key FILE` (repeatable) on `restore unit`,
   `restore file`, `restore volume` and `catalog rebuild` adds an age identity file to
   the keys tried, for that command only (ADR-0012 item 107). It is never copied into
@@ -1845,18 +1890,9 @@ cartridge with it, and `cartridge move` does the same from the other end.
 ### Copy Management
 
 ```bash
-# Check copy counts
+# Check copy counts, and what is short
 tapectl report copies
-tapectl report fire-risk
-```
-
-```text
-$ tapectl report fire-risk
-FIRE RISK: 4 units at risk
-  family/letters: 1 copy, 1 location — below its copy floor (needs 2)
-  photos/2019-italy: 1 copy, 1 location — below its copy floor (needs 2)
-  photos/2020-garden: 1 copy, 1 location — below its copy floor (needs 2)
-  work/invoices-2024: 1 copy, 1 location — below its copy floor (needs 2)
+tapectl audit
 ```
 
 The normal way to make another copy is to write the still-staged data to
@@ -2065,7 +2101,8 @@ tapectl volume write L6-0008 --for-location home-rack --keep-staging-for-locatio
 
 ### Mark Tape-Only
 
-When local disk copies are no longer needed:
+When local disk copies are no longer needed, and every line of
+[Before a unit is tape-only](before-tape-only.md) is ticked:
 
 ```bash
 # Check the local files still match what was staged
@@ -2120,14 +2157,19 @@ by `[compaction] tape_only_safety_multiplier` (2 by default; ADR-0012,
 needs 4 copies in 2 locations, and 2 copies at each named location. It also checks that nothing changed on
 disk since its last snapshot, and that its newest version is on tape (a newest
 version staged and not yet written, for one, is on no tape even when an older
-version meets the floor). A unit that meets all of it is marked with no
-question asked.
+version meets the floor). While a `db import` is not settled it asks as well when a
+copy of the unit is on a volume that import brought back into service, or when which
+volumes came back is not known: such a tape may not hold what the catalog says, and
+the question says whether some copies rest on one or all of them. A unit that meets
+all of it is marked with no question asked.
 
 A shortfall is a risk you may knowingly accept (ADR-0008 Tier 2), so it is
 asked about rather than refused: a terminal shows each shortfall and asks
 `mark unit "…" tape-only — proceed? [y/N]`, `--force` or the global `--yes`
 confirms in advance, and a session with no terminal and neither flag refuses,
-naming each one:
+naming each one. No command marks a unit active again: `snapshot create` and `stage
+create` still take it by name, but `audit` and `report dirty` no longer say when its
+folder changes:
 
 ```text
 $ tapectl unit mark-tape-only family/letters < /dev/null
@@ -2135,12 +2177,15 @@ error: mark unit "family/letters" tape-only refused: non-interactive session wit
 insufficient copies: 1 < 4 required by unit "family/letters"'s policy (tape-only 2x)
 insufficient locations: 1 < 2 required ([defaults] location floor)
 coverage for unit "family/letters" rests on L8-0001, last verified 0 days ago
+no command marks "family/letters" active again, and `audit` no longer says when its folder changes
 (`--force` or `--yes` confirms this in advance)
 ```
 
-Two things no flag passes (ADR-0008 Tier 3): a unit that no tape holds, and a
-unit whose policy cannot be resolved, such as one with a malformed dotfile. The
-gate will not guess at a policy. "No tape holds it" means no copy of any of its
+Three things no flag passes (ADR-0008 Tier 3): a unit that no tape holds, a unit
+whose every copy is on volumes that a `db import` not yet settled brought back
+([Database Operations](#database-operations)), and a unit whose
+policy cannot be resolved, such as one with a malformed dotfile. The gate will
+not guess at a policy. "No tape holds it" means no copy of any of its
 versions still in service on a volume that is not retired, erased or
 quarantined: a unit never archived, one snapshotted or staged but never written,
 one whose every copy is on such a volume, and one whose only copies are of
@@ -2315,6 +2360,21 @@ A unit with no copy yet whose version is staged gets the one copy loop,
 `tapectl volume write <NEW-LABEL> --init --full-confirm --move-to <location>`;
 a never-archived unit gets its `snapshot create` and `stage create` before it;
 a unit whose staging is gone gets the `volume read-slices` that brings it back.
+A unit with nothing staged that lies under a configured collection gets that
+collection's run instead, the command `status` gives for it, on one line for
+every such unit of the collection (2.5.0):
+`tapectl collection run <name> --label <NEW-LABEL> --init --full-confirm --move-to <LOCATION>`.
+
+One missing copy is one fix (2.5.0), but for a tape-only unit's `location_count`,
+which keeps its own (a copy another fix sends to a place that holds none counts for it
+too: write that one first, and audit again). Where a unit is short both by count
+(`copy_count`) and at a named place (`location_presence`), both findings carry
+the same fix, the one that says where the copy goes, and every further copy
+owed is named once after it: `(then the same again, one new copy each, for:
+<places>)`, and `for <n> more copies, kept wherever you choose` for what the
+copy floor asks beyond the named places. After a fix that stages (a snapshot and stage,
+a re-stage, a collection's run) the note is instead that each further copy is a
+`volume write` of the same staged data.
 
 `location_presence` compares a unit's copy targets (its resolved `copies_at`
 map, an archive set's `required_locations` counted as one copy at each name),
@@ -2342,7 +2402,9 @@ Two warnings name content no tape holds yet. `dirty` also fires for a unit
 whose newest version was never staged (`stage create` failed or never ran,
 so the source matches the snapshot but nothing holds it) while an older
 version is on tape; the fix is `tapectl stage create UNIT` and the copy
-loop. `status` counts such a unit as pending (`unstaged`), and so does
+loop. And it fires for one whose newest version is staged and not yet written,
+from `stage create` until the write: what is staged is not a copy. The fix is
+that write. `status` counts a never-staged one as pending (`unstaged`), and so does
 `unit mark-tape-only`, which lists it among the facts it asks about.
 `collection_unsynced` names the folders under a `[[collections]]` root that
 are not units, so a new folder cannot sit unnoticed between runs of
@@ -2354,10 +2416,9 @@ the count as `not units`.
 
 ```bash
 tapectl status
-tapectl report fire-risk
 tapectl report copies --unit family/letters
 tapectl report needs --location offsite
-tapectl report tape-only
+tapectl report needs --all
 tapectl report capacity --per-volume
 tapectl report compaction-candidates
 tapectl report events --days 30
@@ -2368,6 +2429,11 @@ tapectl report failed-stages
 volumes due a verify and the next commands
 ([Status: where things stand](#status-where-things-stand)); `report summary`
 became it in 1.9.0, and `stage list` holds what its `Staging` line counted.
+
+Which units are short of copies is `audit`'s to say, with the fix for each;
+`status` counts them. `report needs` says how short, and at which place, and
+`report copies` which tapes hold a unit. `unit list --status tape_only` lists
+the units whose tapes are all there is.
 
 A unit may be held across cartridges, as
 ranges (runs of its slices, one per tape): every unit continues on the next cartridge at
@@ -2407,25 +2473,39 @@ The full list of reports is in the [command reference](cli/report.md).
 ### Scripting against tapectl
 
 The global `--json` flag makes a command print machine-readable output on
-stdout; log lines always go to stderr. Only the commands in the first
-thirteen rows put a finding in their exit status:
+stdout; log lines always go to stderr. Only the commands in the rows above
+"every other command" put a finding in their exit status (the whole list, by
+code, is in the [command reference](cli/README.md#exit-codes)):
 
 | command | 0 | 1 | 2 | 3 |
 |---|---|---|---|---|
 | `audit` | clean | warnings only | violations, and only violations: an error exits 70 | — |
 | `volume verify` | every checked file matched | — | the medium is proven bad: the volume is quarantined and no longer counts as a copy | inconclusive: a drive or transport failure, or any error, including a command line that does not parse |
-| `db fsck` | clean | findings that are not corruption (orphaned rows, repaired or not) | the integrity check failed, or an error | — |
+| `db fsck` | clean | findings that are not corruption (rows whose parent is missing, a search index that does not match, contradictions in the records), repaired or not | the integrity check failed, or an error | — |
 | `unit check-integrity` | every file matches, or only changed since the snapshot (`CHANGED`) | a file is `BITROT`, `MISSING` or a `SIZE_MISMATCH` | an error | — |
 | `collection sync`, `status`, `plan`, `run` | clean, every unit ran | warnings: a unit or folder refused (its dotfile, an invalid name), something under the root that belongs to no unit, a unit marked missing; the rest ran | errors: a root that is not absolute or does not exist, an unknown tenant or archive set, permission denied, a dotfile that could not be written (`run`: the write family's codes, below). Every collection is still swept, and the exit is the worst seen | — |
 | `host check` | quiet | something tripped | an error | — |
-| the write family: `volume write`, `volume resume`, `volume rewrite`, `collection run`, `volume compact-write`, `volume compact` | sealed and confirmed | (`collection run` only) sealed, and a unit was refused | an error with the medium untouched: nothing was written | the confirm was inconclusive; more codes below |
+| the write family: `volume write`, `volume resume`, `collection run` | sealed and confirmed | (`collection run` only) sealed, and a unit was refused | an error with the medium untouched: nothing was written | the confirm was inconclusive; more codes below |
 | `config check` | the config loads | — | it does not, or an error | — |
 | `restore raw-volume` | every named file dumped and checked, from a whole tape | a damaged tape, every named file dumped and checked (`damage` under `--json`) | a file failed its checksum or did not read, or an error | — |
 | `drive poll` | recorded, the drive reported nothing | recorded, and the drive raised a TapeAlert or reported an unrecovered error (named) | no reading, or a reading the catalog could not record, or an error | — |
 | `drive cleaned` | recorded | recorded, and the cleaning cartridge is at or past its rated life (replace it) | not recorded: the drive gave no serial, or the cartridge named is not registered; or an error | — |
 | `cartridge erase` | erased and verified, nothing to erase, or `--dry-run` | — | refused, the tape untouched, or an error | erased, the read-back reached no verdict; also 4 (the erase failed part-way) and 6 (the read-back contradicts the erase), nothing recorded for any of the three: run it again on 3 or 4 |
-| `status` | shown | — | the catalog could not be read (not initialized, or damaged) | — |
+| `unit discover` | every folder registered, or already the unit at its path | a folder was refused or failed; the rest were registered | an error | — |
+| `catalog rebuild` | rebuilt | rebuilt, and a unit's name or owner on the tape disagrees with the catalog's, which is left as it is (`units_disagreeing` under `--json`) | an error | — |
+| `status` | shown | — | the catalog could not be read (not initialized, or damaged); 75, not 2, when it was only busy | — |
 | every other command | it ran, whatever it found | — | an error, including a usage error | — |
+
+From 2.5.0, within 2.x: an exit code keeps its meaning and none is reused; the table
+here is the whole list. Under `--json` a key keeps its name and type, keys are only
+added, and a document that is a list stays a list. A code or key that must change
+moves the minor version and is named in that release's notes. Not stable: the words of
+messages, the strings in `status`'s `next` and `audit`'s `action` (they are commands
+for a person), and table layouts. `tapectl --version` says which release a script is
+talking to.
+
+Any command that opens the catalog exits 75 when another tapectl process held
+it too long: nothing changed, run it again (`volume verify` exits 3 there).
 
 The write family goes past 3 (ADR-0012, 2026-10-07; the full table is in
 [Troubleshooting](troubleshooting.md#the-write-family-0-2-3-4-5-6-or-75)):
@@ -2445,16 +2525,28 @@ The write family goes past 3 (ADR-0012, 2026-10-07; the full table is in
 resume on 3 or 4, page someone on 6. On 5 it cannot act on the code
 alone: the message says which cause, and an end of the medium wants another
 cartridge, never the same label again. Older builds exited 2
-for all of these. `volume rewrite` resumes with its own command: once the
-source is retired or its cartridge erased, a stop exits 4 and `tapectl volume
-rewrite --resume <NEW>` finishes it
-([Troubleshooting](troubleshooting.md#the-write-family-0-2-3-4-5-6-or-75)).
+for all of these ([Troubleshooting](troubleshooting.md#the-write-family-0-2-3-4-5-6-or-75)).
+
+Exit 0 says the tape is sealed and confirmed, not that it took everything
+staged: a tape that reached the drive's early warning seals short, and the
+units it could not finish continue on the next cartridge. Under `--json` the
+document says which, in the same keys from `volume write`, `volume resume`
+and each tape of `collection run`: `ending` (`"full"` or `"short"`),
+`ended_after` (the last tape file of a short one, else null), `range_units`
+(the units this tape holds a run of slices of, with the slices),
+`deferred_units` (staged units it took nothing of: they wait for the next
+tape) and `keep_together` (the tapes that make one whole copy between them).
+`volume write` and `volume resume` also give `summary` (what the volume
+holds) and `next_command` (the next copy's command, or null).
 
 Every other command reports what it finds in its output only, and exits 0
-whatever that is: `report fire-risk` exits 0 with units at risk, and gives
-`at_risk` under `--json`. `unit check-integrity`'s counts are in its `--json`
+whatever that is: `report needs` exits 0 with units short of a copy (`audit` is the
+command whose exit code judges). `unit check-integrity`'s counts are in its `--json`
 too: `bitrot`, `changed`, `missing` and `size_mismatch` (all 0 when every file
-matches), and a detail per file that does not:
+matches), and a detail per file that does not. A file changed since the snapshot is
+`CHANGED` when its modified time moved, compared to the nanosecond for a snapshot taken
+by 2.5.0 or later; an older snapshot recorded whole seconds, so an edit within the
+second of it reads `BITROT`:
 
 ```text
 $ tapectl --json unit check-integrity work/invoices-2024; echo "exit=$?"
@@ -2557,7 +2649,7 @@ like a tape does.
 **tapectl does not upload anything.** The scope was settled deliberately: you
 move the bytes yourself with the documented external procedure (`rclone` or
 `aws-cli` against the sealed volume), and then you *record* that copy in the
-catalog so every derivation — `audit`, `report fire-risk`, `report copies`,
+catalog so every derivation — `audit`, `status`, `report copies`,
 the retire and mark-tape-only gates — can reason about it. There is no
 upload command, no polling, and no credentials anywhere in the config.
 
@@ -2592,8 +2684,9 @@ the result.
 > small volume, before you rely on a deposit.
 
 **1. Dump the sealed volume to a directory.** `restore raw-volume` reads a
-tape using only what is on the tape itself, verifies every file against the
-front index as it goes, and needs no database:
+tape using only what is on the tape itself and verifies every file against the
+front index as it goes. The catalog need not know the tape; the command only
+needs an initialized home, any one:
 
 ```bash
 tapectl restore raw-volume --to /staging/MHVTLR3 \
@@ -2859,8 +2952,8 @@ coverage for unit "photos" rests on a warehouse deposit of L6-0003 at glacier
 (2026-01-02) — never re-verified, and warehouse copies do not refresh
 ```
 
-`report copies` and `report fire-risk` likewise print how many of a unit's
-copies are deposits rather than folding them into one number.
+`report copies` likewise prints how many of a unit's copies are deposits
+rather than folding them into one number.
 
 **It dies weeks after payment stops.** ADR-0006 states it plainly: a warehouse
 copy dies weeks after payment stops; tapes are the durable line. A card
@@ -2914,7 +3007,7 @@ tapectl report verify-status
 
 ### Weekly — cheap, no tape
 
-Run `tapectl audit`. It runs eleven compliance checks, including copy count,
+Run `tapectl audit`. It runs every compliance check, including copy count,
 location presence, and **verification age**. The verification-age check
 covers every unit that has a copy. Since 1.2.0 each unit has an interval: its
 archive set's `verify_interval_days`, else `[defaults] verify_interval_days`,
@@ -3010,6 +3103,11 @@ tapectl-audit.service`, never the installed unit, which a reinstall replaces:
 endpoint (`/start` before, bare URL on 0 or 1, `/fail` on 2 and on any code
 but 75, no second ping on 75, catalog busy). It is off unless set, and a missing `curl` or a failed
 ping never changes the run's own result.
+
+That check is green on warnings, so an overdue verify can stand for years and reach nobody.
+`TAPECTL_WARNINGS_HEALTHCHECK_URL`, in the same drop-in, is a second check for them: `/fail`
+on 1 and on 2, the bare URL on 0, and nothing when there was no verdict. It stays red until
+the audit is clean. The unit's own result does not change.
 
 ### What a reporting tool reads
 
@@ -3206,6 +3304,19 @@ page it read but could not record is named, printed in full, and exits 2.
 page 0x2E by hand (`sg_logs --page=0x2e`) can clear it the same way** —
 debugging with `sg_logs` can erase the evidence you are looking for; run
 `tapectl drive poll` instead, which keeps it.
+
+A command's own reading is not silent either. Every command that reaches the
+drive reads its health pages once as it ends; when that reading holds a raised
+TapeAlert or an uncorrected error, the command says so in one line on stderr
+(and in its session log), whatever `--quiet` is:
+
+```text
+warning: the drive's health pages, read as this volume write ended, show TapeAlert raised: 30 Hardware A; 2 uncorrected errors on log pages 0x02/0x03. This command's result does not count them; `tapectl report health` shows the reading and what each flag asks of you.
+```
+
+The command's exit code and `--json` output are what they would have been
+without it: the line is the only notice at the time, and `report health` and
+`audit` have the rest.
 
 | exit | meaning | unit result |
 |---|---|---|
@@ -3649,17 +3760,21 @@ The volume returns to the status it had before the retirement, and a cartridge
 the retirement moved to `pending_erase` returns to `in_use`, each with an audit
 row. It is refused, with nothing changed, for a volume whose cartridge was
 erased or marked erased, for one retired another way (`cartridge retire`, whose
-way back is `cartridge unretire`; `volume rewrite` and `volume compact-finish`),
+way back is `cartridge unretire`; `volume compact-finish`),
 for one on a `retired_permanent` cartridge, and while a session holds the volume.
+A volume retired both ways, `cartridge retire` and then `volume retire`, takes both
+ways back: `cartridge unretire`, which leaves the volume retired, and then
+`volume unretire`.
 
 ## Compaction
 
 When tapes become underutilized (snapshots superseded and marked reclaimable),
 copy their still-live slices to a new cartridge and retire the old one. The
-destination must be a volume already initialised with `volume init`. Step 2,
-`compact-write`, writes everything staged to the destination, as `volume write`
-does: the slices `compact-read` staged, and any other unit staged and not yet
-written.
+destination must be a volume already initialised with `volume init`. Step 2 is
+an ordinary `volume write`. It writes everything staged to the destination: the
+slices `compact-read` staged, and any other unit staged and not yet written.
+Once it has sealed the destination it releases the staging of each unit whose
+copies are then enough, as after any write; step 3 does not need it.
 
 ```bash
 # Check candidates
@@ -3668,17 +3783,12 @@ tapectl report compaction-candidates
 # Mark old snapshots as reclaimable (checks the version that supersedes each)
 tapectl snapshot mark-reclaimable tv/breaking-bad/s01 --version 1
 
-# Three-step compaction, on one drive
+# The three steps, on one drive
 tapectl volume compact-read L6-0001                           # source loaded
-# (swap in a blank cartridge)
+# (unload it, load a blank cartridge)
 tapectl volume init L6-0010
-tapectl volume compact-write --to L6-0010
+tapectl volume write L6-0010 --full-confirm
 tapectl volume compact-finish L6-0001                         # retires the source
-
-# Or all three in one flow, at a terminal: initialise the destination first
-tapectl volume init L6-0010                                   # destination loaded
-# (swap in the source)
-tapectl volume compact L6-0001 --to L6-0010
 ```
 
 A volume is a candidate when its live data falls below
@@ -3708,6 +3818,10 @@ Tier-2 consent as `mark-tape-only`: a terminal asks, `--force` or `--yes`
 confirms in advance, and a session with no terminal and neither flag refuses,
 naming it (for example
 `superseding v2 has no copy at required location offsite (policy requires home-rack, offsite)`).
+While a `db import` is not settled, it asks too when every copy of the superseding version is on
+a volume the import brought back into service, or when which volumes came back is not known:
+those tapes may be gone. `report reclaimable` lists such a version as blocked, with the tapes to
+read.
 
 `--force` accepts a shortfall; it does not skip the check. When a superseding
 version exists, the unit's policy is resolved before any coverage is checked,
@@ -3725,92 +3839,80 @@ $ tapectl snapshot mark-reclaimable family/letters --version 1
 error: no superseding current snapshot exists for v1 — marking it reclaimable would release "family/letters"'s only current version. That is not a shortfall a prompt or --yes can accept; only an explicit --force overrides it.
 ```
 
-`volume compact` reads and writes through one drive, so it **always pauses
-after step 1** for you to unload the source and load the destination, with or
-without `--to`. With `--to` the pause asks only for the swap:
-
-```text
-Unload "L6-0001" from /dev/tape/by-id/scsi-<SERIAL>-nst and load the destination "L6-0010", then press Enter to write it (Ctrl-D stops here):
-```
-
-Without `--to` the same pause also asks for the destination's label. Because
-someone has to make the swap, `volume compact` needs a terminal: without one
-it refuses before reading anything and prints the three separate steps above,
-which are the way to compact unattended. Ctrl-D at the pause stops before
-step 2 with the source's live slices staged; the message names the
-`compact-write` and `compact-finish` that finish the job.
+The steps are separate commands, so they run at a terminal or from a script
+alike: between the first two the source comes out of the drive and the
+destination goes in. Stopping after step 1 loses nothing: the source's live
+slices stay staged until a write puts them on a tape. If the destination ended
+early, step 3 refuses and changes nothing: run step 1 again, then `volume write`
+onto another cartridge.
 
 Step 3 retires the source without asking in an ordinary compaction, because
 the destination now carries every live slice the source did. It asks only
-when retiring the source would leave some unit below its policy. `--force` or
-`--yes` answers that question in advance (the swap still waits for you). If
-you decline, the destination is already written and sealed, and
-`volume compact-finish <source> --force` completes the job. Step 3 refuses
-outright, and no flag passes it, when a live slice on the source has no copy
-on any other volume, or when the source holds the last eligible copy of a live
-version.
+when retiring the source would leave some unit below its policy; `--force` or
+`--yes` answers that question in advance, and declining leaves the destination
+sealed, the source in service and nothing to redo: run `compact-finish` again
+when you accept it. It refuses outright, and no flag passes it, when a live
+slice on the source has no copy on any other volume, or when the source holds
+the last eligible copy of a live version.
 
-### Compacting in place: `volume rewrite`
+### Compacting in place
 
-`volume compact` needs a second cartridge. `volume rewrite` reclaims the space
-on the cartridge a volume is already on, with one drive and one tape (ADR-0012
-item 106). It reads the volume's live slices into staging, retires the volume,
-erases its cartridge, initialises a new volume on the same cartridge, writes the
-staged slices to it with the full confirm (every file read back), and only then
-releases staging. It works when the volume holds the only copy of a unit.
+The three steps need a second cartridge. When every live version on the volume
+has another copy that counts, the space can be reclaimed by hand on the
+cartridge the volume is already on, with one drive and one tape:
 
 ```bash
-tapectl report compaction-candidates --plan          # what to compact, grouped by what fits one tape
-tapectl volume rewrite L6-0001 --label L6-0011 --dry-run
-tapectl volume rewrite L6-0001 --label L6-0011       # L6-0001 loaded
-tapectl volume rewrite L6-0001 --label L6-0011 --only-copy-on-staging L6-0001   # unattended
+tapectl volume compact-read L6-0001                  # L6-0001 loaded; it stays loaded to the end
+tapectl volume retire L6-0001
+tapectl cartridge erase --confirm-label L6-0001
+tapectl volume write L6-0011 --init --full-confirm   # a new label, on the same cartridge
 ```
 
-Before anything is read it checks that the source is sealed and trusted, that
-`--label` is free, that the cartridge carries no other live volume, that the
-drive can write its generation, that the live data fits one tape and that
-staging has room. It asks the quiet-host question once and reads the chip
-serial. After the read it re-reads every staged slice from the staging disk and
-matches its hash, checks what the write would refuse (keys, escrow, a staged set
-not whole), and builds the new volume's real layout from the staged slices (the
-envelopes with their file tables and id maps, the cross-volume index, `catalog.db`, the
-backups, block padding), holding its total, plus a margin and the end-of-tape
-reserve, to the cartridge's budget. A refusal at any of these changes nothing,
-with the figures named.
+There is no `compact-finish`: `volume retire` gave the source up. If a version
+on the volume has no other copy that counts, `volume retire` refuses, and
+nothing passes that (`cannot retire volume "L6-0001": …`, naming the version).
+Compact onto another cartridge instead, or make the other copy first.
 
-Consent depends on what else holds the data:
+**What is at stake.** From the erase until the new volume has been read back,
+each version that was on the tape has one copy fewer than before, never none:
+the other copy is on another cartridge, and its slices are on the staging disk
+as well. The other copy is the one that counts, so where it has not been read
+for long, `volume verify` it first; `volume retire` prints when it last was.
 
-- Every live slice has a copy on another sealed volume: the usual Tier-2
-  prompt, and only when a version would fall below its policy (a terminal asks,
-  `--yes` confirms in advance, no terminal and no `--yes` refuses).
-- Some live slice has no copy anywhere else: the retire family's zero floor is
-  amended for this command alone. The units and versions, the staging path and
-  the window are shown, and the source's label must be typed at a terminal, or
-  given as `--only-copy-on-staging L6-0001` for an unattended run. `--yes` does
-  not give it, and the command has no `--force`. `volume retire`,
-  `volume compact-finish`, `cartridge retire` and `cartridge mark-erased` keep
-  the absolute floor.
+`volume write` takes everything that is staged, so stage nothing else you do
+not want on this tape. Do not run `stage clean` between the read and the write:
+it releases the slices of a version whose other copies are enough.
 
-**The window.** From the erase until the new volume seals and passes a full
-readback, the staging disk holds the only copy of those units. The window is
-named in the `rewrite_window_opened` and `rewrite_window_closed` events and in
-the session log. If the command stops in it, the staged slices stay staged and
-nothing releases them (`stage clean --force`, the release after
-`volume write`/`volume resume`, and `collection run` all refuse). The error
-names `tapectl volume rewrite --resume L6-0011`, which continues from where the
-catalog says it stopped and lifts the hold once the new volume has passed the
-full readback. `--with-staged` writes whatever else is staged beside the
-rewrite's slices (without it the new volume carries the rewrite's slices and
-nothing else); `--keep-staging` releases nothing afterwards.
+Each step is a command of its own, and stopping after any of them loses
+nothing:
 
-`report compaction-candidates --plan [--generation LTO-N]` groups the flagged
-volumes whose live data fits one destination tape (capacity times the fill
-ceiling, less the end-of-tape reserve), largest reclaim first, and names the
-command: `volume rewrite` for a group of one, or `compact-read` the others and
-then `volume rewrite HOST --with-staged` for a group of several.
+- **After `volume compact-read`** (or if it stopped): the source is untouched
+  and in service. Run it again, or carry on with either way of compacting.
+- **`volume retire` asks** when a version is left below its policy, which is
+  usual here (`unit "live" v1 would be left with 1 copy, below its policy of
+  2`). Answer it, or give `--yes`; without a terminal and without `--yes` it
+  refuses and changes nothing. It then says `Cartridge … is now
+  pending_erase`.
+- **After `volume retire`, before the erase**: `tapectl volume unretire
+  L6-0001` puts the volume back in service, or go on with `cartridge erase`.
+- **`cartridge erase` stopped, or did not record what it did**: run it again.
+  It ends with `short erase done; read back: File 0 EMPTY`, the cartridge
+  `available` and the volume `marked erased`.
+- **After the erase**: run `tapectl volume write L6-0011 --init
+  --full-confirm`. If the cartridge turns out to be unfit, load another blank
+  one and give that same command.
+- **The write stopped**: it is an ordinary write, and its exit status says what
+  is next ([Troubleshooting](troubleshooting.md#the-write-family-0-2-3-4-5-6-or-75)).
+  When it stopped after the volume was initialised and before anything was
+  written, leave out `--init`. A tape that ended early holds the first part; the
+  rest stays staged for a `volume write` onto another cartridge, unless the other
+  copies already meet the policy, when it is released.
+- **The staged slices were lost after the erase**: the other copy has them.
+  `tapectl volume read-slices UNIT --from LABEL` stages them again, or leave it
+  and write the version's next copy as you would any other.
 
-Exit status is the write family's: 4 means it stopped after the tape was
-touched and `--resume` finishes it.
+The write ends with `sealed and confirmed: …; full readback passed`, and
+releases the staging of each unit whose copies are then enough.
 
 ## Cartridge Tracking
 
@@ -4134,9 +4236,10 @@ tapectl key import --tenant family --reactivate ~/.tapectl/keys/family-primary.a
 
 ```bash
 tapectl db backup /backup
-tapectl db fsck --repair
+tapectl db fsck
 tapectl db stats
 tapectl db export > tapectl-catalog.json   # every table, as JSON
+tapectl db settle-import   # after a db import, once you have looked at what came back
 ```
 
 ```text
@@ -4151,7 +4254,7 @@ file that already exists is refused, never overwritten:
 
 ```text
 $ tapectl db backup /backup/tapectl.db
-error: db backup refuses: /mnt/backup/tapectl-20261122T014613Z.db exists: name another file (a backup never overwrites one), or a directory, where it gets a dated name
+error: db backup refuses: /backup/tapectl.db exists: name another file (a backup never overwrites one), or a directory, where it gets a dated name
 ```
 
 Either way the directory must already exist: `db backup` creates none.
@@ -4171,24 +4274,65 @@ units to the row but does not seal it, so nothing on it counts as a copy until
 a full `volume verify` and then `volume resume` adopt it (#360; see
 [keys-and-recovery.md](keys-and-recovery.md), runbook D).
 
-`db fsck` runs SQLite's `integrity_check` and `foreign_key_check` and reports
-every violation it finds. `--repair` deletes rows whose foreign-key parent is
-missing, closing the graph in one transaction, and logs what it deleted — if
-anything is still dangling at commit the whole repair rolls back, so a failed
-repair leaves the database exactly as it was.
+`db fsck` deletes nothing and changes nothing. It reports:
+
+- what SQLite's own integrity check finds (exit 2);
+- each row whose parent row is missing (exit 1);
+- a file search index that does not hold the catalog's paths (exit 1): `catalog
+  search` would miss files, and nothing else reads it;
+- contradictions in the catalog's own records that no command writes (exit 1): a
+  negative size or position, a copy on a volume or cartridge that is not of it,
+  a stored spelling no command knows, a volume or cartridge recorded in a
+  warehouse, and the like. Each line names the rows, at most ten for one rule.
+  No repair touches them, since which of the two records is right only you can
+  say: a `db backup` from before it, or `catalog rebuild` from the tapes, is the
+  way on.
+
+`db fsck --repair` makes the search index again from the catalog's paths, which
+loses nothing and asks nothing. The rows whose parent is missing it can only
+delete, with what hangs from them, so it names each first (its volume and its
+unit where they are known, and what is lost with it) and asks; `--yes` answers
+for a script, and without it and without a terminal it refuses. `--dry-run
+--repair` shows the same list and stops. What is deleted goes in one
+transaction, and is logged; if anything is still dangling at the end, or the
+catalog changed while you read the list, nothing is deleted. Rows a sealed tape
+holds come back with `tapectl catalog rebuild --from-volume`, and the command
+names the volumes.
 
 `db import` checks what it brings in before it replaces anything (#530): the source must
 pass SQLite's integrity check, be a catalog of tapectl's, and be no newer than this
 binary. It runs even when the live catalog is missing or will not open, and it keeps the
 catalog it replaces, byte for byte with its journals, as `tapectl-replaced-<UTC>.db` beside
-the new one. It refuses, changing nothing, while a tapectl command is running against the
+the new one. What `db fsck` would find in the backup is shown before it asks, and each key
+whose file under `keys/` is missing or is another key is named when it is done; neither
+refuses it. It refuses, changing nothing, while a tapectl command is running against the
 catalog: it takes the locks every session holds (the staging admission lock, every drive's
 lock, every volume's and every stage set's) and keeps them until the new catalog is in
-place, so a write cannot go on recording into the catalog it replaces. Its last line names
-`catalog rebuild --from-volume`, for each tape written after the backup was made. It validates no foreign keys of its own, so run `db fsck` on what it brought
-in before you use it. `db fsck --repair` refuses a database that fails the integrity
+place, so a write cannot go on recording into the catalog it replaces. Its closing lines name
+`catalog rebuild --from-volume`, for each tape written after the backup was made, and each
+volume the import brought back into service.
+
+An older backup forgets what happened after it was taken. A volume retired, erased or
+quarantined since then reads `sealed` and `ok` again and counts as a live copy. From 2.5.0
+the imported catalog says so until you settle it: `audit` warns (`catalog_imported`),
+`status` has a line, and no command gives up a volume whose version's only other copies are
+on volumes that came back (ADR-0008 Tier 3, no `--force`): read those tapes, or give them up
+first. `unit mark-tape-only` refuses in the same way a unit whose every copy is on them. The catalog it replaces can say that only of volumes it has a record of. A home made
+anew has none of the backup's, and a catalog older than the backup lacks the later ones: the
+import names such volumes as ones it cannot judge, before it asks and after, and until it is
+settled a command that gives a copy up says so before it asks. When you have looked at each, `tapectl db settle-import` records that; it asks, and
+reads no tape. A unit snapshotted and written to tape since then is
+behind its own tape: a `snapshot create` made before that tape is rebuilt reuses a version
+number the tape already holds for other content. So rebuild from every tape written since
+the backup, and give up again every volume given up since (`volume retire`, a full `volume
+verify` for a quarantined one), **before** any `snapshot create`, `stage create`,
+`collection run`, `unit remove`, `volume retire` or `cartridge erase`
+([keys-and-recovery.md](keys-and-recovery.md#d-restore-the-catalog-from-a-db-backup-copy),
+runbook D, has the steps).
+
+Run `db fsck` on what it brought in before you use it. `db fsck --repair` refuses a database that fails the integrity
 check (item 249): that one is replaced from a backup with `db import`, never repaired in
-place. A repair names each row it deletes.
+place.
 
 ### The journals are never pruned
 
@@ -4204,9 +4348,10 @@ stage reports under the home are kept the same way.
 Two commands do delete journal rows, and only rows the catalog can no longer
 refer to. `snapshot delete`, which deletes only a snapshot never written to tape
 (with `--force` once it is staged, and never while a write session holds its staged
-slices, live, interrupted or able to be re-confirmed, #540), takes that snapshot's own
+slices, live, interrupted or able to be re-confirmed, #540, or a `stage create` of it is running), takes that snapshot's own
 `verification_results` rows with the slices they point at. `db fsck --repair`
-deletes any row, in any table, whose foreign-key parent is gone.
+deletes any row, in any table, whose foreign-key parent is gone, once you have
+seen the list and agreed.
 
 The cost is small. The largest journal is `verification_results`, one row of
 about 250 bytes per slice per full verify: a full LTO-6 at the default 1 GiB
@@ -4330,18 +4475,28 @@ refuses an older age by name, with its version and path. The Heir Kit carries ag
    A restore reads one slice at a time, decrypts it (and decompresses it, for a
    compressed unit) into a work directory inside `--to` and feeds its members to
    `tar`, so `/dest` needs about the unit's size free plus about twice the largest
-   slice, and must be empty (`--overwrite` finishes a restore that stopped part
-   way). `--work DIR` puts the work directory on another disk. `--all` restores every
+   slice, and must be empty or new for a fresh run. To finish a restore that stopped
+   part way, run the command its last lines printed (where it was stopped and printed
+   none, the same command with `--overwrite`). A restore of several units into a
+   directory that already holds some of them can be refused before anything is touched:
+   it then says of each unit whether it is whole, and prints the command for the rest;
+   that check hashes the files that are there, so it can take as long as reading them
+   ([troubleshooting](troubleshooting.md#restoresh--is-not-empty-and-holds-no-damaged-file-list--holds-units-of-this-restore-in-a-directory-that-is-not-empty--the-damaged-file-list-in-it-is-not-this-units-and-versions)).
+   `--work DIR` puts the work directory on another disk. `--all` restores every
    unit; `--list` shows a unit's files from its file table and `--path` restores one,
    reading only the slices that hold it. The script checks space before it reads any
    slice. A slice that is missing or fails a check is left out, never zero filled:
    its files go on `.tapectl-damaged-files.txt`, the run ends `RESTORE INCOMPLETE`, and
-   `--paths-from` that list on another tape of the same unit and version restores them.
+   it prints the command that restores them (`--paths-from` that list, `--to` the
+   directory it lies in) on another tape of the same unit and version. When no envelope
+   on the tape reads, the way by hand is in the tape's recovery guide (File 1), at the
+   end of its section "If All Else Fails".
    A unit that continues on another cartridge asks for the next one at a prompt.
 
-   A restore with no `--unit` or `--all` that finds one unit in
-   the first envelope your key opens restores it, and then says how many other
-   envelopes the key opened and how many other units they list. An operator or
+   A restore with no `--unit` or `--all` restores a unit only when the envelopes
+   your key opened list exactly one. With several it restores nothing and stops
+   with `FATAL: multiple units found; specify one with --unit NAME, or --all. Units:`
+   and the list (exit 1): run it again with `--unit`, or with `--all`. An operator or
    escrow key opens every tenant's envelope, so `--list`, then `--all` into a
    new directory, is how you take all of it.
 
@@ -4452,8 +4607,18 @@ live database** with the file you name. That is what you want here and exactly
 why this step precedes the rebuild. It prints `database imported from
 catalog.db`.
 
-**4. Rebuild every tape sealed since the kit was made.** Those are the tapes
-the imported catalog does not list. `tapectl volume list` shows every volume
+**4. Rebuild every tape sealed since the kit was made, before anything else.**
+Those are the tapes the imported catalog does not list. Until each is rebuilt,
+and each volume you retired, erased or quarantined since the kit was made has
+been given up again (`tapectl volume retire <label>`; a full `tapectl volume
+verify <label>` for one that had been quarantined), run no `snapshot create`,
+`stage create`, `collection run`, `unit remove`, `volume retire` or `cartridge erase`. The
+kit's catalog counts a tape given up since as a live copy again, so a retire
+of another tape of the same units can pass its copy floor wrongly; and a
+snapshot made before a newer tape is rebuilt can take a version number that
+tape already holds for other content
+([keys-and-recovery.md](keys-and-recovery.md#d-restore-the-catalog-from-a-db-backup-copy),
+runbook D). `tapectl volume list` shows every volume
 the kit's catalog knows, so each cartridge on your shelf whose label is
 missing from it needs a rebuild. `audit` cannot find them for you: the
 imported catalog has never heard of those tapes. If you are unsure about a
@@ -4515,6 +4680,25 @@ it finds:
   an `observed_condition` other than `ok` (a quarantine a failed verify left),
   the report prints a `warning:` naming it. The tape's units are attached to
   that row, and its status and condition stay as they were.
+- **It does not record a version whose content is not the catalog's.** A
+  unit's version is a number, and two catalogs can give the same number to
+  different content (a home started afresh beside older tapes is the usual
+  way). When the catalog already holds the unit's version of that number and
+  the tape's list of it differs (a path the catalog's version lacks, or
+  another kind, size, link target or sha256; a file count or total size both
+  state; an mtime alone is never evidence, and the unit's own dotfile is not
+  compared), nothing of that version is recorded from the tape: no stage set,
+  no write, no file row. It counts as no copy, the rest of the tape is rebuilt,
+  and the run exits 1. A version that cannot be told (a file with no sha256 on
+  one side whose mtime also moved, or a side with no file list) is handled the
+  same way and judged again at every later rebuild of that tape. Each is
+  printed as `conflict:` (`--json` `version_conflicts`) with what differed
+  and where the catalog's version is, and marked on the volume: `audit`
+  names it (`version_conflict`) on every run, and `volume retire`, `cartridge
+  retire`, `cartridge mark-erased` and `volume compact-finish` warn and ask before that volume is given up, since no other
+  copy of that content is known. `status` and `report copies` do not show it.
+  The tape rebuilt first owns the number. To read the other tape, see
+  [troubleshooting](troubleshooting.md#catalog-rebuild-conflict-a-version-on-this-tape-is-not-the-catalogs).
 - **It displaces the old volume on a reused cartridge.** When the chip serial
   proves this tape is a cartridge the catalog binds to a *different* volume,
   that volume's bytes are gone from the medium. The rebuild marks it `erased`,
@@ -4535,6 +4719,7 @@ What comes back, and from where:
 | volume identity, media, capacity | the ID thunk (tape file 0) |
 | units, snapshots, slice map, plaintext hashes | each envelope's `MANIFEST.toml` |
 | tenant ownership, escrow receipts, the per-file index | the operator envelope's `catalog.db` (tapes written after 2026-09-11); older tapes give ownership from the tenant envelopes and no receipt. Tapes written by 1.1.0 and later also record each file's kind and a symlink's target; on an older tape every non-directory comes back as a regular file |
+| when each version was taken, what its snapshot left out, when and by which tapectl it was staged | the same `catalog.db`, on tapes written by 2.5.0 and later, for a version staged by a catalog that recorded it. Any other comes back "not recorded": `snapshot list` and `report age` say so with the day of the rebuild beside it, and give null under `--json`. A later tape of the same staging that does say fills it in; nothing the catalog already has is changed |
 | which cartridge this is, and the volume bound to it | File 0's `[media]` table — the chip serial when `cartridge_identity_source = "mam"`, the barcode you typed when `"operator"` |
 
 **Cartridge identity comes back too, but only as far as the tape can prove it.**

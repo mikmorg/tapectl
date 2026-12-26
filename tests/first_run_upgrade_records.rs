@@ -5,6 +5,9 @@
 //! tape lock is run for real in `script_tape_lock.rs`). The rest is the coordinator's run of
 //! `scripts/upgrade-mhvtl.sh` (the report of T5.5 names it).
 
+#[path = "common/stub.rs"]
+mod stub;
+
 use std::path::Path;
 
 fn read(rel: &str) -> String {
@@ -230,7 +233,6 @@ struct Real {
 
 impl Real {
     fn new() -> Real {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::TempDir::new().unwrap();
         for d in ["bin", "h", "state", "work", "home", "backup"] {
             std::fs::create_dir_all(tmp.path().join(d)).unwrap();
@@ -262,8 +264,7 @@ exit 0"#
             ),
         ] {
             let path = real.p(&format!("bin/{name}"));
-            std::fs::write(&path, format!("#!/bin/bash\n{body}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            stub::executable(&path, &format!("#!/bin/bash\n{body}\n"));
         }
         real
     }

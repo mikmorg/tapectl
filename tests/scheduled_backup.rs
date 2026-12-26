@@ -3,6 +3,9 @@
 //! a stub, and the real installer in `--render-dir` mode, which installs
 //! nothing. Ungated: no device, no catalog, no root.
 
+#[path = "common/stub.rs"]
+mod stub;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
@@ -11,8 +14,7 @@ use tempfile::TempDir;
 
 fn stub(dir: &Path, name: &str, body: &str) {
     let p = dir.join(name);
-    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    stub::executable(&p, &format!("#!/bin/sh\n{body}\n"));
 }
 
 /// A `tapectl` whose `db backup X` writes a SQLite header to X and

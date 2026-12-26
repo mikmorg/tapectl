@@ -14,7 +14,7 @@ A stage set is released once it has a completed write and its unit is not below 
 \fB\-\-force\fR
 Release unwritten sets and units below their copy floor too
 
-Releases every staged set in scope, not just those with completed writes, and a unit\*(Aqs staged data that a bare `stage clean` would retain for being below its copy floor (the larger of its policy\*(Aqs min_copies and the sum of its copies_at targets, times the tape\-only multiplier for a tape\-only unit). It never releases a set a live write session or a pending `volume rewrite` is using. Without `\-\-unit` it also keeps a set an interrupted write session or a span in progress still needs; name its unit (and version) to release it.
+Releases every staged set in scope, not just those with completed writes, and a unit\*(Aqs staged data that a bare `stage clean` would retain for being below its copy floor (the larger of its policy\*(Aqs min_copies and the sum of its copies_at targets, times the tape\-only multiplier for a tape\-only unit). It never releases a set a live write session is using. Without `\-\-unit` it also keeps a set an interrupted write session or a span in progress still needs; name its unit (and version) to release it. It asks before it deletes slices that may be the only copy of their data; `\-\-yes` answers.
 .TP
 \fB\-\-unit\fR \fI<UNIT>\fR
 Only this unit\*(Aqs staged sets (repeat it for several)
@@ -33,7 +33,7 @@ Print help (see a summary with \*(Aq\-h\*(Aq)
 \fB\-\-json\fR
 Output in JSON format, errors included
 
-Under it an error is one JSON document on stdout, `{"error": …, "exit_code": N}`, and the exit code is the command\*(Aqs own.
+Under it an error is one JSON document on stdout, `{"error": …, "exit_code": N}`, and the exit code is the command\*(Aqs own. Two commands print their payload as it is, with or without the flag: `key export` (the public key, one line) and `completions` (the script).
 .TP
 \fB\-n\fR, \fB\-\-dry\-run\fR
 Show what would be done without making changes
@@ -48,7 +48,7 @@ Raises the log level to DEBUG (never lowers a `[logging] level` set higher); it 
 \fB\-q\fR, \fB\-\-quiet\fR
 No live progress on stderr
 
-Long operations still write their session log under <home>/logs/: stage create, stage for\-location, collection run, volume init, write, resume, verify, read\-slices, compact\-read, compact\-write, compact, rewrite, restore (not a dry run), and cartridge erase.
+Long operations still write their session log under <home>/logs/: stage create, stage for\-location, collection run, volume init, write, resume, verify, read\-slices, compact\-read, restore (not a dry run), and cartridge erase.
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Answer yes to the confirmation prompts of risks you may accept

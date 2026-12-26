@@ -29,7 +29,7 @@ pub fn run(
     let Globals {
         json: json_output,
         dry_run,
-        ..
+        yes: assume_yes,
     } = globals;
     let mut exit_code = crate::error::EXIT_SUCCESS;
     match command {
@@ -104,32 +104,7 @@ pub fn run(
                 }
             }
             if let crate::db::maintenance::Backup::Copied(report) = backup {
-                // ADR-0012 item 250: one event per real backup, so `status`
-                // can tell a reporting tool the newest backup's age and check.
-                let check = if report.check_failure.is_none() {
-                    "ok"
-                } else {
-                    "failed"
-                };
-                crate::db::events::log_event(
-                    conn,
-                    "catalog",
-                    0,
-                    None,
-                    crate::db::events::DB_BACKUP,
-                    None,
-                    None,
-                    Some(&report.file.display().to_string()),
-                    Some(
-                        &serde_json::json!({
-                            "bytes": report.db_bytes,
-                            "check": check,
-                            "keys_included": include_keys,
-                        })
-                        .to_string(),
-                    ),
-                    None,
-                )?;
+                let check = report.check();
                 if let Some(why) = &report.check_failure {
                     eprintln!(
                         "error: the backup at {} fails its integrity check ({why}); the file is \
@@ -165,6 +140,30 @@ pub fn run(
                     println!(
                         "database backed up to {to} ({size}); private keys not included — pass \
                          --include-keys to copy them"
+                    );
+                }
+                // The copy is what was asked for, and it is made and said:
+                // its record in the catalog failing is no reason for a caller
+                // to throw the copy away (IO-10). So the exit stands.
+                if let Err(e) = crate::db::maintenance::record_backup(
+                    conn,
+                    &report,
+                    *include_keys,
+                    crate::db::busy::BusyPolicy::DEFAULT,
+                ) {
+                    let why = if crate::db::busy::is_busy_error(&e) {
+                        "catalog busy".to_string()
+                    } else {
+                        e.to_string()
+                    };
+                    let copy = match report.check_failure {
+                        None => "is complete and checked",
+                        Some(_) => "was made, and fails its check",
+                    };
+                    eprintln!(
+                        "warning: the backup at {} {copy}; only its record in the catalog \
+                         could not be written ({why}), so the backup-age check will not count it",
+                        report.file.display()
                     );
                 }
                 // Item 365 (Q14): pruned only after a copy that passes its
@@ -210,12 +209,16 @@ pub fn run(
         }
         DbCommands::Fsck { repair } => {
             // Issue #247: `dry_run` only changes behaviour when `--repair`
-            // is also set — `db_fsck` computes the SAME violation report
-            // either way and only skips the DELETE loop, so this arm's own
-            // job is just to word "would repair" instead of "repaired" via
-            // `report.dry_run`. A plain `fsck` (no `--repair`) already never
+            // is also set: the same report, and the list of what would go
+            // instead of its deletion. A plain `fsck` (no `--repair`) never
             // mutates, matching every other `Verdict::ReadOnly` leaf.
-            let report = crate::db::maintenance::db_fsck(conn, *repair, dry_run)?;
+            let report = if *repair {
+                crate::db::maintenance::db_fsck_repair(conn, dry_run, &mut |action, facts| {
+                    crate::cli::consent::confirm(action, facts, assume_yes)
+                })?
+            } else {
+                crate::db::maintenance::db_fsck(conn)?
+            };
             // Issue #233: `conn` here may be `db::open_for_repair`'s
             // connection — opened deliberately WITHOUT running `migrate()`,
             // so a repair against it leaves the schema exactly where it
@@ -233,6 +236,15 @@ pub fn run(
             // is already covered.
             let schema_pending = !crate::db::schema_is_current(conn)?;
             if json_output {
+                // No key says these: said beside the document, on stderr.
+                if report.dry_run {
+                    for line in &report.described {
+                        crate::progress::say(&format!("would delete: {line}"));
+                    }
+                }
+                for note in &report.notes {
+                    crate::progress::say(&format!("note: {note}"));
+                }
                 let mut obj = serde_json::json!({
                     "integrity_ok": report.integrity_ok,
                     "issues": report.issues,
@@ -253,6 +265,15 @@ pub fn run(
                 for issue in &report.issues {
                     println!("  {issue}");
                 }
+                if !report.described.is_empty() {
+                    println!("--repair would delete, after asking:");
+                }
+                for line in &report.described {
+                    println!("  {line}");
+                }
+                for note in &report.notes {
+                    println!("note: {note}");
+                }
             } else {
                 println!(
                     "fsck: integrity={}, issues={}, repaired={}",
@@ -263,11 +284,25 @@ pub fn run(
                 for issue in &report.issues {
                     println!("  {issue}");
                 }
+                if !report.described.is_empty() {
+                    println!("deleted:");
+                }
+                for line in &report.described {
+                    println!("  {line}");
+                }
                 // Issue #530: each row deleted, as the event records it.
                 for row in &report.deleted {
                     println!("  deleted {row}");
                 }
-                if schema_pending {
+                for note in &report.notes {
+                    println!("note: {note}");
+                }
+                if schema_pending && !*repair {
+                    println!(
+                        "note: this catalog has not finished migrating: no other command opens \
+                         it until the rows whose parent is missing are gone"
+                    );
+                } else if schema_pending {
                     println!(
                         "note: this repair ran against a database that has not finished \
                          migrating — the next tapectl command will complete the \
@@ -298,6 +333,7 @@ pub fn run(
         DbCommands::Import { path: import_path } => {
             import(paths, import_path, globals)?;
         }
+        DbCommands::SettleImport => settle_import(conn, globals)?,
         DbCommands::Stats => {
             let page_count: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
             let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
@@ -428,12 +464,27 @@ pub fn import(paths: &TapectlPaths, import_path: &str, globals: Globals) -> Resu
             version_fact,
             kept_fact,
             kept,
+            returned_to_service,
+            untold,
+            later_changes_unread,
+            faults,
         } => {
+            let faults = crate::db::maintenance::db_import_fault_facts(import_path, &faults);
+            let unknown = crate::db::maintenance::db_import_untold_facts(import_path, &untold);
             if json_output {
+                // No key says it: said beside the document, on stderr.
+                if let Some(unread) = &later_changes_unread {
+                    crate::progress::say(&format!("warning: {unread}"));
+                }
+                for fault in unknown.iter().chain(&faults) {
+                    crate::progress::say(&format!("warning: {fault}"));
+                }
                 crate::render::print_json(&serde_json::json!({
                     "source": import_path, "destination": destination, "dry_run": true,
                     "source_schema_version": source_schema_version,
                     "kept": kept,
+                    "returned_to_service":
+                        returned_json(returned_to_service.as_deref(), &untold),
                 }));
             } else {
                 println!(
@@ -442,28 +493,190 @@ pub fn import(paths: &TapectlPaths, import_path: &str, globals: Globals) -> Resu
                 );
                 println!("  {version_fact}");
                 println!("  {}", kept_fact.replacen("is kept", "would be kept", 1));
+                for fact in crate::db::maintenance::db_import_returned_facts(
+                    import_path,
+                    returned_to_service.as_deref(),
+                ) {
+                    println!("  {}", fact.replacen("returns it", "would return it", 1));
+                }
+                for fact in &unknown {
+                    println!("  {fact}");
+                }
+                if let Some(unread) = &later_changes_unread {
+                    println!("  {unread}");
+                }
+                for fault in &faults {
+                    println!("  {fault}");
+                }
             }
         }
         Import::Imported {
             source_schema_version,
             kept,
+            returned_to_service,
+            untold,
+            faults,
+            keys,
         } => {
+            let mut faults = crate::db::maintenance::db_import_fault_lines(&faults);
+            faults.extend(crate::db::maintenance::db_import_key_lines(&keys));
             if json_output {
+                // No key says it: said beside the document, on stderr.
+                for fact in crate::db::maintenance::db_import_untold_facts(import_path, &untold) {
+                    crate::progress::say(&format!("warning: {fact}"));
+                }
+                for line in &faults {
+                    crate::progress::say(line);
+                }
                 crate::render::print_json(&serde_json::json!({
                     "source": import_path, "status": "imported",
                     "source_schema_version": source_schema_version,
                     "kept": kept,
+                    "returned_to_service":
+                        returned_json(returned_to_service.as_deref(), &untold),
                 }));
             } else {
-                for line in
-                    crate::db::maintenance::db_import_closing_lines(import_path, kept.as_deref())
-                {
+                for line in crate::db::maintenance::db_import_closing_lines(
+                    import_path,
+                    kept.as_deref(),
+                    returned_to_service.as_deref(),
+                    &untold,
+                ) {
+                    println!("{line}");
+                }
+                for line in &faults {
                     println!("{line}");
                 }
             }
         }
     }
     Ok(())
+}
+
+/// `db settle-import` (the owner's ruling of 2026-12-23): the operator's word
+/// that what an import brought back has been looked at. Tier 2 (ADR-0008).
+/// The marks are read again inside the transaction, and what was answered on
+/// is what is settled.
+fn settle_import(conn: &Connection, globals: Globals) -> Result<()> {
+    use crate::db::marks::{self, UnsettledImports};
+    let Globals {
+        json: json_output,
+        dry_run,
+        yes: assume_yes,
+    } = globals;
+    let Some(open) = UnsettledImports::of(&marks::open(conn, None)?) else {
+        if json_output {
+            crate::render::print_json(
+                &serde_json::json!({"settled": 0, "imports": [], "volumes": []}),
+            );
+        } else {
+            println!("no import waits to be settled");
+        }
+        return Ok(());
+    };
+    let json = |settled: usize| {
+        let mut doc = serde_json::json!({
+            "settled": settled,
+            "imports": open.each.iter().map(|(at, file, compared, detail)| serde_json::json!({
+                "imported_at": crate::render::json_time(at), "source": file,
+                "compared": compared, "replaced": detail,
+            })).collect::<Vec<_>>(),
+            "volumes": open.in_doubt.iter().map(|(label, was)| serde_json::json!({
+                "label": label, "was": was,
+            })).collect::<Vec<_>>(),
+        });
+        if dry_run {
+            doc["dry_run"] = serde_json::json!(true);
+        }
+        doc
+    };
+    let mut facts = vec![format!(
+        "settle it last. First {}: a version made before that can take a number such a tape \
+         already holds",
+        marks::REBUILD_FIRST
+    )];
+    facts.extend(open.each.iter().map(|(at, file, compared, detail)| {
+        format!(
+            "imported {} from {file}; {detail}{}",
+            crate::render::table_time(at),
+            if *compared {
+                ""
+            } else {
+                "; what it brought back into service may be no copy any more"
+            }
+        )
+    }));
+    facts.extend(open.in_doubt.iter().map(|(label, was)| {
+        format!(
+            "volume \"{label}\" was {was} in the catalog replaced, and counts as a copy here: \
+             from now on like any other"
+        )
+    }));
+    if open.in_doubt.is_empty() && !open.not_compared() {
+        facts.push("no volume it brought back into service counts as a copy now".into());
+    }
+    if dry_run {
+        if json_output {
+            crate::render::print_json(&json(0));
+        } else {
+            println!("would settle, with no changes made:");
+            for fact in &facts {
+                println!("  {fact}");
+            }
+        }
+        return Ok(());
+    }
+    crate::cli::consent::confirm("settle the import", &facts, assume_yes).map_err(|e| {
+        if json_output {
+            let reason = e.to_string();
+            let mut doc = json(0);
+            doc["consent"] = serde_json::json!("refused");
+            doc["reason"] = serde_json::json!(reason);
+            crate::error::TapectlError::with_json(doc, e)
+        } else {
+            e
+        }
+    })?;
+    let tx = crate::db::busy::immediate_tx(conn)?;
+    if UnsettledImports::of(&marks::open(&tx, None)?).as_ref() != Some(&open) {
+        return Err(crate::error::TapectlError::Other(
+            "db settle-import refused: what is not settled changed while the question waited. \
+             Nothing was changed; run it again"
+                .into(),
+        ));
+    }
+    let settled = marks::settle_imports(&tx)?;
+    tx.commit()?;
+    if json_output {
+        crate::render::print_json(&json(settled));
+    } else {
+        println!(
+            "settled {}",
+            crate::render::plural(settled as i64, "import", "imports")
+        );
+    }
+    Ok(())
+}
+
+/// `db import --json`'s `returned_to_service` (review 16 CP-2): the volumes
+/// the backup holds sealed that the replaced catalog had retired, erased or
+/// quarantined, each with what that catalog said of it (the one an earlier
+/// import replaced, for a volume only that import brought back); `null` when nothing
+/// was compared (no catalog was here, or the one here did not read), or when
+/// what was compared found none and could not judge every volume. That is not
+/// an empty list, which is a comparison that found none.
+fn returned_json(
+    returned: Option<&[crate::db::maintenance::ReturnedToService]>,
+    untold: &crate::db::maintenance::Untold,
+) -> serde_json::Value {
+    match returned {
+        None => serde_json::Value::Null,
+        Some([]) if !untold.knows_the_volumes() => serde_json::Value::Null,
+        Some(list) => list
+            .iter()
+            .map(|v| serde_json::json!({"label": v.label, "status": v.status, "condition": v.condition}))
+            .collect(),
+    }
 }
 
 /// Decide the process exit code for `db fsck` from its report (issue
@@ -526,7 +739,9 @@ mod tests {
             issues: vec![],
             repaired: 0,
             deleted: vec![],
+            described: vec![],
             dry_run: false,
+            notes: vec![],
         };
         assert_eq!(fsck_exit_code(&report), crate::error::EXIT_SUCCESS);
     }
@@ -538,7 +753,9 @@ mod tests {
             issues: vec!["integrity_check: corrupted".to_string()],
             repaired: 0,
             deleted: vec![],
+            described: vec![],
             dry_run: false,
+            notes: vec![],
         };
         assert_eq!(fsck_exit_code(&report), crate::error::EXIT_ERROR);
     }
@@ -552,7 +769,9 @@ mod tests {
             issues: vec!["integrity_check: corrupted".to_string(), "1 orphan".into()],
             repaired: 1,
             deleted: vec![],
+            described: vec![],
             dry_run: false,
+            notes: vec![],
         };
         assert_eq!(fsck_exit_code(&report), crate::error::EXIT_ERROR);
     }
@@ -564,7 +783,9 @@ mod tests {
             issues: vec!["3 orphaned write records".to_string()],
             repaired: 1,
             deleted: vec![],
+            described: vec![],
             dry_run: false,
+            notes: vec![],
         };
         assert_eq!(fsck_exit_code(&report), crate::error::EXIT_WARNING);
     }
@@ -578,7 +799,9 @@ mod tests {
             issues: vec!["3 orphaned write records".to_string()],
             repaired: 0,
             deleted: vec![],
+            described: vec![],
             dry_run: false,
+            notes: vec![],
         };
         assert_eq!(fsck_exit_code(&report), crate::error::EXIT_WARNING);
     }

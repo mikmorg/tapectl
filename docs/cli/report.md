@@ -12,10 +12,8 @@ tapectl report [OPTIONS] <COMMAND>
 
 **Subcommands**
 
-- [`fire-risk`](#tapectl-report-fire-risk) — Units below their copy floor, judged by copies only
 - [`needs`](#tapectl-report-needs) — Each unit's copy target, copies and shortfall at every location
 - [`copies`](#tapectl-report-copies) — Each unit's copies and locations, and the tapes holding it
-- [`tape-only`](#tapectl-report-tape-only) — Each tape-only unit's copies and locations
 - [`dirty`](#tapectl-report-dirty) — Units that changed since their last snapshot, or were never archived
 - [`verify-status`](#tapectl-report-verify-status) — Each volume's verifications, oldest evidence first
 - [`health`](#tapectl-report-health) — Drive error trends, TapeAlerts, feed ratios and drive cleanings
@@ -26,16 +24,6 @@ tapectl report [OPTIONS] <COMMAND>
 - [`compaction-candidates`](#tapectl-report-compaction-candidates) — Volumes flagged for compaction
 - [`reclaimable`](#tapectl-report-reclaimable) — Superseded snapshot versions that could be marked reclaimable
 - [`failed-stages`](#tapectl-report-failed-stages) — Stage attempts that failed, and the hours each lost
-
-### tapectl report fire-risk
-
-Units below their copy floor, judged by copies only
-
-A unit is listed when it has fewer copies than its copy floor (the larger of `min_copies` and its `copies_at` sum, raised by the tape-only multiplier for a tape-only unit), or when its policy will not resolve. The places its copies are in are counted and shown, not judged: `report needs` judges each location, and `audit` judges everything.
-
-```text
-tapectl report fire-risk [OPTIONS]
-```
 
 ### tapectl report needs
 
@@ -62,18 +50,6 @@ The copies are its least-covered current version's; the tapes are every tape hol
 
 ```text
 tapectl report copies [OPTIONS]
-```
-
-**Options**
-
-- `--unit <UNIT>` — Only this unit
-
-### tapectl report tape-only
-
-Each tape-only unit's copies and locations
-
-```text
-tapectl report tape-only [OPTIONS]
 ```
 
 **Options**
@@ -169,7 +145,7 @@ tapectl report events [OPTIONS]
 
 Volumes flagged for compaction
 
-With `--plan`, also groups the flagged volumes whose live data fits one destination tape, largest reclaim first, and says how to compact each group (`volume rewrite` for one volume, in place; `--with-staged` to carry the others onto its cartridge).
+With `--plan`, also groups the flagged volumes whose live data fits one destination tape, largest reclaim first, and prints the commands that compact each group onto one cartridge.
 
 ```text
 tapectl report compaction-candidates [OPTIONS]

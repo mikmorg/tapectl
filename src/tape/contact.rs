@@ -185,28 +185,15 @@ pub const OUTCOME_FAILED: &str = "failed";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
     VolumeInit,
-    /// Also the operation recorded for `volume compact-write` and
-    /// `collection run`, which reach the drive *through*
-    /// `volume::write::volume_write` and so share its one contact.
+    /// Also the operation recorded for `collection run`, which reaches the
+    /// drive *through* `volume::write::volume_write` and so shares its one
+    /// contact.
     VolumeWrite,
     VolumeResume,
     VolumeVerify,
     VolumeIdentify,
     VolumeReadSlices,
     VolumeCompactRead,
-    /// The interactive three-step `volume compact`. Its step 1 is this
-    /// contact; its step 2 makes a SECOND, separate contact through
-    /// `volume_write` (the read-only store is closed in between, because the
-    /// `st` driver refuses a second concurrent open), which is physically
-    /// what happens.
-    VolumeCompact,
-    /// `volume rewrite` (issue #483; ADR-0012 2026-10-19 item 106): its
-    /// step 1, the read of the source's live slices. Only that read is this
-    /// contact. The erase, the init and the write that follow are separate
-    /// contacts of their own commands' operations (`cartridge erase`,
-    /// `volume init`, `volume write`), because the read-only store closes
-    /// before each, and each is physically a separate contact.
-    VolumeRewrite,
     /// Also the operation recorded for `restore file`, which reaches the
     /// drive through `restore_unit` and so shares its one contact.
     RestoreUnit,
@@ -245,8 +232,6 @@ impl Operation {
             Operation::VolumeIdentify => "volume identify",
             Operation::VolumeReadSlices => "volume read-slices",
             Operation::VolumeCompactRead => "volume compact-read",
-            Operation::VolumeCompact => "volume compact",
-            Operation::VolumeRewrite => "volume rewrite",
             Operation::RestoreUnit => "restore unit",
             Operation::RestoreVolume => "restore volume",
             Operation::RestoreRawVolume => "restore raw-volume",
@@ -266,8 +251,6 @@ impl Operation {
         Operation::VolumeIdentify,
         Operation::VolumeReadSlices,
         Operation::VolumeCompactRead,
-        Operation::VolumeCompact,
-        Operation::VolumeRewrite,
         Operation::RestoreUnit,
         Operation::RestoreVolume,
         Operation::RestoreRawVolume,
@@ -301,8 +284,6 @@ impl Operation {
             Operation::VolumeIdentify
             | Operation::VolumeReadSlices
             | Operation::VolumeCompactRead
-            | Operation::VolumeCompact
-            | Operation::VolumeRewrite
             | Operation::RestoreUnit
             | Operation::RestoreVolume
             | Operation::RestoreRawVolume
@@ -324,8 +305,6 @@ impl Operation {
             | Operation::VolumeIdentify
             | Operation::VolumeReadSlices
             | Operation::VolumeCompactRead
-            | Operation::VolumeCompact
-            | Operation::VolumeRewrite
             | Operation::RestoreUnit
             | Operation::RestoreVolume
             | Operation::RestoreRawVolume
@@ -501,10 +480,7 @@ impl<'a> ContactSite<'a> {
         self
     }
 
-    /// The command this contact is being made for. `volume compact` and
-    /// `volume compact-read` share one function and differ only here, which
-    /// is why the operation travels with the site instead of being a
-    /// constant inside each seam.
+    /// The command this contact is being made for.
     pub fn operation(&self) -> Operation {
         self.operation
     }
@@ -1326,7 +1302,7 @@ pub(crate) mod tests {
             ]
         );
 
-        let report = crate::db::maintenance::db_fsck(&conn, false, false).unwrap();
+        let report = crate::db::maintenance::db_fsck(&conn).unwrap();
         assert!(report.integrity_ok, "integrity_check on a fresh catalog");
         assert!(
             report.issues.is_empty(),
@@ -1358,8 +1334,6 @@ pub(crate) mod tests {
                 ("volume identify", Reading::Restore, None),
                 ("volume read-slices", Reading::Restore, None),
                 ("volume compact-read", Reading::Restore, None),
-                ("volume compact", Reading::Restore, None),
-                ("volume rewrite", Reading::Restore, None),
                 ("restore unit", Reading::Restore, None),
                 ("restore volume", Reading::Restore, None),
                 ("restore raw-volume", Reading::Restore, None),
@@ -1409,8 +1383,6 @@ pub(crate) mod tests {
                 "volume identify",
                 "volume read-slices",
                 "volume compact-read",
-                "volume compact",
-                "volume rewrite",
                 "restore unit",
                 "restore volume",
                 "restore raw-volume",
@@ -1460,8 +1432,9 @@ pub(crate) mod tests {
 
     /// Whether `needle` occurs in `corpus` as a WHOLE identifier path: the
     /// character after it must not continue an identifier. Issue #332:
-    /// `Operation::VolumeCompact` is a prefix of `Operation::VolumeCompactRead`,
-    /// so a bare `contains` let the latter's writers stand in for the former.
+    /// one variant's name can be a prefix of another's (`VolumeCompact`, gone
+    /// since 2.5.0, was of `VolumeCompactRead`), and a bare `contains` let the
+    /// latter's writers stand in for the former.
     /// Shared with `tape::health`'s reading-vocabulary scan (issue #342),
     /// which has the same prefix hazard (`Reading::Write` is not a prefix
     /// of anything today, but a bare `contains` is the #332 shape).

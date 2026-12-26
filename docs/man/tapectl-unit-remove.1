@@ -1,35 +1,31 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH tapectl-unit-init-bulk 1  "tapectl-unit-init-bulk " 
+.TH tapectl-unit-remove 1  "tapectl-unit-remove " 
 .SH NAME
-tapectl\-unit\-init\-bulk \- Register each subdirectory of a directory as a unit
+tapectl\-unit\-remove \- Remove a unit the catalog has no record of on any tape
 .SH SYNOPSIS
-\fBtapectl unit init\-bulk\fR [\fB\-\-json\fR] <\fB\-\-tenant\fR> [\fB\-n\fR|\fB\-\-dry\-run\fR] [\fB\-t\fR|\fB\-\-tag\fR] [\fB\-v\fR|\fB\-\-verbose\fR] [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-y\fR|\fB\-\-yes\fR] [\fB\-\-config\fR] [\fB\-\-home\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIPATH\fR> 
+\fBtapectl unit remove\fR [\fB\-\-json\fR] [\fB\-n\fR|\fB\-\-dry\-run\fR] [\fB\-v\fR|\fB\-\-verbose\fR] [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-y\fR|\fB\-\-yes\fR] [\fB\-\-config\fR] [\fB\-\-home\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIUNIT\fR> 
 .SH DESCRIPTION
-Register each subdirectory of a directory as a unit
+Remove a unit the catalog has no record of on any tape
 .PP
-Each is registered as `unit init` registers it; one that cannot be is skipped and named, and the others are registered.
+For a unit that was registered and never reached a tape. The catalog can only answer for the tapes it knows: if it came from a backup or a Heir Kit, run `catalog rebuild \-\-from\-volume` for each tape written since before this. It drops the unit, its snapshots and its staged slices, with their files in the staging directory, and says so before it asks (\-\-yes confirms in advance; without a terminal and without it, it refuses). A unit that any write put on a tape is refused, naming the volume, whatever the flags and whatever became of that tape since. So is one whose staged files are not where the catalog has them: their disk may only be unmounted.
 .PP
-Exit status: 0 = every folder registered, or already the unit at its path; 1 = a folder was refused or failed (each is named).
+The unit\*(Aqs folder and the .tapectl\-unit.toml in it are never touched. A folder that is still there under a collection\*(Aqs root is registered again by the next `collection sync`.
+.PP
+Exit status: 0 = removed; 2 = an error or a refusal; 75 = the catalog was busy.
 .SH OPTIONS
-.TP
-\fB\-\-tenant\fR \fI<TENANT>\fR
-The tenant the units belong to
-.TP
-\fB\-t\fR, \fB\-\-tag\fR \fI<TAG>\fR
-A tag to give every unit (repeat it for several)
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help (see a summary with \*(Aq\-h\*(Aq)
 .TP
-<\fIPATH\fR>
-The directory whose subdirectories become units
+<\fIUNIT\fR>
+The unit
 .SH "GLOBAL OPTIONS"
 .TP
 \fB\-\-json\fR
 Output in JSON format, errors included
 
-Under it an error is one JSON document on stdout, `{"error": …, "exit_code": N}`, and the exit code is the command\*(Aqs own.
+Under it an error is one JSON document on stdout, `{"error": …, "exit_code": N}`, and the exit code is the command\*(Aqs own. Two commands print their payload as it is, with or without the flag: `key export` (the public key, one line) and `completions` (the script).
 .TP
 \fB\-n\fR, \fB\-\-dry\-run\fR
 Show what would be done without making changes
@@ -44,7 +40,7 @@ Raises the log level to DEBUG (never lowers a `[logging] level` set higher); it 
 \fB\-q\fR, \fB\-\-quiet\fR
 No live progress on stderr
 
-Long operations still write their session log under <home>/logs/: stage create, stage for\-location, collection run, volume init, write, resume, verify, read\-slices, compact\-read, compact\-write, compact, rewrite, restore (not a dry run), and cartridge erase.
+Long operations still write their session log under <home>/logs/: stage create, stage for\-location, collection run, volume init, write, resume, verify, read\-slices, compact\-read, restore (not a dry run), and cartridge erase.
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Answer yes to the confirmation prompts of risks you may accept

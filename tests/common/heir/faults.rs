@@ -274,15 +274,25 @@ pub mod site {
         site: rm("*/list.new"),
         n: 2,
     };
-    /// The later unit's merge read of its list (the third `sed` on it).
+    /// The later unit's read of its list before tar runs (the first `sed` on
+    /// it; the second counts it, write_held).
     pub const LATER_MERGE_SED: Nth = Nth {
+        site: LATER_UNIT_LIST_PATHS,
+        n: 1,
+    };
+    /// The same read's grep: the fourth of the run, three for each unit.
+    pub const LATER_MERGE_GREP: Nth = Nth {
+        site: NONEMPTY_PIPED,
+        n: 4,
+    };
+    /// The count of what the later unit's merged list names.
+    pub const LATER_LEFT_SED: Nth = Nth {
         site: LATER_UNIT_LIST_PATHS,
         n: 3,
     };
-    /// The later unit's merge read (the seventh such grep of the run).
-    pub const LATER_MERGE_GREP: Nth = Nth {
+    pub const LATER_LEFT_GREP: Nth = Nth {
         site: NONEMPTY_PIPED,
-        n: 7,
+        n: 6,
     };
     /// The later unit's `cat` of `list.old`.
     pub const LATER_CAT_LIST_OLD: Nth = Nth {
@@ -311,11 +321,11 @@ pub mod site {
         site: LATER_UNIT_LIST_PATHS,
         n: 1,
     };
-    /// Under `--no-file-check`, the later unit's read of its list (the fifth
+    /// Under `--no-file-check`, the later unit's read of its list (the fourth
     /// such grep of the run).
     pub const LATER_NFC_GREP: Nth = Nth {
         site: NONEMPTY_PIPED,
-        n: 5,
+        n: 4,
     };
     /// The repair's read of its list (`--paths-from`), by sed and by grep.
     pub const REPAIR_SED: Nth = Nth {
@@ -420,9 +430,10 @@ pub fn destination_full(under: &Path) -> Fault {
 /// the work directory is too (the default: inside `--to`): it reads its
 /// input, writes nothing, says `words` and ends 2. `words_lost`: where its
 /// standard error is a FILE (on that disk) the words cannot be written (they
-/// go to `/dev/full`); a pipe takes them. `status_lost`: tar's status file in
-/// the work directory is left made, empty and read-only, so the status
-/// written after it is lost as a full disk loses it.
+/// go to `/dev/full`); a pipe takes them. `status_lost`: the file
+/// tar's status is written to in the work directory (`tar.rc.new`, moved to
+/// `tar.rc`) is left made, empty and read-only, so the status written after it
+/// is lost as a full disk loses it.
 pub fn destination_filling(
     under: &Path,
     words: &str,
@@ -436,7 +447,7 @@ pub fn destination_filling(
         ""
     };
     let lose = if status_lost {
-        "  : >\"$TMPDIR/tar.rc\"; chmod 444 \"$TMPDIR/tar.rc\"\n"
+        "  : >\"$TMPDIR/tar.rc.new\"; chmod 444 \"$TMPDIR/tar.rc.new\"\n"
     } else {
         ""
     };

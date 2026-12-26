@@ -9,11 +9,12 @@ use crate::policy::{self, ResolvedPolicy};
 pub fn run(
     conn: &Connection,
     config: &Config,
+    keys_dir: &std::path::Path,
     unit_filter: Option<&str>,
     action_plan: bool,
     json_output: bool,
 ) -> Result<i32> {
-    let (violations, warnings) = collect_findings(conn, config, unit_filter)?;
+    let (violations, warnings) = collect_findings_in(conn, config, Some(keys_dir), unit_filter)?;
 
     // Output
     let exit_code = if !violations.is_empty() {
@@ -213,6 +214,23 @@ struct Ctx<'a> {
     /// through to `restage_action`'s remedy wording without a second
     /// `policy::resolve` call (issue #96).
     resolved: Option<&'a ResolvedPolicy>,
+    /// The home's `keys/`, for `key_files`; `None` where a test of another
+    /// check has no home.
+    keys_dir: Option<&'a std::path::Path>,
+    /// The configured collections' roots, read once (review 17 U3): a unit
+    /// no tape holds that lies under one is fixed by that collection's run,
+    /// the command `status` gives for it.
+    collections: &'a crate::collection::Roots,
+    /// Every open mark (`db::marks`), read once for the checks that show
+    /// one, `version_conflict` and `catalog_imported`. Empty under `--unit`,
+    /// where neither runs.
+    marks: &'a [crate::db::marks::OpenMark],
+    /// How many copies short of its floor `copy_count` found the CURRENT
+    /// unit; 0 when it found none short, and outside the per-unit loop.
+    /// `location_presence` runs after it and reads this, so that the copies
+    /// the count asks beyond the named places are said in the one fix
+    /// (review 17 U3) with no second count.
+    copies_short: &'a std::cell::Cell<i64>,
 }
 
 /// One check's contribution to the audit's finding lists.
@@ -220,6 +238,18 @@ struct Ctx<'a> {
 struct Findings {
     violations: Vec<AuditFinding>,
     warnings: Vec<AuditFinding>,
+}
+
+impl<'a> Ctx<'a> {
+    /// The configured collection `unit` lies under, if any.
+    fn collection_of(&self, unit: &Unit) -> Option<&'a str> {
+        self.collections.collection_of(unit.current_path.as_deref())
+    }
+
+    /// [`Dest::ANYWHERE`] for `unit`: no place named, its collection known.
+    fn anywhere(&self, unit: &Unit) -> Dest<'a> {
+        Dest::ANYWHERE.in_collection(self.collection_of(unit))
+    }
 }
 
 impl Findings {
@@ -449,6 +479,31 @@ const CHECKS: &[Check] = &[
         },
     },
     Check {
+        // r33 (the CTO's ruling of 2026-12-22): a version a tape holds that
+        // a rebuild did not record as the catalog's, until it is settled.
+        name: "version_conflict",
+        scope: Scope::Archive {
+            run: check_version_conflict,
+        },
+    },
+    Check {
+        // The owner's ruling of 2026-12-23: a catalog put back from a backup
+        // says so until `db settle-import`.
+        name: "catalog_imported",
+        scope: Scope::Archive {
+            run: check_catalog_imported,
+        },
+    },
+    Check {
+        // C-1 (the owner's ruling of 2026-12-23): a key file under `keys/`
+        // that is not the key the catalog records, or is gone. Scoped to
+        // the archive: one finding per key.
+        name: "key_files",
+        scope: Scope::Archive {
+            run: check_key_files,
+        },
+    },
+    Check {
         // Issue #308 (ADR-0012, 2026-10-07 item 29): a raised TapeAlert
         // on a live volume's cartridge (`policy::tape_alerts`).
         name: "tape_alert",
@@ -494,9 +549,13 @@ const CHECKS: &[Check] = &[
 /// assert on the actual finding set — `check` names, counts, which unit —
 /// rather than only the collapsed exit code, which two different finding
 /// combinations can produce identically.
-fn collect_findings(
+///
+/// `keys_dir`: the home's `keys/`, for the `key_files` check; `None` leaves
+/// that one check out.
+fn collect_findings_in(
     conn: &Connection,
     config: &Config,
+    keys_dir: Option<&std::path::Path>,
     unit_filter: Option<&str>,
 ) -> Result<(Vec<AuditFinding>, Vec<AuditFinding>)> {
     let mut warnings: Vec<AuditFinding> = Vec::new();
@@ -544,6 +603,13 @@ fn collect_findings(
     let tenants = crate::policy::tenancy::tenant_directory(conn)?;
     let written_sets = crate::policy::tenancy::written_stage_sets(conn, None)?;
 
+    let collections = crate::collection::Roots::of(config);
+    let copies_short = std::cell::Cell::new(0);
+    let marks = match unit_filter {
+        None => crate::db::marks::open(conn, None)?,
+        Some(_) => Vec::new(),
+    };
+
     let ctx = Ctx {
         conn,
         config,
@@ -552,6 +618,10 @@ fn collect_findings(
         tenants: &tenants,
         written_sets: &written_sets,
         unit_filter,
+        keys_dir,
+        collections: &collections,
+        marks: &marks,
+        copies_short: &copies_short,
         // Set per-unit below, inside the loop -- see `Ctx::resolved`'s doc.
         // The archive-wide checks after the loop read this same base `ctx`
         // unshadowed, so `resolved` stays `None` for them, correctly.
@@ -618,6 +688,8 @@ fn collect_findings(
             ..ctx
         };
 
+        ctx.copies_short.set(0);
+        let (first, first_warning) = (violations.len(), warnings.len());
         for check in CHECKS {
             if let Scope::PerUnit {
                 statuses,
@@ -631,7 +703,9 @@ fn collect_findings(
                 }
             }
         }
+        one_fix_per_missing_copy(&mut violations[first..], &mut warnings[first_warning..]);
     }
+    ctx.copies_short.set(0);
 
     // Archive-wide checks (volume-level or archive-level, not per-unit): run
     // once, in table order, and only when auditing the whole archive — an
@@ -646,6 +720,41 @@ fn collect_findings(
     }
 
     Ok((violations, warnings))
+}
+
+/// Review 17 U3: one unit's `copy_count` and `location_presence` findings
+/// are about the same missing copies, counted two ways. Each gave a fix of
+/// its own (`--move-to <location>` and `--move-to offsite`), so the plan
+/// told the operator to write two cartridges where one was missing.
+///
+/// `copy_count` takes the fix of the unit's first `location_presence`
+/// finding, which says where the copy goes and names every further copy
+/// once: the other places short, and the copies the count asks beyond them
+/// ([`Dest::extra`], from [`Ctx::copies_short`]). The findings themselves
+/// are untouched (their checks, messages and number), so `--json` keeps its
+/// shape and the exit code its meaning; the plan, which lists each distinct
+/// fix once, lists one. A `dirty` warning that gave `copy_count`'s own fix (a
+/// unit no tape holds, changed since its snapshot: [`check_dirty`]) goes on
+/// sharing it.
+///
+/// `found` and `warned`: the violations and the warnings of one unit.
+fn one_fix_per_missing_copy(found: &mut [AuditFinding], warned: &mut [AuditFinding]) {
+    let Some(fix) = found
+        .iter()
+        .find(|f| f.check == "location_presence")
+        .map(|f| f.action.clone())
+    else {
+        return;
+    };
+    for f in found.iter_mut().filter(|f| f.check == "copy_count") {
+        let counted = std::mem::replace(&mut f.action, fix.clone());
+        for w in warned
+            .iter_mut()
+            .filter(|w| w.check == "dirty" && w.action == counted)
+        {
+            w.action = fix.clone();
+        }
+    }
 }
 
 // ── Action-plan remedies that actually run (issue #209) ──
@@ -711,23 +820,34 @@ fn current_versions_live(conn: &Connection, unit_id: i64) -> Result<Vec<(i64, bo
     Ok(live_by_version.into_iter().collect())
 }
 
-/// Where a copy recipe's new copy goes, its last step, and a note after the
-/// whole recipe.
+/// Where a copy recipe's new copy goes, its last step, and the further
+/// copies its note names after the whole recipe.
 #[derive(Clone, Copy)]
 struct Dest<'a> {
     /// The location the new volume is moved to: a location's name, a
     /// placeholder (`<OTHER-LOCATION>`), or `None` when any place will do.
     location: Option<&'a str>,
-    /// Appended verbatim after the recipe (`location_presence`'s "then the
-    /// same again" for a second missing location).
-    note: &'a str,
+    /// The places of the copies owed after the one the recipe's command
+    /// writes, one new copy each (a place owed two is named twice):
+    /// `location_presence`'s other short places.
+    further: &'a [String],
+    /// Copies owed beyond those, kept anywhere: what the copy floor asks
+    /// that no named place does (review 17 U3).
+    extra: i64,
+    /// The configured collection the unit lies under. A unit no tape holds
+    /// is then fixed by that collection's run, as `status` says (review 17
+    /// U3), not by a `snapshot create && stage create && volume write` of
+    /// its own.
+    collection: Option<&'a str>,
 }
 
 impl Dest<'static> {
     /// No place named: `copy_count`'s remedy.
     const ANYWHERE: Self = Dest {
         location: None,
-        note: "",
+        further: &[],
+        extra: 0,
+        collection: None,
     };
 }
 
@@ -735,8 +855,85 @@ impl<'a> Dest<'a> {
     fn at(location: &'a str) -> Self {
         Dest {
             location: Some(location),
-            note: "",
+            ..Dest::ANYWHERE
         }
+    }
+
+    /// `self`, for a unit under `collection` (if any).
+    fn in_collection(self, collection: Option<&'a str>) -> Self {
+        Dest { collection, ..self }
+    }
+
+    /// The note after a recipe that can be run again as it stands (a write
+    /// of what is staged; a copy pulled back and written): each further copy
+    /// named once.
+    fn again(&self) -> String {
+        let anywhere = match self.extra {
+            0 => String::new(),
+            n => format!(
+                "for {}, kept wherever you choose",
+                crate::render::plural(n, "more copy", "more copies")
+            ),
+        };
+        match (self.further.is_empty(), anywhere.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => format!(
+                " (then the same again, one new copy each, for: {})",
+                self.further.join(", ")
+            ),
+            (true, false) => format!(" (then the same again {anywhere})"),
+            (false, false) => format!(
+                " (then the same again, one new copy each, for: {}; and {anywhere})",
+                self.further.join(", ")
+            ),
+        }
+    }
+
+    /// The note after a FIRST copy's recipe. That recipe cannot be run again
+    /// (the unit is by then snapshotted, staged and on one tape): each
+    /// further copy is a write of the same staged data, which stays staged
+    /// while the unit is short of its copies (`staging::release`). A re-stage's
+    /// recipe is the same.
+    fn then_writes(&self) -> String {
+        let mut owed: Vec<String> = Vec::new();
+        if !self.further.is_empty() {
+            owed.push(format!("one each for: {}", self.further.join(", ")));
+        }
+        if self.extra > 0 {
+            owed.push(format!("{} more, kept wherever you choose", self.extra));
+        }
+        if owed.is_empty() {
+            return String::new();
+        }
+        format!(
+            " (then each further copy is `tapectl volume write <NEW-LABEL> --init \
+             --full-confirm --move-to <ITS-LOCATION>`, from the same staged data: {})",
+            owed.join("; and ")
+        )
+    }
+
+    /// The collection's run, the first copy of every pending unit under it:
+    /// the command `status` gives, word for word when no place is named.
+    fn collection_run(&self, collection: &str) -> String {
+        let place = match self.location {
+            None => "<LOCATION>".to_string(),
+            Some(_) => self.place(),
+        };
+        // A run takes every pending unit of its collection, whatever place
+        // each wants, so a second line running it finds nothing left.
+        let whole = match self.location {
+            None => "",
+            Some(_) => {
+                " (it takes every pending unit of the collection: where another fix here runs \
+                 it too, run one, then audit again)"
+            }
+        };
+        format!(
+            "tapectl collection run {} --label <NEW-LABEL> --init --full-confirm --move-to \
+             {place}{whole}{}",
+            crate::unit::shell_word(collection),
+            self.then_writes()
+        )
     }
 
     /// The destination as one shell word: a real location's name quoted when
@@ -754,10 +951,15 @@ impl<'a> Dest<'a> {
     /// unit that has a copy already: init, write, full readback and the
     /// move to the named place in one command, then the note.
     fn write_other(&self) -> String {
+        format!("{}{}", self.write_other_once(), self.again())
+    }
+
+    /// [`Dest::write_other`] with no note: the last step of a re-stage, whose
+    /// note is [`Dest::then_writes`].
+    fn write_other_once(&self) -> String {
         format!(
-            "tapectl volume write <OTHER-LABEL> --init --full-confirm --move-to {}{}",
-            self.place(),
-            self.note
+            "tapectl volume write <OTHER-LABEL> --init --full-confirm --move-to {}",
+            self.place()
         )
     }
 
@@ -766,10 +968,15 @@ impl<'a> Dest<'a> {
     /// status` and `volume write`'s help give), then the note. It names no
     /// unit, so the same remedy for several units collapses into one line.
     fn write_new(&self) -> String {
+        format!("{}{}", self.write_new_once(), self.again())
+    }
+
+    /// [`Dest::write_new`] with no note: the last step of a chain whose note
+    /// is [`Dest::then_writes`].
+    fn write_new_once(&self) -> String {
         format!(
-            "tapectl volume write <NEW-LABEL> --init --full-confirm --move-to {}{}",
-            self.place(),
-            self.note
+            "tapectl volume write <NEW-LABEL> --init --full-confirm --move-to {}",
+            self.place()
         )
     }
 }
@@ -789,9 +996,11 @@ fn additional_copy_action(conn: &Connection, unit: &Unit, dest: &Dest<'_>) -> Re
         return first_copy_action(conn, unit, dest);
     }
 
+    let gone = source_gone(unit);
     let mut steps: Vec<String> = Vec::new();
     let mut stuck: Vec<i64> = Vec::new();
     let mut any_ready = false;
+    let mut restaged = false;
 
     for (version, live) in &versions {
         if *live {
@@ -806,11 +1015,12 @@ fn additional_copy_action(conn: &Connection, unit: &Unit, dest: &Dest<'_>) -> Re
                 ));
                 any_ready = true;
             }
-            None if unit.status == "active" => {
+            None if unit.status == "active" && !gone => {
                 steps.push(format!(
                     "tapectl stage create {} --version {version}",
                     unit.name
                 ));
+                restaged = true;
                 any_ready = true;
             }
             None => stuck.push(*version),
@@ -818,6 +1028,9 @@ fn additional_copy_action(conn: &Connection, unit: &Unit, dest: &Dest<'_>) -> Re
     }
 
     if !any_ready {
+        if gone {
+            return put_source_back(conn, unit);
+        }
         let vs = stuck
             .iter()
             .map(|v| format!("v{v}"))
@@ -830,7 +1043,13 @@ fn additional_copy_action(conn: &Connection, unit: &Unit, dest: &Dest<'_>) -> Re
         ));
     }
 
-    steps.push(dest.write_other());
+    // Not "the same again" after a re-stage: `stage create --version` refuses
+    // a version whose staged data is there, as it is once this has run.
+    steps.push(if restaged {
+        format!("{}{}", dest.write_other_once(), dest.then_writes())
+    } else {
+        dest.write_other()
+    });
     let mut action = steps.join(" && ");
 
     if !stuck.is_empty() {
@@ -841,8 +1060,12 @@ fn additional_copy_action(conn: &Connection, unit: &Unit, dest: &Dest<'_>) -> Re
             .join(", ");
         action.push_str(&format!(
             " (this does not cover {vs}, which has no recoverable copy and cannot be \
-             re-staged because unit \"{}\" is not active)",
-            unit.name
+             re-staged because {})",
+            if gone {
+                format!("the source folder of unit \"{}\" is not there", unit.name)
+            } else {
+                format!("unit \"{}\" is not active", unit.name)
+            }
         ));
     }
     Ok(action)
@@ -850,9 +1073,22 @@ fn additional_copy_action(conn: &Connection, unit: &Unit, dest: &Dest<'_>) -> Re
 
 /// `copy_count`'s remedy for `unit`, for `status`'s next command (#539): one
 /// source of the command, so the home screen never suggests what `audit`
-/// would not.
-pub(crate) fn under_copied_remedy(conn: &Connection, unit: &Unit) -> Result<String> {
-    additional_copy_action(conn, unit, &Dest::ANYWHERE)
+/// would not. `collection`: the configured collection the unit lies under,
+/// as [`Ctx::collection_of`] finds it, whose run is the first copy of a unit
+/// no tape holds.
+pub(crate) fn under_copied_remedy(
+    conn: &Connection,
+    unit: &Unit,
+    collection: Option<&str>,
+) -> Result<String> {
+    additional_copy_action(conn, unit, &Dest::ANYWHERE.in_collection(collection))
+}
+
+/// The run of `collection`, no place named: `status`'s command for a pending
+/// unit under it, and [`under_copied_remedy`]'s for one no tape holds, word
+/// for word.
+pub(crate) fn collection_run(collection: &str) -> String {
+    Dest::ANYWHERE.collection_run(collection)
 }
 
 /// The remedy for "this unit's CURRENT-snapshot content at version
@@ -967,6 +1203,8 @@ fn check_copy_count(
     let needed = policy::coverage::copy_floor(ctx.config, resolved.copy_floor_base(), &unit.status);
 
     if copy_count < needed {
+        // For `location_presence`, which runs next (review 17 U3).
+        ctx.copies_short.set(needed - copy_count);
         // A real plural (ADR-0012 item 212): "has 1 copy", "has 2 copies".
         let mut message = format!(
             "has {}, needs {needed}{}",
@@ -987,7 +1225,7 @@ fn check_copy_count(
             unit: unit.name.clone(),
             check: "copy_count".into(),
             message,
-            action: additional_copy_action(ctx.conn, unit, &Dest::ANYWHERE)?,
+            action: additional_copy_action(ctx.conn, unit, &ctx.anywhere(unit))?,
         });
     }
     Ok(f)
@@ -1058,27 +1296,35 @@ fn check_location_presence(
         None,
     )?;
     let requires = policy::coverage::describe_targets(&resolved.copies_at);
-    let missing: Vec<&str> = short
-        .iter()
-        .filter(|s| s.copies == 0)
-        .map(|s| s.location.as_str())
-        .collect();
+    // Review 17 U3: the copies the count asks beyond what the named places
+    // are short of. They are owed too, and said once: in the note of this
+    // unit's first fix here, which `copy_count`'s finding then shares
+    // (`one_fix_per_missing_copy`).
+    let places_short: i64 = short.iter().map(|s| s.short_by()).sum();
+    let mut extra = (ctx.copies_short.get() - places_short).max(0);
+    // A fix writes one copy to its first place; every other copy a place is
+    // short of is named after it, a place owed two named twice.
+    let owed = |places: &[&policy::coverage::LocationShort]| -> Vec<String> {
+        places
+            .iter()
+            .flat_map(|s| std::iter::repeat_n(s.location.clone(), s.short_by().max(1) as usize))
+            .skip(1)
+            .collect()
+    };
+    let none_there: Vec<&policy::coverage::LocationShort> =
+        short.iter().filter(|s| s.copies == 0).collect();
+    let missing: Vec<&str> = none_there.iter().map(|s| s.location.as_str()).collect();
     if !missing.is_empty() {
         let location_count = location_count_for_unit(ctx.conn, unit.id)?;
         // The remedy's last step says where the new copy goes. One copy can
         // only be shelved at one place, so with several names missing the
         // recipe is repeated per location, which the note says.
-        let note = if missing.len() > 1 {
-            format!(
-                " (then the same again, one new copy each, for: {})",
-                missing[1..].join(", ")
-            )
-        } else {
-            String::new()
-        };
+        let further = owed(&none_there);
         let dest = Dest {
             location: Some(missing[0]),
-            note: &note,
+            further: &further,
+            extra: std::mem::take(&mut extra),
+            collection: ctx.collection_of(unit),
         };
         f.violations.push(AuditFinding {
             unit: unit.name.clone(),
@@ -1102,7 +1348,13 @@ fn check_location_presence(
     let thin: Vec<policy::coverage::LocationShort> =
         short.iter().filter(|s| s.copies > 0).cloned().collect();
     if !thin.is_empty() {
-        let dest = Dest::at(&thin[0].location);
+        let further = owed(&thin.iter().collect::<Vec<_>>());
+        let dest = Dest {
+            location: Some(&thin[0].location),
+            further: &further,
+            extra,
+            collection: ctx.collection_of(unit),
+        };
         f.violations.push(AuditFinding {
             unit: unit.name.clone(),
             check: "location_presence".into(),
@@ -1492,7 +1744,7 @@ fn check_no_archive(
             unit: unit.name.clone(),
             check: "no_archive".into(),
             message: unwritten.describe(),
-            action: first_copy_action(ctx.conn, unit, &Dest::ANYWHERE)?,
+            action: first_copy_action(ctx.conn, unit, &ctx.anywhere(unit))?,
         });
     }
     Ok(f)
@@ -1594,19 +1846,41 @@ impl Unwritten {
 ///     the same reason [`restage_action`] gates on it.
 ///
 /// The write is [`Dest::write_new`]'s one-command copy.
+///
+/// All but the staged state's read the source, so with its folder gone the
+/// remedy is to put it back ([`put_source_back`]), never a snapshot, a stage
+/// or a collection's run of a folder that is not there.
+///
+/// Review 17 U3: a unit under a configured collection that has nothing
+/// staged gets that collection's run ([`Dest::collection_run`]), the one
+/// command `status` gives for it, which snapshots, stages and writes every
+/// pending unit under the collection: three such units are one fix, not
+/// three chains. And a chain is not "the same again" for a second copy (its
+/// `stage create` finds nothing to stage once the first copy is written), so
+/// the further copies a chain or a run owes are said as what they are,
+/// writes of the same staged data ([`Dest::then_writes`]).
 fn first_copy_action(conn: &Connection, unit: &Unit, dest: &Dest<'_>) -> Result<String> {
     let write = dest.write_new();
-    let from_the_start = || {
-        format!(
-            "tapectl snapshot create {0} && tapectl stage create {0} && {write}",
-            unit.name
-        )
+    let from_the_start = || match dest.collection {
+        Some(collection) => dest.collection_run(collection),
+        None => format!(
+            "tapectl snapshot create {0} && tapectl stage create {0} && {1}{2}",
+            unit.name,
+            dest.write_new_once(),
+            dest.then_writes()
+        ),
     };
-    Ok(match Unwritten::of(conn, unit)? {
+    let unwritten = Unwritten::of(conn, unit)?;
+    if !matches!(unwritten, Some(Unwritten::Staged { .. })) && source_gone(unit) {
+        return put_source_back(conn, unit);
+    }
+    Ok(match unwritten {
         Some(Unwritten::Staged { .. }) => write,
         Some(Unwritten::StagingReleased { version }) if unit.status == "active" => format!(
-            "tapectl stage create {} --version {version} && {write}",
-            unit.name
+            "tapectl stage create {} --version {version} && {}{}",
+            unit.name,
+            dest.write_new_once(),
+            dest.then_writes()
         ),
         Some(Unwritten::StagingReleased { version }) => format!(
             "unit \"{}\" is not active, so v{version} cannot be re-staged from source — \
@@ -1631,10 +1905,22 @@ fn first_copy_action(conn: &Connection, unit: &Unit, dest: &Dest<'_>) -> Result<
 // snapshot, so `snapshot create` always mints a fresh `'created'` row here
 // (ADR-0012 only short-circuits on a match) and the bare `stage create`
 // that follows always finds it.
+//
+// A collection's unit no tape holds, with nothing staged of it, has the
+// collection's run for its first copy (`first_copy_action`), and the run
+// snapshots what is there now: the same command is the fix here, so the plan
+// says it once. Followed after the run, a chain of its own would stage the
+// version the run superseded. With a version staged, that fix is the write of
+// what is staged, which does not carry the change, and the chain stands.
 fn check_dirty(ctx: &Ctx<'_>, unit: &Unit, _policy: Option<&ResolvedPolicy>) -> Result<Findings> {
     let mut f = Findings::default();
     if let Some(row) = ctx.dirty_rows.iter().find(|r| r.name == unit.name) {
         if row.state == "dirty" {
+            let the_run = ctx.collection_of(unit).is_some()
+                && matches!(
+                    Unwritten::of(ctx.conn, unit)?,
+                    Some(Unwritten::Snapshotted { .. } | Unwritten::NotCurrent { .. })
+                );
             f.warnings.push(AuditFinding {
                 unit: unit.name.clone(),
                 check: "dirty".into(),
@@ -1644,11 +1930,15 @@ fn check_dirty(ctx: &Ctx<'_>, unit: &Unit, _policy: Option<&ResolvedPolicy>) -> 
                     row.removed.len(),
                     row.modified.len(),
                 ),
-                action: format!(
-                    "tapectl snapshot create {0} && tapectl stage create {0} && {1}",
-                    unit.name,
-                    Dest::ANYWHERE.write_new()
-                ),
+                action: if the_run {
+                    first_copy_action(ctx.conn, unit, &ctx.anywhere(unit))?
+                } else {
+                    format!(
+                        "tapectl snapshot create {0} && tapectl stage create {0} && {1}",
+                        unit.name,
+                        Dest::ANYWHERE.write_new()
+                    )
+                },
             });
         } else if row.state == "unstaged" && Unwritten::of(ctx.conn, unit)?.is_none() {
             // #529: the newest snapshot matches the source but was never
@@ -1672,8 +1962,8 @@ fn check_dirty(ctx: &Ctx<'_>, unit: &Unit, _policy: Option<&ResolvedPolicy>) -> 
                 ),
             });
         } else if row.state == "clean" {
-            if let Some(version) = released_unwritten(ctx.conn, unit)? {
-                f.warnings.push(AuditFinding {
+            match newest_unwritten(ctx.conn, unit)? {
+                Some(NewestUnwritten::Released { version }) => f.warnings.push(AuditFinding {
                     unit: unit.name.clone(),
                     check: "released_unwritten".into(),
                     message: format!(
@@ -1686,7 +1976,20 @@ fn check_dirty(ctx: &Ctx<'_>, unit: &Unit, _policy: Option<&ResolvedPolicy>) -> 
                         unit.name,
                         Dest::ANYWHERE.write_new()
                     ),
-                });
+                }),
+                Some(NewestUnwritten::Staged {
+                    version,
+                    interrupted_on,
+                }) => f.warnings.push(AuditFinding {
+                    unit: unit.name.clone(),
+                    check: "dirty".into(),
+                    message: format!(
+                        "v{version}, the newest version, is staged and on no tape: what is \
+                         staged is not a copy"
+                    ),
+                    action: write_what_is_staged(interrupted_on.as_deref()),
+                }),
+                None => {}
             }
         } else if row.state == "unreadable" {
             // Issue #263: the dirty scan itself failed for this unit — a
@@ -1714,91 +2017,216 @@ fn check_dirty(ctx: &Ctx<'_>, unit: &Unit, _policy: Option<&ResolvedPolicy>) -> 
     Ok(f)
 }
 
-/// Review 15 Q5 (B7-1, ADR-0012 item 365): the version of `unit`'s newest
-/// live snapshot when it is `staged`, no stage set of it holds live slices,
-/// no write of it holds slices on any tape, and an older version is
-/// `current` (with none current, it is the first copy's: `copy_count` or
-/// `no_archive` names it through [`Unwritten::StagingReleased`]). `stage
-/// clean --force` is how a staged set is released unwritten. `None` when the
-/// source folder is gone (`source_missing`'s; a re-stage reads the source).
-/// Asked only for a unit the dirty scan calls clean, so a changed unit costs
-/// no statement here.
-fn released_unwritten(conn: &Connection, unit: &Unit) -> Result<Option<i64>> {
+/// The write of what is staged: the interrupted write's own continuation, or
+/// the one-command copy, which writes every staged set.
+fn write_what_is_staged(interrupted_on: Option<&str>) -> String {
+    match interrupted_on {
+        Some(label) => format!("tapectl volume resume {}", crate::unit::shell_word(label)),
+        None => Dest::ANYWHERE.write_new(),
+    }
+}
+
+/// `unit`'s newest live version, `staged`, while an older one is on tape and
+/// no write of the newest holds slices on any tape ([`newest_unwritten`]).
+enum NewestUnwritten {
+    /// Its slices are staged and wait for a write, `interrupted_on` that
+    /// volume when one began.
+    Staged {
+        version: i64,
+        interrupted_on: Option<String>,
+    },
+    /// Its staging was released (`stage clean --force`) before any write.
+    Released { version: i64 },
+}
+
+/// Review 15 Q5 (B7-1, ADR-0012 item 365), and its staged half: what the
+/// newest live version waits for when it is on no tape and an older version
+/// is `current` (with none current, it is the first copy's: `copy_count` or
+/// `no_archive` names it through [`Unwritten`]). A version a range of which
+/// is on a tape is `span_in_progress`'s, and one being written now needs
+/// nothing. A released one is `None` when the source folder is gone
+/// (`source_missing`'s; a re-stage reads the source); a staged one is said
+/// all the same. Asked only for a unit the dirty scan calls clean, so a
+/// changed unit costs no statement here: its fix writes the staged one too.
+fn newest_unwritten(conn: &Connection, unit: &Unit) -> Result<Option<NewestUnwritten>> {
     let Some((snapshot_id, version, status)) =
         crate::unit::content_match::latest_live_snapshot(conn, unit.id)?
     else {
         return Ok(None);
     };
-    if status != "staged" {
+    if status != "staged" || Unwritten::of(conn, unit)?.is_some() {
         return Ok(None);
     }
-    let source_there = unit.current_path.as_deref().is_some_and(|p| {
-        crate::collection::fingerprint::unit_dir_present(std::path::Path::new(p)).unwrap_or(true)
-    });
-    if !source_there || Unwritten::of(conn, unit)?.is_some() {
-        return Ok(None);
-    }
-    let statuses: Vec<String> = conn
-        .prepare("SELECT status FROM stage_sets WHERE snapshot_id = ?1")?
-        .query_map(params![snapshot_id], |row| row.get(0))?
+    let sets: Vec<(i64, String)> = conn
+        .prepare("SELECT id, status FROM stage_sets WHERE snapshot_id = ?1 ORDER BY id")?
+        .query_map(params![snapshot_id], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    if statuses
+    let live: Vec<i64> = sets
         .iter()
-        .any(|s| crate::staging::stage_set_has_live_slices(s))
-    {
-        return Ok(None);
-    }
-    let on_tape: bool = conn.query_row(
+        .filter(|(_, s)| crate::staging::stage_set_has_live_slices(s))
+        .map(|(id, _)| *id)
+        .collect();
+    let (on_tape, being_written): (bool, bool) = conn.query_row(
         &format!(
-            "SELECT EXISTS (SELECT 1 FROM writes w
-                 JOIN stage_sets ss ON ss.id = w.stage_set_id
-                 WHERE ss.snapshot_id = ?1 AND {})",
+            "SELECT COALESCE(MAX({}), 0), COALESCE(MAX(w.status = 'in_progress'), 0)
+               FROM writes w JOIN stage_sets ss ON ss.id = w.stage_set_id
+              WHERE ss.snapshot_id = ?1",
             crate::policy::coverage::holds_slices("w")
         ),
         params![snapshot_id],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    Ok((!on_tape).then_some(version))
+    if on_tape || being_written || sets.iter().any(|(_, s)| s == "staging") {
+        return Ok(None);
+    }
+    if live.is_empty() {
+        let source_there = unit.current_path.as_deref().is_some_and(|p| {
+            crate::collection::fingerprint::unit_dir_present(std::path::Path::new(p))
+                .unwrap_or(true)
+        });
+        return Ok(source_there.then_some(NewestUnwritten::Released { version }));
+    }
+    let mut interrupted_on = None;
+    for set in live {
+        interrupted_on = interrupted_on.or(crate::policy::only_copy::interrupted_on(conn, set)?);
+    }
+    Ok(Some(NewestUnwritten::Staged {
+        version,
+        interrupted_on,
+    }))
 }
 
-// Review 15 Q5 (B7-3, ADR-0012 item 365): the source folder is gone. A
-// `missing` unit (`collection sync` found its folder gone) always; an
-// `active` one when its recorded folder is not there, which the dirty scan
-// reads as clean. A folder that cannot be looked at is the dirty scan's
-// `unreadable`, not this. A warning: the tapes still hold every copy.
-fn check_source_missing(
-    _ctx: &Ctx<'_>,
-    unit: &Unit,
-    _policy: Option<&ResolvedPolicy>,
-) -> Result<Findings> {
-    let mut f = Findings::default();
-    let path = unit
-        .current_path
-        .as_deref()
-        .unwrap_or("its recorded folder");
-    let gone = match unit.status.as_str() {
+/// Whether `unit`'s source folder is gone. A `missing` unit (`collection
+/// sync` found its folder gone) always; an `active` one when its recorded
+/// folder is not there. A folder that cannot be looked at is the dirty scan's
+/// `unreadable`, not this, and a `tape_only` unit has no source by design.
+fn source_gone(unit: &Unit) -> bool {
+    match unit.status.as_str() {
         "missing" => true,
         "active" => unit.current_path.as_deref().is_some_and(|p| {
             !crate::collection::fingerprint::unit_dir_present(std::path::Path::new(p))
                 .unwrap_or(true)
         }),
         _ => false,
-    };
-    if gone {
-        f.warnings.push(AuditFinding {
-            unit: unit.name.clone(),
-            check: "source_missing".into(),
-            message: format!(
-                "the source folder {path} is not there: the copies on tape are all there is \
-                 of this unit, and nothing new can be staged from it"
-            ),
-            action: format!(
-                "put the folder back (or mount its disk) and run tapectl collection sync if it \
-                 is a collection's; if it is gone for good, tapectl unit mark-tape-only {}",
-                unit.name
-            ),
-        });
     }
+}
+
+/// The remedy for a unit whose folder is gone and that no tape can give
+/// back: `source_missing`'s, and every copy fix that would have to read the
+/// folder. The one place it is worded. For a unit the catalog has no tape of,
+/// `unit remove` ends the state when the folder is gone for good; it is
+/// named only where it takes the unit ([`crate::destructive::remove::holders`]),
+/// and never while a version of it, the newest or not, is staged with no copy
+/// in service: those slices are then all there is of its data, and writing
+/// them is the way on, which is named instead. (With the newest one staged,
+/// [`first_copy_action`] names the write itself.)
+fn put_source_back(conn: &Connection, unit: &Unit) -> Result<String> {
+    let folder = match unit.current_path.as_deref() {
+        Some(p) => format!("the folder {p}"),
+        None => "its folder".to_string(),
+    };
+    let staged = crate::policy::only_copy::staged_unwritten(conn, unit.id)?;
+    if !staged.is_empty() {
+        let write = if matches!(Unwritten::of(conn, unit)?, Some(Unwritten::Staged { .. })) {
+            String::new()
+        } else {
+            format!(
+                "; {} of it {} staged and on no tape in service, and that may be all there is of \
+                 its data: write it with {}",
+                crate::cli::unit::version_list(&staged),
+                if staged.len() == 1 { "is" } else { "are" },
+                Dest::ANYWHERE.write_new_once()
+            )
+        };
+        return Ok(format!(
+            "put {folder} back (or mount its disk) and run tapectl collection sync if it is a \
+             collection's{write}"
+        ));
+    }
+    let for_good = if crate::destructive::remove::holders(conn, unit.id)?.is_empty() {
+        format!(
+            "; if it is gone for good, tapectl unit remove {} takes the unit out of the catalog \
+             (first, if this catalog came from a backup or a Heir Kit, rebuild it from each tape \
+             written since)",
+            unit.name
+        )
+    } else {
+        String::new()
+    };
+    Ok(format!(
+        "put {folder} back (or mount its disk) and run tapectl collection sync if it is a \
+         collection's{for_good}"
+    ))
+}
+
+// Review 15 Q5 (B7-3, ADR-0012 item 365): the source folder is gone
+// ([`source_gone`]), which the dirty scan reads as clean. A warning: where a
+// tape holds the unit, its copies are all there is, and `unit
+// mark-tape-only` is the way out if the folder is gone for good; but not
+// while a version of it is only in staging, whose write comes first. Where none
+// does (that command's own predicate, so the fix never names it where it
+// refuses), the folder is all there is.
+fn check_source_missing(
+    ctx: &Ctx<'_>,
+    unit: &Unit,
+    _policy: Option<&ResolvedPolicy>,
+) -> Result<Findings> {
+    let mut f = Findings::default();
+    if !source_gone(unit) {
+        return Ok(f);
+    }
+    let path = unit
+        .current_path
+        .as_deref()
+        .unwrap_or("its recorded folder");
+    let (message, action) =
+        if policy::coverage::has_a_copy_of_a_version_in_service(ctx.conn, unit.id)? {
+            let staged =
+                crate::policy::only_copy::staged_only_copies(ctx.conn, Some(unit.id), None)?;
+            match staged.first() {
+                Some(first) => (
+                    format!(
+                        "the source folder {path} is not there, and {} {} only in staging: what \
+                         is staged may be all there is of that data, so write it first. The \
+                         copies on tape are all there is of the unit's other versions",
+                        crate::cli::unit::version_list(
+                            &staged.iter().map(|o| o.version).collect::<Vec<_>>()
+                        ),
+                        if staged.len() == 1 { "is" } else { "are" },
+                    ),
+                    write_what_is_staged(first.interrupted_on()),
+                ),
+                None => (
+                    format!(
+                        "the source folder {path} is not there: the copies on tape are all there \
+                         is of this unit, and nothing new can be staged from it"
+                    ),
+                    format!(
+                        "put the folder back (or mount its disk) and run tapectl collection sync \
+                         if it is a collection's; if it is gone for good, tapectl unit \
+                         mark-tape-only {}",
+                        unit.name
+                    ),
+                ),
+            }
+        } else {
+            let instead = Unwritten::of(ctx.conn, unit)?
+                .map(|u| format!(" ({})", u.describe()))
+                .unwrap_or_default();
+            (
+                format!(
+                    "the source folder {path} is not there, and this unit has no copy in service \
+                     on any tape{instead}: nothing new can be staged from it"
+                ),
+                put_source_back(ctx.conn, unit)?,
+            )
+        };
+    f.warnings.push(AuditFinding {
+        unit: unit.name.clone(),
+        check: "source_missing".into(),
+        message,
+        action,
+    });
     Ok(f)
 }
 
@@ -2562,6 +2990,72 @@ fn check_last_verify_failed(ctx: &Ctx<'_>) -> Result<Findings> {
     })
 }
 
+// VERSION CONFLICT (r33, the CTO's ruling of 2026-12-22). One warning per
+// open mark (`rebuild::VersionConflict::of`, out of `Ctx::marks`), on every
+// run until a rebuild of the tape finds the version the same or the volume
+// is given up. A warning, never a violation (ADR-0004).
+fn check_version_conflict(ctx: &Ctx<'_>) -> Result<Findings> {
+    Ok(Findings {
+        violations: Vec::new(),
+        warnings: ctx
+            .marks
+            .iter()
+            .filter_map(crate::volume::rebuild::VersionConflict::of)
+            .map(|c| AuditFinding {
+                unit: format!("volume:{}", c.volume),
+                check: "version_conflict".into(),
+                message: format!("{} ({})", c.fact(), c.details),
+                action: c.way_on(),
+            })
+            .collect(),
+    })
+}
+
+// CATALOG IMPORTED (the owner's ruling of 2026-12-23). One warning while an
+// import is not settled, however many are, naming the volumes it brought back
+// into service that still count. A warning, never a violation (ADR-0004).
+fn check_catalog_imported(ctx: &Ctx<'_>) -> Result<Findings> {
+    let Some(import) = crate::db::marks::UnsettledImports::of(ctx.marks) else {
+        return Ok(Findings::default());
+    };
+    Ok(Findings {
+        violations: Vec::new(),
+        warnings: vec![AuditFinding {
+            unit: "catalog".into(),
+            check: "catalog_imported".into(),
+            message: import.fact(),
+            action: import.way_on(),
+        }],
+    })
+}
+
+// KEY FILES (C-1). Each key the catalog records against its file under the
+// home's `keys/`: a file that is another key is a violation, one that is
+// missing where the catalog says it was here, or unreadable, a warning (the
+// owner's ruling of 2026-12-23). One finding per key, and no off switch.
+fn check_key_files(ctx: &Ctx<'_>) -> Result<Findings> {
+    let Some(keys_dir) = ctx.keys_dir else {
+        return Ok(Findings::default());
+    };
+    let mut out = Findings::default();
+    let sealed_to =
+        |key: &str| crate::policy::tenancy::a_tape_may_be_sealed_to(ctx.written_sets, key);
+    for f in crate::crypto::keys::key_file_findings(ctx.conn, keys_dir, &sealed_to)? {
+        let list = if f.wrong {
+            &mut out.violations
+        } else {
+            &mut out.warnings
+        };
+        list.push(AuditFinding {
+            unit: format!("key:{}", f.alias),
+            check: "key_files".into(),
+            message: f.message,
+            action: f.action,
+        });
+    }
+    Ok(out)
+}
+
 // TAPE ALERT (#308). One warning per live volume whose cartridge raised a
 // medium or unclassed TapeAlert no passed full verify STARTED after, and one
 // per drive for its cleaning and drive flags (T5, ADR-0012 item 347 Q23),
@@ -3201,6 +3695,16 @@ fn finding_json(f: &AuditFinding, severity: &str) -> serde_json::Value {
     })
 }
 
+/// [`collect_findings_in`] of a catalog whose test has no home.
+#[cfg(test)]
+fn collect_findings(
+    conn: &Connection,
+    config: &Config,
+    unit_filter: Option<&str>,
+) -> Result<(Vec<AuditFinding>, Vec<AuditFinding>)> {
+    collect_findings_in(conn, config, None, unit_filter)
+}
+
 #[cfg(test)]
 mod tests {
     //! Issue #89 / ADR-0004: `copy_count_for_unit`/`location_count_for_unit`
@@ -3211,6 +3715,116 @@ mod tests {
     //! change; these tests cover both the extracted per-unit helpers and
     //! one full `run()` pass proving the violation actually surfaces.
     use super::*;
+
+    /// The `keys/` of a catalog with no home: none of its rows says a key
+    /// file was there.
+    const NO_KEYS: &str = "/nonexistent/keys";
+
+    /// C-1: a key file that is another key is a violation, one that is gone a
+    /// warning, each naming its key; the keys as they were made are neither.
+    #[test]
+    fn a_wrong_key_file_is_a_violation_and_a_missing_one_a_warning() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = crate::config::TapectlPaths::new(tmp.path().join("home"));
+        paths.ensure_dirs().unwrap();
+        let conn = crate::db::open(&paths.db_file).unwrap();
+        crate::tenant::add_tenant(&conn, &paths, "op", None, true).unwrap();
+        let file = |alias: &str| crate::crypto::keys::key_paths(&paths.keys_dir, "op", alias).1;
+        let found = || {
+            let (violations, warnings) =
+                collect_findings_in(&conn, &Config::default(), Some(&paths.keys_dir), None)
+                    .unwrap();
+            let of = |list: Vec<AuditFinding>| -> Vec<String> {
+                list.into_iter()
+                    .filter(|f| f.check == "key_files")
+                    .map(|f| f.unit)
+                    .collect()
+            };
+            (of(violations), of(warnings))
+        };
+        assert_eq!(found(), (vec![], vec![]));
+        std::fs::copy(file("backup"), file("primary")).unwrap();
+        std::fs::remove_file(file("backup")).unwrap();
+        assert_eq!(
+            found(),
+            (
+                vec!["key:op-primary".to_string()],
+                vec!["key:op-backup".to_string()]
+            )
+        );
+        let exit = run(
+            &conn,
+            &Config::default(),
+            &paths.keys_dir,
+            None,
+            false,
+            false,
+        );
+        assert_eq!(exit.unwrap(), 2);
+    }
+
+    /// C-1: a key rotated out is asked for as long as a tape in service is
+    /// sealed to it, or may be (its recipients are not recorded); then no
+    /// longer, which is the way out for a private half that is gone.
+    #[test]
+    fn a_key_rotated_out_is_asked_for_while_a_tape_needs_it() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = crate::config::TapectlPaths::new(tmp.path().join("home"));
+        paths.ensure_dirs().unwrap();
+        let conn = crate::db::open(&paths.db_file).unwrap();
+        crate::tenant::add_tenant(&conn, &paths, "op", None, true).unwrap();
+        let public = |alias: &str| -> String {
+            conn.query_row(
+                "SELECT public_key FROM encryption_keys WHERE alias = ?1",
+                [alias],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let (primary, backup) = (public("op-primary"), public("op-backup"));
+        let file = |alias: &str| crate::crypto::keys::key_paths(&paths.keys_dir, "op", alias).1;
+        std::fs::copy(file("backup"), file("primary")).unwrap();
+        conn.execute(
+            "UPDATE encryption_keys SET is_active = 0 WHERE alias = 'op-primary'",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO units (id, uuid, name, tenant_id) VALUES (1, 'u', 'photos', 1);
+             INSERT INTO snapshots (id, unit_id, version, source_path, status)
+                 VALUES (1, 1, 1, '/p', 'current');
+             INSERT INTO stage_sets (id, snapshot_id, status, slice_size, encrypted)
+                 VALUES (1, 1, 'staged', 512, 1);
+             INSERT INTO volumes (id, label, backend_type, backend_name, capacity_bytes, status)
+                 VALUES (1, 'V1', 'lto', 'x', 100, 'sealed');
+             INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+                 VALUES (1, 1, 1, 'completed');",
+        )
+        .unwrap();
+        let named = |recipients: Option<&[&String]>| -> Vec<String> {
+            conn.execute(
+                "UPDATE stage_sets SET key_fingerprints = ?1",
+                [recipients.map(|r| serde_json::to_string(r).unwrap())],
+            )
+            .unwrap();
+            let (violations, _) =
+                collect_findings_in(&conn, &Config::default(), Some(&paths.keys_dir), None)
+                    .unwrap();
+            violations
+                .into_iter()
+                .filter(|f| f.check == "key_files")
+                .map(|f| f.unit)
+                .collect()
+        };
+        let asked = ["key:op-primary"];
+        assert_eq!(named(Some(&[&primary, &backup])), asked);
+        assert_eq!(named(None), asked);
+        assert_eq!(named(Some(&[&backup])), Vec::<String>::new());
+        // Given up, the tape needs no key.
+        conn.execute("UPDATE volumes SET status = 'retired'", [])
+            .unwrap();
+        assert_eq!(named(Some(&[&primary])), Vec::<String>::new());
+    }
 
     /// Review round 9 U7 (ADR-0012 item 359): a catalog error in the verify
     /// age query is the command's error (exit 75 when busy), not "never
@@ -3226,6 +3840,7 @@ mod tests {
         conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE verification_sessions;")
             .unwrap();
         let (tenants, written_sets) = (Default::default(), Default::default());
+        let (collections, copies_short) = (Default::default(), Default::default());
         let ctx = Ctx {
             conn: &conn,
             config: &config,
@@ -3234,7 +3849,11 @@ mod tests {
             tenants: &tenants,
             written_sets: &written_sets,
             unit_filter: None,
+            keys_dir: None,
             resolved: Some(&resolved),
+            collections: &collections,
+            marks: &[],
+            copies_short: &copies_short,
         };
         let Err(err) = check_verify_age(&ctx, &unit, Some(&resolved)) else {
             panic!("a catalog error must not read as never verified");
@@ -3608,7 +4227,15 @@ mod tests {
     fn run_reports_a_violation_when_the_only_other_copy_is_quarantined() {
         let (conn, _unit_id) = setup_unit_with_two_volumes("audit-e2e", "quarantined");
         let config = Config::default();
-        let exit_code = run(&conn, &config, Some("audit-e2e"), false, false).unwrap();
+        let exit_code = run(
+            &conn,
+            &config,
+            NO_KEYS.as_ref(),
+            Some("audit-e2e"),
+            false,
+            false,
+        )
+        .unwrap();
         assert_eq!(
             exit_code, 2,
             "a unit with only 1 eligible copy (min_copies=2 default) must be a violation, not clean"
@@ -4216,7 +4843,7 @@ mod tests {
                  second volume must carry the same stage sets as the first"
             );
 
-            let exit_code = run(&conn, &config, None, false, false).unwrap();
+            let exit_code = run(&conn, &config, NO_KEYS.as_ref(), None, false, false).unwrap();
             assert_eq!(
                 exit_code, 1,
                 "exactly one warning class is reachable here — the compaction check — \
@@ -4445,7 +5072,15 @@ mod tests {
 
             // (c): run()'s exit code must be 2 (violation), not 0 (clean)
             // or an early Err from resolve() aborting the whole audit.
-            let exit_code = run(&conn, &config, Some("bad_policy_unit"), false, false).unwrap();
+            let exit_code = run(
+                &conn,
+                &config,
+                NO_KEYS.as_ref(),
+                Some("bad_policy_unit"),
+                false,
+                false,
+            )
+            .unwrap();
             assert_eq!(exit_code, 2);
         }
 
@@ -4549,7 +5184,15 @@ mod tests {
             assert_eq!(violations[0].unit, "excludes_typo_unit");
             assert_eq!(violations[0].check, "dirty");
 
-            let exit_code = run(&conn, &config, Some("excludes_typo_unit"), false, false).unwrap();
+            let exit_code = run(
+                &conn,
+                &config,
+                NO_KEYS.as_ref(),
+                Some("excludes_typo_unit"),
+                false,
+                false,
+            )
+            .unwrap();
             assert_eq!(exit_code, 2);
         }
 
@@ -4757,7 +5400,15 @@ mod tests {
                 w[0].action
             );
             assert_eq!(
-                run(&conn, &config, Some("released"), false, false).unwrap(),
+                run(
+                    &conn,
+                    &config,
+                    NO_KEYS.as_ref(),
+                    Some("released"),
+                    false,
+                    false
+                )
+                .unwrap(),
                 1
             );
         }
@@ -4786,8 +5437,18 @@ mod tests {
             .unwrap();
             let config = config_without_min_copies();
             crate::staging::snapshot_create(&conn, "gone", &config).unwrap();
-            conn.execute("UPDATE snapshots SET status = 'current'", [])
-                .unwrap();
+            // On a tape in service: `mark-tape-only` is a way out only then.
+            conn.execute_batch(
+                "UPDATE snapshots SET status = 'current';
+                 INSERT INTO stage_sets (snapshot_id, status, slice_size)
+                 SELECT id, 'cleaned', 524288 FROM snapshots;
+                 INSERT INTO volumes (label, backend_type, backend_name, media_type,
+                                      capacity_bytes, status)
+                 VALUES ('L1', 'lto', 'lto0', 'LTO-6', 2500000000000, 'sealed');
+                 INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+                 SELECT ss.id, ss.snapshot_id, v.id, 'completed' FROM stage_sets ss, volumes v;",
+            )
+            .unwrap();
             let missing = |conn: &Connection| -> Vec<AuditFinding> {
                 collect_findings(conn, &config, Some("gone"))
                     .unwrap()
@@ -5071,6 +5732,445 @@ mod tests {
             .find(|v| v.check == "copy_count")
             .expect("copy_count");
         assert_eq!(v.message, "has 0 copies, needs 2");
+    }
+
+    /// Review 17 U3. Three never-archived units of one collection got three
+    /// `snapshot create U && stage create U && volume write ...` fixes,
+    /// where `status`, on the same catalog, gives the one command that does
+    /// all three: the collection's run. The plan now gives that command, and
+    /// in `status`'s own words; a unit under no collection keeps its chain.
+    #[test]
+    fn a_collections_unwritten_units_get_the_run_that_status_gives() {
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let canonical = std::fs::canonicalize(root.path()).unwrap();
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute(
+            "INSERT INTO tenants (name, is_operator, status) VALUES ('t', 0, 'active')",
+            [],
+        )
+        .unwrap();
+        let tid = conn.last_insert_rowid();
+        let add = |name: &str, dir: std::path::PathBuf| {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("a.bin"), b"first").unwrap();
+            conn.execute(
+                "INSERT INTO units (uuid, name, tenant_id, checksum_mode, encrypt, status,
+                                    current_path)
+                 VALUES (?1, ?1, ?2, 'mtime_size', 1, 'active', ?3)",
+                params![name, tid, dir.to_string_lossy()],
+            )
+            .unwrap();
+        };
+        for show in ["showA", "showB", "showC"] {
+            add(&format!("media/{show}"), canonical.join(show));
+        }
+        add(
+            "loose",
+            std::fs::canonicalize(elsewhere.path())
+                .unwrap()
+                .join("loose"),
+        );
+        let mut config = Config::default();
+        config.collections.push(crate::config::CollectionConfig {
+            name: "media".into(),
+            root: root.path().to_string_lossy().to_string(),
+            tenant: "t".into(),
+            unit_depth: 1,
+            exclude: vec![],
+            archive_set: None,
+            dotfiles: false,
+            snapshot_command: None,
+            release_command: None,
+        });
+
+        let (violations, warnings) = collect_findings(&conn, &config, None).unwrap();
+        assert_eq!(
+            violations
+                .iter()
+                .filter(|f| f.check == "copy_count" && f.message.ends_with("never archived"))
+                .count(),
+            4,
+            "positive control: four never-archived units: {violations:?}"
+        );
+        let run = "tapectl collection run media --label <NEW-LABEL> --init --full-confirm \
+                   --move-to <LOCATION>";
+        let out = render(&violations, &warnings, 2, true, false, None);
+        let fixes: Vec<&str> = out
+            .lines()
+            .filter(|l| l.contains("fix: ") && l.contains(" --init "))
+            .collect();
+        assert_eq!(
+            fixes,
+            vec![
+                "  fix: tapectl snapshot create loose && tapectl stage create loose && tapectl \
+                 volume write <NEW-LABEL> --init --full-confirm --move-to <location> — for loose",
+                format!("  fix: {run} — for 3 units: media/showA, media/showB, media/showC")
+                    .as_str(),
+            ],
+            "{out}"
+        );
+
+        // `status`, on the same catalog and config, names the same command.
+        let screen = crate::cli::status::gather(&conn, &config).unwrap();
+        assert!(
+            screen.next_commands().iter().any(|c| c == run),
+            "status gives: {:?}",
+            screen.next_commands()
+        );
+        // And it parses as printed.
+        use clap::Parser;
+        crate::cli::Cli::try_parse_from(run.split(' '))
+            .unwrap_or_else(|e| panic!("{run:?} does not parse: {e}"));
+    }
+
+    /// A catalog with a collection `media` rooted at `root` and one active,
+    /// never-archived unit `media/<show>` per show, its folder on disk.
+    fn a_collection_of(root: &std::path::Path, shows: &[&str]) -> (Connection, Config) {
+        let root = std::fs::canonicalize(root).unwrap();
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO tenants (id, name, is_operator, status) VALUES (1, 't', 0, 'active');
+             INSERT INTO locations (name, kind) VALUES ('home', 'shelf'), ('offsite', 'shelf');",
+        )
+        .unwrap();
+        for show in shows {
+            let dir = root.join(show);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("a.bin"), b"first").unwrap();
+            conn.execute(
+                "INSERT INTO units (uuid, name, tenant_id, checksum_mode, encrypt, status,
+                                    current_path)
+                 VALUES (?1, ?1, 1, 'mtime_size', 1, 'active', ?2)",
+                params![format!("media/{show}"), dir.to_string_lossy()],
+            )
+            .unwrap();
+        }
+        let mut config = Config::default();
+        config.collections.push(crate::config::CollectionConfig {
+            name: "media".into(),
+            root: root.to_string_lossy().to_string(),
+            tenant: "t".into(),
+            unit_depth: 1,
+            exclude: vec![],
+            archive_set: None,
+            dotfiles: false,
+            snapshot_command: None,
+            release_command: None,
+        });
+        (conn, config)
+    }
+
+    /// `unit`'s policy asks one copy at each of `places` (an archive set's).
+    fn ask_a_copy_at(conn: &Connection, unit: &str, places: &[&str]) {
+        conn.execute(
+            "INSERT INTO archive_sets (name, required_locations) VALUES (?1, ?2)",
+            params![unit, serde_json::to_string(places).unwrap()],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE units SET archive_set_id = ?1 WHERE name = ?2",
+            params![conn.last_insert_rowid(), unit],
+        )
+        .unwrap();
+    }
+
+    /// The plan's fixes, without their `fix: `.
+    fn plan(conn: &Connection, config: &Config) -> Vec<String> {
+        let (violations, warnings) = collect_findings(conn, config, None).unwrap();
+        render(&violations, &warnings, 2, true, false, None)
+            .lines()
+            .filter_map(|l| l.strip_prefix("  fix: ").map(str::to_string))
+            .filter(|l| l.contains("media/"))
+            .collect()
+    }
+
+    /// A collection's unit snapshotted, never written, then changed: the
+    /// collection's run is the whole remedy (it snapshots, stages and writes
+    /// what is there now). `dirty` gave its own `snapshot create && stage
+    /// create && volume write` beside it, a second fix for one act, which
+    /// followed after the first staged the superseded version.
+    #[test]
+    fn a_collections_changed_unwritten_unit_is_one_fix() {
+        let root = tempfile::tempdir().unwrap();
+        let (conn, config) = a_collection_of(root.path(), &["showA"]);
+        crate::staging::snapshot_create(&conn, "media/showA", &config).unwrap();
+        std::fs::write(root.path().join("showA/b.bin"), b"second").unwrap();
+        let (_, warnings) = collect_findings(&conn, &config, None).unwrap();
+        assert!(
+            warnings.iter().any(|w| w.check == "dirty"),
+            "positive control: the drift is found: {warnings:?}"
+        );
+        let run = "tapectl collection run media --label <NEW-LABEL> --init --full-confirm \
+                   --move-to <LOCATION>";
+        assert_eq!(
+            plan(&conn, &config),
+            vec![format!("{run} — for media/showA")]
+        );
+
+        // With no copy floor `no_archive` says it, and shares the fix too.
+        let mut no_floor = config.clone();
+        no_floor.defaults.min_copies = 0;
+        assert_eq!(
+            plan(&conn, &no_floor),
+            vec![format!("{run} — for media/showA")]
+        );
+
+        // Where its policy names a place, all share the fix that says it.
+        ask_a_copy_at(&conn, "media/showA", &["home"]);
+        let fixes = plan(&conn, &config);
+        assert_eq!(fixes.len(), 1, "{fixes:?}");
+        assert!(
+            fixes[0].starts_with("tapectl collection run media ")
+                && fixes[0].contains(" --move-to home"),
+            "{fixes:?}"
+        );
+
+        // Staged, then changed: the write of what is staged does not carry
+        // the change, so `dirty` keeps a fix of its own.
+        conn.execute_batch(
+            "UPDATE snapshots SET status = 'staged';
+             INSERT INTO stage_sets (snapshot_id, status, slice_size)
+             SELECT id, 'staged', 524288 FROM snapshots;",
+        )
+        .unwrap();
+        let (_, warnings) = collect_findings(&conn, &config, None).unwrap();
+        let dirty = warnings.iter().find(|w| w.check == "dirty").unwrap();
+        assert!(
+            dirty
+                .action
+                .starts_with("tapectl snapshot create media/showA && "),
+            "{}",
+            dirty.action
+        );
+    }
+
+    /// A unit no tape holds whose folder is gone. The audit said "the copies
+    /// on tape are all there is" of a unit with none, sent the operator to
+    /// `unit mark-tape-only`, which refuses it (Tier 3), and to a `snapshot
+    /// create`, or its collection's run, of a folder that is not there. Every
+    /// finding now gives the one thing that is true: put the folder back, or,
+    /// for a unit no tape ever held, take it out of the catalog.
+    #[test]
+    fn a_unit_no_tape_holds_whose_folder_is_gone_is_told_to_put_it_back() {
+        let no_version = "never archived";
+        for (state, says) in [
+            ("", no_version),
+            (
+                "created",
+                "never written to tape (v1 snapshotted, not yet staged)",
+            ),
+            (
+                "released",
+                "never written to tape (v1 was staged, and its staging released unwritten)",
+            ),
+            ("retired", "this unit has no copy in service on any tape"),
+        ] {
+            for status in ["active", "missing"] {
+                for collected in [true, false] {
+                    let at = format!("{state:?}, {status}, in a collection: {collected}");
+                    let root = tempfile::tempdir().unwrap();
+                    let (conn, mut config) = a_collection_of(root.path(), &["showA"]);
+                    if !collected {
+                        config.collections.clear();
+                    }
+                    ask_a_copy_at(&conn, "media/showA", &["home"]);
+                    if !state.is_empty() {
+                        crate::staging::snapshot_create(&conn, "media/showA", &config).unwrap();
+                    }
+                    if matches!(state, "released" | "retired") {
+                        conn.execute_batch(
+                            "UPDATE snapshots SET status = 'staged';
+                             INSERT INTO stage_sets (snapshot_id, status, slice_size)
+                             SELECT id, 'cleaned', 524288 FROM snapshots;",
+                        )
+                        .unwrap();
+                    }
+                    if state == "retired" {
+                        conn.execute_batch(
+                            "UPDATE snapshots SET status = 'current';
+                             INSERT INTO volumes (label, backend_type, backend_name, media_type,
+                                                  capacity_bytes, status)
+                             VALUES ('L1', 'lto', 'lto0', 'LTO-6', 2500000000000, 'retired');
+                             INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+                             SELECT ss.id, ss.snapshot_id, v.id, 'completed'
+                               FROM stage_sets ss, volumes v;",
+                        )
+                        .unwrap();
+                    }
+                    std::fs::remove_dir_all(root.path().join("showA")).unwrap();
+                    conn.execute("UPDATE units SET status = ?1", params![status])
+                        .unwrap();
+
+                    let (violations, warnings) = collect_findings(&conn, &config, None).unwrap();
+                    let gone = warnings
+                        .iter()
+                        .find(|w| w.check == "source_missing")
+                        .unwrap_or_else(|| panic!("{at}: {warnings:?}"));
+                    assert!(
+                        !gone.message.contains("the copies on tape") && gone.message.contains(says),
+                        "{at}: {}",
+                        gone.message
+                    );
+                    assert!(
+                        violations.iter().any(|v| v.check == "copy_count")
+                            && violations.iter().any(|v| v.check == "location_presence"),
+                        "{at}: positive control: {violations:?}"
+                    );
+                    let fixes = plan(&conn, &config);
+                    assert_eq!(fixes.len(), 1, "{at}: {fixes:?}");
+                    assert!(
+                        fixes[0].starts_with("put the folder ")
+                            && fixes[0].contains("mount its disk")
+                            && !fixes[0].contains("mark-tape-only")
+                            && !fixes[0].contains("snapshot create")
+                            && !fixes[0].contains("stage create")
+                            && !fixes[0].contains("collection run"),
+                        "{at}: {fixes:?}"
+                    );
+                    // `unit remove` is named exactly where it takes the unit.
+                    assert_eq!(
+                        fixes[0].contains(
+                            "; if it is gone for good, tapectl unit remove media/showA takes"
+                        ),
+                        state != "retired",
+                        "{at}: {fixes:?}"
+                    );
+                    assert_eq!(
+                        crate::destructive::remove::plan_remove(&conn, &config, "media/showA")
+                            .is_ok(),
+                        state != "retired",
+                        "{at}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// What a gone folder does not stop keeps its own fix: a staged version
+    /// is written from staging, and a unit a tape in service holds may still
+    /// be marked tape-only.
+    #[test]
+    fn a_gone_folder_leaves_the_fixes_that_do_not_read_it() {
+        let root = tempfile::tempdir().unwrap();
+        let (conn, config) = a_collection_of(root.path(), &["showA"]);
+        crate::staging::snapshot_create(&conn, "media/showA", &config).unwrap();
+        conn.execute_batch(
+            "UPDATE snapshots SET status = 'staged';
+             INSERT INTO stage_sets (snapshot_id, status, slice_size)
+             SELECT id, 'staged', 524288 FROM snapshots;",
+        )
+        .unwrap();
+        std::fs::remove_dir_all(root.path().join("showA")).unwrap();
+        let find = |check: &str| {
+            let (violations, warnings) = collect_findings(&conn, &config, None).unwrap();
+            violations
+                .into_iter()
+                .chain(warnings)
+                .find(|f| f.check == check)
+                .unwrap_or_else(|| panic!("no {check}"))
+        };
+        assert_eq!(
+            find("copy_count").action,
+            "tapectl volume write <NEW-LABEL> --init --full-confirm --move-to <location>"
+        );
+        let gone = find("source_missing");
+        assert!(
+            gone.message
+                .contains("never written to tape (v1 staged, awaiting a write)")
+                && !gone.action.contains("mark-tape-only")
+                && !gone.action.contains("unit remove"),
+            "{gone:?}"
+        );
+
+        conn.execute_batch(
+            "UPDATE snapshots SET status = 'current';
+             INSERT INTO volumes (label, backend_type, backend_name, media_type,
+                                  capacity_bytes, status)
+             VALUES ('L1', 'lto', 'lto0', 'LTO-6', 2500000000000, 'sealed');
+             INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+             SELECT ss.id, ss.snapshot_id, v.id, 'completed' FROM stage_sets ss, volumes v;",
+        )
+        .unwrap();
+        let gone = find("source_missing");
+        assert!(
+            gone.message
+                .contains("the copies on tape are all there is of this unit")
+                && gone
+                    .action
+                    .ends_with("tapectl unit mark-tape-only media/showA"),
+            "{gone:?}"
+        );
+    }
+
+    /// An older version staged and on no tape is the unit's data too, whatever
+    /// became of the newest: no removal is named while its slices are live,
+    /// the write `status` names is, and once they are released the removal is.
+    #[test]
+    fn an_older_staged_version_of_a_gone_folder_is_written_not_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let (conn, config) = a_collection_of(root.path(), &["showA"]);
+        crate::staging::snapshot_create(&conn, "media/showA", &config).unwrap();
+        conn.execute_batch(
+            "UPDATE snapshots SET status = 'staged';
+             INSERT INTO stage_sets (snapshot_id, status, slice_size)
+             SELECT id, 'staged', 524288 FROM snapshots;",
+        )
+        .unwrap();
+        std::fs::write(root.path().join("showA/new.txt"), "new").unwrap();
+        crate::staging::snapshot_create(&conn, "media/showA", &config).unwrap();
+        std::fs::remove_dir_all(root.path().join("showA")).unwrap();
+
+        let fixes = plan(&conn, &config);
+        assert_eq!(fixes.len(), 1, "{fixes:?}");
+        let write = "tapectl volume write <NEW-LABEL> --init --full-confirm --move-to <";
+        assert!(
+            fixes[0].starts_with("put the folder ")
+                && fixes[0].contains("; v1 of it is staged and on no tape in service")
+                && fixes[0].contains(write)
+                && !fixes[0].contains("unit remove"),
+            "{fixes:?}"
+        );
+        let screen = crate::cli::status::gather(&conn, &config).unwrap();
+        assert!(
+            screen.next_commands().iter().any(|c| c.starts_with(write)),
+            "{:?}",
+            screen.next_commands()
+        );
+
+        conn.execute("UPDATE stage_sets SET status = 'cleaned'", [])
+            .unwrap();
+        let fixes = plan(&conn, &config);
+        assert!(
+            fixes.len() == 1
+                && fixes[0].contains("tapectl unit remove media/showA")
+                && !fixes[0].contains("volume write"),
+            "{fixes:?}"
+        );
+    }
+
+    /// One run takes every pending unit of its collection, so where two units
+    /// want their first copy at two places the second run finds nothing: each
+    /// line says to run one of them.
+    #[test]
+    fn runs_of_one_collection_for_two_places_say_to_run_one() {
+        let root = tempfile::tempdir().unwrap();
+        let (conn, mut config) = a_collection_of(root.path(), &["showA", "showB"]);
+        config.defaults.min_copies = 1;
+        ask_a_copy_at(&conn, "media/showA", &["home"]);
+        ask_a_copy_at(&conn, "media/showB", &["offsite"]);
+        let fixes = plan(&conn, &config);
+        assert_eq!(fixes.len(), 2, "{fixes:?}");
+        for (fix, place) in fixes.iter().zip(["home", "offsite"]) {
+            assert!(
+                fix.starts_with(&format!(
+                    "tapectl collection run media --label <NEW-LABEL> --init --full-confirm \
+                     --move-to {place} (it takes every pending unit of the collection: where \
+                     another fix here runs it too, run one, then audit again)"
+                )),
+                "{fix}"
+            );
+        }
     }
 
     /// ADR-0012 item 220: identical fixes collapse into one line naming
@@ -5396,8 +6496,9 @@ mod tests {
     fn drill_age_warns_with_none_and_with_an_old_one_and_is_quiet_after_a_fresh_one() {
         let conn = crate::db::open_memory().unwrap();
         let mut config = Config::default();
-        let exit =
-            |conn: &Connection, config: &Config| run(conn, config, None, false, false).unwrap();
+        let exit = |conn: &Connection, config: &Config| {
+            run(conn, config, NO_KEYS.as_ref(), None, false, false).unwrap()
+        };
         let drill_warnings = |conn: &Connection, config: &Config| {
             collect_findings(conn, config, None)
                 .unwrap()
@@ -5481,10 +6582,173 @@ mod tests {
                 .map(|f| (f.check.clone(), f.message.clone()))
                 .collect::<Vec<_>>()
         );
-        assert_eq!(run(&conn, &config, None, false, false).unwrap(), 1);
+        assert_eq!(
+            run(&conn, &config, NO_KEYS.as_ref(), None, false, false).unwrap(),
+            1
+        );
         conn.execute("INSERT INTO drills (volume_id) VALUES (1)", [])
             .unwrap();
-        assert_eq!(run(&conn, &config, None, false, false).unwrap(), 0);
+        assert_eq!(
+            run(&conn, &config, NO_KEYS.as_ref(), None, false, false).unwrap(),
+            0
+        );
+    }
+
+    /// r33 ruling 6: one advisory finding per open mark, on every run, with
+    /// how to read the tape; none once the volume is given up.
+    #[test]
+    fn an_open_version_conflict_is_a_warning_on_every_run() {
+        let conn = crate::db::open_memory().unwrap();
+        let config = Config::default();
+        conn.execute(
+            "INSERT INTO volumes (label, backend_type, backend_name, capacity_bytes, status)
+             VALUES ('L6-0001', 'lto', 'lto0', 1000, 'sealed')",
+            [],
+        )
+        .unwrap();
+        let named = |conn: &Connection| -> Vec<AuditFinding> {
+            let (violations, warnings) = collect_findings(conn, &config, None).unwrap();
+            assert!(
+                violations.iter().all(|f| f.check != "version_conflict"),
+                "advisory, never a violation"
+            );
+            warnings
+                .into_iter()
+                .filter(|f| f.check == "version_conflict")
+                .collect()
+        };
+        assert!(named(&conn).is_empty(), "control: no mark, no finding");
+        crate::volume::rebuild::mark_for_test(&conn, "L6-0001", "differ");
+        for _ in 0..2 {
+            let found = named(&conn);
+            assert_eq!(found.len(), 1, "one per mark, every run");
+            assert_eq!(found[0].unit, "volume:L6-0001");
+            assert!(
+                found[0]
+                    .message
+                    .contains("holds unit \"photos\" v3 with other content")
+                    && found[0].message.contains("1 path differs in size"),
+                "{}",
+                found[0].message
+            );
+            assert!(
+                found[0].action.contains("RESTORE.sh")
+                    && found[0].action.contains("tapectl volume retire L6-0001"),
+                "{}",
+                found[0].action
+            );
+        }
+        assert!(
+            run(&conn, &config, NO_KEYS.as_ref(), None, false, true).unwrap() >= 1,
+            "exit 1 or more"
+        );
+        conn.execute("UPDATE volumes SET status = 'retired'", [])
+            .unwrap();
+        assert!(named(&conn).is_empty(), "given up: answered");
+    }
+
+    /// A catalog put back from a backup says so on every run until the
+    /// operator settles it: the volumes that came back by name, and none once
+    /// it is given up again; one the import could not list, as that. `--unit`
+    /// judges the unit alone.
+    #[test]
+    fn audit_warns_of_an_unsettled_import() {
+        use crate::db::marks::{
+            record_import, settle_imports, ImportRecord, ReturnedVolume, REBUILD_FIRST,
+        };
+        let conn = crate::db::open_memory().unwrap();
+        let config = Config::default();
+        conn.execute_batch(
+            "INSERT INTO volumes (id, label, backend_type, backend_name, capacity_bytes, status)
+                 VALUES (1, 'R1', 'lto', 'lto0', 1000, 'sealed'),
+                        (2, 'R2', 'lto', 'lto0', 1000, 'sealed');",
+        )
+        .unwrap();
+        let named = |conn: &Connection| -> Vec<AuditFinding> {
+            let (violations, warnings) = collect_findings(conn, &config, None).unwrap();
+            assert!(violations.iter().all(|f| f.check != "catalog_imported"));
+            warnings
+                .into_iter()
+                .filter(|f| f.check == "catalog_imported")
+                .collect()
+        };
+        assert!(named(&conn).is_empty(), "control: no import, no finding");
+        let returned = |id: i64, was: &str| ReturnedVolume {
+            volume_id: id,
+            label: format!("R{id}"),
+            was: was.into(),
+        };
+        let mut record = ImportRecord {
+            compared: true,
+            detail: "kept".into(),
+            newest_record: None,
+            replaced_newest_record: None,
+            returned: vec![returned(1, "retired"), returned(2, "erased")],
+        };
+        record_import(&conn, "S1", "/b/one.db", &record).unwrap();
+        for _ in 0..2 {
+            let found = named(&conn);
+            assert_eq!(found.len(), 1, "{found:?}");
+            for part in [
+                "from /b/one.db and the import is not settled",
+                "\"R1\" (retired), \"R2\" (erased) out of service",
+                "may not hold what this catalog says",
+            ] {
+                assert!(found[0].message.contains(part), "{}", found[0].message);
+            }
+            for part in [
+                "tapectl volume verify R1 --device <DEVICE>",
+                "tapectl volume retire R1",
+                "tapectl db settle-import",
+            ] {
+                assert!(found[0].action.contains(part), "{}", found[0].action);
+            }
+            assert!(
+                found[0].action.starts_with(REBUILD_FIRST),
+                "{}",
+                found[0].action
+            );
+        }
+        assert!(run(&conn, &config, NO_KEYS.as_ref(), None, false, true).unwrap() >= 1);
+        let (_, of_a_unit) = collect_findings(&conn, &config, Some("no-such")).unwrap_or_default();
+        assert!(of_a_unit.iter().all(|f| f.check != "catalog_imported"));
+
+        conn.execute("UPDATE volumes SET status = 'retired' WHERE id = 1", [])
+            .unwrap();
+        let message = named(&conn)[0].message.clone();
+        assert!(
+            !message.contains("R1") && message.contains("R2"),
+            "{message}"
+        );
+        conn.execute("UPDATE volumes SET status = 'retired'", [])
+            .unwrap();
+        let found = named(&conn);
+        let message = &found[0].message;
+        assert!(message.contains("no volume it brought back"), "{message}");
+        // No volume came back; the tapes written since are missing all the
+        // same (review 18 DES-1).
+        assert_eq!(
+            found[0].action,
+            format!("{REBUILD_FIRST}, then: tapectl db settle-import")
+        );
+
+        record.compared = false;
+        record.returned.clear();
+        record_import(&conn, "S2", "/b/two.db", &record).unwrap();
+        let found = named(&conn);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0]
+                .message
+                .contains("from /b/two.db (and 1 import before it)")
+                && found[0]
+                    .message
+                    .contains("what it brought back into service may be no copy"),
+            "{}",
+            found[0].message
+        );
+        assert_eq!(settle_imports(&conn).unwrap(), 2);
+        assert!(named(&conn).is_empty(), "settled");
     }
 
     /// Review 15 Q5 (B7-2): a full readback that failed after an older
@@ -6063,6 +7327,150 @@ mod tests {
             assert!(location_findings(&conn).is_empty());
         }
 
+        /// The `fix:` lines of the plan that write a copy.
+        fn copy_fixes(violations: &[AuditFinding], warnings: &[AuditFinding]) -> Vec<String> {
+            render(violations, warnings, 2, true, false, Some("named"))
+                .lines()
+                .filter(|l| l.contains("fix: ") && l.contains("volume write"))
+                .map(str::to_string)
+                .collect()
+        }
+
+        fn action_of(violations: &[AuditFinding], check: &str) -> String {
+            violations
+                .iter()
+                .find(|f| f.check == check)
+                .unwrap_or_else(|| panic!("no {check} finding: {violations:?}"))
+                .action
+                .clone()
+        }
+
+        /// Review 17 U3. One copy is missing: the unit has 1 of 2, and the
+        /// place that holds none is `offsite`. `copy_count` and
+        /// `location_presence` both said so, each with a fix of its own (one
+        /// to `<location>`, one to `offsite`), so the plan told the operator
+        /// to write two cartridges for one missing copy. They are one fix:
+        /// the one that says where the copy goes.
+        #[test]
+        fn one_missing_copy_is_one_fix_in_the_plan() {
+            let conn = setup(&["home-rack"]);
+            let (violations, warnings) =
+                collect_findings(&conn, &Config::default(), Some("named")).unwrap();
+            assert!(
+                violations.iter().any(
+                    |f| f.check == "copy_count" && f.message.starts_with("has 1 copy, needs 2")
+                ),
+                "positive control: the count is short by one: {violations:?}"
+            );
+            assert!(
+                violations.iter().any(|f| f.check == "location_presence"),
+                "positive control: and so is a place: {violations:?}"
+            );
+            assert_eq!(
+                action_of(&violations, "copy_count"),
+                action_of(&violations, "location_presence"),
+                "one missing copy, one fix"
+            );
+            assert_eq!(
+                copy_fixes(&violations, &warnings),
+                vec![
+                    "  fix: tapectl volume write <OTHER-LABEL> --init --full-confirm --move-to \
+                     offsite — for named"
+                ]
+            );
+
+            // The JSON document keeps its shape: the same findings, each
+            // with the same five keys.
+            let doc: serde_json::Value =
+                serde_json::from_str(&render(&violations, &warnings, 2, false, true, None))
+                    .unwrap();
+            let findings = doc["findings"].as_array().unwrap();
+            assert_eq!(findings.len(), violations.len() + warnings.len());
+            for f in findings {
+                let mut keys: Vec<&str> =
+                    f.as_object().unwrap().keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                assert_eq!(keys, ["action", "check", "message", "severity", "unit"]);
+            }
+        }
+
+        /// Two copies are missing and each has its place: one fix, which
+        /// writes the first and names the second once.
+        #[test]
+        fn two_missing_copies_at_two_places_are_one_fix_naming_each_once() {
+            let conn = setup(&[]);
+            let (violations, warnings) =
+                collect_findings(&conn, &Config::default(), Some("named")).unwrap();
+            assert!(
+                violations
+                    .iter()
+                    .any(|f| f.check == "copy_count" && f.message.starts_with("has 0 copies")),
+                "{violations:?}"
+            );
+            assert_eq!(
+                action_of(&violations, "copy_count"),
+                action_of(&violations, "location_presence")
+            );
+            assert_eq!(
+                copy_fixes(&violations, &warnings),
+                vec![
+                    "  fix: tapectl volume write <OTHER-LABEL> --init --full-confirm --move-to \
+                     home-rack (then the same again, one new copy each, for: offsite) — for named"
+                ]
+            );
+        }
+
+        /// The count asks more copies than the named places do (3, with one
+        /// held and one place short): the fix names the place, and says once
+        /// that one more copy is owed, wherever it is kept.
+        #[test]
+        fn copies_the_count_asks_beyond_the_named_places_are_in_the_same_fix() {
+            let conn = setup(&["home-rack"]);
+            let mut config = Config::default();
+            config.defaults.min_copies = 3;
+            let (violations, warnings) = collect_findings(&conn, &config, Some("named")).unwrap();
+            assert!(
+                violations.iter().any(
+                    |f| f.check == "copy_count" && f.message.starts_with("has 1 copy, needs 3")
+                ),
+                "{violations:?}"
+            );
+            assert_eq!(
+                copy_fixes(&violations, &warnings),
+                vec![
+                    "  fix: tapectl volume write <OTHER-LABEL> --init --full-confirm --move-to \
+                     offsite (then the same again for 1 more copy, kept wherever you choose) — \
+                     for named"
+                ]
+            );
+        }
+
+        /// A re-stage cannot be run again as it stands: once the first copy is
+        /// written, `stage create --version` refuses the version it staged. So
+        /// "then the same again" is not said after one; each further copy is a
+        /// write of the same staged data.
+        #[test]
+        fn a_restage_is_not_the_same_again_for_a_second_copy() {
+            let conn = setup(&["garage"]);
+            conn.execute_batch(
+                "UPDATE volumes SET status = 'retired';
+                 UPDATE stage_sets SET status = 'cleaned';",
+            )
+            .unwrap();
+            let (violations, warnings) =
+                collect_findings(&conn, &Config::default(), Some("named")).unwrap();
+            assert_eq!(
+                copy_fixes(&violations, &warnings),
+                vec![
+                    "  fix: tapectl stage create named --version 1 && tapectl volume write \
+                     <OTHER-LABEL> --init --full-confirm --move-to home-rack (then each further \
+                     copy is `tapectl volume write <NEW-LABEL> --init --full-confirm --move-to \
+                     <ITS-LOCATION>`, from the same staged data: one each for: offsite) — for \
+                     named"
+                ]
+            );
+        }
+
         /// One more sealed volume holding the unit's one version, shelved at
         /// `loc`.
         fn add_copy_at(conn: &Connection, label: &str, loc: &str) {
@@ -6100,10 +7508,11 @@ mod tests {
                  offsite, needs 2 at each (tape-only 2x) (policy requires home-rack, offsite)"
             );
             assert!(
-                findings[0]
-                    .action
-                    .ends_with("--init --full-confirm --move-to home-rack"),
-                "{}",
+                findings[0].action.ends_with(
+                    "--init --full-confirm --move-to home-rack (then the same again, one new \
+                     copy each, for: offsite)"
+                ),
+                "each missing copy is named once (review 17 U3): {}",
                 findings[0].action
             );
 
@@ -7570,6 +8979,7 @@ mod tests {
         )
         .unwrap();
         let cartridge = conn.last_insert_rowid();
+        crate::db::allow_two_open_mounts(&conn);
         for label in ["T5-A", "T5-B"] {
             conn.execute(
                 "INSERT INTO volumes (label, backend_type, backend_name, media_type, \
@@ -7784,13 +9194,29 @@ mod tests {
                 "positive control: unanswered, it warns"
             );
             assert_eq!(
-                run(&conn, &Config::default(), None, false, true).unwrap(),
+                run(
+                    &conn,
+                    &Config::default(),
+                    NO_KEYS.as_ref(),
+                    None,
+                    false,
+                    true
+                )
+                .unwrap(),
                 1
             );
             q36_cleaned(&conn, a, "HUJ808A5L4", at);
             assert_eq!(q36_found(&conn), [], "cleaned at {at}");
             assert_eq!(
-                run(&conn, &Config::default(), None, false, true).unwrap(),
+                run(
+                    &conn,
+                    &Config::default(),
+                    NO_KEYS.as_ref(),
+                    None,
+                    false,
+                    true
+                )
+                .unwrap(),
                 0
             );
         }
@@ -7913,7 +9339,15 @@ mod tests {
             q36_cleaned(&conn, a, "HUJ808A5L4", "2026-10-06 09:00:00");
             assert_eq!(q36_found(&conn), want, "flag {code} after a cleaning");
             assert_eq!(
-                run(&conn, &Config::default(), None, false, true).unwrap(),
+                run(
+                    &conn,
+                    &Config::default(),
+                    NO_KEYS.as_ref(),
+                    None,
+                    false,
+                    true
+                )
+                .unwrap(),
                 1,
                 "flag {code}: audit still warns"
             );
@@ -7957,7 +9391,7 @@ mod tests {
     mod checks_table {
         use super::*;
 
-        /// The 29 distinct `check` name literals this file's findings can
+        /// The 30 distinct `check` name literals this file's findings can
         /// carry (grep-verified against every `check: "..."` / `check ==
         /// "..."` in this file, non-test code). Every `CHECKS` row name
         /// must be one of these, and every one of these must be covered by
@@ -7992,6 +9426,9 @@ mod tests {
             "released_unwritten",
             "source_missing",
             "last_verify_failed",
+            "version_conflict",
+            "catalog_imported",
+            "key_files",
         ];
 
         #[test]
@@ -8015,8 +9452,8 @@ mod tests {
             // four range invariants (#478, X27).
             assert_eq!(
                 names.len(),
-                23,
-                "expected 11 per-unit + 12 archive-wide CHECKS rows, got: {names:?}"
+                26,
+                "expected 11 per-unit + 15 archive-wide CHECKS rows, got: {names:?}"
             );
 
             for &known in KNOWN_CHECK_NAMES {

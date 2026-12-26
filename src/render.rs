@@ -125,6 +125,20 @@ pub fn json_time(s: &str) -> String {
     }
 }
 
+/// How a table says that a date is not in the catalog
+/// ([`crate::db::version_dates`]). JSON gives null.
+pub const NOT_RECORDED: &str = "not recorded";
+
+/// When a version was taken, for a table: [`table_time`] of it, or
+/// "not recorded" with the day a rebuild put the version in the catalog,
+/// said to be that (`in_catalog`, `snapshots.created_at`).
+pub fn taken_time(taken_at: Option<&str>, in_catalog: &str) -> String {
+    match taken_at {
+        Some(t) => table_time(t),
+        None => format!("{NOT_RECORDED} (rebuilt {})", table_time(in_catalog)),
+    }
+}
+
 /// `1 copy`, `2 copies`, `0 copies`.
 pub fn plural(n: i64, singular: &str, plural: &str) -> String {
     format!("{n} {}", if n == 1 { singular } else { plural })

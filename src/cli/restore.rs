@@ -68,16 +68,6 @@ pub enum RestoreCommands {
         /// refused, naming the ones it does
         #[arg(long)]
         version: Option<i64>,
-        /// Not used by a restore of a unit: only `restore file` extracts into a scratch directory.
-        ///
-        /// A restore of a unit writes no slice to disk: each member goes to
-        /// tar as its slice is read. A repair of a damaged file from another
-        /// copy of the version builds in a hidden directory inside --to,
-        /// on the destination's own filesystem so that the file keeps its
-        /// owner, times, extended attributes and ACL, and removes it when it
-        /// ends. Only `restore file` puts anything in --scratch
-        #[arg(long, value_name = "DIR")]
-        scratch: Option<String>,
         /// Restore into a destination that already holds files, replacing any that collide.
         ///
         /// Without it a destination that is not empty is refused before the
@@ -160,13 +150,6 @@ pub enum RestoreCommands {
         /// is configured.
         #[arg(long)]
         device: Option<String>,
-        /// Not used by a restore of units: only `restore file` extracts into a scratch directory.
-        ///
-        /// A repair from another copy builds in a hidden directory inside
-        /// each unit's own directory, on its filesystem, and removes it when
-        /// that unit ends. See `restore unit --scratch`
-        #[arg(long, value_name = "DIR")]
-        scratch: Option<String>,
         /// Restore into unit directories that already hold files, replacing any that collide.
         ///
         /// Without it a unit directory that is not empty is refused before the
@@ -253,7 +236,10 @@ pub enum RestoreCommands {
         /// Where the file is extracted before it is placed: a scratch
         /// directory is made inside DIR and removed when the restore ends.
         /// Defaults to inside --to, never the system temp directory. Only the
-        /// slices that hold the file (and a hard link's target) are read
+        /// slices that hold the file (and a hard link's target) are read.
+        /// From a DIR on another filesystem than --to the file is copied
+        /// into place: its extended attributes and its ACL are not carried
+        /// across (a warning says so)
         #[arg(long, value_name = "DIR")]
         scratch: Option<String>,
         /// Replace a file of the same name already in --to.
@@ -291,11 +277,16 @@ pub enum RestoreCommands {
         key: Vec<std::path::PathBuf>,
     },
 
-    /// Dump every file off a tape verbatim, using only the tape itself (no catalog).
+    /// Dump every file off a tape verbatim, using only what the tape itself says.
     ///
     /// Dump every file off a tape verbatim, using only what is on the tape
-    /// itself (no database needed): the files the heir path reads, without
-    /// RESTORE.sh. --positions and --only narrow it to the files named (a
+    /// itself: the files the heir path reads, without RESTORE.sh. The catalog
+    /// need not know the tape and is not asked about it, but the command
+    /// needs an initialized home, any one, and records the dump there. Where
+    /// there is none it is refused, and the refusal names how to make one;
+    /// the tape's own RESTORE.sh needs neither a home nor tapectl.
+    ///
+    /// --positions and --only narrow it to the files named (a
     /// full cartridge is a terabyte; RESTORE.sh alone is `--only restore_sh`)
     ///
     /// A file that does not read is recorded and the dump goes on to the
@@ -492,7 +483,6 @@ pub fn run(
             to,
             device,
             version,
-            scratch,
             overwrite,
             no_space_check,
             no_file_check,
@@ -517,13 +507,7 @@ pub fn run(
             let request = volume::restore::RestoreRequest {
                 from: from.as_deref(),
                 version: *version,
-                options: restore_options(
-                    scratch,
-                    *overwrite,
-                    *no_space_check,
-                    *no_file_check,
-                    keys,
-                ),
+                options: restore_options(*overwrite, *no_space_check, *no_file_check, keys),
                 dry_run: *dry_run,
                 ..volume::restore::RestoreRequest::unit(unit, to)
             };
@@ -598,13 +582,10 @@ pub fn run(
             let request = volume::restore::RestoreRequest {
                 from: from.as_deref(),
                 version: *version,
-                options: restore_options(
-                    scratch,
-                    *overwrite,
-                    *no_space_check,
-                    *no_file_check,
-                    keys,
-                ),
+                options: volume::restore::RestoreOptions {
+                    scratch: scratch.as_ref().map(std::path::PathBuf::from),
+                    ..restore_options(*overwrite, *no_space_check, *no_file_check, keys)
+                },
                 ..volume::restore::RestoreRequest::file(unit, &file, to)
             };
             let report = volume::restore::restore(
@@ -646,7 +627,6 @@ pub fn run(
             to,
             units,
             device,
-            scratch,
             overwrite,
             no_space_check,
             no_file_check,
@@ -680,13 +660,7 @@ pub fn run(
             // known.
             let request = volume::restore::RestoreSetRequest {
                 from: label.as_deref(),
-                options: restore_options(
-                    scratch,
-                    *overwrite,
-                    *no_space_check,
-                    *no_file_check,
-                    keys,
-                ),
+                options: restore_options(*overwrite, *no_space_check, *no_file_check, keys),
                 fail_fast: *fail_fast,
                 dry_run: *dry_run,
                 ..volume::restore::RestoreSetRequest::new(set)
@@ -998,16 +972,16 @@ fn id_map_json(map: &[crate::idmap::IdRow]) -> serde_json::Value {
 }
 
 /// The [`volume::restore::RestoreOptions`] a restore command's own flags
-/// give, and the `--key` files it read first (ADR-0012 item 107).
+/// give, and the `--key` files it read first (ADR-0012 item 107);
+/// `restore file` adds its `--scratch`.
 fn restore_options(
-    scratch: &Option<String>,
     overwrite: bool,
     no_space_check: bool,
     no_file_check: bool,
     keys: Vec<crate::crypto::keys::KeyFile>,
 ) -> volume::restore::RestoreOptions {
     volume::restore::RestoreOptions {
-        scratch: scratch.as_ref().map(std::path::PathBuf::from),
+        scratch: None,
         overwrite,
         no_space_check,
         no_file_check,

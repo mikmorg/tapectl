@@ -12,6 +12,7 @@ pub(crate) use files::{slice_file_name, SLICE_SUFFIX};
 #[cfg(test)]
 mod plaintext_audit;
 pub mod release;
+mod reread;
 pub mod tar_report;
 #[cfg(test)]
 mod tar_stage_tests;
@@ -255,13 +256,16 @@ pub fn snapshot_create_detailed_reading(
                 |row| row.get(0),
             )?;
             tx.execute(
-                "INSERT INTO snapshots (unit_id, version, source_path, total_size, file_count)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO snapshots (unit_id, version, source_path, total_size, file_count,
+                                        taken_at, left_out_recorded)
+                 VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'), 1)",
                 params![unit.id, next_version, source_path, total_size, file_count],
             )?;
             let snapshot_id = tx.last_insert_rowid();
 
-            // What the patterns and the socket rule left out (#542).
+            // What the patterns and the socket rule left out (#542): all of
+            // it, which `left_out_recorded = 1` above states. Nothing else
+            // sets the two facts but a rebuild from a tape that states them.
             crate::db::snapshot_left_out::insert(&tx, snapshot_id, &left_out)?;
 
             // The version's file list (`db::files`, migration 030): each
@@ -970,22 +974,96 @@ pub(crate) fn stage_create_admitting(
             // Staging resumes by starting the unit over; everything this
             // run had written for it was just removed.
             if let TapectlError::Interrupted(at) = e {
-                let unit: String = conn
+                // Review 16 WP-10: the version is always named. A bare
+                // `stage create UNIT` takes only a version never staged, so
+                // after a stopped re-stage it refused; `--version N` stages
+                // this version again in both cases.
+                let (unit, version): (String, String) = conn
                     .query_row(
-                        "SELECT u.name FROM snapshots s JOIN units u ON u.id = s.unit_id
+                        "SELECT u.name, s.version FROM snapshots s JOIN units u ON u.id = s.unit_id
                          WHERE s.id = ?1",
                         params![snapshot_id],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get::<_, i64>(1)?.to_string())),
                     )
-                    .unwrap_or_else(|_| "<unit>".to_string());
-                return Err(TapectlError::Interrupted(format!(
-                    "stage create {unit}: {at}. The unfinished stage set was discarded; run \
-                     `tapectl stage create {unit}` to stage it again."
-                )));
+                    .unwrap_or_else(|_| ("<unit>".to_string(), "<N>".to_string()));
+                // At the staging-space question there is no stage set yet.
+                return Err(TapectlError::Interrupted(
+                    if stage_set_id_holder.get().is_some() {
+                        format!(
+                            "stage create {unit}: {at}. The unfinished stage set was discarded; \
+                             run `tapectl stage create {unit} --version {version}` to stage it \
+                             again."
+                        )
+                    } else {
+                        format!(
+                            "stage create {unit}: {at}. Nothing was staged; run `tapectl stage \
+                             create {unit} --version {version}` to stage it."
+                        )
+                    },
+                ));
             }
-            Err(e)
+            Err(older_snapshot_note(conn, snapshot_id, e))
         }
     }
+}
+
+/// Review 16 WP-7: a refusal that says "Take a new snapshot", or that a
+/// source file is missing, of a snapshot never staged that is not the unit's
+/// newest version in service. `snapshot create` answers "unchanged" there
+/// when that newest version already matches the source, and a bare `stage
+/// create` picks this older snapshot again, so the refusal also names the
+/// newer version and the delete that ends the loop. Every other error passes
+/// unchanged.
+///
+/// The newer version is the newest LIVE one (`created`, `staged`,
+/// `current`), the one `snapshot create` compares the source with
+/// ([`crate::unit::content_match::latest_live_snapshot`]): above a
+/// `reclaimable` or `purged` one alone, `snapshot create` does mint, and the
+/// refusal's own advice holds. What comes after the delete depends on that
+/// version: one still `created` is what `stage create` stages next, and one
+/// already staged leaves nothing to stage (review 16 S3).
+fn older_snapshot_note(conn: &Connection, snapshot_id: i64, err: TapectlError) -> TapectlError {
+    use rusqlite::OptionalExtension;
+    let TapectlError::Other(msg) = err else {
+        return err;
+    };
+    if !msg.contains("Take a new snapshot") && !msg.starts_with("source file missing") {
+        return TapectlError::Other(msg);
+    }
+    let newer: Option<(String, i64, i64, String)> = conn
+        .query_row(
+            "SELECT u.name, s.version, n.version, n.status
+               FROM snapshots s
+               JOIN units u ON u.id = s.unit_id
+               JOIN snapshots n ON n.unit_id = s.unit_id AND n.version > s.version
+                AND n.status IN ('created', 'staged', 'current')
+              WHERE s.id = ?1 AND s.status = 'created'
+              ORDER BY n.version DESC LIMIT 1",
+            params![snapshot_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .unwrap_or(None);
+    let Some((unit, version, newest, status)) = newer else {
+        return TapectlError::Other(msg);
+    };
+    let stop = if msg.ends_with('.') { "" } else { "." };
+    let word = crate::unit::shell_word(&unit);
+    let then = if status == "created" {
+        format!("`tapectl stage create {word}` then goes by v{newest}.")
+    } else {
+        format!(
+            "v{newest} is already staged, so nothing more is needed: after the delete a bare \
+             `stage create` no longer picks v{version}."
+        )
+    };
+    TapectlError::Other(format!(
+        "{msg}{stop} This is v{version} of \"{unit}\", an older snapshot that was never staged; \
+         the unit's newest version in service is v{newest} ({status}), and `snapshot create` \
+         makes no new version while the source still matches that one. v{version} can no \
+         longer be staged as it was recorded: delete it with `tapectl snapshot delete {word} \
+         --version {version}`. {then}"
+    ))
 }
 
 /// What a failed `stage_create` does with its stage set's files: removes
@@ -1022,6 +1100,176 @@ fn after_failed_stage(conn: &Connection, config: &Config, stage_set_id: i64, e: 
     }
 }
 
+/// The refusal of `stage_create_inner`'s first step (ADR-0005, issue #115).
+fn require_escrow(conn: &Connection) -> Result<()> {
+    if queries::escrow_public_key(conn)?.is_none() {
+        return Err(TapectlError::Other(
+            "no escrow recipient is registered — staged slices would be unrecoverable \
+             with the escrow key and volume write would refuse them (ADR-0005). \
+             Register one first: `tapectl key generate --escrow`, or adopt an existing \
+             public key with `tapectl key import --escrow escrow.pub`, where escrow.pub is \
+             what `age-keygen -y escrow.key > escrow.pub` writes from its secret (age 1.3 \
+             or later)"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The recipients a stage of `unit` begun now encrypts to: the active keys
+/// of the tenant the catalog gives the unit NOW (`tenant reassign` can move
+/// it while a stage waits for its turn) and of the operator, and the escrow
+/// key, each once. Refuses what no slice may be sealed to.
+fn recipients_of(conn: &Connection, unit: &models::Unit) -> Result<Vec<String>> {
+    Ok(sealed_to(conn, unit)?.recipients)
+}
+
+/// What a stage seals to ([`recipients_of`]), and the catalog's rows of the
+/// keys whose secrets may be on this host: all but the escrow key, whose
+/// secret is on paper (ADR-0005).
+struct SealedTo {
+    recipients: Vec<String>,
+    /// Each with its tenant's name.
+    keys: Vec<(models::EncryptionKey, String)>,
+}
+
+fn sealed_to(conn: &Connection, unit: &models::Unit) -> Result<SealedTo> {
+    let tenant_id: i64 = conn.query_row(
+        "SELECT tenant_id FROM units WHERE id = ?1",
+        params![unit.id],
+        |r| r.get(0),
+    )?;
+    let tenant_keys = queries::get_active_keys_for_tenant(conn, tenant_id)?;
+    // Refuse rather than silently encrypt operator-only: a tenant with zero
+    // active keys (e.g. an interrupted rotation, pre-H13 fix) would otherwise
+    // produce slices the tenant can never decrypt themselves.
+    if tenant_keys.is_empty() {
+        return Err(TapectlError::Other(format!(
+            "tenant for unit \"{}\" has no active keys — refusing to encrypt \
+             (the tenant could not decrypt its own data); run `tapectl key rotate` \
+             or restore the tenant's keys first",
+            unit.name
+        )));
+    }
+    let operator = queries::get_operator_tenant(conn)?
+        .ok_or_else(|| TapectlError::Other("no operator tenant".into()))?;
+    let operator_keys = queries::get_active_keys_for_tenant(conn, operator.id)?;
+    // ADR-0005: every recipient list gets the escrow public key appended (a
+    // no-op if it's already present; its absence is refused by the caller),
+    // and names each key once: a unit the operator tenant owns has the
+    // operator's keys in both halves of the chain (item 336, plan step 10).
+    let recipients = queries::recipient_list_with_escrow(
+        conn,
+        tenant_keys
+            .iter()
+            .chain(operator_keys.iter())
+            .map(|k| k.public_key.clone())
+            .collect(),
+    )?;
+    // Parse every recipient now, for the same reason: a malformed public key
+    // in the database would otherwise surface from the first slice's
+    // encryption, after tar had started. Post-quantum only (ADR-0012 items
+    // 336 and 337): an X25519 home is refused here by name, before a byte of
+    // its source is read. The encryptor itself is built per slice (age draws
+    // a fresh file key each time) through the same parse.
+    crate::crypto::recipient::check_write_recipients(&recipients)?;
+    let mut keys = Vec::new();
+    if tenant_id != operator.id {
+        let tenant = queries::get_tenant_by_id(conn, tenant_id)?
+            .ok_or_else(|| TapectlError::Other("tenant not found".into()))?;
+        keys.extend(tenant_keys.into_iter().map(|k| (k, tenant.name.clone())));
+    }
+    keys.extend(
+        operator_keys
+            .into_iter()
+            .map(|k| (k, operator.name.clone())),
+    );
+    Ok(SealedTo { recipients, keys })
+}
+
+/// What a stage says when the keys changed while it ran (C-3): it goes on
+/// with the recipients it began with, which its row records.
+const KEYS_CHANGED: &str =
+    "the keys changed while this was staged (key rotate or tenant reassign). It is sealed to the \
+     keys that were active when it began. Stage it again to seal it to the new ones.";
+
+/// What a stage says when this host has no file of a key its slices are
+/// sealed to: what was proved of them, and what was not. The escrow key is
+/// never named: its secret is never on a host.
+fn not_opened_note(label: &str, without: &[(String, Option<String>)]) -> Option<String> {
+    if without.is_empty() {
+        return None;
+    }
+    let keys = without
+        .iter()
+        .map(|(alias, why)| match why {
+            None => alias.clone(),
+            Some(why) => format!("{alias} (keys/{alias}.age.key cannot be read: {why})"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "NOTE: {label}: no key file on this host opened the slices for: {keys}. Every slice was \
+         decrypted and checked against its source; that these keys open it was not."
+    ))
+}
+
+/// Whether a stage of `unit` begun now would be sealed to other keys than
+/// `sealed_to`. Keys that now refuse a stage are other keys.
+fn keys_changed(conn: &Connection, unit: &models::Unit, sealed_to: &[String]) -> bool {
+    let set = |keys: &[String]| {
+        keys.iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    recipients_of(conn, unit).map_or(true, |now| set(&now) != set(sealed_to))
+}
+
+/// The refusal of a version whose source folder is not there, with the ways
+/// on: the folder back, or, for a unit whose folder is elsewhere now, a link
+/// to it from where the version was recorded; a version never staged can also
+/// be recorded again where the folder is.
+fn no_source_folder(unit: &models::Unit, snapshot: &models::Snapshot) -> String {
+    let word = crate::unit::shell_word(&unit.name);
+    let (v, source) = (snapshot.version, snapshot.source_path.as_str());
+    if !Path::new(source).is_absolute() {
+        return format!(
+            "unit \"{}\" v{v} cannot be staged: this catalog does not know its source folder \
+             {source}. Its files are on its tapes: tapectl restore unit {word} --version {v} \
+             --to <FOLDER>. Nothing was staged.",
+            unit.name
+        );
+    }
+    let elsewhere = unit
+        .current_path
+        .as_deref()
+        .filter(|p| *p != source && Path::new(p).is_dir());
+    let way_on = match elsewhere {
+        Some(now) => {
+            let again = match snapshot.status.as_str() {
+                "created" => format!(
+                    ", or drop v{v}, which was never staged, and record the folder where it is: \
+                     tapectl snapshot delete {word} --version {v}, then tapectl snapshot create \
+                     {word}"
+                ),
+                _ => String::new(),
+            };
+            format!(
+                "The unit's folder is {now} now. Make {source} a link to it and run this \
+                 again{again}."
+            )
+        }
+        None => "Put the folder back (or mount its disk) and run this again. If it is gone for \
+                 good, `tapectl audit` says what is left of the unit."
+            .to_string(),
+    };
+    format!(
+        "unit \"{}\" v{v} cannot be staged: its source folder {source} is not there. {way_on} \
+         Nothing was staged.",
+        unit.name
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stage_create_inner(
     conn: &Connection,
@@ -1049,60 +1297,17 @@ fn stage_create_inner(
     // that helper is also how `volume write` builds its ENVELOPE recipient
     // lists, and must keep working as a no-op for callers that are not
     // minting new ciphertext (issue #115's scope fence).
-    if queries::escrow_public_key(conn)?.is_none() {
-        return Err(TapectlError::Other(
-            "no escrow recipient is registered — staged slices would be unrecoverable \
-             with the escrow key and volume write would refuse them (ADR-0005). \
-             Register one first: `tapectl key generate --escrow`, or adopt an existing \
-             public key with `tapectl key import --escrow escrow.pub`, where escrow.pub is \
-             what `age-keygen -y escrow.key > escrow.pub` writes from its secret (age 1.3 \
-             or later)"
-                .into(),
-        ));
-    }
+    require_escrow(conn)?;
 
     let snapshot = get_snapshot(conn, snapshot_id)?;
     let unit = get_unit_for_snapshot(conn, &snapshot)?;
     // Issue #354 (c): the recipient list is a pure database read, so it is
     // built — and every refusal it can raise is raised — here, before the
-    // `stage_sets` INSERT and before tar, beside the escrow check above. It
-    // used to be built at the top of the encryption loop, after tar had
-    // archived the whole unit, so a tenant with no active keys cost a full
-    // tar run to discover.
-    let tenant_keys = queries::get_active_keys_for_tenant(conn, unit.tenant_id)?;
-    // Refuse rather than silently encrypt operator-only: a tenant with zero
-    // active keys (e.g. an interrupted rotation, pre-H13 fix) would otherwise
-    // produce slices the tenant can never decrypt themselves.
-    if tenant_keys.is_empty() {
-        return Err(TapectlError::Other(format!(
-            "tenant for unit \"{}\" has no active keys — refusing to encrypt \
-             (the tenant could not decrypt its own data); run `tapectl key rotate` \
-             or restore the tenant's keys first",
-            unit.name
-        )));
-    }
-    let operator = queries::get_operator_tenant(conn)?
-        .ok_or_else(|| TapectlError::Other("no operator tenant".into()))?;
-    let operator_keys = queries::get_active_keys_for_tenant(conn, operator.id)?;
-
-    let all_pubkeys: Vec<String> = tenant_keys
-        .iter()
-        .chain(operator_keys.iter())
-        .map(|k| k.public_key.clone())
-        .collect();
-    // ADR-0005: every recipient list gets the escrow public key appended
-    // (a no-op if it's already present; its absence was refused above), and
-    // names each key once: a unit the operator tenant owns has the
-    // operator's keys in both halves of the chain above (item 336, plan
-    // step 10).
-    let all_pubkeys = queries::recipient_list_with_escrow(conn, all_pubkeys)?;
-    // Parse every recipient now, for the same reason: a malformed public key
-    // in the database would otherwise surface from the first slice's
-    // encryption, after tar had started. Post-quantum only (ADR-0012 items
-    // 336 and 337): an X25519 home is refused here by name, before a byte of
-    // its source is read. The encryptor itself is built per slice (age draws
-    // a fresh file key each time) through the same parse.
-    crate::crypto::recipient::check_write_recipients(&all_pubkeys)?;
+    // `stage_sets` INSERT and before tar, beside the escrow check above. The
+    // list this stage encrypts to is read again as its row is inserted.
+    // With them, each key's file on this host: one that is another key's is
+    // refused here, before a byte of the source is read.
+    crate::crypto::keys::secrets_here(&sealed_to(conn, &unit)?.keys, &paths.keys_dir)?;
 
     // Where this stage reads the unit's files: the recorded folder, or its
     // counterpart in the run's snapshot of the collection root (ADR-0012
@@ -1115,6 +1320,9 @@ fn stage_create_inner(
             "unit \"{}\" ({}) has no folder in the snapshot: {read_root} is not a directory",
             unit.name, snapshot.source_path
         )));
+    }
+    if !Path::new(&read_root).is_dir() {
+        return Err(TapectlError::Other(no_source_folder(&unit, &snapshot)));
     }
     check_file_list_complete(conn, &snapshot, &unit.name)?;
     // Resolve policy (dotfile > archive_set > defaults) — issue #47/#48:
@@ -1193,7 +1401,8 @@ fn stage_create_inner(
     // #542: what the version left out is said here too, so a file on no tape
     // is never silent.
     let left_out = crate::db::snapshot_left_out::load(conn, snapshot_id)?;
-    write_left_out(notices, &unit.name, snapshot.version, &left_out);
+    let whole_list = crate::db::snapshot_left_out::is_whole(conn, snapshot_id)?;
+    write_left_out(notices, &unit.name, snapshot.version, &left_out, whole_list);
 
     // Issue #354: the staging directory is usable, and big enough or the
     // operator agreed to try, or the stage is refused here — before the
@@ -1263,19 +1472,51 @@ fn stage_create_inner(
     // Issue #368: other stages may hold the catalog meanwhile, so the whole
     // sequence is retried under the busy policy (#377); an attempt that
     // fails rolls back and drops its lock.
-    let (stage_set_id, stage_lock) = busy::retry(BusyPolicy::DEFAULT, "the new stage set", || {
+    //
+    // Review 16 CP-1: the staging directory is read first, under the
+    // admission lock and outside the transaction, for the highest stage set
+    // id any name in it carries. The new id is above that too
+    // ([`highest_stage_set_id_named_in`]).
+    let named_on_disk = highest_stage_set_id_named_in(staging_dir)?;
+    //
+    // C-3: the recipients are read again in the transaction that inserts the
+    // row, and recorded in it, so a `key rotate` or `tenant reassign` either
+    // came first, and its keys are used, or finds this row and names it
+    // (`policy::tenancy::staged_sets_sealed_to`).
+    let record = || {
         let insert_tx = busy::immediate_tx(conn)?;
-        let stage_set_id =
-            insert_stage_set(&insert_tx, snapshot_id, resolved.slice_size, &compression)?;
+        let SealedTo { recipients, keys } = sealed_to(&insert_tx, &unit)?;
+        let secrets = crate::crypto::keys::secrets_here(&keys, &paths.keys_dir)?;
+        let stage_set_id = insert_stage_set(
+            &insert_tx,
+            snapshot_id,
+            resolved.slice_size,
+            &compression,
+            named_on_disk,
+            &recipients,
+        )?;
         let stage_lock = lock::acquire(&paths.db_file, stage_set_id)?;
         insert_tx.commit()?;
-        Ok((stage_set_id, stage_lock))
-    })?;
+        Ok((stage_set_id, stage_lock, recipients, secrets))
+    };
+    let (stage_set_id, stage_lock, recipients, secrets) =
+        busy::retry(BusyPolicy::DEFAULT, "the new stage set", record)?;
     stage_set_id_holder.set(Some(stage_set_id));
     lock_holder.set(Some(stage_lock));
     // The stage set is committed and locked: the next stage to be admitted
     // sees it.
     drop(admission);
+    // Every slice is read back before it is kept, and its header proved with
+    // each secret file of this host (`staging::reread`).
+    let decrypt_proof = serde_json::to_string(
+        &secrets
+            .held
+            .iter()
+            .map(|k| k.public_key.as_str())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let staging = staging.opened_by(secrets.held);
 
     // Step 2: the source against the snapshot, by metadata alone (issue
     // #364): a missing file or one at another size refuses before tar. The
@@ -1301,11 +1542,6 @@ fn stage_create_inner(
     // derivation must move in lockstep with this — both go through
     // `archive_base_name`.
     let archive_base = archive_base_name(&unit.uuid, snapshot.version, stage_set_id);
-
-    // fingerprint == public_key by construction for every key in this system
-    // (see crypto::keys::generate_keypair and `key import`), so the recorded
-    // fingerprints are exactly the (now escrow-augmented) recipient list.
-    let key_fingerprints = all_pubkeys.clone();
 
     // Step 4: tar, its stream checked as it passes, cut into slices of whole
     // members, each packed alone when the staging is compressed and
@@ -1342,7 +1578,7 @@ fn stage_create_inner(
     // #601: each slice's cut is packed and encrypted on a thread of its own,
     // and its file written and synced on another, while this thread reads,
     // checks and cuts the stream; the slices are recorded here, in order.
-    let encrypting = archive::Encrypting::new(&staging, &archive_base, &all_pubkeys, packing);
+    let encrypting = archive::Encrypting::new(&staging, &archive_base, &recipients, packing);
     // tar's own report keeps the folder it ran in beside its command (issue
     // #455: the one place the operator sees what tar read, a snapshot's copy
     // of the folder included); `stage_sets.tar_command` names no folder.
@@ -1560,14 +1796,16 @@ fn stage_create_inner(
 
         tx.execute(
             "UPDATE stage_sets SET status = 'staged', num_slices = ?1, stream_bytes = ?2,
-             total_encrypted_size = ?3, key_fingerprints = ?4, staged_at = datetime('now')
-             WHERE id = ?5",
+             total_encrypted_size = ?3, staged_at = datetime('now'), tapectl_version = ?5,
+             decrypt_proof = ?6
+             WHERE id = ?4",
             params![
                 totals.slices as i64,
                 finished.stream_bytes as i64,
                 totals.encrypted,
-                serde_json::to_string(&key_fingerprints).unwrap(),
                 stage_set_id,
+                crate::build_info::PKG_VERSION,
+                decrypt_proof,
             ],
         )?;
 
@@ -1626,8 +1864,18 @@ fn stage_create_inner(
     // the set, as the phase timings' is, and the command succeeds (the write
     // family's `unfinished_after_seal` shape, item 33).
     let label = format!("{} v{}", unit.name, snapshot.version);
+    if let Some(note) = not_opened_note(&label, &secrets.without) {
+        let _ = writeln!(notices, "{note}");
+    }
+    let changed = keys_changed(conn, &unit, &recipients);
+    if changed {
+        let _ = writeln!(notices, "NOTE: {label}: {KEYS_CHANGED}");
+    }
     let report = generate_stage_report(conn, stage_set_id, &unit, &snapshot, &tenant).and_then(
         |mut report| {
+            if changed {
+                report.push_str(&format!("\nNOTE: {KEYS_CHANGED}\n"));
+            }
             report.push_str(&render_phase_timings(&timings));
             write_stage_report(paths, stage_set_id, &report)
         },
@@ -1685,6 +1933,15 @@ const STAGE_SET_HIGH_WATER: &str = "stage_set_id_high_water";
 /// (a migration), so the highest id ever issued is kept in `meta` instead
 /// and the new id is one above both it and the table's own maximum.
 ///
+/// Nor is it one a file in the staging directory is named for
+/// (`named_on_disk`, [`highest_stage_set_id_named_in`]; review 16 CP-1): the
+/// mark and the table are the CATALOG's memory, and `db import` puts an
+/// older catalog in its place, whose mark is lower than ids the replaced
+/// catalog handed out and whose files are still in staging.
+///
+/// `recipients` is what its slices will be encrypted to, recorded as the
+/// stage begins.
+///
 /// Call it inside the transaction that inserts the row: that transaction is
 /// IMMEDIATE, so the write lock serialises two stages reading the mark.
 fn insert_stage_set(
@@ -1692,6 +1949,8 @@ fn insert_stage_set(
     snapshot_id: i64,
     slice_size: i64,
     compression: &str,
+    named_on_disk: i64,
+    recipients: &[String],
 ) -> Result<i64> {
     use rusqlite::OptionalExtension;
     let marked: i64 = tx
@@ -1706,11 +1965,33 @@ fn insert_stage_set(
     let held: i64 = tx.query_row("SELECT COALESCE(MAX(id), 0) FROM stage_sets", [], |row| {
         row.get(0)
     })?;
-    let id = marked.max(held) + 1;
+    // Checked: the mark is stored, so an id with nothing above it would stop
+    // every later stage, and an unchecked sum would do it by a panic.
+    let id = marked
+        .max(held)
+        .max(named_on_disk)
+        .checked_add(1)
+        .ok_or_else(|| {
+            TapectlError::Other(format!(
+                "stage create refused: this catalog has handed out stage set id {}, the last \
+                 there is, so no id is left for a new stage set. Nothing was staged.",
+                i64::MAX
+            ))
+        })?;
     tx.execute(
-        "INSERT INTO stage_sets (id, snapshot_id, slice_size, compression, encrypted)
-         VALUES (?1, ?2, ?3, ?4, 1)",
-        params![id, snapshot_id, slice_size, compression],
+        // fingerprint == public_key by construction for every key in this
+        // system (see crypto::keys::generate_keypair and `key import`), so
+        // the recorded fingerprints are exactly the recipient list.
+        "INSERT INTO stage_sets (id, snapshot_id, slice_size, compression, encrypted,
+                                 key_fingerprints)
+         VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+        params![
+            id,
+            snapshot_id,
+            slice_size,
+            compression,
+            serde_json::to_string(recipients).unwrap()
+        ],
     )?;
     tx.execute(
         "INSERT INTO meta (key, value) VALUES (?1, ?2)
@@ -1718,6 +1999,79 @@ fn insert_stage_set(
         params![STAGE_SET_HIGH_WATER, id.to_string()],
     )?;
     Ok(id)
+}
+
+/// The highest stage set id that any slice's name in `staging_dir` carries, 0
+/// when none does (review 16 CP-1, the CTO's ruling of 2026-12-22).
+///
+/// A staged slice is `{unit}_v{version}_s{id}.{n}.tar.age`
+/// ([`archive_base_name`], [`files::slice_file_name`]), and everything that
+/// removes a set's files finds them by the set's name up to its first dot:
+/// a failed stage's cleanup ([`cleanup_failed_stage_set`]) and `stage
+/// clean`'s three passes (a failed set, a released set, a cleaned set's
+/// leftover ciphertext). Each is right only while no file of another set
+/// wears that name, which the catalog alone cannot promise: a catalog put
+/// back from an older backup (`db import`) has forgotten the ids handed out
+/// since, and the slices staged under them are still here, some of them the
+/// only staged copy of their content. So the name every one of those passes
+/// matches is read here, for every unit, and a new stage set's id is above
+/// all of them: it then shares its name with no file already in staging,
+/// and none of those passes can reach a file of another catalog's making.
+///
+/// Read before the IMMEDIATE transaction that inserts the row, under the
+/// admission lock, which every `stage create` takes once its staging
+/// directory is there and holds until its stage set is committed. A stage
+/// writes its first slice after that commit, so a name another stage puts
+/// here in between carries an id its committed set already holds, and the
+/// table's own highest id covers it.
+///
+/// The directory exists ([`files::StagingDir::prepare`] made it), so a
+/// directory that cannot be read is an error: an id chosen without it could
+/// be one a file is named for. An id that is not a number, or above
+/// [`HIGHEST_NAMED_STAGE_SET_ID`], is another program's name and is passed
+/// over.
+fn highest_stage_set_id_named_in(staging_dir: &Path) -> Result<i64> {
+    let unread = |e| staging_io_error("cannot read staging directory", staging_dir, e);
+    let mut highest = 0;
+    for entry in fs::read_dir(staging_dir).map_err(unread)? {
+        let name = entry.map_err(unread)?.file_name();
+        if let Some(id) = stage_set_id_in_name(&name.to_string_lossy()) {
+            highest = highest.max(id);
+        }
+    }
+    Ok(highest)
+}
+
+/// The highest id read from a file's name. The id a name carries becomes
+/// the catalog's stored mark, and ids only grow from it by one a stage: a
+/// name near the end of the range would leave no id for the stages after it,
+/// for good. No catalog reaches half the range, so a name above it is not a
+/// set's, and no set will ever be given its id and find the file by it.
+const HIGHEST_NAMED_STAGE_SET_ID: i64 = i64::MAX / 2;
+
+/// The stage set id in a staged slice's file name,
+/// `{unit}_v{version}_s{id}.….tar.age`: the name's part before its first dot
+/// is the set's ([`archive_base_name`]), and ends in `_v`, a number, `_s` and
+/// the id.
+///
+/// Not narrower than that (twelve hex digits for the unit, say): a unit's
+/// uuid is whatever its dotfile or its tape gave, [`archive_base_name`]
+/// takes it as it is, and a name the passes that remove a set's files would
+/// match must be read here.
+fn stage_set_id_in_name(name: &str) -> Option<i64> {
+    let (base, rest) = name.split_once('.')?;
+    if !format!(".{rest}").ends_with(files::SLICE_SUFFIX) {
+        return None;
+    }
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (unit_and_version, id) = base.rsplit_once("_s")?;
+    let (_, version) = unit_and_version.rsplit_once("_v")?;
+    if !number(version) || !number(id) {
+        return None;
+    }
+    id.parse::<i64>()
+        .ok()
+        .filter(|id| *id <= HIGHEST_NAMED_STAGE_SET_ID)
 }
 
 /// Record one encrypted slice: its `stage_slices` row (issue #377). The
@@ -1803,13 +2157,22 @@ fn stopped_archiving(source: &str) -> String {
 
 /// The refusal of a stream that broke one of §3.2's rules, or that could
 /// not be read, with tar's own exit beside it when tar did not exit 0.
+///
+/// What tar said comes first when it said anything (review 17 IO-4): tar
+/// goes on without a listed file it cannot open, the reader refuses the
+/// member after it and closes the pipe, and tar dies of SIGPIPE. The
+/// refusal's own rule is then true and beside the point; the one line that
+/// names the file and the reason is tar's. Quoted bounded and with nothing
+/// a terminal would act on ([`crate::tar::Stderr::quoted`]); the whole of
+/// it is in the catalog's tar report.
 fn stream_refused(
     unit: &str,
     e: crate::tar::StreamError,
     finish: Option<&crate::tar::TarFinish>,
 ) -> TapectlError {
     // tar that died of SIGPIPE was stopped by this refusal closing the pipe,
-    // not a failure of its own (#591 1-3): it is not blamed.
+    // not a failure of its own (#591 1-3): its exit is not blamed. What it
+    // wrote before that is still what it found.
     const SIGPIPE: i32 = 13;
     let sigpipe = matches!(
         finish,
@@ -1818,23 +2181,43 @@ fn stream_refused(
             ..
         })
     );
-    let tar_said = match finish {
-        Some(f) if !f.is_clean() && !sigpipe => format!(
-            " tar exited {}: {}",
+    let unclean = finish.filter(|f| !f.is_clean());
+    let exited = match unclean {
+        Some(f) if !sigpipe => format!(
+            " tar exited {}.",
             f.code()
                 .map_or_else(|| "by a signal".to_string(), |c| c.to_string()),
-            f.stderr().text().trim()
         ),
         _ => String::new(),
     };
-    match e {
-        crate::tar::StreamError::Refused(r) => TapectlError::Other(format!(
-            "unit \"{unit}\" is not staged: {r}.{tar_said} The stream's checks are tapectl's \
+    let said = unclean.and_then(|f| f.stderr().quoted());
+    match (e, said) {
+        (crate::tar::StreamError::Sink(e), _) => e,
+        (crate::tar::StreamError::Refused(r), Some(said)) => {
+            let why = match r.rule {
+                crate::tar::stream::Rule::NotNextEntry | crate::tar::stream::Rule::NeverSeen => {
+                    "tar goes on without a file it cannot read, and the stream then lacks a \
+                     listed entry. "
+                }
+                _ => "",
+            };
+            TapectlError::Other(format!(
+                "unit \"{unit}\" is not staged: tar reported a problem of its own before its \
+                 stream was refused. tar said:\n{said}{why}The refusal: {r}.{exited} The \
+                 stream's checks are tapectl's proof of what reaches tape \
+                 (volume-format-v3.md §3.2); nothing was staged."
+            ))
+        }
+        (crate::tar::StreamError::Refused(r), None) => TapectlError::Other(format!(
+            "unit \"{unit}\" is not staged: {r}.{exited} The stream's checks are tapectl's \
              proof of what reaches tape (volume-format-v3.md §3.2); nothing was staged."
         )),
-        crate::tar::StreamError::Sink(e) => e,
-        crate::tar::StreamError::Io(e) => TapectlError::Other(format!(
-            "unit \"{unit}\" is not staged: reading tar's stream failed: {e}.{tar_said} \
+        (crate::tar::StreamError::Io(e), Some(said)) => TapectlError::Other(format!(
+            "unit \"{unit}\" is not staged: reading tar's stream failed: {e}.{exited} tar \
+             said:\n{said}Nothing was staged."
+        )),
+        (crate::tar::StreamError::Io(e), None) => TapectlError::Other(format!(
+            "unit \"{unit}\" is not staged: reading tar's stream failed: {e}.{exited} \
              Nothing was staged."
         )),
     }
@@ -1867,15 +2250,24 @@ const LEFT_OUT_NAMED: usize = 20;
 
 /// #542: the lines naming what the version's snapshot left out (a pattern's
 /// match, or a socket), as `snapshot create` names them; nothing when
-/// nothing was. Names are escaped as the index escapes them.
+/// nothing was, and one line saying so when `recorded` is false: the
+/// catalog does not know (a version a rebuild made, or one snapshotted
+/// before 2.5.0 with no row). Names are escaped as the index escapes them.
 fn write_left_out(
     notices: &mut dyn Write,
     unit: &str,
     version: i64,
     rows: &[crate::db::snapshot_left_out::LeftOut],
+    recorded: bool,
 ) {
     use crate::db::snapshot_left_out::Reason;
     if rows.is_empty() {
+        if !recorded {
+            let _ = writeln!(
+                notices,
+                "unit \"{unit}\" v{version}: what its snapshot left out is not recorded"
+            );
+        }
         return;
     }
     let mut out = format!(
@@ -2638,6 +3030,34 @@ pub(crate) fn staging_free_bytes(dir: &Path) -> std::result::Result<u64, nix::Er
 /// same parse earlier, over its whole recipient set, through
 /// `crypto::recipient::check_write_recipients`.
 pub(crate) fn build_encryptor(pubkey_strings: &[String]) -> Result<age::Encryptor> {
+    let recipients = write_recipients(pubkey_strings)?;
+    encryptor_over(recipients.iter().map(|r| r as &dyn age::Recipient))
+}
+
+/// [`build_encryptor`] for a staged slice, with the file key age drew for
+/// it, which reads the slice back (`staging::reread`). The header is the one
+/// `build_encryptor` makes.
+pub(crate) fn build_noting_encryptor(
+    pubkey_strings: &[String],
+) -> Result<(age::Encryptor, crate::crypto::sealing::NotedKey)> {
+    let recipients = write_recipients(pubkey_strings)?;
+    let Some((first, rest)) = recipients.split_first() else {
+        return Err(TapectlError::Encryption(
+            "failed to create encryptor: no recipients".into(),
+        ));
+    };
+    let noting = crate::crypto::sealing::Noting::new(first);
+    let encryptor = encryptor_over(
+        std::iter::once(&noting as &dyn age::Recipient)
+            .chain(rest.iter().map(|r| r as &dyn age::Recipient)),
+    )?;
+    let key = noting.into_key().ok_or_else(|| {
+        TapectlError::Encryption("failed to create encryptor: no file key was drawn".into())
+    })?;
+    Ok((encryptor, key))
+}
+
+fn write_recipients(pubkey_strings: &[String]) -> Result<Vec<age::pq::Recipient>> {
     let recipients: Vec<age::pq::Recipient> = pubkey_strings
         .iter()
         .map(|k| crate::crypto::recipient::parse_home_recipient(k, "a key of this home"))
@@ -2649,18 +3069,14 @@ pub(crate) fn build_encryptor(pubkey_strings: &[String]) -> Result<age::Encrypto
             limit: crate::crypto::recipient::MAX_RECIPIENTS,
         });
     }
+    Ok(recipients)
+}
 
-    let recipient_refs: Vec<Box<dyn age::Recipient + Send>> = recipients
-        .into_iter()
-        .map(|r| Box::new(r) as Box<dyn age::Recipient + Send>)
-        .collect();
-
-    age::Encryptor::with_recipients(
-        recipient_refs
-            .iter()
-            .map(|r| r.as_ref() as &dyn age::Recipient),
-    )
-    .map_err(|e| TapectlError::Encryption(format!("failed to create encryptor: {e}")))
+fn encryptor_over<'a>(
+    recipients: impl Iterator<Item = &'a dyn age::Recipient>,
+) -> Result<age::Encryptor> {
+    age::Encryptor::with_recipients(recipients)
+        .map_err(|e| TapectlError::Encryption(format!("failed to create encryptor: {e}")))
 }
 
 /// Whole-buffer age encryption: holds the full plaintext AND full ciphertext
@@ -3312,7 +3728,7 @@ fn count_under(dir: &Path) -> (i64, i64) {
 /// and each socket. Sockets are left out of every unit, pattern or none.
 fn walk_directory_reporting(path: &str, global_excludes: &[String]) -> Result<Walk> {
     use crate::db::snapshot_left_out::{LeftOut, Reason};
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::os::unix::fs::FileTypeExt;
     use walkdir::WalkDir;
 
     let base = Path::new(path);
@@ -3428,10 +3844,8 @@ fn walk_directory_reporting(path: &str, global_excludes: &[String]) -> Result<Wa
         // falsely flagging every symlink-containing unit as perpetually
         // dirty. Only `total_size` below excludes it (see that comment).
         let size = if is_dir { 0 } else { meta.len() as i64 };
-        // Whole seconds, as the walk has always recorded them (and as
-        // `collection::fingerprint`'s walk does), so a version recorded
-        // before migration 030 and a fresh walk still compare equal.
-        let mtime_ns = crate::db::files::mtime_ns_from_secs(meta.mtime());
+        // As `collection::fingerprint`'s walk reads it.
+        let mtime_ns = crate::db::files::mtime_ns_of(&meta);
 
         // Classify by filesystem type (issue #33/H7) via entry.file_type(),
         // which — under WalkDir::follow_links(false), already set above —
@@ -3448,13 +3862,10 @@ fn walk_directory_reporting(path: &str, global_excludes: &[String]) -> Result<Wa
             // Never followed: the target may not exist (a broken symlink
             // is still recorded, not an error) and reading the link
             // itself — unlike opening a FIFO — never risks blocking.
-            let target = fs::read_link(entry.path()).map_err(|e| {
+            let target = validate::link_target(entry.path()).map_err(|e| {
                 TapectlError::Other(format!("cannot read symlink target: {rel_path} ({e})"))
             })?;
-            (
-                "symlink",
-                Some(crate::volume::index::escape_os(target.as_os_str()).into_owned()),
-            )
+            ("symlink", Some(target))
         } else if ft.is_file() {
             ("regular", None)
         } else {
@@ -3742,7 +4153,7 @@ mod tests {
             })
             .collect();
         let mut out = Vec::new();
-        write_left_out(&mut out, "u", 2, &rows);
+        write_left_out(&mut out, "u", 2, &rows, true);
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("and 5 more left out"), "{text}");
         assert!(!text.contains("snapshot create"), "{text}");
@@ -3902,6 +4313,128 @@ mod tests {
         assert!(!piped.contains("tar exited"), "{piped}");
         let killed = stream_refused("u", refusal(), Some(&died(9))).to_string();
         assert!(killed.contains("tar exited by a signal"), "{killed}");
+    }
+
+    /// Review 17 IO-4. tar skips a listed file it cannot open and goes on;
+    /// the reader refuses the next member and closes the pipe; tar dies of
+    /// SIGPIPE. What tar wrote before that is the only line naming the
+    /// cause, and the refusal leads with it: bounded, and with nothing a
+    /// terminal would act on. The SIGPIPE itself is still not tar's fault.
+    #[test]
+    fn a_refusal_carries_what_tar_said_before_it_was_stopped() {
+        let refusal = || {
+            crate::tar::StreamError::Refused(crate::tar::stream::Refusal {
+                rule: crate::tar::stream::Rule::NotNextEntry,
+                path: Some("zbig".into()),
+                offset: 11264,
+                detail: "the member is `f` \"./zbig\"; the list's next entry is `f` \"mode000\""
+                    .into(),
+            })
+        };
+        let died =
+            |code: Option<i32>, signal: Option<i32>, said: &[u8]| crate::tar::TarFinish::Failed {
+                code,
+                signal,
+                stderr: crate::tar::Stderr {
+                    kept: said.to_vec(),
+                    dropped: 0,
+                },
+            };
+        let cannot_open = b"/usr/bin/tar: ./mode000: Cannot open: Permission denied\n";
+
+        let piped = stream_refused("u", refusal(), Some(&died(None, Some(13), cannot_open)));
+        let piped = piped.to_string();
+        let tar_line = piped
+            .find("tar said:\n/usr/bin/tar: ./mode000: Cannot open: Permission denied\n")
+            .unwrap_or_else(|| panic!("tar's own line, on a line of its own: {piped}"));
+        let rule = piped
+            .find("a member is not the next entry of the list")
+            .unwrap_or_else(|| panic!("the refusal's rule is still there: {piped}"));
+        assert!(tar_line < rule, "tar's words come first: {piped}");
+        assert!(piped.contains("is refused at byte 11264"), "{piped}");
+        assert!(piped.contains("nothing was staged"), "{piped}");
+        assert!(!piped.contains("tar exited"), "{piped}");
+
+        // A tar that failed on its own says the same, and how it ended.
+        let own = stream_refused("u", refusal(), Some(&died(Some(2), None, cannot_open)));
+        let own = own.to_string();
+        assert!(
+            own.contains("tar said:\n/usr/bin/tar: ./mode000: Cannot open: Permission denied\n")
+                && own.contains("tar exited 2"),
+            "{own}"
+        );
+
+        // Bounded: the first lines, and how many more there were.
+        let many: Vec<u8> = (0..40)
+            .flat_map(|n| format!("tar: ./f{n:02}: Cannot open: Permission denied\n").into_bytes())
+            .collect();
+        let bounded = stream_refused("u", refusal(), Some(&died(None, Some(13), &many)));
+        let bounded = bounded.to_string();
+        assert!(
+            bounded.contains("./f00:") && bounded.contains("./f04:"),
+            "{bounded}"
+        );
+        assert!(!bounded.contains("./f05:"), "{bounded}");
+        assert!(bounded.contains("35 more lines"), "{bounded}");
+
+        // Sanitised: a control character or a byte outside UTF-8 is shown,
+        // never sent to the terminal, and one line stays one line.
+        let odd = b"tar: ./a\x1b[2Jb\xffc\rd: Cannot open: Permission denied\n";
+        let shown = stream_refused("u", refusal(), Some(&died(None, Some(13), odd))).to_string();
+        assert!(
+            shown.contains("tar: ./a\\x1B[2Jb\\xFFc\\x0Dd: Cannot open: Permission denied\n"),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains('\u{1b}') && !shown.contains('\r'),
+            "{shown}"
+        );
+    }
+
+    /// Review 17 IO-4, through the real tar: a file tar cannot open, in a
+    /// unit too large for tar to have finished when the reader refuses the
+    /// member after it. The refusal names the file and tar's reason. As any
+    /// user but root: root opens a mode-000 file.
+    #[test]
+    fn a_file_tar_cannot_open_is_named_in_the_refusal_with_tars_reason() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            eprintln!("SKIPPED: root opens a mode-000 file, so tar never fails here");
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        fs::write(src.join("a1"), b"readable").unwrap();
+        let locked = src.join("mode000");
+        fs::write(&locked, b"no one may read this").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::write(src.join("zbig"), noise(4 << 20)).unwrap();
+        let snap_id = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+
+        let result = stage_create(&conn, &paths, &config, snap_id, false);
+        // So the temporary directory can be removed whatever follows.
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
+        let msg = result
+            .expect_err("a file tar cannot open refuses the stage")
+            .to_string();
+        assert!(
+            msg.contains("mode000: Cannot open: Permission denied"),
+            "tar's own line names the file and the reason: {msg}"
+        );
+        assert!(msg.contains("tar said:"), "{msg}");
+        assert!(
+            msg.contains("unit \"unit1\" is not staged") && msg.contains("nothing was staged"),
+            "positive control: it is the stream's refusal: {msg}"
+        );
+        let stderr: Vec<u8> = conn
+            .query_row("SELECT tar_stderr FROM tar_create_reports", [], |r| {
+                r.get(0)
+            })
+            .expect("one tar report row");
+        assert!(
+            String::from_utf8_lossy(&stderr).contains("mode000: Cannot open"),
+            "positive control: tar said it, and the catalog kept it"
+        );
     }
 
     #[test]
@@ -5328,6 +5861,389 @@ mod tests {
         assert_eq!(status, "staged");
     }
 
+    /// `key rotate` of alice, as the command runs it, on a connection of its
+    /// own to the same home.
+    fn rotate_alice(paths: &TapectlPaths) {
+        let other = crate::db::open(&paths.db_file).unwrap();
+        crate::cli::key::run(
+            &other,
+            paths,
+            &crate::cli::key::KeyCommands::Rotate {
+                tenant: "alice".into(),
+            },
+            crate::cli::Globals::default(),
+        )
+        .unwrap();
+    }
+
+    fn recorded_recipients(conn: &Connection, stage_set_id: i64) -> Vec<String> {
+        let list: String = conn
+            .query_row(
+                "SELECT key_fingerprints FROM stage_sets WHERE id = ?1",
+                params![stage_set_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&list).unwrap()
+    }
+
+    fn active_keys_of_alice(conn: &Connection) -> Vec<String> {
+        let alice = queries::get_tenant_by_name(conn, "alice").unwrap().unwrap();
+        queries::get_active_keys_for_tenant(conn, alice.id)
+            .unwrap()
+            .into_iter()
+            .map(|k| k.public_key)
+            .collect()
+    }
+
+    /// C-3: a staging records its recipients as it begins, so one that is
+    /// running is named by the reading `key rotate` and `tenant reassign`
+    /// print, before it has a slice too, as what it is.
+    #[test]
+    fn key_rotate_names_a_staging_that_is_running() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        write_dense_file(&src.join("a.bin"), 64 * 1024);
+        let snap_id = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        let keys = active_keys_of_alice(&conn);
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (say, db) = (seen.clone(), paths.db_file.clone());
+        failpoint::on(failpoint::AFTER_TAR, move || {
+            let other = crate::db::open(&db).unwrap();
+            // As it is before its first slice is recorded.
+            other.execute("DELETE FROM stage_slices", []).unwrap();
+            let sets = crate::policy::tenancy::staged_sets_sealed_to(&other, &keys).unwrap();
+            say.borrow_mut().extend(
+                crate::policy::tenancy::staged_sets_lines(
+                    &other,
+                    &sets,
+                    "encrypted to the keys just retired",
+                )
+                .unwrap(),
+            );
+        });
+        let _ = stage_create_reporting(&conn, &paths, &config, snap_id, false, &mut Vec::new());
+        let text = seen.borrow().join("\n");
+        assert!(text.contains("1 set being staged now"), "{text}");
+        assert!(text.contains("unit1 v1"), "{text}");
+        assert!(!text.contains("still staged"), "{text}");
+    }
+
+    /// A source folder that is not there is refused before a stage set is
+    /// made, by name and with the ways on: put it back, or, moved, a link to
+    /// it from where the version was recorded, which stages.
+    #[test]
+    fn a_missing_source_folder_is_named_with_the_ways_on() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        write_dense_file(&src.join("a.bin"), 64 * 1024);
+        let snap_id = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        let away = tmp.path().join("away");
+        fs::rename(&src, &away).unwrap();
+        let stage =
+            || stage_create_reporting(&conn, &paths, &config, snap_id, false, &mut Vec::new());
+        let sets = || -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM stage_sets", [], |r| r.get(0))
+                .unwrap()
+        };
+        let folder = src.to_str().unwrap();
+
+        let said = stage().unwrap_err().to_string();
+        assert!(
+            said.contains(&format!("its source folder {folder} is not there."))
+                && said.contains("Put the folder back (or mount its disk) and run this again")
+                && !said.contains("IO error"),
+            "{said}"
+        );
+        assert_eq!(sets(), 0, "refused before a stage set is made");
+
+        conn.execute("UPDATE units SET current_path = ?1", [away.to_str()])
+            .unwrap();
+        let said = stage().unwrap_err().to_string();
+        assert!(
+            said.contains(&format!("The unit's folder is {} now.", away.display()))
+                && said.contains(&format!("Make {folder} a link to it"))
+                && said.contains("tapectl snapshot delete unit1 --version 1"),
+            "{said}"
+        );
+        std::os::unix::fs::symlink(&away, &src).unwrap();
+        stage().expect("the link is followed");
+        assert_eq!(sets(), 1);
+
+        fs::remove_file(&src).unwrap();
+        conn.execute(
+            "UPDATE snapshots SET source_path = '(unknown: this tape''s catalog.db has no row)'",
+            [],
+        )
+        .unwrap();
+        let said = stage().unwrap_err().to_string();
+        assert!(
+            said.contains("does not know its source folder (unknown: ")
+                && said.contains("tapectl restore unit unit1 --version 1 --to <FOLDER>"),
+            "{said}"
+        );
+    }
+
+    /// `key rotate` and `tenant reassign` name `stage clean` for a staged set
+    /// only while its version can be staged again: the unit active, its
+    /// folder there and its files as recorded. Otherwise the slices may be
+    /// the only copy, and the words are to write them as they are. A running
+    /// staging the same. Nothing is changed by the look.
+    #[test]
+    fn a_staged_set_whose_source_is_gone_is_to_be_written_never_cleaned() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        fs::create_dir_all(src.join("empty")).unwrap();
+        std::os::unix::fs::symlink("nowhere", src.join("link")).unwrap();
+        write_dense_file(&src.join("a.bin"), 64 * 1024);
+        let snap_id = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        stage_create_reporting(&conn, &paths, &config, snap_id, false, &mut Vec::new()).unwrap();
+        let keys = active_keys_of_alice(&conn);
+        let said = || {
+            let sets = crate::policy::tenancy::staged_sets_sealed_to(&conn, &keys).unwrap();
+            assert_eq!(sets.len(), 1);
+            crate::policy::tenancy::staged_sets_lines(
+                &conn,
+                &sets,
+                "encrypted to the keys just retired",
+            )
+            .unwrap()
+            .join("\n")
+        };
+        let again = |what: &str| {
+            let text = said();
+            assert!(
+                text.contains("`tapectl stage clean --unit unit1 --version 1 --force`")
+                    && text.contains("`tapectl stage create unit1 --version 1`")
+                    && !text.contains("Do not clean"),
+                "{what}: {text}"
+            );
+        };
+        let keep = |what: &str, reason: &str| {
+            let text = said();
+            assert!(
+                text.contains("may be the only copy. Do not clean it: ")
+                    && text.contains("write it to tape as staged (`tapectl volume write <LABEL>`)")
+                    && text.contains("the keys it was staged for still open it")
+                    && text.contains(&format!("  unit1 v1: {reason}"))
+                    && !text.contains("stage clean"),
+                "{what}: {text}"
+            );
+        };
+        let status = |sql: &str| conn.execute(sql, []).unwrap();
+
+        again("as recorded");
+        let away = tmp.path().join("away");
+        fs::rename(&src, &away).unwrap();
+        keep("no folder", "its source folder is not there to read: ");
+        status("UPDATE stage_sets SET status = 'staging'");
+        keep("running", "its source folder is not there to read: ");
+        assert!(said().contains("let the staging finish, then write it"));
+        status("UPDATE stage_sets SET status = 'staged'");
+        fs::rename(&away, &src).unwrap();
+        again("put back");
+
+        status("UPDATE units SET status = 'tape_only'");
+        keep("tape-only", "the unit is tape-only");
+        status("UPDATE units SET status = 'active'");
+        again("active");
+
+        fs::remove_file(src.join("a.bin")).unwrap();
+        keep(
+            "a file gone",
+            "its source is no longer as v1 recorded it (a.bin is not there)",
+        );
+        write_dense_file(&src.join("a.bin"), 32 * 1024);
+        keep(
+            "edited",
+            "its source is no longer as v1 recorded it (a.bin has another size)",
+        );
+    }
+
+    /// C-3: the keys rotated while the stage runs: it keeps the keys it began
+    /// with, its row says which, and it says so on stderr and in its report.
+    #[test]
+    fn a_staging_says_when_the_keys_changed_under_it() {
+        for (point, changed_under_it) in [
+            (failpoint::BEFORE_RECORD, false),
+            (failpoint::AFTER_TAR, true),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let (conn, paths, config, src) = setup_unit_with_excludes(&tmp, vec![]);
+            write_dense_file(&src.join("a.bin"), 64 * 1024);
+            let snap_id = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+            let before = active_keys_of_alice(&conn);
+            let home = TapectlPaths::new(tmp.path().join("home"));
+            failpoint::on(point, move || rotate_alice(&home));
+            let mut said = Vec::new();
+            let set =
+                stage_create_reporting(&conn, &paths, &config, snap_id, false, &mut said).unwrap();
+            let after = active_keys_of_alice(&conn);
+            assert_ne!(before, after, "the rotation ran");
+            let (sealed_to, other) = if changed_under_it {
+                (before, after)
+            } else {
+                (after, before)
+            };
+            let recorded = recorded_recipients(&conn, set);
+            assert!(sealed_to.iter().all(|k| recorded.contains(k)), "{point}");
+            assert!(other.iter().all(|k| !recorded.contains(k)), "{point}");
+            let report = fs::read_dir(&paths.stage_reports_dir)
+                .unwrap()
+                .map(|e| fs::read_to_string(e.unwrap().path()).unwrap())
+                .collect::<String>();
+            let said = String::from_utf8(said).unwrap();
+            for text in [&report, &said] {
+                assert_eq!(
+                    text.contains("the keys changed while this was staged"),
+                    changed_under_it,
+                    "{point}: {text}"
+                );
+            }
+        }
+    }
+
+    /// What the catalog records of a staging's reread.
+    fn decrypt_proof(conn: &Connection, stage_set_id: i64) -> Option<Vec<String>> {
+        let proof: Option<String> = conn
+            .query_row(
+                "SELECT decrypt_proof FROM stage_sets WHERE id = ?1",
+                params![stage_set_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        proof.map(|p| serde_json::from_str(&p).unwrap())
+    }
+
+    /// The alias, the public key and the secret file of each key alice's
+    /// unit is sealed to, the escrow key aside: alice's two, then the
+    /// operator's.
+    fn key_files(conn: &Connection, paths: &TapectlPaths) -> Vec<(String, String, PathBuf)> {
+        let mut found = Vec::new();
+        for tenant in ["alice", "op"] {
+            let t = queries::get_tenant_by_name(conn, tenant).unwrap().unwrap();
+            for k in queries::get_active_keys_for_tenant(conn, t.id).unwrap() {
+                let file = paths.keys_dir.join(format!("{}.age.key", k.alias));
+                assert!(file.is_file(), "{}", file.display());
+                found.push((k.alias, k.public_key, file));
+            }
+        }
+        found
+    }
+
+    /// The staging records which of the keys' files opened every slice: all
+    /// of this host's, said in silence; those that are here, the others
+    /// named; none, and the stage still goes on (A-3). The escrow key is in
+    /// neither: its secret is never on a host.
+    #[test]
+    fn a_staging_records_the_keys_that_opened_it_and_names_the_others() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        write_dense_file(&src.join("a.bin"), 64 * 1024);
+        let snap_id = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        let keys = key_files(&conn, &paths);
+        assert_eq!(keys.len(), 4, "a primary and a backup of each");
+        let all: Vec<String> = keys.iter().map(|(_, k, _)| k.clone()).collect();
+        let stage = || {
+            let mut said = Vec::new();
+            let set =
+                stage_create_reporting(&conn, &paths, &config, snap_id, false, &mut said).unwrap();
+            let sealed_to = recorded_recipients(&conn, set);
+            assert_eq!(sealed_to.len(), 5, "the four keys and the escrow key");
+            conn.execute(
+                "UPDATE stage_sets SET status = 'cleaned' WHERE id = ?1",
+                params![set],
+            )
+            .unwrap();
+            (
+                decrypt_proof(&conn, set).expect("the reread is recorded"),
+                String::from_utf8(said).unwrap(),
+            )
+        };
+        let (proof, said) = stage();
+        assert_eq!(proof, all);
+        assert!(!said.contains("no key file on this host"), "{said}");
+
+        fs::remove_file(&keys[0].2).unwrap();
+        let (proof, said) = stage();
+        assert_eq!(proof, all[1..]);
+        assert!(
+            said.contains(&format!(
+                "NOTE: unit1 v1: no key file on this host opened the slices for: {}. ",
+                keys[0].0
+            )),
+            "{said}"
+        );
+
+        // A file that holds no key is one that did not open them, and why is
+        // said; the rest of it is not.
+        for (_, _, file) in &keys[1..] {
+            fs::write(file, "not a key\n").unwrap();
+        }
+        let (proof, said) = stage();
+        assert_eq!(proof, Vec::<String>::new());
+        assert!(
+            said.contains(&keys[0].0)
+                && said.contains(&format!(
+                    "{} (keys/{}.age.key cannot be read: it holds no secret key)",
+                    keys[1].0, keys[1].0
+                ))
+                && !said.contains("not a key"),
+            "{said}"
+        );
+    }
+
+    /// A key file that is another key refuses the stage before the source is
+    /// read and before a stage set is made, and names the file, the key and
+    /// both ways on; each way on then stages.
+    #[test]
+    fn a_key_file_that_is_another_key_refuses_the_stage() {
+        for rotate in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let (conn, paths, mut config, src) = setup_unit_with_excludes(&tmp, vec![]);
+            write_dense_file(&src.join("a.bin"), 64 * 1024);
+            let snap_id = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+            let (alias, _, file) = key_files(&conn, &paths).remove(0);
+            let own = fs::read(&file).unwrap();
+            fs::write(
+                &file,
+                crate::crypto::keys::generate_keypair()
+                    .secret_key
+                    .as_bytes(),
+            )
+            .unwrap();
+            let tar = std::mem::replace(&mut config.tar.binary, "/nonexistent/tar".into());
+            let e = stage_create(&conn, &paths, &config, snap_id, false)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.contains(&format!(
+                    "the key file keys/{alias}.age.key is not the key the catalog records as \
+                     \"{alias}\""
+                )) && e.contains("Nothing was staged")
+                    && e.contains(&format!("put {alias}.age.key back"))
+                    && e.contains("`tapectl key rotate --tenant alice`"),
+                "{e}"
+            );
+            let sets: i64 = conn
+                .query_row("SELECT COUNT(*) FROM stage_sets", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(sets, 0, "no stage set was made");
+            config.tar.binary = tar;
+            if rotate {
+                rotate_alice(&paths);
+            } else {
+                fs::write(&file, own).unwrap();
+            }
+            let set = stage_create(&conn, &paths, &config, snap_id, false).unwrap();
+            let opened: Vec<String> = key_files(&conn, &paths)
+                .into_iter()
+                .map(|(_, k, _)| k)
+                .collect();
+            assert_eq!(decrypt_proof(&conn, set), Some(opened));
+        }
+    }
+
     /// A hard-linked file is one inode, which tar stores once (a link member), while the
     /// snapshot's recorded size counts every link — so the figure overstates
     /// the need, and a unit that fits must not be turned away: asked about,
@@ -5915,7 +6831,7 @@ mod tests {
     fn a_stage_set_id_is_never_reused_after_the_highest_is_deleted() {
         let conn = crate::db::open_memory().unwrap();
         let snapshot_id = bare_snapshot(&conn);
-        let insert = || insert_stage_set(&conn, snapshot_id, 1 << 20, "none").unwrap();
+        let insert = || insert_stage_set(&conn, snapshot_id, 1 << 20, "none", 0, &[]).unwrap();
 
         assert_eq!((insert(), insert(), insert()), (1, 2, 3));
         // The highest goes, then the next two: the old behaviour gave 3 back.
@@ -5940,7 +6856,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            insert_stage_set(&conn, snapshot_id, 1 << 20, "none").unwrap(),
+            insert_stage_set(&conn, snapshot_id, 1 << 20, "none", 0, &[]).unwrap(),
             42,
             "no mark yet: one above the table's highest"
         );
@@ -5950,10 +6866,235 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            insert_stage_set(&conn, snapshot_id, 1 << 20, "none").unwrap(),
+            insert_stage_set(&conn, snapshot_id, 1 << 20, "none", 0, &[]).unwrap(),
             43,
             "a stale mark below the table's highest changes nothing"
         );
+    }
+
+    /// The second delta's item 6: a catalog whose ids are used up refuses a
+    /// new stage set in words, and stores nothing; it never panics on the
+    /// sum. Reached by the stored mark, the table's own highest id, or a
+    /// name's id handed in.
+    #[test]
+    fn a_catalog_with_no_stage_set_id_left_refuses_in_words() {
+        for from in ["mark", "table", "name"] {
+            let conn = crate::db::open_memory().unwrap();
+            let snapshot_id = bare_snapshot(&conn);
+            let named = match from {
+                "mark" => {
+                    conn.execute(
+                        "INSERT INTO meta (key, value) VALUES ('stage_set_id_high_water', ?1)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        params![i64::MAX.to_string()],
+                    )
+                    .unwrap();
+                    0
+                }
+                "table" => {
+                    conn.execute(
+                        "INSERT INTO stage_sets (id, snapshot_id, status, slice_size)
+                         VALUES (?1, ?2, 'cleaned', 524288)",
+                        params![i64::MAX, snapshot_id],
+                    )
+                    .unwrap();
+                    0
+                }
+                _ => i64::MAX,
+            };
+            let sets = |conn: &Connection| -> i64 {
+                conn.query_row("SELECT COUNT(*) FROM stage_sets", [], |r| r.get(0))
+                    .unwrap()
+            };
+            let before = sets(&conn);
+            let err =
+                insert_stage_set(&conn, snapshot_id, 1 << 20, "none", named, &[]).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("no id is left for a new stage set"),
+                "{from}: {err}"
+            );
+            assert_eq!(sets(&conn), before, "{from}: nothing is inserted");
+        }
+    }
+
+    /// Review 16 CP-1: the id is also above every id a slice's name in the
+    /// staging directory carries, whatever the catalog remembers.
+    #[test]
+    fn a_stage_set_id_is_above_every_id_a_staged_file_is_named_for() {
+        let conn = crate::db::open_memory().unwrap();
+        let snapshot_id = bare_snapshot(&conn);
+        assert_eq!(
+            insert_stage_set(&conn, snapshot_id, 1 << 20, "none", 17, &[]).unwrap(),
+            18
+        );
+        assert_eq!(
+            insert_stage_set(&conn, snapshot_id, 1 << 20, "none", 3, &[]).unwrap(),
+            19,
+            "a lower name on disk lowers nothing"
+        );
+    }
+
+    /// The names the scan reads an id from are the ones a set's files are
+    /// found by: everything before the first dot, ending `_s<id>`, of a name
+    /// that ends `.tar.age`. Any unit's; nothing else's.
+    #[test]
+    fn the_highest_id_named_in_staging_is_read_from_slice_names_of_any_unit() {
+        let dir = TempDir::new().unwrap();
+        assert_eq!(highest_stage_set_id_named_in(dir.path()).unwrap(), 0);
+        for name in [
+            "aaaaaaaabbbb_v1_s4.1.tar.age",
+            "ccccccccdddd_v12_s31.7.tar.age",
+            // Found by the same prefix as a slice, so it counts.
+            "ccccccccdddd_v12_s40.partial.tar.age",
+            // Not a staged slice's name: none of these is read.
+            "ccccccccdddd_v12_s900.1.tar",
+            "ccccccccdddd_v12_s901",
+            "ccccccccdddd_v12_sx.1.tar.age",
+            "ccccccccdddd_v12_s-5.1.tar.age",
+            "ccccccccdddd_v12_s+77.1.tar.age",
+            "ccccccccdddd_v12_s.1.tar.age",
+            "notes.tar.age",
+            // No version before the id, or none that is a number.
+            "ccccccccdddd_s950.1.tar.age",
+            "ccccccccdddd_vx_s951.1.tar.age",
+            // No room left above it for the stages to come (the second
+            // delta's item 6), and one that is no i64 at all.
+            "ccccccccdddd_v12_s9223372036854775807.1.tar.age",
+            "ccccccccdddd_v12_s9223372036854775806.1.tar.age",
+            "ccccccccdddd_v12_s4611686018427387904.1.tar.age",
+            "ccccccccdddd_v12_s99999999999999999999999.1.tar.age",
+        ] {
+            fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        fs::create_dir(dir.path().join("clone-L6-0001-uuid")).unwrap();
+        assert_eq!(highest_stage_set_id_named_in(dir.path()).unwrap(), 40);
+
+        let gone = dir.path().join("not-there");
+        let err = highest_stage_set_id_named_in(&gone).unwrap_err();
+        assert!(
+            err.to_string().contains("cannot read staging directory"),
+            "a directory that cannot be read is an error, never id 0: {err}"
+        );
+    }
+
+    /// Review 16 CP-1 (the CTO's ruling of 2026-12-22): a catalog put back
+    /// from an older backup has forgotten the stage sets made since, and
+    /// their slices are still in staging, under the very names its next
+    /// stage sets would take. `stage create` used to take such an id, fail
+    /// with `File exists`, and its cleanup (and any later `stage clean`)
+    /// removed the other timeline's file by the name they shared. The new
+    /// id is above every id a file in staging is named for, so the stage
+    /// succeeds at the first try, and the files that were there outlive it,
+    /// a failed stage, and `stage clean` of the new sets, forced too.
+    #[test]
+    fn a_stage_beside_another_timelines_slices_takes_a_new_id_and_leaves_them() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, mut config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        config.defaults.slice_size = "64K".to_string();
+        fs::write(src.join("noise.bin"), noise(200 * 1024)).unwrap();
+        let snap_id = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        let (uuid, version): (String, i64) = conn
+            .query_row(
+                "SELECT u.uuid, s.version FROM snapshots s JOIN units u ON u.id = s.unit_id
+                 WHERE s.id = ?1",
+                params![snap_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        // What the replaced catalog staged after the backup was made: this
+        // unit's same version under ids 1 to 4 (the ids this catalog would
+        // hand out next), and another unit's under 9.
+        let staging = Path::new(&config.staging.directory).to_path_buf();
+        let mut theirs: Vec<PathBuf> = Vec::new();
+        for id in 1..=4 {
+            for n in 1..=2 {
+                theirs.push(staging.join(files::slice_file_name(
+                    &archive_base_name(&uuid, version, id),
+                    n,
+                )));
+            }
+        }
+        theirs.push(staging.join("ffffffffffff_v7_s9.1.tar.age"));
+        for f in &theirs {
+            fs::write(f, b"another timeline's staged slice").unwrap();
+        }
+        let untouched = |when: &str| {
+            for f in &theirs {
+                assert_eq!(
+                    fs::read(f).ok().as_deref(),
+                    Some(&b"another timeline's staged slice"[..]),
+                    "{when}: {} is not this catalog's to remove",
+                    f.display()
+                );
+            }
+        };
+        let ours = |id: i64| -> Vec<String> {
+            let prefix = archive_base_prefix(&uuid, version, id);
+            let mut names: Vec<String> = fs::read_dir(&staging)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with(&prefix))
+                .collect();
+            names.sort();
+            names
+        };
+
+        // A stage that fails after tar: its cleanup removes its own slices.
+        failpoint::arm(failpoint::AFTER_TAR);
+        let err = stage_create(&conn, &paths, &config, snap_id, false).unwrap_err();
+        assert!(
+            !err.to_string().contains("File exists"),
+            "the failure is the one this test arms: {err}"
+        );
+        let failed: i64 = conn
+            .query_row("SELECT MAX(id) FROM stage_sets", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(failed, 10, "one above the highest id named in staging");
+        assert!(
+            ours(failed).is_empty(),
+            "the failed set's own slices are gone"
+        );
+        untouched("after a failed stage");
+
+        // The stage itself, at the first try.
+        let staged = stage_create(&conn, &paths, &config, snap_id, false)
+            .expect("the stage succeeds beside the other timeline's files");
+        assert_eq!(staged, 11);
+        assert!(
+            ours(staged).len() >= 2,
+            "positive control: the new set has its slices in staging"
+        );
+        untouched("after a stage");
+
+        // The next command's open marks the failed set, and `stage clean`
+        // releases it; forced, it releases the staged one too.
+        drop(conn);
+        let conn = crate::db::open(&paths.db_file).unwrap();
+        let status = |id: i64| -> String {
+            conn.query_row(
+                "SELECT status FROM stage_sets WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(status(failed), "failed", "positive control");
+        for force in [false, true] {
+            clean::clean_staging(&conn, &config, force, clean::CleanScope::Whole).unwrap();
+            untouched(if force {
+                "after stage clean --force"
+            } else {
+                "after stage clean"
+            });
+        }
+        assert_eq!(status(failed), "cleaned");
+        assert_eq!(
+            status(staged),
+            "cleaned",
+            "positive control: forced, it went"
+        );
+        assert!(ours(staged).is_empty(), "and its slices with it");
     }
 
     /// Rewrite the unit dotfile's `[excludes]` after the snapshot was taken:
@@ -6667,6 +7808,100 @@ mod tests {
         }
     }
 
+    /// (`taken_at`, `created_at`, `left_out_recorded`) of a snapshot.
+    fn recorded_facts(conn: &Connection, snapshot_id: i64) -> (Option<String>, String, i64) {
+        conn.query_row(
+            "SELECT taken_at, created_at, left_out_recorded FROM snapshots WHERE id = ?1",
+            params![snapshot_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    /// 2.5.0: `snapshot create` records when it took the version, and that
+    /// `snapshot_left_out` holds the whole list, whether or not anything was
+    /// left out (no row then means nothing was).
+    #[test]
+    fn a_snapshot_records_when_it_was_taken_and_that_its_left_out_list_is_whole() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, _paths, config, src) = setup_unit_with_excludes(&tmp, vec!["*.nfo".to_string()]);
+        fs::write(src.join("keep.txt"), b"kept").unwrap();
+        let whole = snapshot_create(&conn, "unit1", &config).unwrap();
+        fs::write(src.join("a.nfo"), b"12345").unwrap();
+        fs::write(src.join("more.txt"), b"more").unwrap();
+        let part = snapshot_create(&conn, "unit1", &config).unwrap();
+        assert_ne!(whole, part, "two versions");
+        assert_eq!(left_out_rows(&conn, whole).len(), 0);
+        assert_eq!(left_out_rows(&conn, part).len(), 1);
+        for id in [whole, part] {
+            let (taken, created, recorded) = recorded_facts(&conn, id);
+            assert_eq!(taken.as_deref(), Some(created.as_str()), "snapshot {id}");
+            assert_eq!(recorded, 1, "snapshot {id}");
+        }
+    }
+
+    /// A run that mints nothing records nothing: a version snapshotted before
+    /// 2.5.0, or one a rebuild made, stays "not recorded" when a later
+    /// `snapshot create` finds the unit unchanged. Neither its day nor what
+    /// it left out is what today's walk sees.
+    #[test]
+    fn a_snapshot_that_mints_nothing_leaves_a_version_not_recorded() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, _paths, config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        fs::write(src.join("keep.txt"), b"kept").unwrap();
+        let id = snapshot_create(&conn, "unit1", &config).unwrap();
+        conn.execute(
+            "UPDATE snapshots SET taken_at = NULL, left_out_recorded = 0",
+            [],
+        )
+        .unwrap();
+        for status in ["created", "staged", "current"] {
+            conn.execute("UPDATE snapshots SET status = ?1", [status])
+                .unwrap();
+            let again = snapshot_create_detailed(&conn, "unit1", &config).unwrap();
+            assert_eq!((again.snapshot_id, again.minted), (id, false), "{status}");
+            let (taken, _, recorded) = recorded_facts(&conn, id);
+            assert_eq!((taken, recorded), (None, 0), "{status}");
+        }
+    }
+
+    /// 2.5.0: a staging records which tapectl made it, by the release alone
+    /// (`2.5.0`, as File 0 states the writer's), beside the day it was staged;
+    /// before it is whole it states neither.
+    #[test]
+    fn a_staging_records_the_tapectl_that_made_it() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        fs::write(src.join("f.txt"), b"content").unwrap();
+        let snap_id = snapshot_create(&conn, "unit1", &config).unwrap();
+        let ss = stage_create(&conn, &paths, &config, snap_id, false).unwrap();
+        let (version, staged_at): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT tapectl_version, staged_at FROM stage_sets WHERE id = ?1",
+                params![ss],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(version.as_deref(), Some(crate::build_info::PKG_VERSION));
+        assert!(staged_at.is_some());
+    }
+
+    /// A version whose left-out list is not recorded is staged with a line
+    /// that says so; nothing recorded is never told as nothing left out.
+    #[test]
+    fn a_stage_says_when_what_was_left_out_is_not_recorded() {
+        let mut out = Vec::new();
+        write_left_out(&mut out, "u", 2, &[], false);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("unit \"u\" v2") && text.contains("not recorded"),
+            "{text}"
+        );
+        let mut out = Vec::new();
+        write_left_out(&mut out, "u", 2, &[], true);
+        assert!(out.is_empty(), "the whole list, and nothing on it");
+    }
+
     /// Issue #370: tar writes nothing under the staging directory. When tar
     /// has finished, the staging directory holds only `.age` ciphertext.
     #[test]
@@ -6743,17 +7978,19 @@ mod tests {
         let snap_id = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
 
         // Touch the file without changing its size or content, as fast as
-        // possible, for as long as the stage runs.
+        // possible, for as long as the stage runs. The mtime stays the one
+        // the snapshot recorded: another is refused before tar starts
+        // (review 16 WP-12, a version's first stage), and this test is about
+        // a change WHILE tar reads. Every touch still moves the change time.
+        let recorded = fs::metadata(&busy).unwrap().modified().unwrap();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let toucher = {
             let stop = stop.clone();
             let busy = busy.clone();
             std::thread::spawn(move || {
                 let f = fs::File::options().write(true).open(&busy).unwrap();
-                let mut t = std::time::SystemTime::now();
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    t += std::time::Duration::from_millis(1);
-                    let _ = f.set_modified(t);
+                    let _ = f.set_modified(recorded);
                 }
             })
         };
@@ -7380,6 +8617,252 @@ mod tests {
         assert!(files >= 6, "positive control: {files} files");
     }
 
+    /// Rewrites `path` with `content` and moves its mtime `secs` past now, as
+    /// an edit a while after the snapshot does (the catalog keeps whole
+    /// seconds, so an edit in the snapshot's own second would not show).
+    fn edit_later(path: &Path, content: &[u8], secs: u64) {
+        fs::write(path, content).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    /// Review 16 WP-7: an older snapshot never staged, below a newer one. A
+    /// bare `stage create` picks it, its source has changed since, and "take
+    /// a new snapshot" cannot help (the newest version is unchanged): the
+    /// refusal names the newer version and the delete that ends the loop.
+    #[test]
+    fn a_dirty_older_snapshot_below_a_newer_version_names_its_delete() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, mut config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        config.tar.binary = never_archiving_tar();
+        fs::write(src.join("f.txt"), b"first").unwrap();
+        let v1 = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        // Alone, the refusal names only the new snapshot: nothing is newer.
+        edit_later(&src.join("f.txt"), b"second, and longer", 10);
+        let alone = stage_create(&conn, &paths, &config, v1, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            alone.contains("DIRTY") && alone.contains("Take a new snapshot"),
+            "{alone}"
+        );
+        assert!(!alone.contains("snapshot delete"), "{alone}");
+
+        let v2 = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        assert_ne!(v1, v2, "the edit made a second version");
+        let msg = stage_create(&conn, &paths, &config, v1, false)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("DIRTY"), "{msg}");
+        assert!(msg.contains("v2"), "the newer version is named: {msg}");
+        crate::cli::remedy_commands::assert_names_parsing_commands(
+            &msg,
+            &[],
+            &[
+                "tapectl snapshot delete unit1 --version 1",
+                "tapectl stage create unit1",
+            ],
+        );
+        assert!(msg.contains("then goes by v2"), "v2 is `created`: {msg}");
+    }
+
+    /// Review 16 S3: what the note promises after the delete is followed in
+    /// each state it is printed in. Below a version already staged, a bare
+    /// `stage create` picks the older snapshot; the note says nothing more is
+    /// to stage, and after the delete it names a bare `stage create` finds no
+    /// unstaged snapshot. Below a version only `reclaimable`, `snapshot
+    /// create` does mint, so there is no note and the refusal's own advice
+    /// is run instead. A source file gone since an older snapshot gets the
+    /// same note as a changed one.
+    #[test]
+    fn the_older_snapshot_note_says_what_comes_after_the_delete_and_it_does() {
+        let bare = |conn: &Connection, config: &Config| {
+            crate::cli::stage::snapshot_to_stage(conn, config, &"unit1".to_string(), None)
+        };
+        let status = |conn: &Connection, id: i64| -> String {
+            conn.query_row(
+                "SELECT status FROM snapshots WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        // v1 `created` and changed since, v2 staged.
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        fs::write(src.join("f.txt"), b"first").unwrap();
+        fs::write(src.join("gone.txt"), b"here at v1").unwrap();
+        let v1 = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        edit_later(&src.join("f.txt"), b"second, and longer", 10);
+        let v2 = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        stage_create(&conn, &paths, &config, v2, false).expect("the newest version stages");
+        assert_eq!(status(&conn, v2), "staged");
+        assert_eq!(
+            bare(&conn, &config).unwrap(),
+            v1,
+            "a bare `stage create` picks the older snapshot"
+        );
+        let msg = stage_create(&conn, &paths, &config, v1, false)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.starts_with("DIRTY"), "{msg}");
+        assert!(
+            msg.contains("v2 is already staged, so nothing more is needed"),
+            "{msg}"
+        );
+        assert!(!msg.contains("then goes by"), "{msg}");
+        let named = crate::cli::remedy_commands::named_commands(&msg, &[]);
+        assert!(
+            !named.iter().any(|c| c.starts_with("tapectl stage create")),
+            "nothing is to stage, so no stage command is named: {named:?}"
+        );
+        crate::cli::remedy_commands::assert_names_parsing_commands(
+            &msg,
+            &[],
+            &["tapectl snapshot delete unit1 --version 1"],
+        );
+        crate::cli::snapshot::snapshot_delete(&conn, "unit1", 1, false, true, true).unwrap();
+        let after = bare(&conn, &config).unwrap_err().to_string();
+        assert!(
+            after.contains("no unstaged snapshot"),
+            "v1 is no longer picked and nothing is to stage: {after}"
+        );
+        assert_eq!(status(&conn, v2), "staged");
+
+        // The same below a version `created`, by a missing file: v3 (the file
+        // still there) is never staged, v4 is taken after the file went.
+        let mut config = config;
+        let real_tar = config.tar.binary.clone();
+        config.tar.binary = never_archiving_tar();
+        edit_later(&src.join("f.txt"), b"third time", 20);
+        let v3 = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        fs::remove_file(src.join("gone.txt")).unwrap();
+        let v4 = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        assert_ne!(v3, v4);
+        let msg = stage_create(&conn, &paths, &config, v3, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.starts_with("source file missing: gone.txt. This is v3"),
+            "{msg}"
+        );
+        crate::cli::remedy_commands::assert_names_parsing_commands(
+            &msg,
+            &[],
+            &[
+                "tapectl snapshot delete unit1 --version 3",
+                "tapectl stage create unit1",
+            ],
+        );
+        assert!(msg.contains("then goes by v4"), "{msg}");
+        crate::cli::snapshot::snapshot_delete(&conn, "unit1", 3, false, true, true).unwrap();
+        config.tar.binary = real_tar;
+        let next = bare(&conn, &config).unwrap();
+        assert_eq!(next, v4, "`stage create` goes by v4");
+        stage_create(&conn, &paths, &config, next, false).expect("and v4 stages");
+
+        // Above it only a `reclaimable` version: `snapshot create` compares
+        // with the newest version in service, so it mints, and the refusal
+        // stands as it is.
+        config.tar.binary = never_archiving_tar();
+        edit_later(&src.join("f.txt"), b"fifth", 30);
+        let v5 = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        edit_later(&src.join("f.txt"), b"sixth!", 40);
+        let v6 = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        conn.execute(
+            "UPDATE snapshots SET status = 'reclaimable' WHERE id IN (?1, ?2, ?3)",
+            params![v6, v4, v2],
+        )
+        .unwrap();
+        let msg = stage_create(&conn, &paths, &config, v5, false)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.starts_with("DIRTY"), "{msg}");
+        assert!(
+            !msg.contains("snapshot delete") && !msg.contains("older snapshot"),
+            "v5 is the newest version in service: {msg}"
+        );
+        let v7 = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        assert_ne!(v7, v6, "`snapshot create`, as the refusal says, mints");
+        assert_eq!(bare(&conn, &config).unwrap(), v7);
+    }
+
+    /// Review 16 WP-12, with WP-7 (ruled together): a file edited at the
+    /// same size after the snapshot is DIRTY on the version's FIRST stage
+    /// too. No hash is recorded yet to tell an edit from a touch, so the
+    /// moved mtime alone refuses, before tar runs. Each command the refusal
+    /// names works in the state it is printed in: alone, `snapshot create`
+    /// mints the next version; below a newer version, where `snapshot
+    /// create` would answer "unchanged", it names the delete of the older
+    /// snapshot, and that delete goes through.
+    #[test]
+    fn a_same_size_edit_is_dirty_on_a_first_stage_and_its_remedies_work() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, mut config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        let real_tar = config.tar.binary.clone();
+        config.tar.binary = never_archiving_tar();
+        fs::write(src.join("f.txt"), b"hello").unwrap();
+        fs::write(src.join("same.txt"), b"untouched").unwrap();
+        let v1 = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+
+        edit_later(&src.join("f.txt"), b"WORLD", 10);
+        let alone = stage_create(&conn, &paths, &config, v1, false)
+            .unwrap_err()
+            .to_string();
+        assert!(alone.starts_with("DIRTY"), "{alone}");
+        assert!(
+            alone.contains("f.txt") && alone.contains("mtime"),
+            "{alone}"
+        );
+        assert!(!alone.contains("same.txt"), "{alone}");
+        assert!(
+            alone.contains("`tapectl snapshot create <unit>`"),
+            "{alone}"
+        );
+        assert!(
+            !alone.contains("snapshot delete"),
+            "nothing is newer: {alone}"
+        );
+        // Refused before tar: the stand-in tar fails any run of it under
+        // another message, and nothing is left staged.
+        assert!(!alone.contains("tar exited"), "{alone}");
+        let staged: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM stage_sets WHERE status = 'staged'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(staged, 0, "nothing was staged");
+
+        // The remedy it names works: the edit is a new version.
+        let v2 = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        assert_ne!(v1, v2, "`snapshot create` minted the next version");
+
+        // WP-7's state: v1 never staged, below v2, the source matching v2.
+        let msg = stage_create(&conn, &paths, &config, v1, false)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.starts_with("DIRTY") && msg.contains("v2"), "{msg}");
+        crate::cli::remedy_commands::assert_names_parsing_commands(
+            &msg,
+            &[],
+            &["tapectl snapshot delete unit1 --version 1"],
+        );
+        crate::cli::snapshot::snapshot_delete(&conn, "unit1", 1, false, true, true)
+            .expect("the delete the refusal names goes through");
+
+        // Positive control: the newest version, whose recorded mtimes the
+        // source still has, stages on its first stage with the real tar.
+        config.tar.binary = real_tar;
+        stage_create(&conn, &paths, &config, v2, false).expect("an unchanged source stages");
+    }
+
     /// `stage create` refuses a snapshot whose `files` rows are fewer than
     /// its `file_count` (one minted before #374 and interrupted), naming
     /// both numbers and the recovery, before any stage set or tar run.
@@ -7794,6 +9277,175 @@ mod tests {
         config.backends.lto.push(drive(None));
         stage_create(&conn, &paths, &config, snap_id, false)
             .expect("with no post_warning_bytes nothing is checked");
+    }
+
+    thread_local! {
+        /// By statement text: the virtual-machine steps counted so far, and
+        /// the statement's own counter when it was last seen.
+        static VM_STEPS: std::cell::RefCell<std::collections::BTreeMap<String, (i64, i64)>> =
+            const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    }
+
+    /// A statement's counter runs from its preparation, so one run's steps
+    /// are the count at its end less the count when it was last seen: at
+    /// its start, or, for a statement SQLite reports no start of (FTS5's
+    /// own, prepared once and kept), at the end of its run before. A
+    /// trigger's sub-program is reported as a start of its own (`-- TRIGGER
+    /// name`) and is part of the statement that fired it.
+    fn note_vm_steps(event: rusqlite::trace::TraceEvent<'_>) {
+        use rusqlite::trace::TraceEvent;
+        let steps = |s: &rusqlite::trace::StmtRef<'_>| {
+            i64::from(s.get_status(rusqlite::StatementStatus::VmStep))
+        };
+        match event {
+            TraceEvent::Stmt(stmt, text) if !text.trim_start().starts_with("--") => {
+                VM_STEPS.with(|m| {
+                    m.borrow_mut().entry(stmt.sql().into_owned()).or_default().1 = steps(&stmt);
+                });
+            }
+            TraceEvent::Profile(stmt, _) => VM_STEPS.with(|m| {
+                let mut m = m.borrow_mut();
+                let (total, seen) = m.entry(stmt.sql().into_owned()).or_default();
+                let now = steps(&stmt);
+                *total += if now >= *seen { now - *seen } else { now };
+                *seen = now;
+            }),
+            _ => {}
+        }
+    }
+
+    /// The virtual-machine steps of every statement `f` runs on `conn`, in
+    /// all, and the statement that took the most with its own.
+    fn vm_steps(conn: &mut Connection, f: impl FnOnce(&Connection)) -> (i64, String) {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        VM_STEPS.with(|m| m.borrow_mut().clear());
+        conn.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT | TraceEventCodes::SQLITE_TRACE_PROFILE,
+            Some(note_vm_steps),
+        )
+        .unwrap();
+        f(conn);
+        conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .unwrap();
+        let by_statement = VM_STEPS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+        let total = by_statement.values().map(|(steps, _)| steps).sum();
+        let worst = by_statement
+            .iter()
+            .max_by_key(|(_, (steps, _))| *steps)
+            .map(|(sql, (steps, _))| {
+                let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+                format!("{steps} steps: {sql}")
+            })
+            .unwrap_or_default();
+        (total, worst)
+    }
+
+    /// Review 17 IO-2: what the second unit of a home costs the catalog,
+    /// per file, at its `snapshot create` and its `stage create`. Each
+    /// command opens the catalog anew, as the binary does, so `paths`'
+    /// statistics are the ones `PRAGMA optimize` gathered when the first
+    /// unit's paths were all the table held: a histogram that has never
+    /// seen the second unit.
+    fn second_unit_steps_per_file(files: usize) -> ((f64, String), (f64, String)) {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, config, first) = setup_unit_with_excludes(&tmp, vec![]);
+        let fill = |dir: &Path| {
+            for f in 0..files {
+                fs::write(dir.join(format!("f{f:06}")), b"x").unwrap();
+            }
+        };
+        fill(&first);
+        let snap = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        drop(conn);
+        let conn = crate::db::open(&paths.db_file).unwrap();
+        stage_create(&conn, &paths, &config, snap, false).unwrap();
+
+        let second = tmp.path().join("second");
+        fs::create_dir_all(&second).unwrap();
+        fill(&second);
+        crate::unit::init_unit(
+            &conn,
+            &paths,
+            second.to_str().unwrap(),
+            "alice",
+            Some("unit2"),
+            &[],
+            None,
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut conn = crate::db::open(&paths.db_file).unwrap();
+        let mut snap = 0;
+        let snapshot = vm_steps(&mut conn, |conn| {
+            snap = snapshot_create(conn, "unit2", &Config::default()).unwrap();
+        });
+        drop(conn);
+
+        let mut conn = crate::db::open(&paths.db_file).unwrap();
+        // Positive control: the state the defect needs. The statistics are
+        // there, with a histogram, and they are the first unit's alone.
+        let (analysed, sampled, held): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT CAST(stat AS INTEGER) FROM sqlite_stat1
+                          WHERE tbl = 'paths' AND idx = 'sqlite_autoindex_paths_1'),
+                        (SELECT COUNT(*) FROM sqlite_stat4 WHERE tbl = 'paths'),
+                        (SELECT COUNT(*) FROM paths)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!(
+            analysed >= files as i64 && analysed < held && sampled > 0,
+            "fixture: `paths` was analysed with the first unit alone \
+             ({analysed} rows analysed, {sampled} samples, {held} rows now)"
+        );
+        let stage = vm_steps(&mut conn, |conn| {
+            let set = stage_create(conn, &paths, &config, snap, false).unwrap();
+            let rows: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM stage_files WHERE stage_set_id = ?1",
+                    params![set],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(rows > files as i64, "fixture: the table was written");
+        });
+        let per_file = |(steps, worst): (i64, String)| (steps as f64 / files as f64, worst);
+        (per_file(snapshot), per_file(stage))
+    }
+
+    /// Review 17 IO-2. `stage create`'s last step wrote the second unit's
+    /// file table by a join the planner turned inside out: the histogram
+    /// said the new unit has about one path, so it walked the unit's paths
+    /// and scanned the whole gathered table for each, files times files,
+    /// inside the transaction that holds the catalog's write lock (6,000
+    /// files: 24 s on a debug build against 0.65 s for a first unit). The
+    /// catalog's cost per file must not grow with the unit, whatever the
+    /// statistics say: eight times the files here, and the old statement
+    /// took about seven times the steps per file.
+    #[test]
+    fn a_second_unit_costs_the_catalog_the_same_per_file_at_any_size() {
+        let ((snap_small, snap_small_worst), (small, small_worst)) =
+            second_unit_steps_per_file(400);
+        let ((snap_large, snap_large_worst), (large, large_worst)) =
+            second_unit_steps_per_file(3_200);
+        eprintln!(
+            "IO-2 steps per file: stage create {small:.0} at 400 files, {large:.0} at 3200; \
+             snapshot create {snap_small:.0} at 400, {snap_large:.0} at 3200"
+        );
+        assert!(
+            large <= small * 1.25,
+            "`stage create` cost the catalog more per file for a larger second unit: \
+             {small:.0} steps a file at 400 files ({small_worst}), {large:.0} at 3200 \
+             ({large_worst})"
+        );
+        assert!(
+            snap_large <= snap_small * 1.25,
+            "`snapshot create` cost the catalog more per file for a larger second unit: \
+             {snap_small:.0} steps a file at 400 files ({snap_small_worst}), {snap_large:.0} \
+             at 3200 ({snap_large_worst})"
+        );
     }
 }
 

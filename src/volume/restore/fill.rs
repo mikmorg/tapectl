@@ -55,7 +55,7 @@ pub(super) struct Extracted {
     /// scratch directory that is removed when the restore fails, so the
     /// verdict names this one, where nothing was placed (review 15 #45).
     pub placed_in: Option<PathBuf>,
-    /// tar ran with `--overwrite`: a member never fed leaves whatever was at
+    /// The restore was given `--overwrite`: a member never fed leaves whatever was at
     /// its path before (review 15 #45).
     pub overwrite: bool,
 }
@@ -378,7 +378,9 @@ fn fill_from(
     // owner write) are opened for the repair's own directory and each file it
     // installs, and given their mode back after that directory is removed:
     // `opened` is declared first, so it is dropped last (review 15 B4a-2).
-    let mut opened = super::opened::Opened::default();
+    // It keeps the time of every folder the repair writes into, the root
+    // among them, and puts it back at the end (review 16 RR-2).
+    let mut opened = super::opened::Opened::keeping_times();
     opened.open_dir(&ex.root);
     let (dir, _name) = make_repair_dir(&ex.root, &member_names(ctx.rows))?;
     let _dir = super::RestoreScratch(dir.clone());
@@ -631,7 +633,7 @@ fn relink(dest: &Path, target: &Path) -> Result<()> {
 
 /// [`install`] into the destination `root`: a path whose parent, at any depth
 /// below `root`, is a symbolic link is refused, never followed out of the
-/// destination (#594 C4). tar's own `--overwrite` replaces such a link where
+/// destination (#594 C4). A restore's tar replaces such a link where
 /// its folder's member comes through, and refuses to go through one where it
 /// does not; the repair holds to the same. The link is the leaf of a path
 /// that is itself being installed (a lost folder over it) only by that path's

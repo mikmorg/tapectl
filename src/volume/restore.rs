@@ -91,7 +91,8 @@ impl<'a> RestoreTarget<'a> {
 }
 
 /// How `restore unit` and `restore file` may use the disk (issue #406) —
-/// their `--scratch`, `--overwrite` and `--no-space-check` flags.
+/// their `--overwrite` and `--no-space-check` flags, and `restore file`'s
+/// `--scratch`.
 #[derive(Debug, Clone, Default)]
 pub struct RestoreOptions {
     /// Where `restore file`'s `.tapectl-restore-tmp` directory is made: the
@@ -102,7 +103,7 @@ pub struct RestoreOptions {
     /// root filesystem.
     pub scratch: Option<PathBuf>,
     /// Restore into a destination that already holds files: `restore unit`
-    /// replaces any that collide (`tar --overwrite`), `restore file`
+    /// replaces any that collide (tar's default), `restore file`
     /// replaces the one file. Without it either refuses before the tape is
     /// touched.
     pub overwrite: bool,
@@ -173,7 +174,7 @@ pub fn restore_memory_warning(
 /// `restore file` makes one: it extracts the one file there, then places it.
 pub(crate) const SCRATCH_NAME: &str = ".tapectl-restore-tmp";
 
-/// Where a restore keeps its decrypted slices (issue #406):
+/// Where `restore file` extracts its file (issue #406):
 /// [`SCRATCH_NAME`] inside `--scratch DIR` when given, else inside the
 /// destination — never `$TMPDIR`. The directory is the restore's own: it is
 /// refused if it already exists, and removed when the restore ends.
@@ -2642,12 +2643,55 @@ fn place_one_entry(extracted: &Path, file_path: &str, dest_dir: &Path) -> Result
 
     let dest = placed_path(dest_dir, file_path);
     fs::create_dir_all(dest_dir)?;
-    if meta.is_dir() || fs::rename(&source_file, &dest).is_err() {
-        place_restored_entry(&source_file, &meta, &dest)?;
+    // A folder is never renamed into place; anything else is, and copied
+    // where the rename is refused.
+    let renamed = if meta.is_dir() {
+        Err(None)
+    } else {
+        fs::rename(&source_file, &dest).map_err(Some)
+    };
+    if let Err(why) = renamed {
+        // Review 16 RR-4: each said once, on stderr and in the session log.
+        // What the copy could not be given, then what no copy carries. A
+        // symbolic link has neither an ACL nor a mode of its own to lose.
+        for line in place_restored_entry(&source_file, &meta, &dest)? {
+            progress::say(&format!("warning: {file_path}: {line}"));
+        }
+        if !meta.is_symlink() {
+            progress::say(&format!(
+                "warning: {file_path}: {}",
+                copied_into_place(why.as_ref())
+            ));
+        }
     }
 
     info!(file = file_path, dest = %crate::volume::index::escape_os(dest.as_os_str()), "file restored");
     Ok(())
+}
+
+/// What a copy does not carry (review 16 RR-4): it keeps the content, the
+/// mode, the time and, where the process may set one, the owner; nothing
+/// else tar restored crosses.
+const A_COPY_CARRIES_NO: &str = "its extended attributes and its ACL are not carried across, \
+     and a file that had an ACL keeps the ACL's mask as its group permission";
+
+/// What `restore file` says when the file was copied into place and not
+/// renamed (review 16 RR-4), by why the rename was refused: the scratch
+/// directory on another filesystem than the destination (`EXDEV`, with the
+/// way to keep what a copy loses), or whatever else the rename said.
+fn copied_into_place(why: Option<&std::io::Error>) -> String {
+    match why {
+        Some(e) if e.raw_os_error() == Some(nix::libc::EXDEV) => format!(
+            "the scratch directory is on another filesystem than the destination, so the \
+             file was copied into place: {A_COPY_CARRIES_NO}. To keep them, restore it again \
+             with --overwrite (the file is there now), and without --scratch or with --scratch \
+             on the destination's filesystem."
+        ),
+        Some(e) => format!(
+            "it could not be moved into place ({e}), so it was copied: {A_COPY_CARRIES_NO}."
+        ),
+        None => format!("it was copied into place: {A_COPY_CARRIES_NO}."),
+    }
 }
 
 /// Put one restored entry at `dest`, preserving what it *is*.
@@ -2660,7 +2704,12 @@ fn place_one_entry(extracted: &Path, file_path: &str, dest_dir: &Path) -> Result
 /// `restore file` turned a symlink into a plain file while `restore unit` —
 /// which lets tar do the extraction — preserved it. Same archive, same entry,
 /// two different results depending on which command the operator reached for.
-fn place_restored_entry(source: &Path, meta: &fs::Metadata, dest: &Path) -> Result<()> {
+///
+/// Returns what the copy could not be given of the entry's owner, mode and
+/// time ([`keep_owner_and_time`]), for the caller to say: the entry is in
+/// place either way.
+fn place_restored_entry(source: &Path, meta: &fs::Metadata, dest: &Path) -> Result<Vec<String>> {
+    let mut not_kept = Vec::new();
     if meta.is_symlink() {
         let target = fs::read_link(source)?;
         // `symlink()` refuses an existing path, and `fs::copy` (the non-symlink
@@ -2670,15 +2719,17 @@ fn place_restored_entry(source: &Path, meta: &fs::Metadata, dest: &Path) -> Resu
             fs::remove_file(dest)?;
         }
         std::os::unix::fs::symlink(&target, dest)?;
+        not_kept = keep_owner_and_time(meta, dest);
     } else if meta.is_file() {
         // Review 15 #45 (B4a-4): `fs::copy` opens `dest` and follows a
         // symlink there; remove what is at the name first, as the symlink arm
-        // does and as tar's `--overwrite` does (the preflight lets `dest`
+        // does and as tar does (the preflight lets `dest`
         // exist only under `--overwrite`).
         if fs::symlink_metadata(dest).is_ok() {
             fs::remove_file(dest)?;
         }
         fs::copy(source, dest)?;
+        not_kept = keep_owner_and_time(meta, dest);
     } else if meta.is_dir() {
         fs::copy(source, dest)?;
     } else {
@@ -2691,7 +2742,58 @@ fn place_restored_entry(source: &Path, meta: &fs::Metadata, dest: &Path) -> Resu
             crate::volume::index::escape_os(dest.as_os_str())
         )));
     }
-    Ok(())
+    Ok(not_kept)
+}
+
+/// Give the copy at `dest` the owner and the modification time of the entry
+/// tar restored, `meta` (review 16 RR-4): the owner where the process may set
+/// one, as tar does, then the mode again, since a chown can clear bits, then
+/// the time. Never through a symbolic link: a link gets its own owner and
+/// time.
+///
+/// Never an error: the entry is in place, and a restore whose file is there
+/// does not fail on what could not be set on it. Each thing that could not
+/// be set is returned, in words, for the caller to say as a warning. One
+/// case says nothing, as tar says nothing of it: a user who is not root
+/// cannot give a file away (`EPERM`), and its files come back as its own.
+fn keep_owner_and_time(meta: &fs::Metadata, dest: &Path) -> Vec<String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let mut not_kept = Vec::new();
+    let owned_as_recorded = fs::symlink_metadata(dest)
+        .is_ok_and(|now| (now.uid(), now.gid()) == (meta.uid(), meta.gid()));
+    if !owned_as_recorded {
+        if let Err(e) = std::os::unix::fs::lchown(dest, Some(meta.uid()), Some(meta.gid())) {
+            let not_ours_to_give =
+                e.raw_os_error() == Some(nix::libc::EPERM) && !nix::unistd::geteuid().is_root();
+            if !not_ours_to_give {
+                not_kept.push(format!(
+                    "the copy's owner could not be set to {}:{}: {e}",
+                    meta.uid(),
+                    meta.gid()
+                ));
+            }
+        }
+    }
+    if !meta.is_symlink() {
+        let mode = meta.mode() & 0o7777;
+        if let Err(e) = fs::set_permissions(dest, fs::Permissions::from_mode(mode)) {
+            not_kept.push(format!("the copy's mode could not be set to {mode:o}: {e}"));
+        }
+    }
+    let time = |secs: i64, nanos: i64| nix::sys::time::TimeSpec::new(secs, nanos);
+    if let Err(e) = nix::sys::stat::utimensat(
+        None,
+        dest,
+        &time(meta.atime(), meta.atime_nsec()),
+        &time(meta.mtime(), meta.mtime_nsec()),
+        nix::sys::stat::UtimensatFlags::NoFollowSymlink,
+    ) {
+        not_kept.push(format!(
+            "the copy's modification time could not be set: {}",
+            std::io::Error::from_raw_os_error(e as i32)
+        ));
+    }
+    not_kept
 }
 
 #[derive(Debug)]
@@ -2789,16 +2891,15 @@ pub struct RestoreSelection {
 /// - No snapshot-status filter, as AWK has none: a superseded or reclaimable
 ///   version that is physically on the tape stays restorable.
 ///
-/// **Two stage sets of one version on one volume** is not reachable through
-/// the CLI: `writes` is `UNIQUE(stage_set_id, volume_id)`, and `stage create
-/// --version` refuses while any stage set of that version still has live
-/// slices, so two sets of one version are never staged together into one
-/// write session. It is resolved deterministically anyway, by the highest
-/// `stage_sets.id` (the later staging): each stage set is a complete archive
-/// of the same snapshot, so either is a correct restore, and mixing them is
-/// the one wrong answer. AWK breaks the same tie by manifest order (`>=`
-/// keeps the last block), which is equally arbitrary; any deterministic
-/// choice of ONE set matches it in what matters.
+/// **Two stage sets of one version on one volume** come of a compaction: a
+/// version staged for one tape and staged again for another, both tapes read
+/// back (`compact-read`) and written to one volume. One is picked: a set the
+/// volume holds whole before one it holds a range of, then the highest
+/// `stage_sets.id`. Each stage set is a complete archive of the same
+/// snapshot, so either is a correct restore, and mixing them is the one
+/// wrong answer. RESTORE.sh (`choose_units`) takes ONE set too, the highest
+/// `stage_set_id`, and does not look at which is whole: where the later one
+/// is a range it asks for the tapes that hold the rest.
 ///
 /// **A version this volume holds a range of** (#478, `volume-format-v3.md`
 /// §5.3) is named on the tape as a cut one is, and is then planned across
@@ -2896,15 +2997,17 @@ fn select(
     let unit = queries::get_unit_by_name(conn, unit_name)?
         .ok_or_else(|| TapectlError::UnitNotFound(unit_name.to_string()))?;
 
-    // Every (version, stage set) of this unit on this volume — newest
-    // version first, later stage set first within one — whose write is a
-    // copy here (`completed`, with written slices), a range of a version
-    // held across cartridges (#478, `range`, with written slices). A range is
-    // picked as RESTORE.sh picks it (the newest on the tape, or `--version`)
-    // and read across cartridges (`volume-format-v3.md` §5.3). A set the tape
-    // was planned to take and did not (ADR-0012 item 288) has no row.
+    // Every (version, stage set) of this unit on this volume whose write is
+    // a copy here (`completed`, with written slices) or a range of a version
+    // held across cartridges (#478, `range`, with written slices). Newest
+    // version first; within one, a set held whole before a range, then the
+    // later stage set. The version is picked as RESTORE.sh picks it (the
+    // newest on the tape, or `--version`), a range of it is read across
+    // cartridges (`volume-format-v3.md` §5.3). A set the tape was planned to
+    // take and did not (ADR-0012 item 288) has no row.
     let mut stmt = conn.prepare(&format!(
-        "SELECT DISTINCT s.version, ss.id, w.status, v.ended_after, v.status
+        "SELECT DISTINCT s.version, ss.id, w.status, v.ended_after, v.status,
+                w.status = 'completed'
          FROM writes w
          JOIN stage_sets ss ON ss.id = w.stage_set_id
          JOIN snapshots s ON s.id = ss.snapshot_id
@@ -2913,7 +3016,7 @@ fn select(
            AND {holds_w}
            AND EXISTS (SELECT 1 FROM write_positions wp
                         WHERE wp.write_id = w.id AND wp.status = 'written')
-         ORDER BY s.version DESC, ss.id DESC",
+         ORDER BY s.version DESC, w.status = 'completed' DESC, ss.id DESC",
         holds_w = crate::policy::coverage::holds_slices("w")
     ))?;
     let candidates = stmt
@@ -3702,6 +3805,100 @@ mod tests {
         assert!(!dir.path().join("pipe-out").exists());
     }
 
+    /// Review 16 RR-4: a file `restore file --scratch` could not rename into
+    /// place (the scratch directory is on another filesystem) is copied, and
+    /// the copy keeps the modification time and the mode tar gave the scratch
+    /// file (and its owner, where the process may set one); a symbolic link
+    /// keeps its own time. What a copy cannot carry is said in one line.
+    #[test]
+    fn a_copy_keeps_the_restored_files_time_and_mode_and_says_what_it_cannot_carry() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(981_173_106);
+        let src = dir.path().join("notes.txt");
+        std::fs::write(&src, b"archived").unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&src)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        let meta = std::fs::symlink_metadata(&src).unwrap();
+        let dest = dir.path().join("placed.txt");
+        place_restored_entry(&src, &meta, &dest).unwrap();
+        let placed = std::fs::symlink_metadata(&dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"archived");
+        assert_eq!(placed.mtime(), 981_173_106, "the restored file's time");
+        assert_eq!(placed.permissions().mode() & 0o7777, 0o640);
+        assert_eq!((placed.uid(), placed.gid()), (meta.uid(), meta.gid()));
+
+        // A symbolic link: its own time, never its target's.
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink("nowhere", &link).unwrap();
+        let old = nix::sys::time::TimeSpec::new(981_173_106, 0);
+        nix::sys::stat::utimensat(
+            None,
+            &link,
+            &old,
+            &old,
+            nix::sys::stat::UtimensatFlags::NoFollowSymlink,
+        )
+        .unwrap();
+        let lmeta = std::fs::symlink_metadata(&link).unwrap();
+        let ldest = dir.path().join("link-placed");
+        place_restored_entry(&link, &lmeta, &ldest).unwrap();
+        let placed = std::fs::symlink_metadata(&ldest).unwrap();
+        assert!(placed.is_symlink());
+        assert_eq!(placed.mtime(), 981_173_106, "the link's own time");
+
+        // The one line: what the copy cannot carry, and, when the scratch
+        // directory being on another filesystem is why, the way to keep it.
+        let exdev = std::io::Error::from_raw_os_error(nix::libc::EXDEV);
+        let across = copied_into_place(Some(&exdev));
+        assert!(across.contains("another filesystem"), "{across}");
+        assert!(across.contains("extended attributes"), "{across}");
+        assert!(across.contains("ACL"), "{across}");
+        assert!(across.contains("without --scratch"), "{across}");
+        assert!(across.contains("again with --overwrite"), "{across}");
+        // Any other refusal of the rename is named as itself, never as
+        // another filesystem.
+        let busy = std::io::Error::from_raw_os_error(nix::libc::EBUSY);
+        let other = copied_into_place(Some(&busy));
+        assert!(!other.contains("another filesystem"), "{other}");
+        assert!(!other.contains("--scratch"), "{other}");
+        assert!(other.contains(&busy.to_string()), "{other}");
+        assert!(other.contains("ACL"), "{other}");
+        for line in [&across, &other] {
+            assert!(!line.contains("  "), "a lost line continuation: {line:?}");
+        }
+    }
+
+    /// Review 16 RR-4: a copy that is in place is never failed for what
+    /// could not be set on it. Each thing is a line for the caller to say.
+    /// (Here nothing is at the path at all, so the owner, the mode and the
+    /// time all fail: every errno is a warning, none an error.)
+    #[test]
+    fn what_cannot_be_set_on_a_copy_is_said_and_never_fails_the_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("notes.txt");
+        std::fs::write(&src, b"archived").unwrap();
+        let meta = std::fs::symlink_metadata(&src).unwrap();
+        let not_kept = keep_owner_and_time(&meta, &dir.path().join("not-there"));
+        let about = |what: &str| not_kept.iter().filter(|l| l.contains(what)).count();
+        assert_eq!(
+            (about("owner"), about("mode"), about("modification time")),
+            (1, 1, 1),
+            "{not_kept:?}"
+        );
+        // And nothing is said of a copy that took all three.
+        let dest = dir.path().join("placed.txt");
+        assert_eq!(
+            place_restored_entry(&src, &meta, &dest).unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
     /// Issue #315: one volume can carry the SAME unit in several snapshot
     /// versions — every staged stage set rides the same write. Restore must
     /// select exactly ONE version's slices, the newest by default (the rule
@@ -3903,8 +4100,9 @@ mod tests {
             }
         }
 
-        /// The unreachable-through-the-CLI tie (two stage sets of ONE version
-        /// on one volume) still selects ONE set — the later one — never both.
+        /// Two stage sets of ONE version on one volume (two tapes compacted
+        /// onto it): ONE set is selected, the later one, never both; and a
+        /// set held whole before a later one held in part.
         #[test]
         fn two_stage_sets_of_one_version_select_the_later_set_only() {
             let f = two_versions_on_one_volume();
@@ -3929,6 +4127,15 @@ mod tests {
             assert_eq!(sel.stage_set_id, f.v2_set);
             assert!(sel.positions.iter().all(|p| p.stage_set_id == f.v2_set));
             assert_eq!(sel.positions.len(), 1);
+
+            f.conn
+                .execute(
+                    "UPDATE writes SET status = 'range' WHERE stage_set_id = ?1",
+                    params![f.v2_set],
+                )
+                .unwrap();
+            let sel = select_write_positions(&f.conn, "big", "VOL-PM4", None).unwrap();
+            assert_eq!(sel.stage_set_id, f.v1_set, "the one held whole");
         }
 
         /// ADR-0012 item 220: a dry run with no `--from` previews from the

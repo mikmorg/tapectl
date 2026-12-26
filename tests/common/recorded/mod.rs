@@ -1,6 +1,7 @@
 //! The recorded tapes' checks, shared by `tests/recorded_tape.rs` (`recorded-2.0.0`, the tape
 //! tapectl 2.0.0 wrote) and `tests/recorded_tape_2_2_0.rs` (`recorded-2.2.0`, the post-quantum
-//! tape tapectl 2.2.0 wrote, ADR-0012 item 336): every check here runs against each fixture,
+//! tape tapectl 2.2.0 wrote, ADR-0012 item 336) and `tests/recorded_tape_2_5_0.rs`
+//! (`recorded-2.5.0`, two tapes with one unit across them, item 371): every check here runs against each fixture,
 //! named by a [`Fixture`], and each test file names its tests itself so that a gate leg or a CI
 //! filter can name them. What each tape holds, what the checks prove and the rule that neither
 //! fixture is ever re-recorded are in those files' module docs and each fixture's README.md.
@@ -37,12 +38,20 @@ pub struct Fixture {
     pub name: &'static str,
     /// The tapectl version RECORDED.md names, e.g. `2.0.0`.
     pub tapectl_version: &'static str,
+    /// The slices this tape holds of a unit that ends on another tape
+    /// (EXPECTED's `spanning_unit`); 0 where every unit is whole.
+    pub spanning_slices: usize,
+    /// Whether the tape states when a version was taken, what it left out
+    /// and which tapectl staged it (from 2.5.0).
+    pub states_facts: bool,
 }
 
 /// The tape tapectl 2.0.0 wrote (#552): X25519 keys, `requires = []`.
 pub const V2_0_0: Fixture = Fixture {
     name: "recorded-2.0.0",
     tapectl_version: "2.0.0",
+    spanning_slices: 0,
+    states_facts: false,
 };
 
 /// The tape tapectl 2.2.0 wrote (ADR-0012 item 336): post-quantum keys,
@@ -50,6 +59,17 @@ pub const V2_0_0: Fixture = Fixture {
 pub const V2_2_0: Fixture = Fixture {
     name: "recorded-2.2.0",
     tapectl_version: "2.2.0",
+    spanning_slices: 0,
+    states_facts: false,
+};
+
+/// The first of the two tapes tapectl 2.5.0 wrote (ADR-0012 item 371); the
+/// second is in `tape-2/`.
+pub const V2_5_0: Fixture = Fixture {
+    name: "recorded-2.5.0",
+    tapectl_version: "2.5.0",
+    spanning_slices: 2,
+    states_facts: true,
 };
 
 impl Fixture {
@@ -64,6 +84,9 @@ impl Fixture {
 pub struct Expected {
     pub tape: TapeE,
     pub unit: Vec<UnitE>,
+    /// A unit that starts on this tape and ends on the next.
+    #[serde(default)]
+    pub spanning_unit: Vec<UnitE>,
 }
 
 #[derive(Deserialize)]
@@ -100,9 +123,14 @@ pub fn expected(f: &Fixture) -> Expected {
 
 /// Every tape file of the fixture, in order, as recorded.
 pub fn tape_files(f: &Fixture) -> Vec<Vec<u8>> {
+    tape_files_in(&f.dir())
+}
+
+/// Every tape file in `dir`, in order, as recorded.
+pub fn tape_files_in(dir: &Path) -> Vec<Vec<u8>> {
     let mut files = Vec::new();
     loop {
-        let p = f.dir().join(format!("file-{:03}", files.len()));
+        let p = dir.join(format!("file-{:03}", files.len()));
         if !p.exists() {
             break;
         }
@@ -118,7 +146,7 @@ pub fn tape_files(f: &Fixture) -> Vec<Vec<u8>> {
     assert!(
         files.len() >= 5,
         "{}: the recorded tape's files are missing (found {})",
-        f.dir().display(),
+        dir.display(),
         files.len()
     );
     files
@@ -126,8 +154,12 @@ pub fn tape_files(f: &Fixture) -> Vec<Vec<u8>> {
 
 /// The fixture's tape files in a store, as a drive at the beginning of the medium.
 pub fn store(f: &Fixture) -> MemStore {
+    store_of(tape_files(f))
+}
+
+/// `files` in a store, as a drive at the beginning of the medium.
+pub fn store_of(files: Vec<Vec<u8>>) -> MemStore {
     let mut store = MemStore::new(BLOCK);
-    let files = tape_files(f);
     store.syncs = vec![true; files.len()];
     store.files = files;
     store
@@ -174,14 +206,25 @@ pub fn fresh_home() -> Home {
 pub fn rebuilt(f: &Fixture) -> (Home, MemStore, rebuild::RebuildReport) {
     let home = fresh_home();
     let mut tape = store(f);
+    let report = rebuild_tape(&home, &mut tape, f, &expected(f).tape.label);
+    (home, tape, report)
+}
+
+/// `catalog rebuild` of the tape `label` in `tape`, with `f`'s operator key,
+/// into `home`.
+pub fn rebuild_tape(
+    home: &Home,
+    tape: &mut MemStore,
+    f: &Fixture,
+    label: &str,
+) -> rebuild::RebuildReport {
     let identities = KeyFile::all_identities(&[key_file(f, "operator")]);
     let scratch = tempfile::tempdir().unwrap();
-    let want = expected(f);
-    let report = rebuild::rebuild_from_store(
+    rebuild::rebuild_from_store(
         &home.conn,
-        &mut tape,
+        tape,
         &identities,
-        Some(&want.tape.label),
+        Some(label),
         "recovered",
         Some("recorded"),
         scratch.path(),
@@ -195,11 +238,10 @@ pub fn rebuilt(f: &Fixture) -> (Home, MemStore, rebuild::RebuildReport) {
     )
     .unwrap_or_else(|e| {
         panic!(
-            "{}: catalog rebuild from the recorded tape failed: {e}",
+            "{}: catalog rebuild from the recorded tape {label} failed: {e}",
             f.dir().display()
         )
-    });
-    (home, tape, report)
+    })
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -383,11 +425,15 @@ pub fn catalog_rebuild_from_the_recorded_tape_matches_expected(f: &Fixture) {
     let (home, _tape, report) = rebuilt(f);
     let ctx = f.dir().display().to_string();
     assert_eq!(report.label, want.tape.label, "{ctx}");
-    assert_eq!(report.units, want.unit.len(), "{ctx}: units rebuilt");
+    assert_eq!(
+        report.units,
+        want.unit.len() + want.spanning_unit.len(),
+        "{ctx}: units rebuilt"
+    );
     assert_eq!(
         report.positions,
-        // the slices the tape holds: three, one, one
-        5,
+        // the slices the tape holds: three, one, one, and a range's
+        5 + f.spanning_slices,
         "{ctx}: slice positions rebuilt"
     );
 
@@ -430,6 +476,39 @@ pub fn catalog_rebuild_from_the_recorded_tape_matches_expected(f: &Fixture) {
                 |r| r.get(0),
             )
             .unwrap_or_else(|e| panic!("{ctx}: unit {}'s stage set not rebuilt: {e}", u.name));
+        // A tape written before 2.5.0 does not say when the
+        // version was taken, what it left out, or when and by which tapectl
+        // it was staged, so none of it is recorded; above all, not the day
+        // of this rebuild. (That it reads at all, its `catalog.db` having
+        // none of those columns, is the rebuild above.)
+        let said: String = home
+            .conn
+            .query_row(
+                "SELECT quote(s.taken_at) || quote(s.left_out_recorded) || quote(ss.staged_at)
+                        || quote(ss.tapectl_version) || quote(ss.tar_command)
+                        || quote(ss.decrypt_proof)
+                        || (SELECT COUNT(*) FROM snapshot_left_out)
+                   FROM stage_sets ss
+                   JOIN snapshots s ON s.id = ss.snapshot_id
+                   JOIN units u ON u.id = s.unit_id
+                  WHERE u.name = ?1 AND s.version = ?2",
+                rusqlite::params![&u.name, u.version],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if f.states_facts {
+            assert!(
+                !said.contains("NULL") && said.contains(&format!("'{}'", f.tapectl_version)),
+                "{ctx}: unit {}: a fact its tape states is not rebuilt: {said}",
+                u.name
+            );
+        } else {
+            assert_eq!(
+                said, "NULL0NULLNULLNULLNULL0",
+                "{ctx}: unit {}: a fact its tape does not state",
+                u.name
+            );
+        }
         let rows = file_rows(&home.conn, &u.name, u.version);
         let want_rows: BTreeMap<String, (String, u64, Option<String>)> = u
             .path

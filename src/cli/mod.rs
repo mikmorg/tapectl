@@ -53,7 +53,10 @@ pub struct Cli {
     /// Output in JSON format, errors included
     ///
     /// Under it an error is one JSON document on stdout, `{"error": …,
-    /// "exit_code": N}`, and the exit code is the command's own.
+    /// "exit_code": N}`, and the exit code is the command's own. Two
+    /// commands print their payload as it is, with or without the flag:
+    /// `key export` (the public key, one line) and `completions` (the
+    /// script).
     #[arg(long, global = true, help_heading = GLOBAL_OPTIONS)]
     pub json: bool,
 
@@ -74,8 +77,8 @@ pub struct Cli {
     ///
     /// Long operations still write their session log under <home>/logs/:
     /// stage create, stage for-location, collection run, volume init, write,
-    /// resume, verify, read-slices, compact-read, compact-write, compact,
-    /// rewrite, restore (not a dry run), and cartridge erase.
+    /// resume, verify, read-slices, compact-read, restore (not a dry run),
+    /// and cartridge erase.
     #[arg(long, short, global = true, help_heading = GLOBAL_OPTIONS)]
     pub quiet: bool,
 
@@ -159,10 +162,90 @@ again. A command with codes of its own (audit, host check, config check, db fsck
 cartridge erase, the commands that write a tape, the drive commands) names them in its own \
 --help, and the CLI reference has every code in one table.";
 
+/// What `tapectl -h` lists, and `tapectl --help` lists first: the commands of
+/// an ordinary session, then those of the yearly round and of a write that
+/// stopped, each by its path. Its text is the command's own about.
+pub const EVERYDAY: &[(&str, &[&str])] = &[
+    (
+        "Every session",
+        &[
+            "status",
+            "collection sync",
+            "collection run",
+            "volume write",
+            "drive eject",
+            "audit",
+            "db backup",
+        ],
+    ),
+    (
+        "Each year, and after a stop",
+        &[
+            "volume verify",
+            "key escrow-kit",
+            "drill record",
+            "volume resume",
+            "restore unit",
+            "restore file",
+        ],
+    ),
+];
+
+/// The commands a group's help lists in its second block, under
+/// [`RARE_HEADING`], by path. They are ordinary commands: the man pages, the
+/// CLI reference and the completions list them with the others.
+pub const RARE: &[&str] = &[
+    "volume retire",
+    "volume unretire",
+    "volume read-slices",
+    "volume compact-read",
+    "volume compact-finish",
+    "volume deposit",
+    "volume import",
+    "report cartridge-health",
+    "report capacity",
+    "report age",
+    "report events",
+    "report compaction-candidates",
+    "report reclaimable",
+    "report failed-stages",
+    "report dirty",
+    "cartridge register",
+    "cartridge retire",
+    "cartridge unretire",
+    "cartridge mark-erased",
+    "cartridge edit",
+    "cartridge relabel",
+    "cartridge journal",
+    "unit discover",
+    "unit export",
+    "unit tag",
+    "unit remove",
+    "snapshot diff",
+    "snapshot delete",
+    "snapshot purge",
+    "snapshot mark-reclaimable",
+    "stage for-location",
+    "key generate",
+    "key rotate",
+    "key import",
+    "db export",
+    "db import",
+    "db settle-import",
+    "db stats",
+    "catalog stats",
+    "catalog rebuild",
+    "drive poll",
+    "drive cleaning-cartridge",
+];
+
+/// The heading of a group's second block of commands ([`RARE`]).
+pub const RARE_HEADING: &str = "Rare, recovery and maintenance";
+
 /// The top-level help's groups: by job, in workflow order (ADR-0012 item
 /// 211). Every visible top-level command is in exactly one group and no
-/// hidden one is in any (`tests/help_text.rs` holds it to the tree); the help
-/// lists them in this order.
+/// hidden one is in any (`tests/help_text.rs` holds it to the tree);
+/// `tapectl --help` lists them in this order, below [`EVERYDAY`].
 pub const HELP_GROUPS: &[(&str, &[&str])] = &[
     (
         "Set up",
@@ -188,18 +271,23 @@ pub const HELP_GROUPS: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// The command line tapectl parses: the derived [`Cli`] with its top-level
-/// help grouped by [`HELP_GROUPS`]. The binary parses with this, so
-/// `tapectl --help`, `tapectl -h` and `tapectl help` show the groups.
+/// The command line tapectl parses: the derived [`Cli`] with its help in
+/// layers. `tapectl -h` shows [`EVERYDAY`], `tapectl --help` that and then
+/// every command by [`HELP_GROUPS`], and a group with a command of [`RARE`]
+/// lists those in a block of their own.
 pub fn command() -> clap::Command {
     use clap::CommandFactory;
     let mut cmd = Cli::command();
     // Built first, so clap's own `help` command is there to be listed, and
     // the global options are propagated to every subcommand.
     cmd.build();
-    let template = grouped_help_template(&cmd);
-    cmd.help_template(template)
-        .mut_subcommands(hide_global_options)
+    let everyday = everyday_block(&cmd);
+    let groups = groups_block(&cmd);
+    let template = top_help_template(&cmd);
+    cmd.before_help(format!("{everyday}Every command, by job:  tapectl --help"))
+        .before_long_help(format!("{everyday}{}", groups.trim_end()))
+        .help_template(template)
+        .mut_subcommands(|sub| hide_global_options(split_rare(sub)))
 }
 
 /// The global options are listed once, in `tapectl --help` (UX-16, ADR-0012
@@ -251,41 +339,120 @@ pub fn usage_error_text(err: &clap::Error) -> String {
     text.to_string()
 }
 
-/// clap's default help template with the command list replaced by
-/// [`HELP_GROUPS`], each command with its one-line about, and every option
-/// (all of them global at the top level, `-h` and `-V` with them) under
-/// [`GLOBAL_OPTIONS`].
-fn grouped_help_template(cmd: &clap::Command) -> String {
+/// The width the lists of commands are laid out for, the narrowest terminal
+/// in use. An about that is longer goes on below its own first word.
+const LIST_WIDTH: usize = 80;
+
+/// A list of commands under a heading, each `(name, command)` with its
+/// one-line about, the abouts starting at one column (`width` past the name).
+fn command_block(
+    cmd: &clap::Command,
+    heading: &str,
+    commands: &[(&str, Option<&clap::Command>)],
+    width: usize,
+) -> String {
     let styles = cmd.get_styles();
     let header = styles.get_header();
     let literal = styles.get_literal();
-    let width = HELP_GROUPS
+    let mut block = format!("{header}{heading}:{header:#}\n");
+    for (name, command) in commands {
+        let about = command
+            .and_then(|c| c.get_about())
+            .map(|about| about.to_string())
+            .unwrap_or_default();
+        let pad = width - name.len();
+        block.push_str(&format!("  {literal}{name}{literal:#}{:pad$}  ", ""));
+        let start = width + 4;
+        let mut at = start;
+        for word in about.split_whitespace() {
+            let len = word.chars().count();
+            if at > start && at + 1 + len > LIST_WIDTH {
+                block.push_str(&format!("\n{:start$}", ""));
+                at = start;
+            } else if at > start {
+                block.push(' ');
+                at += 1;
+            }
+            block.push_str(word);
+            at += len;
+        }
+        block.push('\n');
+    }
+    block.push('\n');
+    block
+}
+
+/// The blocks of `table`, whose entries are command paths below `cmd`.
+fn blocks_of(cmd: &clap::Command, table: &[(&str, &[&str])]) -> String {
+    let width = table
         .iter()
-        .flat_map(|(_, names)| names.iter())
-        .map(|n| n.len())
+        .flat_map(|(_, paths)| paths.iter().map(|p| p.len()))
         .max()
         .unwrap_or(0);
-    let mut groups = String::new();
-    for (heading, names) in HELP_GROUPS {
-        groups.push_str(&format!("{header}{heading}:{header:#}\n"));
-        for name in *names {
-            let about = cmd
-                .find_subcommand(name)
-                .and_then(|sub| sub.get_about())
-                .map(|about| about.to_string())
-                .unwrap_or_default();
-            let pad = width - name.len();
-            groups.push_str(&format!(
-                "  {literal}{name}{literal:#}{:pad$}  {about}\n",
-                ""
-            ));
-        }
-        groups.push('\n');
-    }
+    table
+        .iter()
+        .map(|(heading, paths)| {
+            let commands: Vec<_> = paths
+                .iter()
+                .map(|path| {
+                    let at = path
+                        .split(' ')
+                        .try_fold(cmd, |at, word| at.find_subcommand(word));
+                    (*path, at)
+                })
+                .collect();
+            command_block(cmd, heading, &commands, width)
+        })
+        .collect()
+}
+
+fn everyday_block(cmd: &clap::Command) -> String {
+    blocks_of(cmd, EVERYDAY)
+}
+
+fn groups_block(cmd: &clap::Command) -> String {
+    blocks_of(cmd, HELP_GROUPS)
+}
+
+/// clap's default help template with the command list replaced by the text
+/// `-h` and `--help` each have of their own (clap's `before_help` and
+/// `before_long_help`), and every option (all of them global at the top
+/// level, `-h` and `-V` with them) under [`GLOBAL_OPTIONS`].
+fn top_help_template(cmd: &clap::Command) -> String {
+    let header = cmd.get_styles().get_header();
     format!(
-        "{{before-help}}{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{groups}\
+        "{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{{before-help}}\
          {header}{GLOBAL_OPTIONS}:{header:#}\n{{options}}{{after-help}}"
     )
+}
+
+/// `group` with its commands listed in two blocks when [`RARE`] names one of
+/// them, and unchanged when it names none.
+fn split_rare(group: clap::Command) -> clap::Command {
+    let prefix = format!("{} ", group.get_name());
+    let is_rare = |c: &clap::Command| RARE.contains(&format!("{prefix}{}", c.get_name()).as_str());
+    let (rare, common): (Vec<_>, Vec<_>) = group
+        .get_subcommands()
+        .filter(|c| !c.is_hide_set())
+        .map(|c| (c.get_name(), Some(c)))
+        .partition(|(_, c)| c.is_some_and(is_rare));
+    if rare.is_empty() {
+        return group;
+    }
+    let width = rare
+        .iter()
+        .chain(&common)
+        .map(|(name, _)| name.len())
+        .max()
+        .unwrap_or(0);
+    let header = group.get_styles().get_header();
+    let template = format!(
+        "{{before-help}}{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{}{}\
+         {header}Options:{header:#}\n{{options}}{{after-help}}",
+        command_block(&group, "Commands", &common, width),
+        command_block(&group, RARE_HEADING, &rare, width),
+    );
+    group.help_template(template)
 }
 
 #[derive(Subcommand, Debug)]
@@ -323,9 +490,11 @@ pub enum Commands {
     /// and the permanent escrow recipient (ADR-0005), whose secret it prints
     /// once. A config.toml already in the home (restored before init in a
     /// recovery) is kept as it is and never replaced; one that does not load
-    /// is refused before anything is made. --no-escrow skips the escrow recipient; --escrow-public-key
-    /// adopts an existing one instead of minting a new identity. It ends with
-    /// the next steps.
+    /// is refused before anything is made. A home whose keys/ holds key files
+    /// and that has no catalog is refused too: its catalog is missing, and the
+    /// refusal names the ways to put it back. --no-escrow skips the escrow
+    /// recipient; --escrow-public-key adopts an existing one instead of
+    /// minting a new identity. It ends with the next steps.
     Init {
         /// Name of the operator tenant (default: the login name)
         ///
@@ -534,6 +703,7 @@ Examples:
     ///
     /// `tapectl completions bash` prints the script bash-completion loads;
     /// scripts/install-systemd.sh installs it for `tapectl` and `tapectl-op`.
+    /// The script is the whole of stdout: `--json` does not wrap it.
     Completions {
         /// Shell to generate completions for
         #[arg(value_enum)]
@@ -591,16 +761,26 @@ Examples:
     },
     /// Check database integrity
     ///
+    /// SQLite's integrity check, the rows whose parent row is missing, the
+    /// file search index against the catalog's paths, and contradictions in
+    /// the catalog's own records (a negative size, a cartridge recorded in a
+    /// warehouse). It deletes nothing without `--repair`.
+    ///
     /// Exit status: 0 = clean; 1 = problems found, repaired or not; 2 = the
     /// database's integrity is broken (or an error); 75 = the catalog was
     /// busy, run it again.
     Fsck {
-        /// Delete rows whose foreign-key parent is missing
+        /// Rebuild the search index; delete rows whose parent is missing
         ///
-        /// Closes the graph in one transaction (children first, in effect),
-        /// and names each row it deleted, as its logged event does. Refused,
-        /// deleting nothing, when the integrity check fails: put a backup
-        /// back with `db import` instead.
+        /// The file search index is made again from the catalog's paths when
+        /// it does not match them, which loses nothing. Rows whose
+        /// foreign-key parent is missing are deleted, with what hangs from
+        /// them, in one transaction: each is named first, as `--dry-run`
+        /// names it, and the command asks (`--yes` answers; without it and
+        /// without a terminal it refuses). `tapectl catalog rebuild` puts
+        /// back what a tape holds of them. Refused, deleting nothing, when
+        /// the integrity check fails: put a backup back with `db import`
+        /// instead.
         #[arg(long)]
         repair: bool,
     },
@@ -623,10 +803,50 @@ Examples:
     /// goes on recording into the catalog it replaces. A tape written after
     /// the backup was made is not in it: `catalog rebuild --from-volume`
     /// puts each back from the tape.
+    ///
+    /// An older backup undoes what the catalog has learned since. A volume
+    /// retired, erased or quarantined after the backup was made is sealed in
+    /// it, and counts as a copy again: before it asks, the import lists each
+    /// volume it would return to service, and lists them again when it is
+    /// done (`returned_to_service` under `--json`). It can judge only the
+    /// volumes the catalog it replaces has on record: the others, all of
+    /// them after a fresh `init`, it names as not known. And a version made
+    /// before the newer tapes are rebuilt can take a number a tape already
+    /// holds. So rebuild from every tape written or changed since the backup
+    /// BEFORE any `snapshot create`, `stage create`, `unit remove`,
+    /// `volume retire` or `cartridge erase`.
+    ///
+    /// The catalog it puts in place says that it was imported, from what
+    /// file, and which volumes came back into service, until `db
+    /// settle-import`: `audit` warns on every run, `status` has a line, and
+    /// a copy whose only others are on volumes that came back cannot be
+    /// given up.
     Import {
         /// The backup file to put in the catalog's place
         path: String,
     },
+    /// Say that you have looked at what a `db import` brought back
+    ///
+    /// A backup is older than the catalog it replaces: a volume retired,
+    /// erased or quarantined since is in service again, and its tape may not
+    /// hold what the catalog says. Until the import is settled `audit` warns
+    /// of it, and `volume retire`, `volume compact-finish`, `cartridge
+    /// retire` and `cartridge mark-erased` refuse to give up a copy when
+    /// every other copy is on such a volume.
+    ///
+    /// Before running it, rebuild from each tape written since the backup
+    /// (`catalog rebuild --from-volume`), then read each volume named
+    /// (`volume verify`) or give it up again (`volume retire`). It reads no
+    /// tape: it is your word that you have looked. It shows each import and
+    /// each volume that came back and still counts as a copy, and asks first
+    /// (`--yes` answers). Every open import is settled at once. With none
+    /// open it says so and exits 0.
+    #[command(after_long_help = "\
+Examples:
+  # See what is not settled, and change nothing
+  tapectl db settle-import --dry-run
+  tapectl db settle-import")]
+    SettleImport,
     /// Show database statistics, and what each table weighs
     ///
     /// The database's size, then every table's row count and size, largest
@@ -759,8 +979,7 @@ Examples:
 ///
 /// - `volume verify`: [`ErrorContract::Verify`] (issue #356).
 /// - `audit`: [`ErrorContract::Audit`] (issue #408).
-/// - The write family — `volume write`, `volume resume`, `volume
-///   compact-write`, `volume compact`, `volume rewrite`, `collection run`:
+/// - The write family — `volume write`, `volume resume`, `collection run`:
 ///   [`ErrorContract::Write`] (ADR-0012, 2026-10-07 item 20).
 /// - `cartridge erase`: [`ErrorContract::Erase`] (ADR-0012 2026-10-12).
 /// - Everything else: [`ErrorContract::Ordinary`].
@@ -808,9 +1027,7 @@ pub fn invocation_contract(args: &[std::ffi::OsString]) -> crate::error::ErrorCo
     match matches.subcommand() {
         Some(("volume", volume)) => match volume.subcommand_name() {
             Some("verify") => ErrorContract::Verify,
-            Some("write" | "resume" | "compact-write" | "compact" | "rewrite") => {
-                ErrorContract::Write
-            }
+            Some("write" | "resume") => ErrorContract::Write,
             _ => ErrorContract::Ordinary,
         },
         Some(("collection", c)) if c.subcommand_name() == Some("run") => ErrorContract::Write,
@@ -862,20 +1079,6 @@ pub fn progress_session_name(command: &Commands) -> Option<String> {
             }
             V::ReadSlices { from, .. } => format!("volume read-slices {from}"),
             V::CompactRead { label, .. } => format!("volume compact-read {label}"),
-            V::CompactWrite { destination, .. } => {
-                format!("volume compact-write {destination}")
-            }
-            V::Compact { label, .. } => format!("volume compact {label}"),
-            V::Rewrite {
-                source,
-                label,
-                resume,
-                ..
-            } => match (resume, source, label) {
-                (Some(new), _, _) => format!("volume rewrite --resume {new}"),
-                (None, Some(source), _) => format!("volume rewrite {source}"),
-                _ => "volume rewrite".to_string(),
-            },
             _ => return None,
         },
         Commands::Restore { command } => match command {
@@ -1195,16 +1398,6 @@ mod tests {
             name(&["stage", "create", "keepsake/a", "keepsake/b", "keepsake/c"]).as_deref(),
             Some("stage create keepsake/a +2 more")
         );
-        // Issue #483: a rewrite is hours of tape; it has a session log, named
-        // for the volume it rewrites or the one it resumes.
-        assert_eq!(
-            name(&["volume", "rewrite", "L6-0001", "--label", "L6-0009"]).as_deref(),
-            Some("volume rewrite L6-0001")
-        );
-        assert_eq!(
-            name(&["volume", "rewrite", "--resume", "L6-0009"]).as_deref(),
-            Some("volume rewrite --resume L6-0009")
-        );
     }
 
     /// U12 (ADR-0012 item 347, Q14): `--quiet`'s help names every command
@@ -1236,9 +1429,6 @@ mod tests {
                 "read-slices",
             ),
             (&["volume", "compact-read", "L"], "compact-read"),
-            (&["volume", "compact-write", "--to", "L"], "compact-write"),
-            (&["volume", "compact", "S", "--to", "L"], "compact,"),
-            (&["volume", "rewrite", "S", "--label", "L"], "rewrite"),
             (&["restore", "unit", "u", "--to", "/r"], "restore"),
             (&["cartridge", "erase"], "cartridge erase"),
         ];
@@ -1262,10 +1452,6 @@ mod tests {
         let cases: &[(&[&str], ErrorContract)] = &[
             (&["volume", "write", "L"], Write),
             (&["volume", "resume", "L"], Write),
-            (&["volume", "compact-write", "--to", "L"], Write),
-            (&["volume", "compact", "S", "--to", "L"], Write),
-            (&["volume", "rewrite", "S", "--label", "L"], Write),
-            (&["volume", "rewrite", "--resume", "L"], Write),
             (&["collection", "run", "c", "--label", "L"], Write),
             (&["collection", "run", "--label", "L"], Write),
             (&["volume", "verify", "L"], Verify),

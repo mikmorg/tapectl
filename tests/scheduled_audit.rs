@@ -9,7 +9,9 @@
 //! with the code under test, and a `curl` stub on `PATH` that records each
 //! healthcheck ping. Ungated: no device, no catalog.
 
-use std::os::unix::fs::PermissionsExt;
+#[path = "common/stub.rs"]
+mod stub;
+
 use std::path::Path;
 use std::process::Command;
 
@@ -21,12 +23,13 @@ struct Run {
     output: String,
     /// The healthcheck paths pinged, in order ("" is the success ping).
     pings: Vec<String>,
+    /// The same of the second check, `TAPECTL_WARNINGS_HEALTHCHECK_URL`.
+    warnings: Vec<String>,
 }
 
 fn stub(dir: &Path, name: &str, body: &str) {
     let p = dir.join(name);
-    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    stub::executable(&p, &format!("#!/bin/sh\n{body}\n"));
 }
 
 /// Run the wrapper over a `tapectl` whose `audit` exits `audit_rc`.
@@ -45,7 +48,7 @@ fn run(audit_rc: i32) -> Run {
         &bin,
         "curl",
         &format!(
-            "for a; do url=$a; done\necho \"${{url#http://hc.invalid/x}}\" >> {}",
+            "for a; do url=$a; done\necho \"${{url#http://hc.invalid/}}\" >> {}",
             pings.display()
         ),
     );
@@ -56,13 +59,17 @@ fn run(audit_rc: i32) -> Run {
         .env("PATH", path)
         .env("TAPECTL_BIN", bin.join("tapectl"))
         .env("TAPECTL_HEALTHCHECK_URL", "http://hc.invalid/x")
+        .env("TAPECTL_WARNINGS_HEALTHCHECK_URL", "http://hc.invalid/w")
         .output()
         .expect("bash must be available");
-    let pings = std::fs::read_to_string(&pings)
-        .unwrap_or_default()
-        .lines()
-        .map(str::to_owned)
-        .collect();
+    let pinged = std::fs::read_to_string(&pings).unwrap_or_default();
+    let of = |check: &str| -> Vec<String> {
+        pinged
+            .lines()
+            .filter_map(|l| l.strip_prefix(check))
+            .map(str::to_owned)
+            .collect()
+    };
     Run {
         code: out.status.code().expect("exited"),
         output: format!(
@@ -70,7 +77,27 @@ fn run(audit_rc: i32) -> Run {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         ),
-        pings,
+        pings: of("x"),
+        warnings: of("w"),
+    }
+}
+
+/// The owner's ruling of 2026-12-25: a second check is red while the audit
+/// is not clean, warnings included, and green again once it is; a run with no
+/// verdict leaves it as it was. The first check is as it was.
+#[test]
+fn the_warnings_check_is_red_until_the_audit_is_clean() {
+    for (rc, want) in [
+        (0, &[""][..]),
+        (1, &["/fail"]),
+        (2, &["/fail"]),
+        (70, &[]),
+        (75, &[]),
+        (101, &[]),
+    ] {
+        let r = run(rc);
+        assert_eq!(r.warnings, want, "exit {rc}: {}", r.output);
+        assert_eq!(r.code, rc);
     }
 }
 

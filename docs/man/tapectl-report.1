@@ -16,7 +16,7 @@ Print help (see a summary with \*(Aq\-h\*(Aq)
 \fB\-\-json\fR
 Output in JSON format, errors included
 
-Under it an error is one JSON document on stdout, `{"error": …, "exit_code": N}`, and the exit code is the command\*(Aqs own.
+Under it an error is one JSON document on stdout, `{"error": …, "exit_code": N}`, and the exit code is the command\*(Aqs own. Two commands print their payload as it is, with or without the flag: `key export` (the public key, one line) and `completions` (the script).
 .TP
 \fB\-n\fR, \fB\-\-dry\-run\fR
 Show what would be done without making changes
@@ -31,7 +31,7 @@ Raises the log level to DEBUG (never lowers a `[logging] level` set higher); it 
 \fB\-q\fR, \fB\-\-quiet\fR
 No live progress on stderr
 
-Long operations still write their session log under <home>/logs/: stage create, stage for\-location, collection run, volume init, write, resume, verify, read\-slices, compact\-read, compact\-write, compact, rewrite, restore (not a dry run), and cartridge erase.
+Long operations still write their session log under <home>/logs/: stage create, stage for\-location, collection run, volume init, write, resume, verify, read\-slices, compact\-read, restore (not a dry run), and cartridge erase.
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Answer yes to the confirmation prompts of risks you may accept
@@ -51,17 +51,11 @@ The home is the first of: \-\-home; TAPECTL_HOME; the directory of \-\-config; t
 As root the home pointer is never read, and on a host that has one tapectl refuses unless \-\-home or TAPECTL_HOME names the home: the service user\*(Aqs commands run through `tapectl\-op`.
 .SH SUBCOMMANDS
 .TP
-tapectl\-report\-fire\-risk(1)
-Units below their copy floor, judged by copies only
-.TP
 tapectl\-report\-needs(1)
 Each unit\*(Aqs copy target, copies and shortfall at every location
 .TP
 tapectl\-report\-copies(1)
 Each unit\*(Aqs copies and locations, and the tapes holding it
-.TP
-tapectl\-report\-tape\-only(1)
-Each tape\-only unit\*(Aqs copies and locations
 .TP
 tapectl\-report\-dirty(1)
 Units that changed since their last snapshot, or were never archived

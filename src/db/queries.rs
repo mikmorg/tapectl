@@ -112,6 +112,18 @@ pub fn get_operator_tenant(conn: &Connection) -> Result<Option<Tenant>> {
 
 // ── Encryption Keys ──
 
+/// Where the private half of a key is as its row is written
+/// (`encryption_keys.secret_on_host`, C-1): what tells a key file that is
+/// missing from one that was never here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivateHalf {
+    /// tapectl wrote it to `keys/`: a minted key, or an adopted identity.
+    OnThisHost,
+    /// Someone else keeps it: `key import` was given the public key alone.
+    Elsewhere,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn insert_key(
     conn: &Connection,
     tenant_id: i64,
@@ -120,11 +132,21 @@ pub fn insert_key(
     public_key: &str,
     key_type: &str,
     description: Option<&str>,
+    private_half: PrivateHalf,
 ) -> Result<i64> {
     conn.execute(
-        "INSERT INTO encryption_keys (tenant_id, alias, fingerprint, public_key, key_type, description)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![tenant_id, alias, fingerprint, public_key, key_type, description],
+        "INSERT INTO encryption_keys (tenant_id, alias, fingerprint, public_key, key_type,
+                                      description, secret_on_host)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            tenant_id,
+            alias,
+            fingerprint,
+            public_key,
+            key_type,
+            description,
+            private_half == PrivateHalf::OnThisHost
+        ],
     )?;
     Ok(conn.last_insert_rowid())
 }
@@ -278,8 +300,9 @@ pub fn insert_escrow_key(
 ) -> Result<i64> {
     conn.execute(
         "INSERT INTO encryption_keys
-            (tenant_id, alias, fingerprint, public_key, key_type, is_active, is_escrow, description)
-         VALUES (?1, ?2, ?3, ?4, 'primary', 1, 1, ?5)",
+            (tenant_id, alias, fingerprint, public_key, key_type, is_active, is_escrow, description,
+             secret_on_host)
+         VALUES (?1, ?2, ?3, ?4, 'primary', 1, 1, ?5, 0)",
         params![tenant_id, alias, fingerprint, public_key, description],
     )?;
     Ok(conn.last_insert_rowid())
@@ -1232,6 +1255,7 @@ mod tests {
             "age1primary",
             "primary",
             None,
+            PrivateHalf::OnThisHost,
         )
         .unwrap();
         insert_escrow_key(&conn, op_id, "op-escrow", "age1esc", "age1esc", None).unwrap();

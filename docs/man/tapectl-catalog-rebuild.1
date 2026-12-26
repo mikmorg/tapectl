@@ -12,7 +12,9 @@ The path back when the database is gone and there is no backup.
 .PP
 A unit is its uuid. A unit on the tape whose name this catalog gives a unit of another uuid is another unit: it is refused, by name, nothing of it is recorded and no copy is counted for it, while the rest of the tape is rebuilt; the run then exits 2. Rename the catalog\*(Aqs unit (`tapectl unit rename`) and rebuild the tape again to record it. A unit the catalog gives another name or owner than the tape does is reported and left as it is; with none refused, the run then exits 1.
 .PP
-Exit status: 0 = done; 1 = done, a unit\*(Aqs name or owner disagrees with the catalog\*(Aqs, left as it is; 2 = an error or a refusal, of the tape or of one of its units; 75 = the catalog was busy.
+A version on the tape that the catalog already holds under that number with other content, or that cannot be told from it, is not recorded and counts as no copy; the rest of the tape is rebuilt and the run exits 1. It is reported (`conflict:`), with how to read the tape, and marked: `audit` and the commands that give the volume up name it until a later rebuild of the tape finds it the same.
+.PP
+Exit status: 0 = done; 1 = done, a unit\*(Aqs name or owner disagrees with the catalog\*(Aqs, left as it is, or a version on the tape is not the catalog\*(Aqs version of that number; 2 = an error or a refusal, of the tape or of one of its units; 75 = the catalog was busy.
 .SH OPTIONS
 .TP
 \fB\-\-from\-volume\fR
@@ -49,7 +51,7 @@ Print help (see a summary with \*(Aq\-h\*(Aq)
 \fB\-\-json\fR
 Output in JSON format, errors included
 
-Under it an error is one JSON document on stdout, `{"error": …, "exit_code": N}`, and the exit code is the command\*(Aqs own.
+Under it an error is one JSON document on stdout, `{"error": …, "exit_code": N}`, and the exit code is the command\*(Aqs own. Two commands print their payload as it is, with or without the flag: `key export` (the public key, one line) and `completions` (the script).
 .TP
 \fB\-n\fR, \fB\-\-dry\-run\fR
 Show what would be done without making changes
@@ -64,7 +66,7 @@ Raises the log level to DEBUG (never lowers a `[logging] level` set higher); it 
 \fB\-q\fR, \fB\-\-quiet\fR
 No live progress on stderr
 
-Long operations still write their session log under <home>/logs/: stage create, stage for\-location, collection run, volume init, write, resume, verify, read\-slices, compact\-read, compact\-write, compact, rewrite, restore (not a dry run), and cartridge erase.
+Long operations still write their session log under <home>/logs/: stage create, stage for\-location, collection run, volume init, write, resume, verify, read\-slices, compact\-read, restore (not a dry run), and cartridge erase.
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Answer yes to the confirmation prompts of risks you may accept

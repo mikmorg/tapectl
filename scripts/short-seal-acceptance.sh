@@ -771,7 +771,7 @@ begin_step 7 rewrite "the left-over unit written whole onto the same cartridge a
 # before the next write only the left-over real unit may be staged. The whole units were released
 # after step 3; the filler, a range with owed slices that nothing will ever write, is released by
 # hand, whole, which needs --force (item 129 releases a range slice by slice only as copies land).
-run release-filler 0 tctl stage clean --unit "$UNIT_F" --force
+run release-filler 0 tctl stage clean --unit "$UNIT_F" --force --yes
 STAGED="$(dbq "$DB" "SELECT u.name || '=' || ss.status FROM stage_sets ss JOIN snapshots s ON s.id = ss.snapshot_id
     JOIN units u ON u.id = s.unit_id ORDER BY u.name" | tr '\n' ' ')"
 log "  stage sets before the second write: $STAGED"

@@ -14,7 +14,7 @@ A unit that spans cartridges is released slice by slice, each slice once it has 
 .PP
 With \-\-init the destination is initialized first, on the blank cartridge in the drive, as `volume write \-\-init` initializes it, and the batch is packed against the capacity the init records. With \-\-move\-to the tape is moved there once it is sealed and confirmed, as `volume write \-\-move\-to` moves it; a `volume resume` of an interrupted run keeps the move.
 .PP
-Exit status: `volume write`\*(Aqs, the worst outcome among its copies in the order 6 > 5 > 4 > 3 > 2 > 0 (6 quarantined, 5 aborted, 4 interrupted, 3 confirm inconclusive, 2 nothing written, 0 sealed and confirmed); 1 when every copy sealed but a unit was refused (its dotfile or a folder of its source cannot be read); 75 when the catalog was busy before anything was written.
+Exit status: `volume write`\*(Aqs, the worst outcome among its copies in the order 6 > 5 > 4 > 3 > 2 > 0 (6 quarantined, 5 aborted, 4 interrupted, 3 confirm inconclusive, 2 nothing written, 0 sealed and confirmed); 1 when every copy sealed but a unit was refused (its dotfile or a folder of its source cannot be read, or it is too large to stage); 75 when the catalog was busy before anything was written.
 .SH OPTIONS
 .TP
 \fB\-\-batch\fR \fI<BATCH>\fR [default: 0]
@@ -77,7 +77,7 @@ With several configured, name one.
 \fB\-\-json\fR
 Output in JSON format, errors included
 
-Under it an error is one JSON document on stdout, `{"error": …, "exit_code": N}`, and the exit code is the command\*(Aqs own.
+Under it an error is one JSON document on stdout, `{"error": …, "exit_code": N}`, and the exit code is the command\*(Aqs own. Two commands print their payload as it is, with or without the flag: `key export` (the public key, one line) and `completions` (the script).
 .TP
 \fB\-n\fR, \fB\-\-dry\-run\fR
 Show what would be done without making changes
@@ -92,7 +92,7 @@ Raises the log level to DEBUG (never lowers a `[logging] level` set higher); it 
 \fB\-q\fR, \fB\-\-quiet\fR
 No live progress on stderr
 
-Long operations still write their session log under <home>/logs/: stage create, stage for\-location, collection run, volume init, write, resume, verify, read\-slices, compact\-read, compact\-write, compact, rewrite, restore (not a dry run), and cartridge erase.
+Long operations still write their session log under <home>/logs/: stage create, stage for\-location, collection run, volume init, write, resume, verify, read\-slices, compact\-read, restore (not a dry run), and cartridge erase.
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Answer yes to the confirmation prompts of risks you may accept

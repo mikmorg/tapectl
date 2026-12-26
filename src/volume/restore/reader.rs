@@ -35,7 +35,7 @@
 //!   restore is judged by that and by what was left out, never by tar's
 //!   exit status (invariant 6): tar's own complaints are kept and repeated.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -121,11 +121,12 @@ pub(super) struct Outcome {
     /// said nothing but the cut's own lines ([`cut_says_only_the_cut`]): its
     /// lost member stays in `lost`, and the restore stays INCOMPLETE when no
     /// copy can fill it (ADR-0012 item 352, Q55). Only this flag gates the
-    /// `--no-file-check` verdict; the local `tar_failed` (any run non-zero)
-    /// still gates the root member (item 303).
+    /// `--no-file-check` verdict, and the root member too (item 303 as the
+    /// CTO read it on 2026-12-22, review 16 RR-3).
     pub tar_failed_uncut: bool,
     /// The root member's bytes as they were fed to tar, when the job asked
-    /// for them (`root_metadata`), the root stands and tar ended clean:
+    /// for them (`root_metadata`), the root stands and no tar run failed
+    /// for a reason of its own:
     /// [`apply_root`] gives them to the destination once everything else,
     /// a repair included, is in (ADR-0012 item 303).
     pub root: Option<Vec<u8>>,
@@ -167,8 +168,13 @@ struct Reading<'j, 'a> {
     root: Option<Vec<u8>>,
     /// Folders an earlier run sealed (a recorded mode without owner write),
     /// opened for the next run and a cut member's removal, given their mode
-    /// back when the read ends (review 15 B4a-2).
+    /// back when the read ends (review 15 B4a-2); and under `--overwrite` the
+    /// destination's own, before the first ([`Self::open_named_folders`]).
     opened: super::opened::Opened,
+    /// The folders the runs that ended gave their recorded time, with that
+    /// time as it was when the run in progress began: put back when it ends
+    /// (review 16 RR-2, [`Self::keep_set_folder_times`]).
+    set_folder_times: Vec<(PathBuf, std::time::SystemTime)>,
 }
 
 /// A long member's run, in progress.
@@ -349,6 +355,9 @@ impl<'j, 'a> Reading<'j, 'a> {
             // make the members after it (review 15 B4a-2).
             if !self.runs.is_empty() {
                 self.opened.open_tree(self.job.dest);
+                self.keep_set_folder_times();
+            } else if self.job.overwrite {
+                self.open_named_folders();
             }
             self.tar = Some(TarRun::spawn(self.job)?);
             self.run_from = self.fed.len();
@@ -379,20 +388,77 @@ impl<'j, 'a> Reading<'j, 'a> {
         }
     }
 
+    /// Under `--overwrite`, before the first run: the folders already in the
+    /// destination that a member goes into are opened, or a user who is not
+    /// root can neither replace nor make a file in one without owner write
+    /// (review 18 T-1). Only those: a folder the unit does not name is not
+    /// looked at, and none is reached through a symbolic link, which tar
+    /// replaces. [`Self::ended`] lets go of each that tar then sets.
+    fn open_named_folders(&mut self) {
+        let mut seen = BTreeSet::new();
+        for m in self.members() {
+            let at = self.job.dest.join(crate::volume::index::on_disk(&m.path));
+            let Some(folder) = at.parent() else { continue };
+            if seen.insert(folder.to_path_buf()) && !under_a_link(self.job.dest, &at) {
+                self.opened.open_parents(self.job.dest, &at);
+            }
+        }
+    }
+
     /// Record a tar run that ended. One that was killed set no folder it was
     /// given (tar does that as it ends, and not before): each is lost, or
     /// the check on disk, which can only see that it is a folder, would let
-    /// the restore succeed over folders left at 0700.
+    /// the restore succeed over folders left at 0700. Any other run gave each
+    /// its recorded mode, which the one it had before must not replace.
     fn ended(&mut self, report: TarReport) {
+        let folders: Vec<&Row> = self.fed[self.run_from..]
+            .iter()
+            .map(|k| self.members()[*k])
+            .filter(|m| m.kind == Kind::Folder)
+            .collect();
         if was_killed(&report) {
-            for k in self.run_from..self.fed.len() {
-                let m = self.members()[self.fed[k]];
-                if m.kind == Kind::Folder {
-                    self.lose(m, FOLDER_NOT_SET);
-                }
+            for m in folders {
+                self.lose(m, FOLDER_NOT_SET);
             }
+        } else {
+            let set = folders
+                .iter()
+                .map(|m| self.job.dest.join(crate::volume::index::on_disk(&m.path)))
+                .collect();
+            self.opened.forget_all(&set);
         }
         self.runs.push(report);
+        for (folder, time) in self.set_folder_times.drain(..) {
+            super::opened::put_folder_time_back(&folder, time);
+        }
+    }
+
+    /// Before a run that is not the first: the time of every folder an
+    /// earlier run was given and that stands, as it is now (review 16 RR-2).
+    /// tar gave each its recorded time as that run ended, a run tapectl cut
+    /// included; the run about to begin makes the members after it in those
+    /// folders, which moves the time, and does not hold their members, so
+    /// sets none again. [`Self::ended`] puts each back.
+    ///
+    /// Only folders an ended run was GIVEN: a folder whose member the next
+    /// run holds gets its time from that run, and one a killed run was given
+    /// is lost. Not the root while its member is applied last of all
+    /// (`root_metadata`); under `--overwrite` it is not, and the root's time
+    /// is kept as any folder's.
+    fn keep_set_folder_times(&mut self) {
+        self.set_folder_times = self
+            .fed
+            .iter()
+            .map(|k| self.members()[*k])
+            .filter(|m| m.kind == Kind::Folder && !self.lost.contains_key(&m.path))
+            .filter(|m| m.path != "." || !self.job.root_metadata)
+            .filter(|m| crate::volume::filetable::check_member_path(&m.path).is_ok())
+            .map(|m| self.job.dest.join(crate::volume::index::on_disk(&m.path)))
+            // The root is under no folder of the destination: its parent is
+            // outside, which `under_a_link` takes for a link.
+            .filter(|at| at.as_path() == self.job.dest || !under_a_link(self.job.dest, at))
+            .filter_map(|at| super::opened::folder_time(&at).map(|time| (at, time)))
+            .collect();
     }
 
     /// End the tar run in progress with its two end-of-archive blocks.
@@ -432,8 +498,15 @@ impl<'j, 'a> Reading<'j, 'a> {
             if meta.is_file() {
                 // tar sealed its folder as the run ended (review 15 B4a-2).
                 self.opened.open_parents(self.job.dest, &at);
+                // The removal moves the folder's time, which the run that
+                // just ended set: kept, and put back (review 16 RR-2).
+                let folder = at.parent().map(Path::to_path_buf);
+                let time = folder.as_deref().and_then(super::opened::folder_time);
                 if let Err(e) = std::fs::remove_file(&at) {
                     warn!(path = %at.display(), error = %e, "could not remove a partial file");
+                }
+                if let (Some(folder), Some(time)) = (folder, time) {
+                    super::opened::put_folder_time_back(&folder, time);
                 }
             }
         }
@@ -698,6 +771,7 @@ pub(super) fn run(
         cut_runs: Vec::new(),
         root: None,
         opened: super::opened::Opened::default(),
+        set_folder_times: Vec::new(),
     };
     supply.set_route(job.positions);
     let total: u64 = job
@@ -832,17 +906,46 @@ pub(super) fn run(
     }
     let restored = fed.iter().filter(|m| !lost.contains_key(&m.path)).count();
     // The root member's bytes go back to the caller, which applies them last
-    // (after any repair, whose own writes move the root's times): only when
-    // tar ended clean (ADR-0012 item 303).
-    let tar_failed = reading.runs.iter().any(|r| r.exit_code != Some(0));
-    let tar_failed_uncut = reading.runs.iter().enumerate().any(|(i, r)| {
+    // (after any repair, whose own writes move the root's times) and only
+    // when the restore ends whole: unless tar failed for a reason of its
+    // own (ADR-0012 item 303). A run tapectl cut itself at a damaged slice
+    // is not tar failing (item 352 Q55's reading, review 16 RR-3, the CTO's
+    // ruling of 2026-12-22): its lost member is in `lost`, and the caller
+    // reaches the root step only once the repair has filled it.
+    let failed_uncut = |(i, r): (usize, &TarReport)| {
         r.exit_code != Some(0) && !(reading.cut_runs.contains(&i) && cut_says_only_the_cut(r))
-    });
-    let root = if !tar_failed && !lost.contains_key(".") {
+    };
+    let failed_run = reading
+        .runs
+        .iter()
+        .enumerate()
+        .find(|(i, r)| failed_uncut((*i, r)))
+        .map(|(_, r)| r.exit_code);
+    let tar_failed_uncut = failed_run.is_some();
+    let root = if !tar_failed_uncut && !lost.contains_key(".") {
         reading.root.take()
     } else {
         None
     };
+    // Review 16 RR-3: a root withheld while it stands is said, never
+    // silent. tar skipped `./` under --keep-old-files without a word, so
+    // "what tar could not set it says" does not cover it, and the restore
+    // can still end whole (every file passing its check).
+    if job.repair_of.is_none() && reading.root.is_some() && !lost.contains_key(".") {
+        let status = failed_run
+            .map(|code| match code {
+                Some(c) => format!("status {c}"),
+                None => "a signal".to_string(),
+            })
+            .unwrap_or_else(|| "a status other than 0".to_string());
+        // tapectl's own sentence, so said as one (stderr and the session
+        // log, once each) and never among tar's lines, which are repeated
+        // under `tar:`.
+        progress::say(&format!(
+            "warning: the destination's own mode, owner and times were not set: tar ended \
+             with {status}"
+        ));
+    }
     Ok(Outcome {
         lost,
         restored,
@@ -881,8 +984,8 @@ fn cut_says_only_the_cut(report: &TarReport) -> bool {
 /// `--keep-old-files` makes GNU tar skip a member whose name exists, and the
 /// destination exists (tapectl made it, or it was empty), so the first run
 /// leaves the root as `mkdir` made it, with exit 0 and no message. The
-/// member's bytes, as they were fed, go to a second tar with `--overwrite`
-/// and the same flags otherwise: it holds that one member, so nothing else
+/// member's bytes, as they were fed, go to a second tar without that word
+/// and with the same flags otherwise: it holds that one member, so nothing else
 /// is touched, and tar itself decides what it can set (a non-root run
 /// changes no owner), as it did for every other member. Returns what tar
 /// said, for the operator; never the verdict.
@@ -1042,7 +1145,11 @@ impl TarRun {
     /// tar's command line for an extract (§7.1, determined): the numeric
     /// owners, the permissions, the extended attributes and ACLs as the
     /// stream has them, each folder's mode and time set as tar ends, and old
-    /// files kept (or overwritten when the restore was given `--overwrite`).
+    /// files kept. When the restore was given `--overwrite` tar gets no word
+    /// for it: its own way, as RESTORE.sh's, is to remove the old name and
+    /// make the file. Never tar's `--overwrite`, which writes INTO the old
+    /// file: another name of it (a hard link), outside the destination too,
+    /// then holds the new bytes (review 18 T-1).
     /// The stream is in byte order, so a sibling can stand between a folder
     /// and what is in it (`z`, `z.txt`, `z/h`): without
     /// `--delay-directory-restore` GNU tar is done with `z` at `z.txt`, and
@@ -1050,7 +1157,7 @@ impl TarRun {
     /// without owner write, an ordinary user). Never `--ignore-zeros`, never
     /// `--absolute-names`.
     fn args(dest: &Path, overwrite: bool) -> Vec<String> {
-        vec![
+        let mut args: Vec<String> = vec![
             "--extract".into(),
             "--file=-".into(),
             format!("--directory={}", dest.display()),
@@ -1059,12 +1166,11 @@ impl TarRun {
             "--xattrs".into(),
             "--acls".into(),
             "--delay-directory-restore".into(),
-            if overwrite {
-                "--overwrite".into()
-            } else {
-                "--keep-old-files".into()
-            },
-        ]
+        ];
+        if !overwrite {
+            args.push("--keep-old-files".into());
+        }
+        args
     }
 
     fn spawn(job: &Job<'_>) -> Result<Self> {

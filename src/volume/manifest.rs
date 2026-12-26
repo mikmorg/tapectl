@@ -15,7 +15,9 @@
 //! `stream_bytes`, the names of the staging's file table and id map in the
 //! envelope (`file_table`, `id_map`; in a tenant envelope only, §1.6),
 //! `tar_version` (the writer's `tar --version` first line, for a reader's
-//! diagnosis only) and `compression` (only for a compressed staging, §3.5).
+//! diagnosis only), `compression` (only for a compressed staging, §3.5), and
+//! last what the writing catalog recorded of the version and its staging
+//! ([`Recorded`], 2.5.0), each fact only when it did.
 //! The slice list lists EVERY slice of the staging, 1 to N, and gives
 //! `tape_position` only to the slices this tape's plan holds: a slice the
 //! tape does not plan has no `tape_position` line at all
@@ -86,8 +88,104 @@ pub struct ManifestUnit {
     /// stated only for a compressed staging (§3.5).
     #[serde(default)]
     pub compression: Option<String>,
+    /// The keys after `compression` and the `[[units.left_out]]` tables.
+    #[serde(flatten)]
+    pub recorded: Recorded,
     #[serde(default)]
     pub slices: Vec<ManifestSlice>,
+}
+
+/// What the writing catalog recorded of a version and its staging (§1.9,
+/// from 2.5.0): each `Some` is one fact stated, and `None` is "this tape
+/// does not say" and writes no line. **A tape states one only when its
+/// writer's catalog recorded it**, never a default and never the day of the
+/// write: a version snapshotted before 2.5.0, or one a rebuild made from a
+/// tape that states none, states none on any later copy. Every tape tapectl
+/// 2.4.0 or earlier wrote reads as the default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(from = "RecordedDoc")]
+pub struct Recorded {
+    /// `staged_by_tapectl`: the release that ran tar, cut, packed and
+    /// encrypted these slices. File 0's `tapectl_version` is the tape
+    /// writer's, and a staging can be written by a later one.
+    pub staged_by_tapectl: Option<String>,
+    /// `snapshot_taken_at`: when `snapshot create` took the version, by the
+    /// clock of the host that took it (`YYYY-MM-DDTHH:MM:SSZ`, as the seal's
+    /// `sealed_at`).
+    pub snapshot_taken_at: Option<String>,
+    /// What the snapshot left out. `Some` with nothing in it says the
+    /// version is the whole folder, and is stated (`left_out_files = 0`).
+    pub left_out: Option<LeftOutSummary>,
+}
+
+/// `left_out_files`, `left_out_bytes` and the `[[units.left_out]]` tables:
+/// all that a version's snapshot left out, by the reason and the pattern.
+/// The paths are in the operator's `catalog.db` alone (§1.4).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LeftOutSummary {
+    pub files: i64,
+    pub bytes: i64,
+    /// One for each reason and pattern: the patterns in bytewise order, then
+    /// the sockets.
+    pub by: Vec<LeftOutGroup>,
+}
+
+impl LeftOutSummary {
+    /// The summary of `by`: the totals are its sums, so they never disagree.
+    pub fn of(by: Vec<LeftOutGroup>) -> Self {
+        LeftOutSummary {
+            files: by.iter().map(|g| g.files).sum(),
+            bytes: by.iter().map(|g| g.bytes).sum(),
+            by,
+        }
+    }
+}
+
+/// One `[[units.left_out]]` table. Its keys are never named as a unit's or a
+/// slice's keys are: File 1's `grep` over the MANIFEST looks at no table.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct LeftOutGroup {
+    /// `pattern` or `socket`; text, so a reader reads on past a later one.
+    pub reason: String,
+    /// The exclusion pattern as it was written; `None` for a socket.
+    #[serde(default)]
+    pub pattern: Option<String>,
+    pub files: i64,
+    pub bytes: i64,
+}
+
+/// [`Recorded`]'s keys as they are on the wire, for parsing only.
+#[derive(Deserialize)]
+struct RecordedDoc {
+    #[serde(default)]
+    staged_by_tapectl: Option<String>,
+    #[serde(default)]
+    snapshot_taken_at: Option<String>,
+    #[serde(default)]
+    left_out_files: Option<i64>,
+    #[serde(default)]
+    left_out_bytes: Option<i64>,
+    #[serde(default)]
+    left_out: Vec<LeftOutGroup>,
+}
+
+impl From<RecordedDoc> for Recorded {
+    fn from(d: RecordedDoc) -> Self {
+        Recorded {
+            staged_by_tapectl: d.staged_by_tapectl,
+            snapshot_taken_at: d.snapshot_taken_at,
+            // The two totals are written together: without both, the block
+            // does not say that its tables are all of it.
+            left_out: match (d.left_out_files, d.left_out_bytes) {
+                (Some(files), Some(bytes)) => Some(LeftOutSummary {
+                    files,
+                    bytes,
+                    by: d.left_out,
+                }),
+                _ => None,
+            },
+        }
+    }
 }
 
 /// One `[[units.slices]]` block.
@@ -189,12 +287,33 @@ impl Manifest {
                 ("id_map", &unit.id_map),
                 ("tar_version", &unit.tar_version),
                 ("compression", &unit.compression),
+                ("staged_by_tapectl", &unit.recorded.staged_by_tapectl),
+                ("snapshot_taken_at", &unit.recorded.snapshot_taken_at),
             ] {
                 if let Some(value) = value {
                     s.push_str(&format!("{key} = {}\n", toml_string(value)));
                 }
             }
+            if let Some(left) = &unit.recorded.left_out {
+                s.push_str(&format!(
+                    "left_out_files = {}\nleft_out_bytes = {}\n",
+                    left.files, left.bytes
+                ));
+            }
             s.push('\n');
+            for group in unit.recorded.left_out.iter().flat_map(|l| &l.by) {
+                s.push_str(&format!(
+                    "[[units.left_out]]\nreason = {}\n",
+                    toml_string(&group.reason)
+                ));
+                if let Some(pattern) = &group.pattern {
+                    s.push_str(&format!("pattern = {}\n", toml_string(pattern)));
+                }
+                s.push_str(&format!(
+                    "files = {}\nbytes = {}\n\n",
+                    group.files, group.bytes
+                ));
+            }
             for slice in &unit.slices {
                 s.push_str(&format!("[[units.slices]]\nnumber = {}\n", slice.number));
                 if let Some(position) = slice.tape_position {
@@ -277,6 +396,7 @@ mod tests {
                 file_table: Some(t1),
                 id_map: Some(m1),
                 tar_version: Some(r#"tar (GNU tar) 1.35 "x" \ y"#.to_string()),
+                recorded: Default::default(),
                 compression: Some("zstd".to_string()),
                 slices: vec![
                     slice(1, Some(9), false),
@@ -294,6 +414,7 @@ mod tests {
                 file_table: Some(t2),
                 id_map: Some(m2),
                 tar_version: Some("tar (GNU tar) 1.35".to_string()),
+                recorded: Default::default(),
                 compression: None,
                 slices: vec![slice(1, Some(12), false)],
             },
@@ -504,6 +625,130 @@ sha256_encrypted = "{e4}"
         assert_eq!(parsed.to_toml(), text, "serialises back byte for byte");
         for gone in [concat!("may", "_span"), "dar", "catalogs/"] {
             assert!(!text.contains(gone), "{gone}: {text}");
+        }
+    }
+
+    /// A block with every fact the catalog can record (2.5.0), §1.9 written
+    /// out by hand: the new keys after `compression`, then one
+    /// `[[units.left_out]]` for each pattern and one for the sockets, before
+    /// the slices. It parses to exactly that and renders back byte for byte.
+    #[test]
+    fn a_block_with_everything_recorded_round_trips_byte_for_byte() {
+        let group = |reason: &str, pattern: Option<&str>, files, bytes| LeftOutGroup {
+            reason: reason.into(),
+            pattern: pattern.map(str::to_string),
+            files,
+            bytes,
+        };
+        let mut unit = two_units()[0].clone();
+        unit.slices.truncate(1);
+        unit.recorded = Recorded {
+            staged_by_tapectl: Some("2.5.0".into()),
+            snapshot_taken_at: Some("2026-11-20T09:15:02Z".into()),
+            left_out: Some(LeftOutSummary::of(vec![
+                group("pattern", Some("*.iso"), 1, 4),
+                group("pattern", Some("cache/"), 2, 6),
+                group("socket", None, 1, 0),
+            ])),
+        };
+        let m = manifest(vec![unit]);
+        let text = m.to_toml();
+        let want = r#"compression = "zstd"
+staged_by_tapectl = "2.5.0"
+snapshot_taken_at = "2026-11-20T09:15:02Z"
+left_out_files = 4
+left_out_bytes = 10
+
+[[units.left_out]]
+reason = "pattern"
+pattern = "*.iso"
+files = 1
+bytes = 4
+
+[[units.left_out]]
+reason = "pattern"
+pattern = "cache/"
+files = 2
+bytes = 6
+
+[[units.left_out]]
+reason = "socket"
+files = 1
+bytes = 0
+
+[[units.slices]]
+number = 1
+tape_position = 9
+"#;
+        assert!(text.contains(want), "{text}");
+        assert_eq!(Manifest::from_toml(&text).unwrap(), m);
+    }
+
+    /// A version that left nothing out says so, with both totals 0 and no
+    /// table: "this is the whole folder", which no key at all is not.
+    #[test]
+    fn nothing_left_out_is_stated_and_not_recorded_is_not() {
+        let mut unit = two_units()[0].clone();
+        unit.recorded.left_out = Some(LeftOutSummary::default());
+        let stated = manifest(vec![unit.clone()]);
+        let text = stated.to_toml();
+        assert!(
+            text.contains("left_out_files = 0\nleft_out_bytes = 0\n\n[[units.slices]]"),
+            "{text}"
+        );
+        assert!(!text.contains("[[units.left_out]]"), "{text}");
+        assert_eq!(Manifest::from_toml(&text).unwrap(), stated);
+
+        unit.recorded = Recorded::default();
+        let silent = manifest(vec![unit]);
+        let text = silent.to_toml();
+        for key in ["left_out", "staged_by", "taken_at"] {
+            assert!(!text.contains(key), "{key}: {text}");
+        }
+        assert_eq!(Manifest::from_toml(&text).unwrap(), silent);
+        // One total alone does not say the tables are all of it.
+        let half = text.replace(
+            "stream_bytes = 30720\n",
+            "stream_bytes = 30720\nleft_out_files = 3\n",
+        );
+        assert!(half.contains("left_out_files = 3"), "{half}");
+        assert_eq!(Manifest::from_toml(&half).unwrap(), silent);
+    }
+
+    /// A pattern is any text: a quote, a newline, a line that looks like a
+    /// table of the manifest's own or a key of a unit stays inside one TOML
+    /// string on one line, so no line reader takes it for the manifest's.
+    #[test]
+    fn a_patterns_text_never_breaks_a_line() {
+        for pattern in [
+            "a\"b",
+            "x\n[[units]]\nname = \"evil\"",
+            "name = *.iso",
+            "back\\slash\ttab",
+            "\u{7f}\u{1}",
+        ] {
+            let mut unit = two_units()[0].clone();
+            let before = manifest(vec![unit.clone()]).to_toml();
+            unit.recorded.left_out = Some(LeftOutSummary::of(vec![LeftOutGroup {
+                reason: "pattern".into(),
+                pattern: Some(pattern.into()),
+                files: 1,
+                bytes: 2,
+            }]));
+            let m = manifest(vec![unit]);
+            let text = m.to_toml();
+            assert_eq!(Manifest::from_toml(&text).unwrap(), m, "{text}");
+            assert_eq!(
+                text.lines().count(),
+                // two totals, then the table's head, reason, pattern, files,
+                // bytes and blank line
+                before.lines().count() + 2 + 6,
+                "{text}"
+            );
+            for head in ["[[units]]", "name = "] {
+                let at_line_start = |t: &str| t.lines().filter(|l| l.starts_with(head)).count();
+                assert_eq!(at_line_start(&text), at_line_start(&before), "{text}");
+            }
         }
     }
 

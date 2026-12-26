@@ -292,6 +292,11 @@ pub fn make_home(paths: &TapectlPaths, create_staging: bool) -> Result<MadeHome>
 }
 
 /// Run every step for `startup`'s home, reading answers from `input`.
+///
+/// What a stop says to run next (`tapectl setup` again, `tapectl collection
+/// sync`) is spelled for this home, as step 10's commands are
+/// ([`Startup::quoted_commands_for_this_home`], review 16 CSD-4): a home named by
+/// `--home` is not the one a bare `tapectl setup` finishes.
 pub fn run(
     startup: &Startup,
     args: &SetupArgs,
@@ -300,6 +305,23 @@ pub fn run(
     facts: &Facts,
     input: &mut dyn BufRead,
 ) -> Result<()> {
+    let respelled = |e| match e {
+        TapectlError::Other(msg) => {
+            TapectlError::Other(startup.quoted_commands_for_this_home(&msg))
+        }
+        TapectlError::Interrupted(msg) => {
+            TapectlError::Interrupted(startup.quoted_commands_for_this_home(&msg))
+        }
+        other => other,
+    };
+    refuse_who_and_where(startup, json_output, facts).map_err(respelled)?;
+    // Its commands already name this home.
+    crate::startup::refuse_a_lost_catalog(startup)?;
+    run_steps(startup, args, mode, facts, input).map_err(respelled)
+}
+
+/// What no answer changes: the form asked for, the account and whose home.
+fn refuse_who_and_where(startup: &Startup, json_output: bool, facts: &Facts) -> Result<()> {
     if json_output {
         return Err(TapectlError::Other(
             "`tapectl setup` asks questions and talks to a person; it has no --json form. \
@@ -328,6 +350,16 @@ pub fn run(
             pointer.display()
         )));
     }
+    Ok(())
+}
+
+fn run_steps(
+    startup: &Startup,
+    args: &SetupArgs,
+    mode: Mode,
+    facts: &Facts,
+    input: &mut dyn BufRead,
+) -> Result<()> {
     if mode == Mode::Ask && !facts.stdin_is_terminal {
         return Err(TapectlError::Other(
             "`tapectl setup` asks questions, and stdin is not a terminal: run it in a \
@@ -1476,8 +1508,9 @@ impl Setup<'_> {
                 EscrowChoice::Adopt(v) => Some(crate::crypto::keys::read_or_parse_public_key(&v)?),
                 EscrowChoice::NotNow => {
                     println!(
-                        "  not done: no escrow identity yet; run `tapectl setup` again when \
-                         you have paper ready, or with --escrow-public-key KEY_OR_FILE"
+                        "  not done: no escrow identity yet; run `{} setup` again when you \
+                         have paper ready, or with --escrow-public-key KEY_OR_FILE",
+                        self.startup.command_word()
                     );
                     self.not_done.push("escrow identity not made (step 4)");
                     return Ok(());
@@ -1741,8 +1774,9 @@ impl Setup<'_> {
             }
             if refused {
                 println!(
-                    "  the last sync refused some of its folders: `tapectl collection sync` \
-                     says which, and why"
+                    "  the last sync refused some of its folders: `{} collection sync` says \
+                     which, and why",
+                    self.startup.command_word()
                 );
             }
             if unregistered > 0 || refused {
@@ -1861,7 +1895,10 @@ impl Setup<'_> {
             self.changed = true;
             self.register_units()?;
         } else {
-            println!("  would ask whether to register them (`tapectl collection sync`)");
+            println!(
+                "  would ask whether to register them (`{} collection sync`)",
+                self.startup.command_word()
+            );
         }
         Ok(())
     }
@@ -1869,11 +1906,17 @@ impl Setup<'_> {
     /// `collection sync`, on yes.
     fn register_units(&mut self) -> Result<()> {
         if self.dry() {
-            println!("  would ask whether to register them (`tapectl collection sync`)");
+            println!(
+                "  would ask whether to register them (`{} collection sync`)",
+                self.startup.command_word()
+            );
             return Ok(());
         }
         if !self.ask.confirm("Register these units now?", true)? {
-            println!("  not registered: `tapectl collection sync` registers them");
+            println!(
+                "  not registered: `{} collection sync` registers them",
+                self.startup.command_word()
+            );
             self.not_done.push("units not registered (step 6)");
             return Ok(());
         }
@@ -1983,6 +2026,7 @@ impl Setup<'_> {
                     UNIT_FILES[3],
                     dir.display()
                 );
+                self.timers_not_turned_on(&dir);
                 return Ok(());
             }
             for (path, text, done, would) in &replaced {
@@ -2007,6 +2051,7 @@ impl Setup<'_> {
                     println!("    systemctl --user daemon-reload");
                 }
             }
+            self.timers_not_turned_on(&dir);
             return Ok(());
         }
         println!(
@@ -2081,6 +2126,29 @@ impl Setup<'_> {
              tapectl-backup.timer tapectl-audit.timer"
         );
         Ok(())
+    }
+
+    /// The timers' files are there; say so when they were never turned on
+    /// (P-4): `systemctl --user enable` links each into
+    /// `timers.target.wants` beside them, and a timer with no link never
+    /// runs.
+    fn timers_not_turned_on(&mut self, dir: &Path) {
+        let off: Vec<&str> = [UNIT_FILES[1], UNIT_FILES[3]]
+            .into_iter()
+            .filter(|t| std::fs::symlink_metadata(dir.join("timers.target.wants").join(t)).is_err())
+            .collect();
+        if off.is_empty() {
+            return;
+        }
+        let names = off.join(" ");
+        println!(
+            "  not turned on: {}, so nothing runs {} yet. Turn on:",
+            off.join(" and "),
+            if off.len() == 1 { "it" } else { "them" }
+        );
+        println!("    systemctl --user daemon-reload && systemctl --user enable --now {names}");
+        self.not_done
+            .push("timers written and not turned on (step 7)");
     }
 
     // ── 8. Check ─────────────────────────────────────────────────────────
@@ -2179,35 +2247,38 @@ impl Setup<'_> {
         let first = places.first().cloned().unwrap_or_else(|| "home".into());
         // One place is not two: copy 2 is not shelved beside copy 1 (#599 9-2).
         let second = places.get(1).cloned();
+        // Review 16 CSD-4: a home named by `--home` is not the one a bare
+        // `tapectl` finds, so each next command carries the flag.
+        let tapectl = self.startup.command_word();
         println!("  see how the units pack into tapes:");
-        println!("    tapectl collection plan");
+        println!("    {tapectl} collection plan");
         println!("  copy 1: load a blank cartridge, then");
         println!(
-            "    tapectl collection run {collection} --label {prefix}-0001 --init \
+            "    {tapectl} collection run {collection} --label {prefix}-0001 --init \
              --full-confirm --move-to {first}"
         );
         println!("  copy 2: load the next blank cartridge, then");
         match &second {
             Some(second) => println!(
-                "    tapectl volume write {prefix}-0002 --init --full-confirm --move-to {second}"
+                "    {tapectl} volume write {prefix}-0002 --init --full-confirm --move-to {second}"
             ),
             None => {
                 println!(
-                    "    tapectl volume write {prefix}-0002 --init --full-confirm --move-to \
+                    "    {tapectl} volume write {prefix}-0002 --init --full-confirm --move-to \
                      <SECOND-PLACE>"
                 );
                 println!(
                     "  only one place is recorded, \"{first}\": copy 2 belongs in a second, \
-                     away from the first. Add it first: `tapectl location add <SECOND-PLACE>`"
+                     away from the first. Add it first: `{tapectl} location add <SECOND-PLACE>`"
                 );
             }
         }
         println!("  where things stand, and the next command, at any time:");
-        println!("    tapectl status");
+        println!("    {tapectl} status");
         println!(
             "  a collection that does not fit one cartridge continues on the next, so copy 2 \
-             also carries what copy 1 could not: more cartridges are owed, and `tapectl status` \
-             names each"
+             also carries what copy 1 could not: more cartridges are owed, and `{tapectl} \
+             status` names each"
         );
         println!();
         println!(

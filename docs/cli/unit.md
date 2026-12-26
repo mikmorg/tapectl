@@ -13,7 +13,6 @@ tapectl unit [OPTIONS] <COMMAND>
 **Subcommands**
 
 - [`init`](#tapectl-unit-init) — Register a directory as a unit
-- [`init-bulk`](#tapectl-unit-init-bulk) — Register each subdirectory of a directory as a unit
 - [`list`](#tapectl-unit-list) — List the units, with their tenant, path and tags
 - [`info`](#tapectl-unit-info) — Show a unit's details, or with --dirty whether it changed
 - [`export`](#tapectl-unit-export) — Copy a unit's staged slices, still encrypted, to a directory
@@ -22,6 +21,7 @@ tapectl unit [OPTIONS] <COMMAND>
 - [`discover`](#tapectl-unit-discover) — Register the units whose .tapectl-unit.toml is under a watch root
 - [`check-integrity`](#tapectl-unit-check-integrity) — Check a unit's files against the newest staged version's checksums
 - [`mark-tape-only`](#tapectl-unit-mark-tape-only) — Mark a unit tape-only: its tapes are all there is, its source may go
+- [`remove`](#tapectl-unit-remove) — Remove a unit the catalog has no record of on any tape
 
 ### tapectl unit init
 
@@ -43,27 +43,6 @@ tapectl unit init [OPTIONS] --tenant <TENANT> <PATH>
 - `--name <NAME>` — The unit's name (default: made from its path, with a leading /media or /mnt dropped)
 - `-t, --tag <TAG>` — A tag to give the unit (repeat it for several)
 - `--archive-set <ARCHIVE_SET>` — The archive set whose policy the unit follows
-
-### tapectl unit init-bulk
-
-Register each subdirectory of a directory as a unit
-
-Each is registered as `unit init` registers it; one that cannot be is skipped and named, and the others are registered.
-
-Exit status: 0 = every folder registered, or already the unit at its path; 1 = a folder was refused or failed (each is named).
-
-```text
-tapectl unit init-bulk [OPTIONS] --tenant <TENANT> <PATH>
-```
-
-**Arguments**
-
-- `<PATH>` — The directory whose subdirectories become units
-
-**Options**
-
-- `--tenant <TENANT>` *(required)* — The tenant the units belong to
-- `-t, --tag <TAG>` — A tag to give every unit (repeat it for several)
 
 ### tapectl unit list
 
@@ -179,7 +158,9 @@ tapectl unit check-integrity [OPTIONS] <NAME>
 
 Mark a unit tape-only: its tapes are all there is, its source may go
 
-Refused while the unit is short of its copies or locations, or dirty, unless confirmed (--force, --yes, or a terminal's prompt); a unit that was never archived is refused whatever the flags.
+Refused while the unit is short of its copies or locations, or dirty, unless confirmed (--force, --yes, or a terminal's prompt). A unit that no tape holds is refused whatever the flags, and so is one whose every copy is on tapes a `db import` brought back, until `tapectl db settle-import`.
+
+No command marks the unit active again, and `audit` and `report dirty` no longer say when its folder changes.
 
 ```text
 tapectl unit mark-tape-only [OPTIONS] <NAME>
@@ -193,5 +174,23 @@ tapectl unit mark-tape-only [OPTIONS] <NAME>
 
 - `--force` — Mark it though it is short of copies or locations, or dirty
   
-    Confirms in advance, as the global --yes does: mark the unit even though it is short of its copy floor (the larger of its policy's min_copies and the sum of its copies_at targets), the copy target at each location of its copies_at map (an archive set's required_locations counts as one copy at each name), both times [compaction] tape_only_safety_multiplier, the tape-only floor, or the [defaults] min_locations count of places (never multiplied), or is dirty (changed since its last snapshot). Without either flag a terminal asks, and a non-interactive run refuses, naming each shortfall. It never overrides the refusal of a unit that no tape holds.
+    Confirms in advance, as the global --yes does: mark the unit even though it is short of its copy floor (the larger of its policy's min_copies and the sum of its copies_at targets), the copy target at each location of its copies_at map (an archive set's required_locations counts as one copy at each name), both times [compaction] tape_only_safety_multiplier, the tape-only floor, or the [defaults] min_locations count of places (never multiplied), or is dirty (changed since its last snapshot). Without either flag a terminal asks, and a non-interactive run refuses, naming each shortfall. It never overrides the refusal of a unit that no tape holds, or of one whose every copy an import not settled brought back.
+
+### tapectl unit remove
+
+Remove a unit the catalog has no record of on any tape
+
+For a unit that was registered and never reached a tape. The catalog can only answer for the tapes it knows: if it came from a backup or a Heir Kit, run `catalog rebuild --from-volume` for each tape written since before this. It drops the unit, its snapshots and its staged slices, with their files in the staging directory, and says so before it asks (--yes confirms in advance; without a terminal and without it, it refuses). A unit that any write put on a tape is refused, naming the volume, whatever the flags and whatever became of that tape since. So is one whose staged files are not where the catalog has them: their disk may only be unmounted.
+
+The unit's folder and the .tapectl-unit.toml in it are never touched. A folder that is still there under a collection's root is registered again by the next `collection sync`.
+
+Exit status: 0 = removed; 2 = an error or a refusal; 75 = the catalog was busy.
+
+```text
+tapectl unit remove [OPTIONS] <UNIT>
+```
+
+**Arguments**
+
+- `<UNIT>` — The unit
 

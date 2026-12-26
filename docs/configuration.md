@@ -231,7 +231,7 @@ nothing is written under it. Each command accepts `--dry-run`
 ## `config.toml` reference
 
 Every table is optional. A missing table, or a missing key inside one, takes the
-default shown. The one exception is `[defaults] global_excludes`: see its row. "Read
+default shown. "Read
 by" names the commands whose behaviour the key changes.
 
 ### `[tar]`
@@ -276,14 +276,14 @@ These are the system-wide defaults. They form the bottom layer of
 | `slice_size` | size (binary) | `"1G"` | Maximum size of one slice of the unit's tar stream, a multiple of 512 bytes. A slice begins at a member's start, so it holds whole files, and a file larger than `slice_size` gets a run of slices to itself. A slice is the unit that is compressed, encrypted, written, retried and restored. tapectl's own restore holds one whole slice in memory at a time, so its peak heap follows `slice_size`, not the largest file, and every buffer is made at the size the catalog gives, never grown by doubling: about 1× the slice uncompressed; for a compressed staging the frame and the decoded slice are alive together, about 2× the slice at worst (on data that does not compress the frame is a little larger than the cut; on data that compresses it is smaller), plus a fixed 0.2 MiB or so (measured at 2M, 3M and 8M slices by `tests/restore_memory.rs`). The frame is freed before tar is fed. `config check` warns when that figure for the largest `slice_size` among `[defaults]` and the archive sets (doubled where that level sets a `compression`) is more than the host's `MemAvailable`, and `--json` carries the line under `restore_memory`; a restore warns once, before it reads, from the largest slice it is about to read, on the same test. Both warnings are advisory: they change no exit code and refuse nothing. Can be overridden by an archive set or a dotfile. | `stage create`, `collection run` |
 | `compression` | `none` \| `gzip` \| `xz` \| `zstd` | `"none"` | How each slice is compressed, alone, after the cut and before it is encrypted. tapectl compresses in-process: nothing on the host has to support an algorithm, and any other value is refused when the file loads. A unit stored compressed names its algorithm in the tape's `MANIFEST.toml`, and the heir needs that algorithm's tool (`gzip`, `xz` or `zstd`) only for such a unit. Off by default: whether it pays depends on the content (photos, video and archives rarely shrink). Overridden by an archive set and a unit's dotfile. | `stage create` |
 | `compression_level` | integer | the algorithm's own | The level `compression` packs each slice at: gzip 1 to 9 (default 6), xz 0 to 9 (default 6), zstd 1 to 19 (default 3). A value outside the algorithm's range is refused, naming the key, when config.toml is loaded and when `stage create` resolves the unit's policy. Resolved like `compression`: a unit's dotfile, then its archive set, then here; but a layer that sets `compression` without a level takes that algorithm's default level, never a level another layer set (2.5.0). The level is recorded with the staging; no reader needs it. | `stage create` |
-| `checksum_mode` | `mtime_size` \| `sha256` \| `sha256_on_archive` | `"mtime_size"` | How a unit's files are compared with its last snapshot to decide whether it is dirty. `mtime_size` compares each file's path, size and modification time. `sha256` also compares a content hash when those match. `sha256_on_archive` detects changes as `mtime_size` does. A new unit takes the resolved mode (dotfile, then archive set, then `[defaults]`) **when it is registered**, and keeps it. A later change here does not reach units already registered. See [below](#keys-that-are-accepted-but-do-less-than-their-name-says). | `unit init`, `unit init-bulk`, `collection sync`, `unit discover` (at registration) |
+| `checksum_mode` | `mtime_size` \| `sha256` \| `sha256_on_archive` | `"mtime_size"` | How a unit's files are compared with its last snapshot to decide whether it is dirty. `mtime_size` compares each file's path, size and modification time. `sha256` also compares a content hash when those match. `sha256_on_archive` detects changes as `mtime_size` does. A new unit takes the resolved mode (dotfile, then archive set, then `[defaults]`) **when it is registered**, and keeps it. A later change here does not reach units already registered. See [below](#keys-that-are-accepted-but-do-less-than-their-name-says). | `unit init`, `collection sync`, `unit discover` (at registration) |
 | `encrypt` | bool | `true` | Encryption **cannot** be turned off: the escrow recipient takes part in every write. When a unit's *resolved* `encrypt` is `false`, `stage create` prints a warning for it that `[logging] level` cannot silence, and encrypts anyway. `false` here is overridden by an archive set that sets `encrypt = true`, so that set's units stage with no warning. `audit` checks that a unit's stage sets on tape are encrypted, but only while the unit's resolved `encrypt` is `true`: `false` turns that check off for the unit. | `stage create`, `audit` |
 | `preserve_xattrs` | bool | `true` | `true` gives tar `--xattrs`, so each file's extended attributes are archived; the raw POSIX ACL attribute is left out of that record (an ACL is stored once, by `preserve_acls`). `false` stores no extended attribute. | `stage create` |
 | `preserve_acls` | bool | `true` | `true` gives tar `--acls`, so each file's POSIX ACL is stored once, as a text record with every user and group by number. tapectl checks that a file that had an ACL carries it, and refuses the stream otherwise. `false` stores no ACL. | `stage create` |
 | `dirty_on_metadata_change` | bool | `false` | Resolved, but not read by any command in this version: dirty detection compares path, size and modification time only. `config check` prints a note when it is `true`. | `config check` (advisory) |
 | `global_excludes` | list of globs | `[]` (written by `init`: nothing is left out by default, ADR-0012 item 252) | What is never archived from any unit, added to each unit's own `[excludes]` patterns. A pattern the matcher cannot read is refused at load, naming it (#542). Every snapshot records and reports what each pattern left out (`snapshot create`'s `left out:` lines and its `--json` key `left_out`), and a socket is always left out and reported the same way (item 270); `stage create` names them again and carries the same `left_out` key, and `collection status` counts the files and bytes each unit's newest snapshot left out (its `--json` lists them). Case never matters. A plain pattern (`*.tmp`) matches a file's **name only** and never a directory. A pattern ending in `/` (`.cache/`) excludes the directory of that name, at any depth in the unit, with everything inside it, and a file of that name too. That subtree stays out of the archive as well; the directory itself is archived empty. See [`[excludes]`](#excludes-yours-to-edit). | `snapshot create`, `stage create`, `unit info --dirty`, `report dirty`, `audit` (its dirty check), `collection sync/status/plan`, `unit mark-tape-only` |
 | `large_file_warn_threshold` | size (binary) | `"100G"` | `snapshot create` warns about any file bigger than this. It only warns and never refuses. | [`snapshot create`](cli/snapshot.md#tapectl-snapshot-create) |
-| `min_copies` | integer | `2` | The number of Copies each Version of a unit needs, unless the unit's archive set sets its own `min_copies` (a dotfile cannot set this key). It is the bottom layer of every unit's copy requirement. From 1.7.1 the unit's **copy floor** is the larger of its resolved `min_copies` and the sum of its resolved [`copies_at`](#defaults) targets, so a map asking for more copies in all raises it; with no map the floor is `min_copies`. A tape-only unit needs the floor times [`tape_only_safety_multiplier`](#compaction) everywhere it is judged. At least 1: 0 or below is refused by name at load, `config check` and `config set` (#453). | `audit`, `status`, `report fire-risk`, `report reclaimable`, `stage list --owing`, `volume plan` (its default `--copies`), `collection status/run`, `stage clean`, `unit mark-tape-only`, `snapshot mark-reclaimable`, and the retire gate of `volume retire`, `cartridge retire` and `volume compact-finish` (see below the table) |
+| `min_copies` | integer | `2` | The number of Copies each Version of a unit needs, unless the unit's archive set sets its own `min_copies` (a dotfile cannot set this key). It is the bottom layer of every unit's copy requirement. From 1.7.1 the unit's **copy floor** is the larger of its resolved `min_copies` and the sum of its resolved [`copies_at`](#defaults) targets, so a map asking for more copies in all raises it; with no map the floor is `min_copies`. A tape-only unit needs the floor times [`tape_only_safety_multiplier`](#compaction) everywhere it is judged. At least 1: 0 or below is refused by name at load, `config check` and `config set` (#453). | `audit`, `status`, `report needs`, `report reclaimable`, `stage list --owing`, `volume plan` (its default `--copies`), `collection status/run`, `stage clean`, `unit mark-tape-only`, `snapshot mark-reclaimable`, and the retire gate of `volume retire`, `cartridge retire` and `volume compact-finish` (see below the table) |
 | `min_locations` | integer | `2` | How many distinct locations a tape-only unit's copies must span, as set. [`tape_only_safety_multiplier`](#compaction) never raises it (a tape-only unit needs more copies, not more places), and a unit that is not tape-only has no such floor: an active unit with every copy on one shelf is clean under `min_locations` alone. To hold every unit to two places, set [`copies_at`](#defaults) instead (`copies_at = { home-rack = 1, offsite = 1 }`); `audit` then reports a unit short at either place as a `location_presence` violation. [`unit mark-tape-only`](cli/unit.md#tapectl-unit-mark-tape-only) asks it before accepting a unit without consent. After that, `audit` holds the unit to it (`location_count`, a violation) and `snapshot mark-reclaimable` / `report reclaimable` ask it of the version that supersedes the one released. It exists only here: an archive set names places with `required_locations` instead. 0 or more: a negative value is refused by name (#453). | `unit mark-tape-only`, `audit`, `snapshot mark-reclaimable`, `report reclaimable` |
 | `copies_at` | table: location name = count | none | How many copies each unit should hold at each named location, its **copy targets** (from 1.7.1; [ADR-0012](adr/0012-copies-are-identical-content-cartridges-are-known-by-serial.md) items 148-160). A copy *at* a location is an eligible tape whose recorded location is that one, or a recorded warehouse deposit there; it is counted per Version, at the Version's least-covered slice, as every copy count is. Write it inline, `copies_at = { home-rack = 1, offsite = 1 }`, or as a `[defaults.copies_at]` table with one `name = count` line each. **The most specific layer that sets `copies_at` wins whole**: a unit's dotfile [`[policy.copies_at]`](#policy-yours-to-edit), else its archive set's `copies_at` (where `required_locations` counts as one copy at each name), else this one. Maps never merge, and an empty map is a setting that hides the layers below. The copy floor becomes the larger of `min_copies` and the map's sum, and a tape-only unit's target at each location is multiplied by [`tape_only_safety_multiplier`](#compaction), as its floor is. Each count is 0 or more (0 asks for none there), refused by name at load and by `config check`. Each name must be a registered location, but that is checked when a unit's policy is resolved, not at load: a name with no [`location add`](cli/location.md#tapectl-location-add) behind it makes every unit that takes this map unresolvable, so add the locations first. [`location rename`](cli/location.md#tapectl-location-rename) rewrites the names stored in the catalog and in unit dotfiles, but not this key: change it here too. Absent, no unit has a target unless its archive set or dotfile gives one. `tapectl setup` writes it for the two places it asks for, one copy at each (from 2.5.0, review 15 Q5), unless the file already names a `copies_at`. This is how a host holds **every** unit, active ones included, to two places: [`min_locations`](#defaults) binds tape-only units only, so a `copies_at` naming two locations is what makes `audit` report an active unit whose copies all sit at one of them. | `audit` (`copy_count`, `location_presence`), [`report needs`](cli/report.md#tapectl-report-needs), [`stage for-location`](cli/stage.md#tapectl-stage-for-location), `volume write --for-location`, `volume plan --policy-aware`, and every reader of the copy floor (the `min_copies` row) |
 | `verify_interval_days` | integer | `365` | The full-readback clock for every unit whose archive set gives none (#453): `audit` warns (`verify_age`, and per volume `volume_verify_age`) when a unit's copies, or a volume, have had no passing full readback within this many days. At least 1, refused by name otherwise. An archive set's own `verify_interval_days` overrides it; a dotfile cannot set it. Absent from the file means 365 (1.2.0); `init` writes it. There is no way to switch the clock off; a very large number is the nearest thing. `config check` prints the value in force. | [`audit`](cli/audit.md#tapectl-audit) |
@@ -303,12 +303,13 @@ multiplier raised names it: `(tape-only 2x)`. A unit that falls short of any of 
 dirty, is a Tier-2 shortfall ([ADR-0008](adr/0008-destructive-consent-tiers.md)): a
 terminal is asked to confirm, `--force` or the global `--yes` confirms in advance, and
 a non-interactive run without either refuses and lists the shortfalls. A unit whose
-policy cannot be resolved is refused.
+policy cannot be resolved is refused, and so is a unit that no tape holds (never
+archived, never written, or every copy on a volume retired, erased or quarantined):
+no flag passes either (Tier 3).
 
 The retire gate uses the same resolved policy. [`volume retire`](cli/volume.md#tapectl-volume-retire),
 [`cartridge retire`](cli/cartridge.md#tapectl-cartridge-retire) and
-[`volume compact-finish`](cli/volume.md#tapectl-volume-compact-finish) (so also step 3
-of `volume compact`) refuse outright when a live version would be left with no copy,
+[`volume compact-finish`](cli/volume.md#tapectl-volume-compact-finish) refuse outright when a live version would be left with no copy,
 and no flag gets past that. When a version would keep some copies but fewer than its
 copy floor, or fewer copies at a location of its resolved `copies_at` map than its
 target there (judged by name, as `audit` does; an archive set's `required_locations`
@@ -318,8 +319,8 @@ unit the copy floor is multiplied by `[compaction] tape_only_safety_multiplier`
 (ADR-0012, 2026-10-12), and so is each location's target; those facts end
 `(tape-only Nx)`: `below its policy of 4 (tape-only 2x)`. The
 number of places is not multiplied. The command lists the shortfalls and asks on a
-terminal. `--yes` confirms in advance (`--force` too, for `cartridge retire` and the
-compact commands), and a non-interactive run without it refuses.
+terminal. `--yes` confirms in advance (`--force` too, for `cartridge retire` and
+`volume compact-finish`), and a non-interactive run without it refuses.
 
 ### `[[backends.lto]]`
 
@@ -352,7 +353,7 @@ Which commands read which keys:
 
 - **Every drive command** reads `device_tape` (and `device_sg`, derived from it unless set). Write paths
   ([`volume init`](cli/volume.md#tapectl-volume-init), `volume write`,
-  `volume resume`, `volume compact-write`, `volume compact` and `collection run`) are
+  `volume resume` and `collection run`) are
   **strict**: they need a block, and a `--device` that matches no block is an error
   (`no [[backends.lto]] entry has device_tape = …`). The planners
   ([`volume plan`](cli/volume.md#tapectl-volume-plan), `collection plan`) read the
@@ -371,7 +372,7 @@ Which commands read which keys:
 - **`generation`** is what every write, and every read path named above, checks the
   loaded cartridge against. Every write refuses a cartridge this drive cannot write:
   `volume init`, `volume write`, `volume resume`, and through `volume write` also
-  `volume compact-write`, `volume compact` and `collection run`.
+  `collection run`.
   So a volume initialised on an LTO-6 drive and written from an LTO-5 drive is
   refused at the write, not only at init. `--force` does not override this. The read
   paths refuse a cartridge this drive cannot read, but only when the device is one a
@@ -388,9 +389,9 @@ Which commands read which keys:
 - **`fill_ceiling`** is read by
   [`volume plan`](cli/volume.md#tapectl-volume-plan), `collection plan` and
   `collection run` budgeting, and by the pre-write capacity check of `volume write`
-  (so also `volume compact-write`, `volume compact` and `collection run`).
+  (so also `collection run`).
 - **`enospc_buffer`** is read by the pre-write capacity check of `volume write` (so
-  also `volume compact-write`, `volume compact` and `collection run`), and by `collection plan` and `collection run` budgeting.
+  also `collection run`), and by `collection plan` and `collection run` budgeting.
 - **`post_warning_bytes`** is read by `config check`, `config set` and `stage create`, to refuse a
   `slice_size` whose slice plus the seal does not fit in half the room, and by a write's plan: only
   a drive that declares it may plan a tape past the fill ceiling, up to the cartridge's nominal
@@ -558,7 +559,7 @@ printed, whatever `level` says.
 ### `[host_check]`
 
 The quiet-host check. `tapectl host check` runs it on demand, and `volume write`
-runs it before every write (`volume resume` and `volume rewrite` before theirs). An LTO drive that is fed too slowly stops and restarts,
+runs it before every write (`volume resume` before its own). An LTO drive that is fed too slowly stops and restarts,
 which wears it and uses more tape. A process killed for lack of memory in the middle
 of a write loses that write session. When a limit is exceeded, tapectl **warns and
 asks for confirmation**. It never refuses. `--yes` answers the question, and a
@@ -699,8 +700,9 @@ cartridge. None of those makes the config invalid.
 
 This home archives a media library as collections and keeps documents under a
 stricter archive set. The host also runs a nightly backup job, which must not
-overlap a tape write. Keys left out of `[defaults]` take their defaults, except
-`global_excludes`, which is why the example spells out the whole list. The
+overlap a tape write. Keys left out of `[defaults]` take their defaults;
+`global_excludes` defaults to no excludes at all, which is why the example spells out
+the whole list. The
 `".cache/"` exclude keeps every `.cache` directory's contents out of every unit.
 
 ```toml
@@ -1116,7 +1118,9 @@ the unit is adopted.
 | `USER` | `init` | The default operator name when `--operator` is not given. Falls back to `operator`. Under a system account (a uid below `UID_MIN` from `/etc/login.defs`, or below 1000 if the file does not set it; this includes root and a `tapectl` service user), `init` refuses without `--operator` rather than name the operator after the account. |
 | `NO_COLOR` | every command | When it is set to a non-empty value, tapectl never colours its log lines on stderr. They are plain anyway whenever stderr is not a terminal. |
 | `PATH` | `stage create`, `init`, `config check`, … | Used to find a bare `[tar] binary` such as `tar`. `init` and `config check` print where it was found. |
-| `TAPECTL_PIPELINE_TRACE` | every command that writes a tape (`volume write`, `volume resume`, `volume rewrite`) | When it is `1`, the write records a trace of its feed beside the session log, `<session>.pipeline.tsv`: one row every 250 ms with the queue, the threads' waits and CPU, the host's load and the staging disks' activity ([operator guide](operator-guide.md)). It changes nothing the write does. |
+| `TAPECTL_PIPELINE_TRACE` | every command that writes a tape (`volume write`, `volume resume`, `collection run`) | When it is `1`, the write records a trace of its feed beside the session log, `<session>.pipeline.tsv`: one row every 250 ms with the queue, the threads' waits and CPU, the host's load and the staging disks' activity ([operator guide](operator-guide.md)). It changes nothing the write does. |
+| `TAPECTL_PROGRESS_INTERVAL` | every long operation | Whole seconds (at least 1) between the plain `progress:` lines printed when stderr is not a terminal, in place of 30 ([operator guide](operator-guide.md)). Any other value is ignored. |
+| `TAPECTL_SETUP_UNIT_DIR` | `setup` | Where `setup` writes its systemd user units, in place of `${XDG_CONFIG_HOME:-~/.config}/systemd/user`. |
 
 That is the complete list an operator can use. The source also reads test hooks,
 every one named `TAPECTL_TEST_*`: `TAPECTL_TEST_PAUSE_AFTER_PLAN` and

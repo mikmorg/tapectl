@@ -42,12 +42,12 @@ You do not need this repository to get the data back.
 
 tapectl 2.x writes **Layout Version 3** and is a new start: it reads and writes nothing
 else, opens no catalog of tapectl 1.x, and has no upgrade from it ([release
-notes](docs/releases/2.0.0.md)). 2.4.0 is the current release ([its
-notes](docs/releases/2.4.0.md)): it carries the fixes of the review of 2.3.0, as 2.3.0
-([notes](docs/releases/2.3.0.md)) carried those of the review of 2.2.0. It is tagged and
-installed nowhere: home2's first 2.x install takes the next release, 2.5.0, which adds the
-deepenings of ADR-0012 item 343, #636's fix and the review loop's fixes (items 346, 347 and
-355-360). It is a minor release because RESTORE.sh's text changed (item 359 Q97). Since 2.2.0
+notes](docs/releases/2.0.0.md)). 2.5.0 is the current release ([its
+notes](docs/releases/2.5.0.md)): it carries the fixes of every review since 2.3.0, `unit
+remove`, a catalog that records its own imports and checks itself, and tapes that say when a
+version was taken and what it left out. 2.3.0 ([notes](docs/releases/2.3.0.md)) and 2.4.0
+([notes](docs/releases/2.4.0.md)) are tagged and installed nowhere: 2.5.0 is the first 2.x for a
+production host. Since 2.2.0
 ([notes](docs/releases/2.2.0.md)) everything tapectl writes is
 post-quantum (age's `mlkem768x25519` keys, which an heir reads with age 1.3 or later), and
 2.2.0 was a fresh start again: a home of 2.0 or 2.1 is read, never written from, and has no
@@ -109,15 +109,16 @@ tapectl init --operator alice                            # write the printed esc
 tapectl drive add --name lto6 --device-tape "$TAPE" --generation LTO-6
 tapectl location add home-rack -d "the shelf beside the drive"
 tapectl tenant add family -d "family photos and letters"
-tapectl unit init-bulk /media/family/photos --tenant family
+tapectl collection add photos /media/family/photos --tenant family   # each folder in it a unit
+tapectl collection sync                                  # registers them: photos/2019-italy, …
 
-tapectl snapshot create family/photos/2019-italy         # fast: what is there
-tapectl stage create family/photos/2019-italy            # tar + sha256 + age, into staging
+tapectl snapshot create photos/2019-italy                # fast: what is there
+tapectl stage create photos/2019-italy                   # tar + sha256 + age, into staging
 tapectl volume write L6-0001 --init --full-confirm --move-to home-rack   # init, plan, write, seal, read it all back, shelve
 
 tapectl status                                           # where things stand, and the next command
 tapectl audit --action-plan                              # "has 1 copy, needs 2" — and the fix
-tapectl restore unit family/photos/2019-italy --from L6-0001 --to /tmp/restore
+tapectl restore unit photos/2019-italy --from L6-0001 --to /tmp/restore
 ```
 
 The [walkthrough](docs/walkthrough.md) runs a complete session like this — two tapes,
@@ -134,8 +135,9 @@ output of every command.
 - **GNU tar 1.35 or later, built with ACL support** (the writer's floor: `stage create`
   refuses a tar below it and names it; Debian 13 and Ubuntu 24.04 and later ship one,
   and [docs/install.md](docs/install.md) says how to build one on an older host),
-  `mt-st`, `sg3-utils`, `acl`, `python3`,
-  `lsscsi`. From `sg3-utils`, tapectl reads the cartridge's chip and the drive's health
+  `mt-st`, `sg3-utils`, `acl`, `attr`, `gzip`, `xz-utils`, `zstd`, `python3`,
+  `lsscsi` (the installer checks for each; `attr` and the three compressors are what
+  its test step runs, and an heir needs the decompressor of a compressed staging). From `sg3-utils`, tapectl reads the cartridge's chip and the drive's health
   pages, and uses `sg_modes` and `sg_wr_mode` for Logical Block Protection (without
   them it writes without LBP and says so).
 - **`age` 1.3 or later** (the command-line tool, with `age-keygen`) is not used by
@@ -178,7 +180,7 @@ scripts/first-run.sh --profile ~/myhost.profile
 
 [docs/install.md](docs/install.md) is the runbook: what each step creates, how to
 resume, reinstall, upgrade, move to a new host, or uninstall. To build by hand:
-`cargo build --release` (binary at `target/release/tapectl`).
+`cargo build --release --locked` (binary at `target/release/tapectl`).
 
 ## Upgrading
 

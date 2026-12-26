@@ -541,16 +541,22 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn two_stagings_of(items: &[Item]) -> (Home, i64, i64) {
+        two_stagings_on(items, A, B)
+    }
+
+    /// [`two_stagings_of`], the first staging written to volume `a` and the
+    /// second to `b`.
+    pub(crate) fn two_stagings_on(items: &[Item], a: &str, b: &str) -> (Home, i64, i64) {
         let mut h = Home::new("256K", None, 2);
         h.unit(TENANT, UNIT, items);
         h.stage(UNIT);
-        h.volume(A);
-        h.volume(B);
-        h.write(A);
+        h.volume(a);
+        h.volume(b);
+        h.write(a);
         let one = h.stage_set(UNIT, 1);
         let two = restage(&mut h, "192K");
         assert_ne!(one, two, "a second stage set");
-        h.write(B);
+        h.write(b);
         assert_ne!(
             h.num_slices(UNIT),
             slices_of(&h, one),
@@ -1816,6 +1822,10 @@ pub(crate) mod tests {
             ],
         );
         let sub = h.source(UNIT).join("sub");
+        // Review 16 RR-2: and an old time, which the run that is cut sets
+        // and the run after it, making `z-after.txt` in the folder, moves.
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        fs::File::open(&sub).unwrap().set_modified(old).unwrap();
         fs::set_permissions(&sub, fs::Permissions::from_mode(0o555)).unwrap();
         h.stage(UNIT);
         h.volume(A);
@@ -1861,6 +1871,11 @@ pub(crate) mod tests {
             0o555,
             "the recorded mode"
         );
+        assert_eq!(
+            fs::metadata(&made).unwrap().modified().unwrap(),
+            old,
+            "the recorded time: neither the run after the cut nor the repair moved it"
+        );
     }
 
     /// Puts 0755 back on the folders when dropped.
@@ -1875,6 +1890,75 @@ pub(crate) mod tests {
     }
     fn scopeguard_chmod(paths: Vec<PathBuf>) -> Chmod {
         Chmod(paths)
+    }
+
+    /// Review 16's second delta, item 8: under `--overwrite` the root's own
+    /// member is not applied last of all, so the run after a cut, which
+    /// makes members at the top, moves the root's time and nothing sets it
+    /// again. It is kept across the cut as any folder's is. Held against the
+    /// same restore without `--overwrite`, which applies the root's member
+    /// last.
+    #[test]
+    fn the_roots_time_survives_a_cut_under_overwrite() {
+        let mut h = Home::new("256K", None, 2);
+        h.unit(
+            TENANT,
+            UNIT,
+            &[
+                Item::file("big.bin", noise(400_000, 7)),
+                Item::file("z-after.txt", b"after the cut\n".to_vec()),
+            ],
+        );
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        fs::File::open(h.source(UNIT))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        h.stage(UNIT);
+        h.volume(A);
+        h.volume(B);
+        h.write(A);
+        let one = h.stage_set(UNIT, 1);
+        restage(&mut h, "192K");
+        h.write(B);
+        let rows = stage_files::load(&h.conn, one).unwrap();
+        let big = rows.iter().find(|r| r.path == "big.bin").unwrap();
+        assert!(
+            big.last_slice(SLICE_256K) > big.slice,
+            "positive control: the member is a run over slices"
+        );
+        damage_in(&mut h, A, one, big.slice as i64 + 1, 0);
+
+        let mut bay = h.bay(A, &[Reply::Load(B)]);
+        let (r, plain) = restore_unit(&h, A, &RestoreOptions::default(), &mut bay);
+        r.unwrap_or_else(|e| panic!("{e}"));
+        let recorded = fs::metadata(plain.path()).unwrap().modified().unwrap();
+
+        let dest = TempDir::new().unwrap();
+        let options = RestoreOptions {
+            overwrite: true,
+            ..RestoreOptions::default()
+        };
+        let mut bay = h.bay(A, &[Reply::Load(B)]);
+        h.restore_into(
+            UNIT,
+            What::Unit,
+            A,
+            &options,
+            &mut bay,
+            &dest.path().to_string_lossy(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            fs::read(dest.path().join("z-after.txt")).unwrap(),
+            b"after the cut\n",
+            "positive control: the run after the cut made it"
+        );
+        assert_eq!(
+            fs::metadata(dest.path()).unwrap().modified().unwrap(),
+            recorded,
+            "the root's time, as the restore without --overwrite leaves it"
+        );
     }
 
     /// restore-7: one lost path that cannot be put in place (the destination
@@ -2530,6 +2614,85 @@ pub(crate) mod tests {
             .collect()
     }
 
+    /// Review 16 RR-4, through `restore file` itself: with `--scratch` on
+    /// another filesystem than `--to` the file cannot be renamed into place
+    /// and is copied. The copy keeps the recorded mode and modification
+    /// time, and one warning says what a copy does not carry and how to keep
+    /// it, in whole words (no gap where a line was folded). With the scratch
+    /// directory inside `--to` (the control) the file is renamed, and
+    /// nothing is said.
+    #[test]
+    fn restore_file_with_scratch_elsewhere_copies_keeps_mode_and_mtime_and_says_so() {
+        use std::os::unix::fs::MetadataExt;
+        let Some(other) = other_filesystem() else {
+            return;
+        };
+        let (h, _lost, _xattr) = marked_copies();
+        let file = tree()
+            .into_iter()
+            .find_map(|item| match item {
+                Item::File(path, _) if !path.contains('/') => Some(path),
+                _ => None,
+            })
+            .expect("a file at the top of the unit");
+        const COPIED: &str = "copied into place";
+
+        let mut bay = h.bay(B, &[]);
+        let ((r, _dest), heard) = crate::progress::heard::during(|| {
+            h.restore(
+                UNIT,
+                What::File(&file),
+                B,
+                &RestoreOptions::default(),
+                &mut bay,
+            )
+        });
+        r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(heard.count(COPIED), (0, 0), "a rename: {:?}", heard.stderr);
+
+        let options = RestoreOptions {
+            scratch: Some(other.path().to_path_buf()),
+            ..RestoreOptions::default()
+        };
+        let mut bay = h.bay(B, &[]);
+        let ((r, dest), heard) = crate::progress::heard::during(|| {
+            h.restore(UNIT, What::File(&file), B, &options, &mut bay)
+        });
+        r.unwrap_or_else(|e| panic!("{e}"));
+        let at = dest.path().join(&file);
+        assert_eq!(
+            fs::read(&at).unwrap(),
+            fs::read(h.source(UNIT).join(&file)).unwrap()
+        );
+        let m = fs::metadata(&at).unwrap();
+        assert_eq!(m.mtime(), 1_000_000_000, "the recorded mtime");
+        assert_eq!(m.mode() & 0o7777, 0o640, "the recorded mode");
+        assert_eq!(
+            heard.count(COPIED),
+            (1, 1),
+            "once on stderr, once in the session log: {:?}",
+            heard.stderr
+        );
+        let said = heard.stderr.iter().find(|l| l.contains(COPIED)).unwrap();
+        assert!(
+            said.starts_with(&format!("warning: {file}: ")),
+            "the file is named: {said}"
+        );
+        assert!(said.contains("another filesystem"), "{said}");
+        assert!(
+            said.contains("extended attributes") && said.contains("ACL"),
+            "{said}"
+        );
+        assert!(said.contains("without --scratch"), "{said}");
+        assert!(!said.contains("  "), "a lost line continuation: {said:?}");
+        assert_eq!(
+            heard.count("could not be set").0,
+            0,
+            "the copy took its mode and time: {:?}",
+            heard.stderr
+        );
+    }
+
     /// A repair given `--scratch` on another filesystem still installs by
     /// rename: the file keeps its recorded mode, mtime and extended attribute
     /// (a copy across filesystems drops times and attributes), and nothing
@@ -2751,6 +2914,195 @@ pub(crate) mod tests {
                 .count(),
             0,
             "the repair's hidden directory is gone"
+        );
+    }
+
+    /// Review 16 RR-2: a file the repair fills inside a folder that was NOT
+    /// lost moves that folder's modification time (a rename into it), and
+    /// nothing gave the time back: only a folder that was itself lost got
+    /// its recorded metadata. The repair now keeps the time of every folder
+    /// it writes into and puts it back when it is done.
+    ///
+    /// The real command reaches this state: `restore unit` of a version with
+    /// a second staging, a damaged chunk under a file in a sub-folder.
+    #[test]
+    fn a_file_filled_inside_a_standing_folder_leaves_the_folders_recorded_time() {
+        use std::os::unix::fs::MetadataExt;
+        let mut items = files("alpha", 6, 30_000, 1);
+        for i in 0..30 {
+            items.push(Item::file(
+                &format!("sub/inner-{i:02}.bin"),
+                unlike(30_000, 100 + i),
+            ));
+        }
+        let mut h = Home::new("256K", None, 2);
+        h.unit(TENANT, UNIT, &items);
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(981_173_106);
+        fs::File::open(h.source(UNIT).join("sub"))
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        h.stage(UNIT);
+        h.volume(A);
+        h.volume(B);
+        h.write(A);
+        let one = h.stage_set(UNIT, 1);
+        restage(&mut h, "192K");
+        h.write(B);
+        // A chunk whose loss is files inside `sub` only: the folder stands.
+        let (slice, chunk, lost) = (1..slices_of(&h, one) as u64)
+            .flat_map(|s| (0..3).map(move |c| (s, c)))
+            .map(|(s, c)| (s, c, lost_in_chunk(&h, one, SLICE_256K, s, c)))
+            .find(|(_, _, lost)| {
+                !lost.is_empty() && lost.iter().all(|p| p.starts_with("sub/inner-"))
+            })
+            .expect("premise: a chunk that holds only files of the sub-folder");
+        damage_in(&mut h, A, one, slice as i64, chunk);
+        let mut bay = h.bay(A, &[Reply::Load(B)]);
+        let (r, dest) = restore_unit(&h, A, &RestoreOptions::default(), &mut bay);
+        let report = r.expect("the other copy fills what the damaged chunk lost");
+        assert_eq!(
+            report
+                .filled
+                .iter()
+                .map(|(p, _)| p.clone())
+                .collect::<BTreeSet<_>>(),
+            lost,
+            "positive control: the repair filled files inside the folder"
+        );
+        assert_restored(&h, UNIT, dest.path(), &[]);
+        assert_eq!(
+            fs::metadata(dest.path().join("sub")).unwrap().mtime(),
+            981_173_106,
+            "the folder's recorded time, after the repair wrote into it"
+        );
+    }
+
+    /// Review 16 RR-3 (the CTO's ruling of 2026-12-22): the root's recorded
+    /// metadata is applied whenever the restore ends whole. A tar run that
+    /// tapectl cut itself at a damaged slice exits 2, and that is not tar
+    /// failing (item 352 Q55): once the repair has filled the cut member the
+    /// destination's root gets its recorded mode and time, and no notice
+    /// says otherwise.
+    ///
+    /// The real command reaches this state: `restore unit` into an empty
+    /// destination, a damaged slice inside a member longer than a slice, and
+    /// a second staging of the version.
+    #[test]
+    fn a_cut_run_the_repair_fills_still_gives_the_root_its_recorded_metadata() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mut items = files("alpha", 3, 30_000, 1);
+        items.push(Item::file("big.bin", unlike(700_000, 55)));
+        let mut h = Home::new("256K", None, 2);
+        h.unit(TENANT, UNIT, &items);
+        let src = h.source(UNIT);
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o750)).unwrap();
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(981_173_106);
+        fs::File::open(&src).unwrap().set_modified(when).unwrap();
+        h.stage(UNIT);
+        h.volume(A);
+        h.volume(B);
+        h.write(A);
+        let one = h.stage_set(UNIT, 1);
+        restage(&mut h, "192K");
+        h.write(B);
+        let big = stage_files::load(&h.conn, one)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.path == "big.bin")
+            .expect("the long member");
+        damage_in(&mut h, A, one, big.slice as i64 + 1, 1);
+        let mut bay = h.bay(A, &[Reply::Load(B)]);
+        let (r, dest) = restore_unit(&h, A, &RestoreOptions::default(), &mut bay);
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_restored(&h, UNIT, dest.path(), &[]);
+        assert!(
+            report.filled.iter().any(|(p, _)| p == "big.bin"),
+            "positive control: the cut member was filled: {:?}",
+            report.filled
+        );
+        assert!(
+            report.tar_said.iter().any(|l| l == "tar exited 2"),
+            "positive control: the cut run exited 2: {:?}",
+            report.tar_said
+        );
+        let meta = fs::metadata(dest.path()).unwrap();
+        assert_eq!(
+            meta.permissions().mode() & 0o7777,
+            0o750,
+            "the recorded mode"
+        );
+        assert_eq!(meta.mtime(), 981_173_106, "the recorded mtime");
+    }
+
+    const ROOT_NOT_SET: &str = "the destination's own mode, owner and times were not set";
+
+    /// Review 16 RR-3, the notice: a tar that fails for a reason of its own
+    /// (not a run tapectl cut) still withholds the root's recorded metadata
+    /// (item 303), and the restore can end whole, every file passing its
+    /// check. One line says the destination's own mode, owner and times
+    /// were not set. A clean restore says no such thing (the control).
+    ///
+    /// It is tapectl's own sentence: said once on stderr and once in the
+    /// session log, as a warning, and never among tar's lines, which the
+    /// command repeats under `tar:`.
+    ///
+    /// The real command reaches this state: `restore unit` into an empty
+    /// destination where tar exits 2 for something the check on disk does
+    /// not see (an owner or a time it could not set).
+    #[test]
+    fn a_root_withheld_after_a_failed_tar_run_is_said() {
+        let mut h = copies("256K", None, &[A]);
+        // The control: nothing failed, nothing withheld, nothing said.
+        let mut bay = h.bay(A, &[]);
+        let ((r, _dest), heard) = crate::progress::heard::during(|| {
+            restore_unit(&h, A, &RestoreOptions::default(), &mut bay)
+        });
+        r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(heard.count(ROOT_NOT_SET), (0, 0), "{:?}", heard.stderr);
+
+        let dir = TempDir::new().unwrap();
+        let tar = crate::tar::stand_in(
+            dir.path(),
+            "complaining-tar",
+            &format!(
+                "{} \"$@\"\necho 'tar: something went wrong' >&2\nexit 2",
+                h.config.tar.binary
+            ),
+        );
+        h.config.tar.binary = tar.to_string_lossy().into_owned();
+        let mut bay = h.bay(A, &[]);
+        let ((r, dest), heard) = crate::progress::heard::during(|| {
+            restore_unit(&h, A, &RestoreOptions::default(), &mut bay)
+        });
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_restored(&h, UNIT, dest.path(), &[]);
+        assert_eq!(
+            heard.count(ROOT_NOT_SET),
+            (1, 1),
+            "once on stderr, once in the session log: {:?} / {:?}",
+            heard.stderr,
+            heard.log
+        );
+        let said = heard
+            .stderr
+            .iter()
+            .find(|l| l.contains(ROOT_NOT_SET))
+            .unwrap();
+        assert!(said.starts_with("warning: the destination's own"), "{said}");
+        assert!(said.contains("tar ended with status 2"), "{said}");
+        assert!(
+            !report.tar_said.iter().any(|l| l.contains(ROOT_NOT_SET)),
+            "not one of tar's lines: {:?}",
+            report.tar_said
+        );
+        assert!(
+            report
+                .tar_said
+                .iter()
+                .any(|l| l.contains("something went wrong")),
+            "positive control: tar's own line is among them: {:?}",
+            report.tar_said
         );
     }
 

@@ -89,13 +89,10 @@ ended in a range the command exits 0, names each set the tape ended in with the 
 holds, and says that an ordinary `volume write` onto another cartridge of the same
 generation continues it.
 
-**`volume rewrite`'s hold and close** (T5.1, determined). A rewrite still plans at or below
-the fill ceiling (item 142's reason). Its hold becomes a test for each slice: a staged
-slice of a stage set the rewrite staged is held while the rewrite is open and no eligible
-volume holds that slice at a `written` position in a `completed` or `range` row that was
-read back in full. The rewrite closes when every slice it staged passes that test; an
-early warning on its destination leaves a range there and the rewrite open. A source that
-holds a range is carried by T5.3's rules (`volume-format-v3.md` §5.4).
+**`volume rewrite`** (its hold and close, T5.1) was removed in 2.5.0: a tape is compacted
+onto another cartridge, or by hand onto its own where every live version has another copy
+(the operator guide's "Compacting in place"). A compaction carries a source that holds a
+range by T5.3's rules (`volume-format-v3.md` §5.4).
 
 **Resume after a crash past the warning**, step 3 (#531) is unchanged for Layout 3.
 
@@ -708,9 +705,7 @@ against item 85.
 `volumes.ended_after` and walks positions 0 to it (`volume-format-v2.md` §5).
 `catalog rebuild` and the adoption of a lost write locate the seal, record
 `ended_after` from a short one, and split the rows `completed`/`cut` by the same
-rule as confirm. `volume rewrite` (#483) reads only `completed` writes; when its
-destination seals short, the rewrite stays open, the cut slices stay pinned in
-staging, and the command names `volume write` for them.
+rule as confirm. (`volume rewrite`, #483, was removed in 2.5.0.)
 
 From 1.7.0 (ADR-0012 items 127, 130, 133):
 - `catalog rebuild` and adoption split a row that may span three ways, as
@@ -721,9 +716,7 @@ From 1.7.0 (ADR-0012 items 127, 130, 133):
   version `staged`, reading 0 copies until its other tapes are rebuilt.
 - `volume verify` sets `writes.write_verified` on a `range` row it read back in
   full, as on a `completed` one.
-- `volume rewrite` refuses a source volume that holds a range, naming the
-  range (item 133), and plans every write it makes with `may_span` unset (item
-  142). Compaction (`volume compact-read`, `volume compact-finish`, `volume
+- Compaction (`volume compact-read`, `volume compact-finish`, `volume
   compact`) refuses a volume that holds a range in the same way.
 
 ## Spanning (#478, tapectl 1.7.0)
@@ -750,10 +743,7 @@ while a span is in progress. Everything after the plan reads the row: the build
 the seal, confirm and resume. A rehydrated session reads it from the rows and
 never resolves the policy again. A write of a set that already has a `range`
 row on some volume is planned with `may_span` set even when the key has since
-been turned off, so a span in progress can always finish. `volume rewrite`
-plans every write with `may_span` unset: a spannable unit it carries is planned
-and recorded whole, and is cut if the early warning comes, as in 1.6.0 (item
-142), because a rewrite never plans past the fill ceiling.
+been turned off, so a span in progress can always finish.
 
 **What the plan works from** (items 122 and 127). The catalog records no copy
 or span identity: no table says which tapes make up which copy. The planner

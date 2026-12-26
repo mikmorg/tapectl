@@ -91,12 +91,6 @@ pub struct EraseOptions<'a> {
     /// `--dry-run`: identify and cross-check, then stop.
     pub dry_run: bool,
     pub block_size: usize,
-    /// The chip serial a caller recorded of the cartridge it means to erase
-    /// (`volume rewrite`, which took its own consent before it retired the
-    /// source): the word for a tape that reads blank or EMPTY, which carries
-    /// no label to confirm (issue #537). `cartridge erase` passes `None`: the
-    /// operator types the word.
-    pub cartridge_serial: Option<&'a str>,
 }
 
 /// What File 0 of the loaded tape is.
@@ -708,30 +702,16 @@ fn cross_check(
     // The cartridge the chip names — by its confirmed serial, else by one
     // operator claim — through the one lookup `volume init` uses; it refuses
     // an ambiguous claim itself.
-    let cartridge = binding::lookup_cartridge(conn, serial, None)?.row;
-    // The cartridge will be registered under its serial in step 6; a row
-    // already wearing that serial as its BARCODE would collide there, after
-    // the tape is erased. Refused below, with the remedies
-    // `register_from_chip` names.
-    let barcode_collision = match (&cartridge, serial) {
-        (None, Some(s)) if binding::select_cartridge(conn, "barcode", s)?.is_some() => {
-            Some(TapectlError::Other(format!(
-                "cartridge erase refused: the chip reports serial {s}, which no cartridge \
-                 carries as its serial, but a cartridge is registered under the BARCODE \
-                 \"{s}\". tapectl cannot tell whether it is this cartridge. If it is: \
-                 `tapectl cartridge edit {s} --serial {s}`, then erase. If it is not: \
-                 `tapectl cartridge relabel {s} <new-barcode>`. Nothing was written."
-            )))
-        }
-        _ => None,
-    };
-    report.catalog_cartridge = cartridge.as_ref().map(|c| CatalogCartridge {
-        barcode: c.barcode.clone(),
-        status: c.status.clone(),
-    });
+    let mut cartridge = binding::lookup_cartridge(conn, serial, None)?.row;
+    // Whether the chip's serial found a row; a row taken further down by the
+    // volume File 0 names (TC-1) is not one the serial found.
+    let found_by_chip = cartridge.is_some();
 
     let mut volumes: Vec<CatalogVolume> = Vec::new();
     let mut contradiction: Option<TapectlError> = None;
+    // The barcode of the row the catalog has File 0's volume on, whatever
+    // that row says of its serial: this cartridge is that row or none.
+    let mut named_row: Option<String> = None;
     let file0_uuid = report.file0.as_ref().and_then(|f| f.uuid.clone());
     if let Some(uuid) = &file0_uuid {
         let row = conn
@@ -754,16 +734,47 @@ fn cross_check(
             // Which cartridge the catalog has this volume on. A recorded
             // serial that is not the chip's is two KNOWN identities
             // disagreeing: refused, as every contact refuses it (#193).
-            let mounted_on: Option<(String, Option<String>)> = conn
+            let mounted_on: Option<(i64, String, Option<String>, Option<String>)> = conn
                 .query_row(
-                    "SELECT c.barcode, c.serial_number FROM cartridge_volumes cv
+                    "SELECT c.id, c.barcode, c.serial_number, c.operator_serial
+                     FROM cartridge_volumes cv
                      JOIN cartridges c ON c.id = cv.cartridge_id
                      WHERE cv.volume_id = ?1 AND cv.unmounted_at IS NULL",
                     params![v.id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()?;
-            if let (Some((barcode, Some(recorded))), Some(loaded)) = (&mounted_on, serial) {
+            named_row = mounted_on.as_ref().map(|(_, barcode, ..)| barcode.clone());
+            // Review 16 TC-1: the chip's serial found no row, and the volume
+            // File 0 names is mounted on a row with no chip serial recorded.
+            // That row is this cartridge, by the proof item 365 Q8 takes for
+            // teaching a bound row its serial: step 6 teaches it the serial
+            // and frees it, and registers no second row. A claim on the row
+            // that is not the chip's serial would refuse that record after
+            // the erase (`record_medium_serial`), so it is refused here.
+            if let (None, Some(loaded), Some((id, barcode, None, claim))) =
+                (&cartridge, serial, &mounted_on)
+            {
+                match claim {
+                    Some(claimed) if claimed != loaded => {
+                        contradiction = Some(TapectlError::Other(format!(
+                            "cartridge erase refused: File 0 names volume \"{}\" (uuid {uuid}), \
+                             which the catalog has on cartridge {barcode}, and that cartridge \
+                             asserts operator-claimed serial {claimed}, but the chip in {device} \
+                             reports serial {loaded}. Either the assertion is wrong or the \
+                             cartridge in {device} is not {barcode}, and tapectl will not erase \
+                             on a contradiction. If the assertion is wrong: `tapectl cartridge \
+                             edit {barcode} --serial {loaded}`, then erase. If it is right, \
+                             this is another cartridge, which the catalog has no record of: \
+                             load {barcode} itself (`tapectl cartridge info {barcode}` shows \
+                             where it is) and erase that one. Nothing was written.",
+                            v.label
+                        )));
+                    }
+                    _ => cartridge = binding::cartridge_row_by_id(conn, *id)?,
+                }
+            }
+            if let (Some((_, barcode, Some(recorded), _)), Some(loaded)) = (&mounted_on, serial) {
                 if recorded != loaded {
                     contradiction = Some(TapectlError::Other(format!(
                         "cartridge erase refused: File 0 names volume \"{}\" (uuid {uuid}), \
@@ -780,6 +791,63 @@ fn cross_check(
             volumes.push(v);
         }
     }
+    // The cartridge will be registered under its serial in step 6; a row
+    // already wearing that serial as its BARCODE would collide there, after
+    // the tape is erased. Refused below, with the remedies
+    // `register_from_chip` names. A serial-less row taken as the cartridge
+    // above is not registered, but would be taught the serial another row
+    // wears as its barcode (one name for two rows): refused the same, unless
+    // it is that row itself.
+    let barcode_collision = match serial {
+        Some(s) if !found_by_chip => match binding::select_cartridge(conn, "barcode", s)? {
+            Some(wearer) if cartridge.as_ref().is_none_or(|c| c.id != wearer.id) => {
+                Some(TapectlError::Other(match (&cartridge, &named_row) {
+                    // The row was taken above, by the volume File 0 names:
+                    // it IS this cartridge, so the row wearing the serial as
+                    // its barcode is another, and only its barcode is in the
+                    // way. Never `cartridge edit {s} --serial {s}` here: the
+                    // chip would then find that other row, and the erase
+                    // would free it and leave this one bound.
+                    (Some(taken), _) => format!(
+                        "cartridge erase refused: the chip reports serial {s}, and File 0 \
+                         names a volume the catalog has on cartridge {}, which has no serial \
+                         recorded: the erase would give it this one. But another cartridge is \
+                         registered under the BARCODE \"{s}\", and a serial may not be another \
+                         cartridge's name. Give that one another barcode: `tapectl cartridge \
+                         relabel {s} <new-barcode>`, then erase. Nothing was written.",
+                        taken.barcode
+                    ),
+                    // File 0's volume names a row that was not taken (its
+                    // serial or its claim is not the chip's): still never
+                    // the edit, for the same reason. The barcode is moved
+                    // out of the way, and the erase then says what the row
+                    // and the chip disagree on.
+                    (None, Some(named)) if named != s => format!(
+                        "cartridge erase refused: the chip reports serial {s}, and File 0 \
+                         names a volume the catalog has on cartridge {named}. Another \
+                         cartridge is registered under the BARCODE \"{s}\", and a serial may \
+                         not be another cartridge's name. Give that one another barcode: \
+                         `tapectl cartridge relabel {s} <new-barcode>`, then erase. Nothing \
+                         was written."
+                    ),
+                    _ => format!(
+                        "cartridge erase refused: the chip reports serial {s}, which no \
+                         cartridge carries as its serial, but a cartridge is registered under \
+                         the BARCODE \"{s}\". tapectl cannot tell whether it is this cartridge. \
+                         If it is: `tapectl cartridge edit {s} --serial {s}`, then erase. If it \
+                         is not: `tapectl cartridge relabel {s} <new-barcode>`. Nothing was \
+                         written."
+                    ),
+                }))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    report.catalog_cartridge = cartridge.as_ref().map(|c| CatalogCartridge {
+        barcode: c.barcode.clone(),
+        status: c.status.clone(),
+    });
     if let Some(c) = &cartridge {
         for v in mounted_on(conn, c.id)? {
             if !volumes.iter().any(|known| known.id == v.id) {
@@ -1192,6 +1260,9 @@ fn erase_in_contact(
                     .to_string(),
             );
         }
+        // "A copy that counts" may be one an import put back in service.
+        let erased: Vec<i64> = checked.volumes.iter().map(|v| v.id).collect();
+        lost.extend(crate::destructive::the_import_in_doubt(conn, &erased)?);
         report.notes.extend(lost);
     }
     // Without the chip serial nothing proves afterwards that the cartridge
@@ -1260,24 +1331,19 @@ fn erase_in_contact(
         .confirm_label
         .clone()
         .unwrap_or_else(|| serial.to_string());
-    // Issue #537: a tape that reads blank or EMPTY carries no label, and a
-    // caller that recorded the cartridge's chip serial (`volume rewrite`)
-    // gives that as the word. It is still compared with the serial read
-    // now: a different cartridge is refused as any wrong word is.
-    let given = match (report.medium, opts.cartridge_serial) {
-        (MediumKind::Blank | MediumKind::Empty, Some(recorded)) => Some(recorded),
-        _ => opts.confirm_label,
+    // U7: the refusal names the word as what it is.
+    let kind = if report.label().is_some() {
+        crate::cli::consent::ExpectedWord::Label
+    } else {
+        crate::cli::consent::ExpectedWord::ChipSerial
     };
-    // U7: the refusal names the word as what it is, and who supplied it.
-    let kinds = crate::cli::consent::TypedWord {
-        expected: if report.label().is_some() {
-            crate::cli::consent::ExpectedWord::Label
-        } else {
-            crate::cli::consent::ExpectedWord::ChipSerial
-        },
-        recorded_by_rewrite: opts.cartridge_serial.is_some(),
-    };
-    crate::cli::consent::confirm_typed(&report.consent_action(), &[], &word, given, kinds)?;
+    crate::cli::consent::confirm_typed(
+        &report.consent_action(),
+        &[],
+        &word,
+        opts.confirm_label,
+        kind,
+    )?;
 
     // ── 4. erase ──
     let mut store = TapeStore::open(device, opts.block_size, 0)?;
@@ -1407,15 +1473,14 @@ fn erase_in_contact(
             // on the cartridge, that is this command again: the tape then
             // reads EMPTY and the catalog still owes the record, so the
             // erase runs again, is read back and is recorded, and `volume
-            // init` (and `volume rewrite --resume`) takes it as the proof
+            // init` takes it as the proof
             // `cartridge mark-erased` would not leave.
             let owed = checked.volumes.iter().any(|v| v.status != "erased");
             let finish = if owed {
                 format!(
                     "To record it, run `tapectl cartridge erase --device {device} \
                      --confirm-label {serial}` again: the tape reads EMPTY and the catalog still \
-                     owes the record, so the erase runs again, is read back and is recorded \
-                     (`volume rewrite --resume` does this itself)."
+                     owes the record, so the erase runs again, is read back and is recorded."
                 )
             } else {
                 "Nothing in the catalog is owed this erase but the cartridge's own record: \
@@ -1785,7 +1850,6 @@ mod tests {
             confirm_label: confirm,
             dry_run,
             block_size: BS,
-            cartridge_serial: None,
         }
     }
 
@@ -2139,6 +2203,31 @@ mod tests {
         assert!(writes(&fake).is_empty());
     }
 
+    /// r33: `cartridge erase` needs no line of its own for a version a
+    /// rebuild marked on the tape. It erases only volumes already given up,
+    /// and a live volume with an open mark is refused as any live volume is:
+    /// the mark is asked about where the volume is given up.
+    #[test]
+    fn a_live_volume_with_an_open_version_conflict_is_refused_as_today() {
+        let conn = crate::db::open_memory().unwrap();
+        let v = add_volume(&conn, "L6-0001", UUID, "sealed");
+        crate::volume::rebuild::mark_for_test(&conn, "L6-0001", "differ");
+        let fake = sealed_tape("L6-0001");
+        let err = run(
+            &conn,
+            &fake,
+            opts(EraseMode::Short, Some("L6-0001"), false),
+            &[Some(SERIAL)],
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("tapectl volume retire L6-0001"), "{msg}");
+        assert!(msg.contains("live copy"), "{msg}");
+        assert!(writes(&fake).is_empty());
+        let open = crate::volume::rebuild::version_conflicts_pending(&conn, Some(v)).unwrap();
+        assert_eq!(open.len(), 1, "the mark is still open: {open:?}");
+    }
+
     /// ... and so is one found only through the chip: a volume of a
     /// DIFFERENT uuid mounted on the cartridge the serial names. Not only
     /// copies: an `initialized` volume mid-write, or an `active` import, is
@@ -2443,6 +2532,376 @@ mod tests {
         assert!(err.to_string().contains("disagree"), "{err}");
         assert_eq!(exit_code(err), 2);
         assert!(writes(&fake).is_empty());
+    }
+
+    /// Review 16 TC-1: File 0's uuid names a given-up volume the catalog has
+    /// mounted on a cartridge row with no serial at all, and the chip's
+    /// serial is one no row carries. That row IS the cartridge (the same
+    /// proof item 365 Q8 takes for teaching a bound row its serial): the
+    /// erase teaches it the serial and frees it, and registers no second row
+    /// for the one cartridge.
+    #[test]
+    fn a_given_up_volume_on_a_serial_less_row_frees_that_row_and_registers_nothing() {
+        let conn = crate::db::open_memory().unwrap();
+        let c = add_cartridge_without_serial(&conn, "STICKER1", "pending_erase");
+        let v = add_volume(&conn, "L6-0001", UUID, "retired");
+        mount(&conn, c, v);
+        let fake = sealed_tape("L6-0001");
+        let report = run(
+            &conn,
+            &fake,
+            opts(EraseMode::Short, Some("L6-0001"), false),
+            &[Some(SERIAL)],
+        )
+        .expect("a retired volume may be erased");
+        let r = report.recorded.expect("recorded");
+        assert!(!r.registered, "no second row for the one cartridge");
+        assert_eq!(r.cartridge.as_deref(), Some("STICKER1"));
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM cartridges"), 1);
+        assert_eq!(status_of(&conn, "volumes", v), "erased");
+        assert_eq!(status_of(&conn, "cartridges", c), "available");
+        let learned: Option<String> = conn
+            .query_row(
+                "SELECT serial_number FROM cartridges WHERE id = ?1",
+                [c],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(learned.as_deref(), Some(SERIAL));
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM cartridge_volumes WHERE unmounted_at IS NULL"
+            ),
+            0
+        );
+        assert_eq!(contact(&conn).2, Some(c));
+    }
+
+    /// Review 16 TC-1 (verdict): the serial-less row carries an operator's
+    /// claim that is not the chip's serial. Teaching it the serial would be
+    /// refused after the erase, so the erase refuses before it, untouched.
+    #[test]
+    fn a_serial_less_row_whose_claim_is_not_the_chips_serial_refuses_before_the_erase() {
+        let conn = crate::db::open_memory().unwrap();
+        let c = add_cartridge_without_serial(&conn, "STICKER1", "pending_erase");
+        conn.execute(
+            "UPDATE cartridges SET operator_serial = 'CLAIMED9' WHERE id = ?1",
+            params![c],
+        )
+        .unwrap();
+        let v = add_volume(&conn, "L6-0001", UUID, "retired");
+        mount(&conn, c, v);
+        let fake = sealed_tape("L6-0001");
+        let err = run(
+            &conn,
+            &fake,
+            opts(EraseMode::Short, Some("L6-0001"), false),
+            &[Some(SERIAL)],
+        )
+        .expect_err("a contradicted claim refuses");
+        let msg = err.to_string();
+        assert!(msg.contains("cartridge erase refused"), "{msg}");
+        assert!(msg.contains("STICKER1"), "{msg}");
+        assert!(msg.contains("CLAIMED9"), "{msg}");
+        assert!(
+            msg.contains(&format!(
+                "tapectl cartridge edit STICKER1 --serial {SERIAL}"
+            )),
+            "{msg}"
+        );
+        assert!(msg.contains("Nothing was written"), "{msg}");
+        // The second case has its way out too: the assertion is right, and
+        // the cartridge to erase is the one the catalog means.
+        assert!(
+            msg.contains("load STICKER1 itself (`tapectl cartridge info STICKER1`"),
+            "{msg}"
+        );
+        assert_eq!(exit_code(err), 2);
+        assert!(writes(&fake).is_empty());
+        assert_eq!(status_of(&conn, "volumes", v), "retired");
+        assert_eq!(status_of(&conn, "cartridges", c), "pending_erase");
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM cartridges"), 1);
+    }
+
+    /// The claim refusal's two ways out, each followed to its end from the
+    /// state the refusal is printed in. The assertion wrong: `cartridge edit
+    /// STICKER1 --serial <the chip's>`, then the erase. The assertion right:
+    /// the cartridge the catalog means is loaded (its chip reports the
+    /// claimed serial), and the erase of that one goes through. Either way
+    /// the one row learns its serial and is freed, and no second row is made.
+    #[test]
+    fn both_ways_out_of_a_contradicted_claim_end_in_the_erase() {
+        for the_assertion_is_wrong in [true, false] {
+            let conn = crate::db::open_memory().unwrap();
+            let c = add_cartridge_without_serial(&conn, "STICKER1", "pending_erase");
+            conn.execute(
+                "UPDATE cartridges SET operator_serial = 'CLAIMED9' WHERE id = ?1",
+                params![c],
+            )
+            .unwrap();
+            let v = add_volume(&conn, "L6-0001", UUID, "retired");
+            mount(&conn, c, v);
+            let fake = sealed_tape("L6-0001");
+            let refused = run(
+                &conn,
+                &fake,
+                opts(EraseMode::Short, Some("L6-0001"), false),
+                &[Some(SERIAL)],
+            )
+            .expect_err("a contradicted claim refuses");
+            assert!(refused.to_string().contains("CLAIMED9"), "{refused}");
+
+            let chip = if the_assertion_is_wrong {
+                crate::cli::cartridge::run(
+                    &conn,
+                    &Config::default(),
+                    &crate::cli::cartridge::CartridgeCommands::Edit {
+                        barcode: "STICKER1".into(),
+                        generation: None,
+                        serial: Some(SERIAL.into()),
+                        capacity: None,
+                    },
+                    crate::cli::Globals {
+                        yes: true,
+                        ..crate::cli::Globals::default()
+                    },
+                )
+                .unwrap_or_else(|e| panic!("the edit the refusal names: {e}"));
+                SERIAL
+            } else {
+                "CLAIMED9"
+            };
+            let report = run(
+                &conn,
+                &fake,
+                opts(EraseMode::Short, Some("L6-0001"), false),
+                &[Some(chip)],
+            )
+            .unwrap_or_else(|e| panic!("wrong={the_assertion_is_wrong}: {e}"));
+            assert_eq!(report.outcome, EraseOutcome::Erased);
+            let r = report.recorded.expect("recorded");
+            assert!(!r.registered, "wrong={the_assertion_is_wrong}");
+            assert_eq!(count(&conn, "SELECT COUNT(*) FROM cartridges"), 1);
+            assert_eq!(status_of(&conn, "volumes", v), "erased");
+            assert_eq!(status_of(&conn, "cartridges", c), "available");
+            let learned: Option<String> = conn
+                .query_row(
+                    "SELECT serial_number FROM cartridges WHERE id = ?1",
+                    [c],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(learned.as_deref(), Some(chip));
+            assert_eq!(
+                count(
+                    &conn,
+                    "SELECT COUNT(*) FROM cartridge_volumes WHERE unmounted_at IS NULL"
+                ),
+                0
+            );
+        }
+    }
+
+    /// Review 16's second delta, item 7: the volume File 0 names is on a row
+    /// whose claim is not the chip's serial, AND another row wears the serial
+    /// as its barcode. The row the volume is on says which cartridge this
+    /// is, so `cartridge edit <serial> --serial <serial>` is not offered
+    /// here either: the relabel is, and it is followed. The erase then says
+    /// the contradiction, whose two ways out
+    /// `both_ways_out_of_a_contradicted_claim_end_in_the_erase` follows.
+    #[test]
+    fn a_contradicted_claim_beside_a_barcode_collision_never_offers_the_edit() {
+        let conn = crate::db::open_memory().unwrap();
+        let c = add_cartridge_without_serial(&conn, "STICKER1", "pending_erase");
+        conn.execute(
+            "UPDATE cartridges SET operator_serial = 'CLAIMED9' WHERE id = ?1",
+            params![c],
+        )
+        .unwrap();
+        add_cartridge_without_serial(&conn, SERIAL, "available");
+        let v = add_volume(&conn, "L6-0001", UUID, "retired");
+        mount(&conn, c, v);
+        let fake = sealed_tape("L6-0001");
+        let erase = || {
+            run(
+                &conn,
+                &fake,
+                opts(EraseMode::Short, Some("L6-0001"), false),
+                &[Some(SERIAL)],
+            )
+        };
+        let msg = erase().expect_err("the collision refuses").to_string();
+        assert!(msg.contains("BARCODE"), "{msg}");
+        assert!(msg.contains("on cartridge STICKER1"), "{msg}");
+        assert!(
+            msg.contains(&format!(
+                "`tapectl cartridge relabel {SERIAL} <new-barcode>`, then erase"
+            )),
+            "{msg}"
+        );
+        assert!(!msg.contains("cartridge edit"), "{msg}");
+        assert!(writes(&fake).is_empty());
+
+        crate::cli::cartridge::run(
+            &conn,
+            &Config::default(),
+            &crate::cli::cartridge::CartridgeCommands::Relabel {
+                barcode: SERIAL.into(),
+                new_barcode: "SPARE-7".into(),
+            },
+            crate::cli::Globals {
+                yes: true,
+                ..crate::cli::Globals::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("the relabel the refusal names: {e}"));
+        let msg = erase().expect_err("then the claim refuses").to_string();
+        assert!(msg.contains("CLAIMED9"), "{msg}");
+        assert!(
+            msg.contains(&format!(
+                "`tapectl cartridge edit STICKER1 --serial {SERIAL}`"
+            )),
+            "{msg}"
+        );
+        assert!(writes(&fake).is_empty());
+        assert_eq!(status_of(&conn, "volumes", v), "retired");
+    }
+
+    /// Review 16 TC-1: the adoption never makes a second row wear the chip's
+    /// serial as its barcode's twin. Another row registered under the serial
+    /// as its BARCODE still refuses, as it did before.
+    ///
+    /// Only one way out is named, and it is followed here to its end. The
+    /// row File 0's volume is on IS this cartridge, so the other row's
+    /// barcode is what is in the way: `cartridge relabel`, then the erase
+    /// frees the right row and teaches it the serial. `cartridge edit
+    /// <serial> --serial <serial>`, which the refusal names when no volume
+    /// says which row the cartridge is, is not offered: the second half
+    /// shows what it does here (the chip then finds the OTHER row, which the
+    /// erase frees, and the row the volume is on stays bound).
+    #[test]
+    fn a_serial_less_row_is_not_adopted_past_another_row_wearing_the_serial_as_barcode() {
+        let relabel = format!("`tapectl cartridge relabel {SERIAL} <new-barcode>`, then erase");
+        let cartridge = |conn: &Connection, command: crate::cli::cartridge::CartridgeCommands| {
+            crate::cli::cartridge::run(
+                conn,
+                &Config::default(),
+                &command,
+                crate::cli::Globals {
+                    yes: true,
+                    ..crate::cli::Globals::default()
+                },
+            )
+        };
+        let open_mounts = |conn: &Connection, cartridge: i64| {
+            count(
+                conn,
+                &format!(
+                    "SELECT COUNT(*) FROM cartridge_volumes
+                     WHERE unmounted_at IS NULL AND cartridge_id = {cartridge}"
+                ),
+            )
+        };
+
+        let conn = crate::db::open_memory().unwrap();
+        let c = add_cartridge_without_serial(&conn, "STICKER1", "pending_erase");
+        let other = add_cartridge_without_serial(&conn, SERIAL, "available");
+        let v = add_volume(&conn, "L6-0001", UUID, "retired");
+        mount(&conn, c, v);
+        let fake = sealed_tape("L6-0001");
+        let err = run(
+            &conn,
+            &fake,
+            opts(EraseMode::Short, Some("L6-0001"), false),
+            &[Some(SERIAL)],
+        )
+        .expect_err("the barcode collision still refuses");
+        let msg = err.to_string();
+        assert!(msg.contains("BARCODE"), "{msg}");
+        assert!(msg.contains("on cartridge STICKER1"), "{msg}");
+        assert!(msg.contains(&relabel), "{msg}");
+        assert!(!msg.contains("cartridge edit"), "{msg}");
+        assert!(msg.contains("Nothing was written"), "{msg}");
+        assert!(writes(&fake).is_empty());
+
+        // The way out, as printed.
+        cartridge(
+            &conn,
+            crate::cli::cartridge::CartridgeCommands::Relabel {
+                barcode: SERIAL.into(),
+                new_barcode: "SPARE-7".into(),
+            },
+        )
+        .unwrap_or_else(|e| panic!("the relabel the refusal names: {e}"));
+        let report = run(
+            &conn,
+            &fake,
+            opts(EraseMode::Short, Some("L6-0001"), false),
+            &[Some(SERIAL)],
+        )
+        .unwrap_or_else(|e| panic!("then erase: {e}"));
+        assert_eq!(report.outcome, EraseOutcome::Erased);
+        let r = report.recorded.expect("recorded");
+        assert!(!r.registered);
+        assert_eq!(r.cartridge.as_deref(), Some("STICKER1"));
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM cartridges"), 2);
+        assert_eq!(status_of(&conn, "volumes", v), "erased");
+        assert_eq!(status_of(&conn, "cartridges", c), "available");
+        assert_eq!(open_mounts(&conn, c), 0);
+        let serials: Vec<(String, Option<String>)> = conn
+            .prepare("SELECT barcode, serial_number FROM cartridges ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            serials,
+            vec![
+                ("STICKER1".to_string(), Some(SERIAL.to_string())),
+                ("SPARE-7".to_string(), None)
+            ]
+        );
+        let _ = other;
+
+        // What the remedy that is NOT offered does in the same state.
+        let conn = crate::db::open_memory().unwrap();
+        let c = add_cartridge_without_serial(&conn, "STICKER1", "pending_erase");
+        let other = add_cartridge_without_serial(&conn, SERIAL, "available");
+        let v = add_volume(&conn, "L6-0001", UUID, "retired");
+        mount(&conn, c, v);
+        let fake = sealed_tape("L6-0001");
+        cartridge(
+            &conn,
+            crate::cli::cartridge::CartridgeCommands::Edit {
+                barcode: SERIAL.into(),
+                generation: None,
+                serial: Some(SERIAL.into()),
+                capacity: None,
+            },
+        )
+        .unwrap();
+        let report = run(
+            &conn,
+            &fake,
+            opts(EraseMode::Short, Some("L6-0001"), false),
+            &[Some(SERIAL)],
+        )
+        .expect("the erase goes through, on the other row");
+        assert_eq!(
+            report.recorded.expect("recorded").cartridge.as_deref(),
+            Some(SERIAL)
+        );
+        assert_eq!(status_of(&conn, "cartridges", other), "available");
+        assert_eq!(
+            (
+                status_of(&conn, "cartridges", c).as_str(),
+                open_mounts(&conn, c)
+            ),
+            ("pending_erase", 1),
+            "the row the volume is on stays bound: why the edit is not offered here"
+        );
     }
 
     /// A tape tapectl did not write is reported as such, and is confirmed by
@@ -3470,11 +3929,10 @@ mod tests {
     }
 
     /// U7 (ADR-0012 item 347, Q14): the mismatch refusal names the word it
-    /// compared as what it is. A foreign tape's word is its chip serial, not
-    /// "the label read from the tape"; and a word `volume rewrite` supplied
-    /// (the chip serial it recorded, issue #537) is not called a
-    /// `--confirm-label` the operator never typed. Positive control: the
-    /// operator's wrong label against a tape's label keeps its wording.
+    /// compared as what it is. The word of a foreign tape, or of one with
+    /// nothing on it, is its chip serial, not "the label read from the tape".
+    /// Positive control: the operator's wrong label against a tape's label
+    /// keeps its wording.
     #[test]
     fn the_mismatch_refusal_names_the_word_it_compared() {
         let conn = crate::db::open_memory().unwrap();
@@ -3496,15 +3954,14 @@ mod tests {
             let c = add_cartridge(&conn, "L6-0001", SERIAL, "pending_erase");
             let v = add_volume(&conn, "L6-0001", UUID, "retired");
             mount(&conn, c, v);
-            let mut o = opts(EraseMode::Short, Some("L6-0001"), false);
-            o.cartridge_serial = Some("RECORDED-SERIAL");
+            let o = opts(EraseMode::Short, Some("L6-0001"), false);
             let err = run(&conn, &fake, o, &[Some(SERIAL)])
                 .unwrap_err()
                 .to_string();
-            assert!(!err.contains("--confirm-label"), "{what}: {err}");
-            assert!(err.contains("volume rewrite"), "{what}: {err}");
             assert!(
-                err.contains("RECORDED-SERIAL") && err.contains(SERIAL),
+                err.contains("--confirm-label \"L6-0001\" does not match")
+                    && err.contains("chip serial")
+                    && err.contains(SERIAL),
                 "{what}: {err}"
             );
             assert!(writes(&fake).is_empty(), "{what}");
@@ -4048,6 +4505,44 @@ mod tests {
             .collect();
         assert_eq!(said.len(), 1, "{text}");
         assert!(!text.contains("no other copy"), "{text}");
+    }
+
+    /// The owner's ruling of 2026-12-23: where the copy that counts is on a
+    /// volume an import not settled brought back into service, the erase says
+    /// so beside "another copy that counts now". A fact: nothing is refused.
+    #[test]
+    fn the_erase_says_when_the_other_copy_came_back_with_an_import() {
+        use crate::db::marks::{record_import, settle_imports, ImportRecord, ReturnedVolume};
+        let conn = crate::db::open_memory().unwrap();
+        let c = add_cartridge(&conn, "L6-0001", SERIAL, "pending_erase");
+        let v = add_volume(&conn, "L6-0001", UUID, "retired");
+        mount(&conn, c, v);
+        let other = add_volume(&conn, "L6-0002", "other-uuid", "sealed");
+        add_version_on(&conn, "photos", 1, &[v, other]);
+        let record = ImportRecord {
+            compared: true,
+            detail: "kept".into(),
+            newest_record: None,
+            replaced_newest_record: None,
+            returned: vec![ReturnedVolume {
+                volume_id: other,
+                label: "L6-0002".into(),
+                was: "erased".into(),
+            }],
+        };
+        record_import(&conn, "S1", "/b/old.db", &record).unwrap();
+        let said = |conn: &Connection| -> usize {
+            shown_before_the_label(conn, &sealed_tape("L6-0001"))
+                .iter()
+                .filter(|l| {
+                    l.contains("\"L6-0002\" (erased) out of service")
+                        && l.contains("may be the last real one")
+                })
+                .count()
+        };
+        assert_eq!(said(&conn), 1);
+        settle_imports(&conn).unwrap();
+        assert_eq!(said(&conn), 0, "settled");
     }
 
     /// Item 316's second bullet (DP-3): a sealed tape whose volume the

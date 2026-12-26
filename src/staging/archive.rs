@@ -128,28 +128,29 @@ fn kind_agrees(recorded: FileKind, now: Kind) -> bool {
 pub(crate) fn scan(conn: &Connection, snapshot_id: i64, root: &Path, unit: &str) -> Result<Scan> {
     let started_ns = now_ns();
     let mut stmt = conn.prepare(&format!(
-        "SELECT p.path, fv.kind, fv.size_bytes FROM {} WHERE fv.snapshot_id = ?1",
+        "SELECT p.path, fv.kind, fv.size_bytes, fv.link_target FROM {} WHERE fv.snapshot_id = ?1",
         crate::db::files::VERSION_FILES
     ))?;
-    let mut recorded: Vec<(String, FileKind, i64)> = stmt
+    let mut recorded: Vec<(String, FileKind, i64, Option<String>)> = stmt
         .query_map(params![snapshot_id], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, FileKind>(1)?,
                 r.get::<_, i64>(2)?,
+                r.get::<_, Option<String>>(3)?,
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let dotfile = crate::unit::dotfile::UNIT_DOTFILE;
-    if !recorded.iter().any(|(p, _, _)| p == dotfile) {
+    if !recorded.iter().any(|(p, ..)| p == dotfile) {
         // Not content: listed at the size it has now.
-        recorded.push((dotfile.to_string(), FileKind::Regular, 0));
+        recorded.push((dotfile.to_string(), FileKind::Regular, 0, None));
     }
     recorded.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     recorded.dedup_by(|a, b| a.0 == b.0);
 
     let mut entries = Vec::with_capacity(recorded.len());
-    for (i, (path, kind, recorded_size)) in recorded.into_iter().enumerate() {
+    for (i, (path, kind, recorded_size, recorded_target)) in recorded.into_iter().enumerate() {
         if i % 4096 == 0 {
             crate::signal::check(|| format!("stopped while looking at unit \"{unit}\"'s files"))?;
         }
@@ -194,6 +195,22 @@ pub(crate) fn scan(conn: &Connection, snapshot_id: i64, root: &Path, unit: &str)
                      found {on_disk_size} bytes) — it was edited between the source check and \
                      the scan of unit \"{unit}\". Take a new snapshot (`tapectl snapshot \
                      create {unit}`) and stage that instead."
+                )));
+            }
+        }
+        // A link that leads elsewhere is a change as an edited file is
+        // (review 18 F2): archived in silence, two copies of one version
+        // would differ. By its target alone; a version that recorded none (a
+        // tape's old catalog) has nothing to compare.
+        if let (Kind::Symlink, Some(was)) = (now, &recorded_target) {
+            let leads = super::validate::link_target(&full).map_err(|e| {
+                TapectlError::Other(format!("cannot read symlink target: {path} ({e})"))
+            })?;
+            if leads != *was {
+                return Err(TapectlError::Other(format!(
+                    "DIRTY: symbolic link changed since the snapshot: {path} leads to {leads}, \
+                     and led to {was}. Take a new snapshot (`tapectl snapshot create {unit}`) \
+                     and stage that instead."
                 )));
             }
         }
@@ -1496,6 +1513,60 @@ mod parallel_tests {
         }
     }
 
+    /// Review 18 F2: a link that leads elsewhere than at the snapshot is an
+    /// edit, refused by the scan as an edited file is, and a change to
+    /// whoever only advises a new staging. Its target alone counts: a link
+    /// made again to the same place, one whose target is not UTF-8, and one
+    /// no target is recorded of are all as they were.
+    #[test]
+    fn a_link_that_leads_elsewhere_since_the_snapshot_is_dirty() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = TempDir::new().unwrap();
+        let (conn, _paths, config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        let link = |name: &str, target: &[u8]| {
+            let at = src.join(name);
+            let _ = std::fs::remove_file(&at);
+            std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(target), at).unwrap();
+        };
+        link("current", b"2026-11");
+        link("odd", b"\xfe\xfdtarget");
+        let snap = snapshot_create(&conn, "unit1", &config).unwrap();
+        let refused = || {
+            let scan = super::scan(&conn, snap, &src, "unit1");
+            let change =
+                crate::staging::validate::first_change(&conn, snap, src.to_str().unwrap()).unwrap();
+            assert_eq!(scan.is_err(), change.is_some(), "{change:?}");
+            scan.err().map(|e| (e.to_string(), change.unwrap()))
+        };
+        assert_eq!(refused(), None, "as they were");
+        link("current", b"2026-11");
+        assert_eq!(refused(), None, "made again, to the same place");
+
+        link("current", b"2026-12");
+        let (said, change) = refused().expect("moved");
+        assert!(
+            said.starts_with("DIRTY: symbolic link changed since the snapshot: current leads to 2026-12, and led to 2026-11"),
+            "{said}"
+        );
+        assert_eq!(change, "current is not a link to where it led");
+        conn.execute("UPDATE file_versions SET link_target = NULL", [])
+            .unwrap();
+        assert_eq!(refused(), None, "nothing recorded to compare with");
+        link("current", b"2026-11");
+        link("odd", b"\xfe\xfctarget");
+        assert_eq!(refused(), None);
+        conn.execute(
+            "UPDATE file_versions SET link_target = '\\xfe\\xfdtarget' WHERE path_id =
+                    (SELECT id FROM paths WHERE path = 'odd')",
+            [],
+        )
+        .unwrap();
+        assert!(refused()
+            .unwrap()
+            .0
+            .contains("odd leads to \\xfe\\xfctarget"));
+    }
+
     /// The writes the oracle feeds a packer, in turn: none of them the
     /// staging's 1 MiB block.
     const IRREGULAR: [usize; 4] = [1, 7777, 64 * 1024, (1 << 20) + 3];
@@ -1560,8 +1631,8 @@ mod parallel_tests {
                 std::io::Write::write_all(&mut packer, &rest[..k]).unwrap();
                 rest = &rest[k..];
             }
-            let (frame, decoded) = packer.finish().unwrap();
-            assert_eq!(decoded.len, cut.len() as u64);
+            let (frame, packed) = packer.finish().unwrap();
+            assert_eq!(packed, frame.len() as u64);
             assert!(
                 frame == slice.payload,
                 "slice {n}: the staged frame ({} bytes) is not the packer's ({} bytes) fed \
@@ -2133,6 +2204,46 @@ mod parallel_tests {
         assert!(f.error.contains("decodes to"), "{f:?}");
     }
 
+    /// Slice 3 sealed wrong, each way (`files`' own test holds the control):
+    /// the stage fails with slice 3's refusal, serially and on threads.
+    #[test]
+    fn a_slice_that_does_not_read_back_fails_the_stage_the_same_on_threads() {
+        for compression in ["none", "zstd"] {
+            let f = fails_the_same(compression, |_| {
+                faults::set(Faults {
+                    bend_cut_at: Some(3),
+                    ..Faults::default()
+                })
+            });
+            assert!(
+                f.error
+                    .contains(".3.tar.age: read back through its own encryption"),
+                "{f:?}"
+            );
+            for arm in [
+                (|_: &Path| {
+                    faults::set(Faults {
+                        lose_end_at: Some(3),
+                        ..Faults::default()
+                    })
+                }) as fn(&Path),
+                |_| {
+                    faults::set(Faults {
+                        bend_cipher_at: Some(3),
+                        ..Faults::default()
+                    })
+                },
+            ] {
+                let f = fails_the_same(compression, arm);
+                assert!(
+                    f.error
+                        .contains(".3.tar.age: its ciphertext does not decrypt"),
+                    "{f:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_packed_slice_past_the_bound_fails_the_stage_the_same_on_threads() {
         let f = fails_the_same("zstd", |_| bound_hook::set(Some(100)));
@@ -2158,8 +2269,32 @@ mod parallel_tests {
     /// Not later than a0.txt either: the tests that hold a slice or the
     /// member hasher need the refusal inside the eight slices in flight.
     fn shrink_late(src: &Path) {
+        thread_local! {
+            /// z-late.bin's mtime as the snapshot recorded it.
+            static RECORDED: std::cell::Cell<Option<std::time::SystemTime>> =
+                const { std::cell::Cell::new(None) };
+        }
         let late = src.join("z-late.bin");
+        // Put the file back as the snapshot has it: its bytes and its mtime.
+        // The rewrite alone would move the mtime, and a moved mtime refuses
+        // a version's first stage before tar starts (review 16 WP-12),
+        // which is not the refusal these tests are about. Still whole, the
+        // file has the snapshot's mtime; shrunk by an earlier run, it has
+        // not, and the one noted then is put back.
+        let meta = fs::metadata(&late).unwrap();
+        if meta.len() == 50_000 {
+            RECORDED.set(Some(meta.modified().unwrap()));
+        }
         fs::write(&late, mixed_bytes(50_000, 11)).unwrap();
+        let recorded = RECORDED
+            .get()
+            .expect("the first arming finds the file whole");
+        fs::File::options()
+            .write(true)
+            .open(&late)
+            .unwrap()
+            .set_modified(recorded)
+            .unwrap();
         row_hook::on("a0.txt", move || {
             fs::write(&late, b"shorter now").unwrap();
         });

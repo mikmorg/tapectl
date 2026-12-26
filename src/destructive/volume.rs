@@ -10,7 +10,9 @@ use super::commit::{
     before_the_commit, refuse_if_the_floor_moved, restate_status, Commit, IfTheRowChanged,
     StatusTable, Tier,
 };
-use super::impacts::{below_policy_facts, refuse_last_eligible_copy, retire_impacts, RetireImpact};
+use super::impacts::{
+    below_policy_facts, conflicts_given_up, refuse_last_eligible_copy, retire_impacts, RetireImpact,
+};
 use crate::config::Config;
 use crate::db::events;
 use crate::error::{Result, TapectlError};
@@ -29,6 +31,9 @@ pub(crate) struct Retire {
     pub(crate) impacts: Vec<RetireImpact>,
     /// The units the impact analysis reads as left with no copy.
     pub(crate) at_risk: Vec<String>,
+    /// The volume's open marks ([`conflicts_given_up`]): each one's Tier 2
+    /// fact, and its `--json` object.
+    pub(crate) conflicts: (Vec<String>, Vec<serde_json::Value>),
     /// What the floor and the prompt call the act.
     pub(crate) action: String,
     /// Held to the end of the command, through its prints.
@@ -80,6 +85,7 @@ pub(crate) fn plan_retire(conn: &Connection, label: &str, dry_run: bool) -> Resu
         condition,
         impacts,
         at_risk,
+        conflicts: conflicts_given_up(conn, [vol_id])?,
         action: format!("retire volume \"{label}\""),
         _volume_lock,
     })
@@ -96,7 +102,8 @@ impl Retire {
     /// asked when a unit is read as left with no copy, or a live version is
     /// left below its resolved policy ([`below_policy_facts`]).
     pub(crate) fn tier(&self, conn: &Connection, config: &Config) -> Result<Tier> {
-        let below_policy = below_policy_facts(conn, config, &self.impacts)?;
+        let mut below_policy = below_policy_facts(conn, config, &self.impacts)?;
+        below_policy.extend(self.conflicts.0.iter().cloned());
         Ok(if !self.at_risk.is_empty() || !below_policy.is_empty() {
             Tier::Two { below_policy }
         } else {
@@ -321,13 +328,30 @@ fn plan_volume_return(conn: &Connection, vol_id: i64, label: &str) -> Result<Vol
              was changed."
         )));
     };
+    // DELTA-4 (#631): retired with its cartridge, then by `volume retire`
+    // too. That one is this command's to take back once `cartridge unretire`
+    // has taken back the cartridge's, which leaves the volume retired; a
+    // cartridge still `retired_permanent` is refused below.
+    let retired_again: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events
+                        WHERE entity_type = 'volume' AND entity_id = ?1
+                          AND action = 'retired' AND field = 'status'
+                          AND old_value = 'retired' AND details IS NULL AND id > ?2)",
+        params![vol_id, event_id],
+        |r| r.get(0),
+    )?;
     let by = match (action.as_str(), details.as_deref()) {
         ("retired", None) => None,
-        ("retired", Some(d)) if d.contains("\"by\":\"volume rewrite\"") => Some(
-            "`volume rewrite`, which retired it once its copy was written to the new \
-             volume"
-                .to_string(),
-        ),
+        // Until 2.4.0, and in the history a later build reads. Its source was
+        // retired before the write, so where that never finished the slices
+        // are staged or on this tape alone: say what finishes it.
+        ("retired", Some(d)) if d.contains("\"by\":\"volume rewrite\"") => Some(format!(
+            "`volume rewrite`, a command of tapectl 2.4.0 and earlier, to write its slices \
+             back onto the same cartridge. If that never finished, `tapectl volume compact-read \
+             {label}` stages them again while this tape is not erased, and `tapectl volume write \
+             <NEW-LABEL> --init --full-confirm` writes what is staged onto another cartridge"
+        )),
+        ("retired", Some(d)) if d.contains("was retired permanently") && retired_again => None,
         ("retired", Some(d)) if d.contains("was retired permanently") => Some(
             "`cartridge retire`, with its cartridge; `tapectl cartridge unretire <barcode>` is \
              that one's way back"
@@ -404,7 +428,8 @@ fn plan_volume_return(conn: &Connection, vol_id: i64, label: &str) -> Result<Vol
                 "cartridge {barcode}, which volume \"{label}\" is on, is retired_permanent: \
                  its medium is declared unfit, and a volume on it does not return to service \
                  while it is. `tapectl cartridge unretire {barcode}` is the cartridge's way \
-                 back. Nothing was changed."
+                 back; the volume stays retired then, and `tapectl volume unretire {label}` \
+                 again returns it. Nothing was changed."
             )));
         }
         // ADR-0012 item 339 (RV-3): an erase tapectl began after the
@@ -432,6 +457,20 @@ fn plan_volume_return(conn: &Connection, vol_id: i64, label: &str) -> Result<Vol
         status_before,
         cartridge_back,
     })
+}
+
+/// SQL: contact `cc` is a `cartridge erase` that began to write the tape, or
+/// may have: it never closed (its process died), or it journalled the chip
+/// re-read the erase takes immediately before it writes.
+pub(crate) fn erase_began_sql(cc: &str) -> String {
+    format!(
+        "({cc}.operation = '{operation}'
+          AND ({cc}.closed_at IS NULL
+               OR EXISTS (SELECT 1 FROM mam_journal mj
+                           WHERE mj.contact_id = {cc}.id AND mj.hook = '{recheck}')))",
+        operation = crate::tape::contact::Operation::CartridgeErase.as_str(),
+        recheck = crate::tape::mam_journal::Hook::CartridgeEraseRecheck.as_str(),
+    )
 }
 
 /// **An erase tapectl began and did not record keeps a volume out of
@@ -473,6 +512,10 @@ fn plan_volume_return(conn: &Connection, vol_id: i64, label: &str) -> Result<Vol
 /// the second, on one clock: there is no shared sequence to order them by.
 /// They are compared by `julianday`, and a tie counts as "after", so a
 /// same-second ambiguity refuses rather than returns.
+///
+/// A readback interrupted before the erase is not continued by the verify
+/// this names (`volume::session::interrupted_readback`, RV3-2), so the first
+/// one that passes answers it.
 pub(super) fn refuse_an_unrecorded_erase(
     conn: &Connection,
     (vol_id, label): (i64, &str),
@@ -481,30 +524,24 @@ pub(super) fn refuse_an_unrecorded_erase(
 ) -> Result<()> {
     let began: Option<(i64, String)> = conn
         .query_row(
-            "SELECT cc.id, cc.opened_at FROM cartridge_contacts cc
-             WHERE (cc.cartridge_id = ?1 OR cc.volume_id = ?5) AND cc.operation = ?2
-               AND julianday(cc.opened_at) >= julianday(?3)
-               AND (cc.closed_at IS NULL
-                    OR EXISTS (SELECT 1 FROM mam_journal mj
-                                WHERE mj.contact_id = cc.id AND mj.hook = ?4))
+            &format!(
+                "SELECT cc.id, cc.opened_at FROM cartridge_contacts cc
+             WHERE (cc.cartridge_id = ?1 OR cc.volume_id = ?3) AND {began}
+               AND julianday(cc.opened_at) >= julianday(?2)
                AND NOT EXISTS (SELECT 1 FROM events e
                                 WHERE e.entity_type = 'cartridge'
                                   AND e.entity_id = cc.cartridge_id
                                   AND e.action = 'erased'
                                   AND julianday(e.timestamp) >= julianday(cc.opened_at))
                AND NOT EXISTS (SELECT 1 FROM verification_sessions vs
-                                WHERE vs.volume_id = ?5 AND vs.verify_type = 'full'
+                                WHERE vs.volume_id = ?3 AND vs.verify_type = 'full'
                                   AND vs.outcome = 'passed'
                                   AND julianday(vs.started_at)
                                       >= julianday(COALESCE(cc.closed_at, cc.opened_at)))
              ORDER BY cc.id DESC LIMIT 1",
-            params![
-                cartridge_id,
-                crate::tape::contact::Operation::CartridgeErase.as_str(),
-                retired_at,
-                crate::tape::mam_journal::Hook::CartridgeEraseRecheck.as_str(),
-                vol_id,
-            ],
+                began = erase_began_sql("cc")
+            ),
+            params![cartridge_id, retired_at, vol_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;

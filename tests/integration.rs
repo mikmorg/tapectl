@@ -3081,7 +3081,7 @@ fn test_unit_mark_tape_only_shows_coverage_evidence() {
     let conn2 = tapectl_test_db(&db_path);
     conn2
         .execute(
-            "INSERT INTO tenants (name, is_operator, status) VALUES ('op2', 1, 'active')",
+            "INSERT INTO tenants (name, is_operator, status) VALUES ('second', 0, 'active')",
             [],
         )
         .unwrap();
@@ -3401,9 +3401,46 @@ fn test_compact_finish_shows_coverage_evidence() {
     )
     .unwrap();
 
+    // Review of r33, N3: an open mark on the source (a version it holds that
+    // no row counts, as `catalog rebuild` records it) is in this command's
+    // `--json` as in `volume retire`'s, refused or done.
+    tapectl::db::marks::raise(
+        &conn,
+        &tapectl::db::marks::Raise {
+            kind: tapectl::db::marks::Kind::VersionConflict,
+            volume_id: Some(vol_src),
+            subject: "uuid-other",
+            subject_name: "photos",
+            version: Some(3),
+            verdict: "differ",
+            detail: "1 path differs in size",
+            by: "catalog rebuild",
+        },
+    )
+    .unwrap();
+
     drop(conn);
 
     let config_path = home.join("config.toml");
+    let refused = std::process::Command::new(env!("CARGO_BIN_EXE_tapectl"))
+        .args(["--home", home.to_str().unwrap()])
+        .args(["--config", config_path.to_str().unwrap()])
+        .args(["--json", "volume", "compact-finish", "L6-SRC"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("failed to run the tapectl binary");
+    assert_eq!(refused.status.code(), Some(2), "no consent: {refused:?}");
+    let said: serde_json::Value =
+        serde_json::from_slice(&refused.stdout).unwrap_or_else(|e| panic!("{e}: {refused:?}"));
+    assert!(
+        said["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("with other content than the catalog's v3")),
+        "{said}"
+    );
+    assert_eq!(said["version_conflicts"][0]["unit"], "photos", "{said}");
+    assert_eq!(said["version_conflicts"][0]["verdict"], "differ", "{said}");
+
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_tapectl"))
         .args([
             // --home, not bare --config (issue #109): --config alone still
@@ -3442,6 +3479,8 @@ fn test_compact_finish_shows_coverage_evidence() {
 
     assert_eq!(parsed["label"], "L6-SRC");
     assert_eq!(parsed["status"], "retired");
+    assert_eq!(parsed["version_conflicts"][0]["unit"], "photos", "{parsed}");
+    assert_eq!(parsed["version_conflicts"][0]["volume"], "L6-SRC");
 
     let affected = parsed["affected_units"]
         .as_array()

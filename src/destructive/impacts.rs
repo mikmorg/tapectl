@@ -117,6 +117,72 @@ pub(crate) fn retire_impacts(conn: &Connection, vol_id: i64) -> Result<Vec<Retir
     Ok(impacts)
 }
 
+/// The open marks of the volumes about to be given up (r33 ruling 4,
+/// [`crate::volume::rebuild::version_conflicts_pending`]): content a tape
+/// holds that no `writes` row counts, so [`retire_impacts`] cannot see it.
+/// Each is said here, once, on stderr (the impact line, which `--yes` and
+/// `--json` do not silence), and returned as its Tier 2 fact and its `--json`
+/// object (`version_conflicts`). With them, as a fact alone, an import not
+/// settled ([`the_import_in_doubt`]) where one of the volumes counts as a
+/// copy.
+pub(crate) fn conflicts_given_up(
+    conn: &Connection,
+    vol_ids: impl IntoIterator<Item = i64>,
+) -> Result<(Vec<String>, Vec<serde_json::Value>)> {
+    let ids: Vec<i64> = vol_ids.into_iter().collect();
+    let mut found = (Vec::new(), Vec::new());
+    for id in &ids {
+        for c in crate::volume::rebuild::version_conflicts_pending(conn, Some(*id))? {
+            crate::progress::say(&format!("warning: {}", c.fact()));
+            found.0.push(c.fact());
+            found.1.push(c.json());
+        }
+    }
+    let mut counts = false;
+    for id in &ids {
+        counts |= conn.query_row(
+            &format!(
+                "SELECT {} FROM volumes v WHERE v.id = ?1",
+                crate::policy::coverage::eligible("v")
+            ),
+            [id],
+            |r| r.get::<_, bool>(0),
+        )?;
+    }
+    let doubt = match counts {
+        true => the_import_in_doubt(conn, &ids)?,
+        // No copy is given up.
+        false => None,
+    };
+    if let Some(fact) = doubt {
+        crate::progress::say(&format!("warning: {fact}"));
+        found.0.push(fact);
+    }
+    Ok(found)
+}
+
+/// What giving up, or erasing, the volumes `ids` says of an import not
+/// settled, or `None`: when a volume other than them came back with it and
+/// counts as a copy, or which did is not known. A fact to show; what is
+/// refused is [`refuse_last_eligible_copy`]'s.
+pub(crate) fn the_import_in_doubt(conn: &Connection, ids: &[i64]) -> Result<Option<String>> {
+    let marks = crate::db::marks::open(conn, None)?;
+    let Some(import) = crate::db::marks::UnsettledImports::of(&marks) else {
+        return Ok(None);
+    };
+    let others = marks.iter().any(|m| {
+        m.kind == crate::db::marks::Kind::ImportReturned
+            && m.counts
+            && m.volume_id.is_some_and(|id| !ids.contains(&id))
+    });
+    Ok((others || import.not_compared()).then(|| {
+        format!(
+            "{}. A copy this gives up may be the last real one",
+            import.fact()
+        )
+    }))
+}
+
 /// Whether `unit`'s version `version` still has a stage set with live
 /// slices — i.e. its ciphertext is still sitting in staging.
 ///
@@ -185,9 +251,13 @@ pub(crate) fn refuse_last_eligible_copy(
     // alone holds slices of), and its remedy is to finish the span.
     let mut whole: Vec<(&str, i64)> = Vec::new();
     let mut spans: Vec<(&str, i64)> = Vec::new();
+    let mut in_doubt: Vec<InDoubt<'_>> = Vec::new();
     for impact in impacts {
         for version in &impact.at_stake {
-            if version.copies_after == 0 {
+            if let Some(volumes) = version.in_doubt() {
+                in_doubt.push((&impact.unit_name, version.version, volumes));
+            }
+            if version.is_last_copy() {
                 let status: String = conn.query_row(
                     "SELECT status FROM snapshots WHERE id = ?1",
                     params![version.snapshot_id],
@@ -204,7 +274,10 @@ pub(crate) fn refuse_last_eligible_copy(
     }
     let doomed: Vec<(&str, i64)> = whole.iter().chain(&spans).copied().collect();
     if doomed.is_empty() {
-        return Ok(());
+        return match in_doubt.is_empty() {
+            true => Ok(()),
+            false => Err(refuse_for_doubt(conn, act, volume_label, &in_doubt)?),
+        };
     }
 
     let named = doomed
@@ -441,6 +514,101 @@ pub(crate) fn refuse_last_eligible_copy(
     )))
 }
 
+/// A version whose every other copy is in doubt: its unit, its number and
+/// those volumes ([`crate::policy::coverage::VersionAtStake::in_doubt`]).
+type InDoubt<'a> = (&'a str, i64, &'a [(String, String)]);
+
+/// Volumes in doubt, each with what was said of it.
+pub(crate) fn named_in_doubt(volumes: &[(String, String)]) -> String {
+    volumes
+        .iter()
+        .map(|(label, was)| {
+            format!("volume \"{label}\" ({was} in the catalog the import replaced)")
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The floor's refusal while an import is not settled (the owner's ruling of
+/// 2026-12-23): copies are left that count, and each rests on a volume that
+/// import brought back into service. The ways out are the operator's: read
+/// those tapes and settle the import, or give them up first.
+fn refuse_for_doubt(
+    conn: &Connection,
+    act: &str,
+    volume_label: &str,
+    versions: &[InDoubt<'_>],
+) -> Result<TapectlError> {
+    let named = versions
+        .iter()
+        .map(|(unit, version, _)| format!("unit \"{unit}\" v{version}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut volumes: Vec<(String, String)> =
+        versions.iter().flat_map(|(_, _, v)| v.to_vec()).collect();
+    volumes.sort();
+    volumes.dedup();
+    let lines = |command: &str, tail: &str| {
+        volumes
+            .iter()
+            .map(|(label, _)| format!("    tapectl {command} {label}{tail}\n"))
+            .collect::<String>()
+    };
+    let marks = crate::db::marks::open(conn, None)?;
+    let import = crate::db::marks::UnsettledImports::of(&marks);
+    let (from, itself) = match &import {
+        Some(i) => (
+            format!(
+                "The catalog was imported on {} from {}, and that import is not settled. ",
+                i.at.get(..10).unwrap_or(&i.at),
+                i.file
+            ),
+            i.in_doubt.iter().any(|(label, _)| label == volume_label),
+        ),
+        None => (String::new(), false),
+    };
+    // Giving the others up first leaves this one the last copy, which the
+    // floor then keeps: said, so that nobody follows it to another refusal
+    // by surprise. Where this volume is itself in doubt, the others would be
+    // refused for this one in turn, so it is no way out at all.
+    let gone = if itself {
+        format!(
+            "\"{volume_label}\" is one of the volumes brought back itself, so giving the \
+             others up first is refused in the same words. If those tapes are gone, look for \
+             the copies this catalog does not know: from each tape written since the backup \
+             was made,\n    \
+             tapectl catalog rebuild --from-volume --device <DEVICE> --key <KEY>\n\
+             A copy found there answers this refusal. When there is no such tape, `tapectl db \
+             settle-import` is your word that you have looked, and the copies are then \
+             judged as this catalog has them.\n"
+        )
+    } else {
+        format!(
+            "If those tapes are gone, or bad, say so again first:\n{}\
+             \"{volume_label}\" then holds the last copy, and is kept until another tape has \
+             one: `tapectl catalog rebuild --from-volume` from a tape written since the backup \
+             was made, or a new copy (this command says how).\n",
+            lines("volume retire", "")
+        )
+    };
+    Ok(TapectlError::Other(format!(
+        "cannot {act}: every other copy of {named} is in doubt.\n\
+         \n\
+         {from}It brought back into service {}: each counts as a copy here, and its tape may \
+         not hold what this catalog says. So \"{volume_label}\" may hold the last real copy, \
+         and ADR-0008 puts giving it up in Tier 3. There is no --force for this, and --yes \
+         does not reach it. Nothing was changed.\n\
+         \n\
+         If those tapes are there, read each one:\n{}\
+         and when they pass, say that the import is settled, then run this again:\n    \
+         tapectl db settle-import\n\
+         \n\
+         {gone}",
+        named_in_doubt(&volumes),
+        lines("volume verify", " --device <DEVICE>"),
+    )))
+}
+
 /// **ADR-0008 Tier 2, the gate the retire family never had** (issue #147):
 /// the retirement leaves a live version below its RESOLVED policy, but
 /// above zero.
@@ -498,7 +666,7 @@ pub(crate) fn below_policy_facts(
     for impact in impacts {
         // Nothing at stake, or every touched version is Tier 3's business
         // already: no policy to resolve and nothing to say.
-        if impact.at_stake.iter().all(|v| v.copies_after == 0) {
+        if impact.at_stake.iter().all(|v| v.is_last_copy()) {
             continue;
         }
         let unit = queries::get_unit_by_name(conn, &impact.unit_name)?
@@ -508,7 +676,7 @@ pub(crate) fn below_policy_facts(
         let note = coverage::tape_only_note(config, &unit.status);
         let requires = coverage::describe_targets(&policy.copies_at);
         for version in &impact.at_stake {
-            if version.copies_after == 0 {
+            if version.is_last_copy() {
                 continue;
             }
             if version.copies_after < needed_copies {

@@ -2,15 +2,17 @@
 .el .ds Aq '
 .TH tapectl-volume-verify 1  "tapectl-volume-verify " 
 .SH NAME
-tapectl\-volume\-verify \- Verify volume contents via the keyless chain walk (seal \-> front index \-> content)
+tapectl\-volume\-verify \- Verify volume contents against its seal and front index (no key needed)
 .SH SYNOPSIS
 \fBtapectl volume verify\fR [\fB\-\-device\fR] [\fB\-\-json\fR] [\fB\-\-full\fR] [\fB\-n\fR|\fB\-\-dry\-run\fR] [\fB\-\-quick\fR] [\fB\-v\fR|\fB\-\-verbose\fR] [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-y\fR|\fB\-\-yes\fR] [\fB\-\-config\fR] [\fB\-\-home\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fILABEL\fR] 
 .SH DESCRIPTION
-Verify volume contents via the keyless chain walk (seal \-> front index \-> content).
+Verify volume contents against its seal and front index (no key needed)
+.PP
+The keyless chain walk: seal \-> front index \-> content.
 .PP
 Default tier is `\-\-full` (integrity: hashes every content file); `\-\-quick` opts down to navigable (seal binding + front index self\-consistency only, no per\-file content hashing).
 .PP
-A full verify that was stopped part\-way CONTINUES when run again: files the volume\*(Aqs latest readback (this command\*(Aqs or a write\*(Aqs `\-\-full\-confirm`) already read back clean are not read again, as long as the front index on the tape is the one they were checked against.
+A full verify that was stopped part\-way CONTINUES when run again: files the volume\*(Aqs latest readback (this command\*(Aqs or a write\*(Aqs `\-\-full\-confirm`) already read back clean are not read again, as long as the front index on the tape is the one they were checked against and no `cartridge erase` has begun on the cartridge since.
 .PP
 A full verify that passes also records the volume\*(Aqs write figures (bytes written, data files, write dates) when the write that sealed it could not, from the front index it read and the catalog\*(Aqs own rows; figures already recorded are left as they are.
 .PP
@@ -44,7 +46,7 @@ Without it the loaded tape names itself: File 0 is read (the read a verify makes
 \fB\-\-json\fR
 Output in JSON format, errors included
 
-Under it an error is one JSON document on stdout, `{"error": …, "exit_code": N}`, and the exit code is the command\*(Aqs own.
+Under it an error is one JSON document on stdout, `{"error": …, "exit_code": N}`, and the exit code is the command\*(Aqs own. Two commands print their payload as it is, with or without the flag: `key export` (the public key, one line) and `completions` (the script).
 .TP
 \fB\-n\fR, \fB\-\-dry\-run\fR
 Show what would be done without making changes
@@ -59,7 +61,7 @@ Raises the log level to DEBUG (never lowers a `[logging] level` set higher); it 
 \fB\-q\fR, \fB\-\-quiet\fR
 No live progress on stderr
 
-Long operations still write their session log under <home>/logs/: stage create, stage for\-location, collection run, volume init, write, resume, verify, read\-slices, compact\-read, compact\-write, compact, rewrite, restore (not a dry run), and cartridge erase.
+Long operations still write their session log under <home>/logs/: stage create, stage for\-location, collection run, volume init, write, resume, verify, read\-slices, compact\-read, restore (not a dry run), and cartridge erase.
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Answer yes to the confirmation prompts of risks you may accept

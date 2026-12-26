@@ -63,7 +63,6 @@ definitions it parses. For what to *do* with them, start at the
 | &nbsp;&nbsp;[`collection run`](collection.md#tapectl-collection-run) | Stage one batch of a collection and write it to one tape |
 | [`unit`](unit.md) | Manage archival units |
 | &nbsp;&nbsp;[`unit init`](unit.md#tapectl-unit-init) | Register a directory as a unit |
-| &nbsp;&nbsp;[`unit init-bulk`](unit.md#tapectl-unit-init-bulk) | Register each subdirectory of a directory as a unit |
 | &nbsp;&nbsp;[`unit list`](unit.md#tapectl-unit-list) | List the units, with their tenant, path and tags |
 | &nbsp;&nbsp;[`unit info`](unit.md#tapectl-unit-info) | Show a unit's details, or with --dirty whether it changed |
 | &nbsp;&nbsp;[`unit export`](unit.md#tapectl-unit-export) | Copy a unit's staged slices, still encrypted, to a directory |
@@ -72,6 +71,7 @@ definitions it parses. For what to *do* with them, start at the
 | &nbsp;&nbsp;[`unit discover`](unit.md#tapectl-unit-discover) | Register the units whose .tapectl-unit.toml is under a watch root |
 | &nbsp;&nbsp;[`unit check-integrity`](unit.md#tapectl-unit-check-integrity) | Check a unit's files against the newest staged version's checksums |
 | &nbsp;&nbsp;[`unit mark-tape-only`](unit.md#tapectl-unit-mark-tape-only) | Mark a unit tape-only: its tapes are all there is, its source may go |
+| &nbsp;&nbsp;[`unit remove`](unit.md#tapectl-unit-remove) | Remove a unit the catalog has no record of on any tape |
 | [`snapshot`](snapshot.md) | Manage snapshots |
 | &nbsp;&nbsp;[`snapshot create`](snapshot.md#tapectl-snapshot-create) | Record what each unit holds now: a new version when its content changed |
 | &nbsp;&nbsp;[`snapshot list`](snapshot.md#tapectl-snapshot-list) | List the snapshots, newest version first |
@@ -95,18 +95,15 @@ definitions it parses. For what to *do* with them, start at the
 | &nbsp;&nbsp;[`volume write`](volume.md#tapectl-volume-write) | Write staged data to volume |
 | &nbsp;&nbsp;[`volume resume`](volume.md#tapectl-volume-resume) | Resume an interrupted write session |
 | &nbsp;&nbsp;[`volume abort`](volume.md#tapectl-volume-abort) | Abandon a volume's unfinished write session for good |
-| &nbsp;&nbsp;[`volume verify`](volume.md#tapectl-volume-verify) | Verify volume contents via the keyless chain walk (seal -> front index -> content) |
+| &nbsp;&nbsp;[`volume verify`](volume.md#tapectl-volume-verify) | Verify volume contents against its seal and front index (no key needed) |
 | &nbsp;&nbsp;[`volume identify`](volume.md#tapectl-volume-identify) | Identify the loaded tape: print its File 0 and what this catalog makes of it |
 | &nbsp;&nbsp;[`volume move`](volume.md#tapectl-volume-move) | Move a volume to a location |
 | &nbsp;&nbsp;[`volume retire`](volume.md#tapectl-volume-retire) | Retire a volume (with impact analysis) |
 | &nbsp;&nbsp;[`volume unretire`](volume.md#tapectl-volume-unretire) | Return a retired volume to service: the inverse of `volume retire` |
 | &nbsp;&nbsp;[`volume read-slices`](volume.md#tapectl-volume-read-slices) | Read encrypted slices from a volume into staging (then use `volume write` to write them) |
 | &nbsp;&nbsp;[`volume compact-read`](volume.md#tapectl-volume-compact-read) | Read live encrypted slices from a volume to staging (compaction step 1) |
-| &nbsp;&nbsp;[`volume compact-write`](volume.md#tapectl-volume-compact-write) | Write everything staged, compact-read's slices included (compaction step 2) |
 | &nbsp;&nbsp;[`volume plan`](volume.md#tapectl-volume-plan) | Show bin-packing plan for pending staged data |
 | &nbsp;&nbsp;[`volume compact-finish`](volume.md#tapectl-volume-compact-finish) | Retire source volume after compaction (compaction step 3) |
-| &nbsp;&nbsp;[`volume compact`](volume.md#tapectl-volume-compact) | Interactive compaction: read + write + finish in one flow |
-| &nbsp;&nbsp;[`volume rewrite`](volume.md#tapectl-volume-rewrite) | Compact a volume IN PLACE, on its own cartridge (stage, retire, erase, write back) |
 | &nbsp;&nbsp;[`volume deposit`](volume.md#tapectl-volume-deposit) | Record and inspect WAREHOUSE DEPOSITS of sealed volumes (ADR-0006) |
 | &nbsp;&nbsp;[`volume list`](volume.md#tapectl-volume-list) | List every volume, most recently written first |
 | &nbsp;&nbsp;[`volume info`](volume.md#tapectl-volume-info) | The dossier for one volume: capacity, cartridge, place, units, writes, verifies |
@@ -119,10 +116,8 @@ definitions it parses. For what to *do* with them, start at the
 | [`status`](status.md) | The home screen: the home, what is running, units by state, next steps |
 | [`audit`](audit.md) | Policy compliance audit |
 | [`report`](report.md) | Generate reports |
-| &nbsp;&nbsp;[`report fire-risk`](report.md#tapectl-report-fire-risk) | Units below their copy floor, judged by copies only |
 | &nbsp;&nbsp;[`report needs`](report.md#tapectl-report-needs) | Each unit's copy target, copies and shortfall at every location |
 | &nbsp;&nbsp;[`report copies`](report.md#tapectl-report-copies) | Each unit's copies and locations, and the tapes holding it |
-| &nbsp;&nbsp;[`report tape-only`](report.md#tapectl-report-tape-only) | Each tape-only unit's copies and locations |
 | &nbsp;&nbsp;[`report dirty`](report.md#tapectl-report-dirty) | Units that changed since their last snapshot, or were never archived |
 | &nbsp;&nbsp;[`report verify-status`](report.md#tapectl-report-verify-status) | Each volume's verifications, oldest evidence first |
 | &nbsp;&nbsp;[`report health`](report.md#tapectl-report-health) | Drive error trends, TapeAlerts, feed ratios and drive cleanings |
@@ -142,7 +137,7 @@ definitions it parses. For what to *do* with them, start at the
 | &nbsp;&nbsp;[`restore unit`](restore.md#tapectl-restore-unit) | Restore a unit from a volume |
 | &nbsp;&nbsp;[`restore volume`](restore.md#tapectl-restore-volume) | Restore several units from one volume in one pass over the tape |
 | &nbsp;&nbsp;[`restore file`](restore.md#tapectl-restore-file) | Restore a single file from a unit |
-| &nbsp;&nbsp;[`restore raw-volume`](restore.md#tapectl-restore-raw-volume) | Dump every file off a tape verbatim, using only the tape itself (no catalog) |
+| &nbsp;&nbsp;[`restore raw-volume`](restore.md#tapectl-restore-raw-volume) | Dump every file off a tape verbatim, using only what the tape itself says |
 | [`drill`](drill.md) | Record heir drills (RESTORE.sh run with the stock tools) |
 | &nbsp;&nbsp;[`drill record`](drill.md#tapectl-drill-record) | Record that an heir drill was done on a volume |
 
@@ -185,6 +180,7 @@ definitions it parses. For what to *do* with them, start at the
 | &nbsp;&nbsp;[`db fsck`](db.md#tapectl-db-fsck) | Check database integrity |
 | &nbsp;&nbsp;[`db export`](db.md#tapectl-db-export) | Export database as JSON |
 | &nbsp;&nbsp;[`db import`](db.md#tapectl-db-import) | Put a backup in the live catalog's place, keeping the one it replaces |
+| &nbsp;&nbsp;[`db settle-import`](db.md#tapectl-db-settle-import) | Say that you have looked at what a `db import` brought back |
 | &nbsp;&nbsp;[`db stats`](db.md#tapectl-db-stats) | Show database statistics, and what each table weighs |
 | [`completions`](completions.md) | Print a shell completion script |
 
@@ -194,7 +190,7 @@ Accepted by every command, before or after the subcommand.
 
 - `--json` — Output in JSON format, errors included
   
-    Under it an error is one JSON document on stdout, `{"error": …, "exit_code": N}`, and the exit code is the command's own.
+    Under it an error is one JSON document on stdout, `{"error": …, "exit_code": N}`, and the exit code is the command's own. Two commands print their payload as it is, with or without the flag: `key export` (the public key, one line) and `completions` (the script).
 - `-n, --dry-run` — Show what would be done without making changes
   
     Commands that cannot preview refuse the flag rather than ignore it.
@@ -203,7 +199,7 @@ Accepted by every command, before or after the subcommand.
     Raises the log level to DEBUG (never lowers a `[logging] level` set higher); it never changes what a command does or prints on stdout.
 - `-q, --quiet` — No live progress on stderr
   
-    Long operations still write their session log under <home>/logs/: stage create, stage for-location, collection run, volume init, write, resume, verify, read-slices, compact-read, compact-write, compact, rewrite, restore (not a dry run), and cartridge erase.
+    Long operations still write their session log under <home>/logs/: stage create, stage for-location, collection run, volume init, write, resume, verify, read-slices, compact-read, restore (not a dry run), and cartridge erase.
 - `-y, --yes` — Answer yes to the confirmation prompts of risks you may accept
   
     It never reaches a refusal: what is refused is a fact, not a risk to accept (ADR-0008, Tier 3). A command's own --force either confirms its prompt in advance, as --yes does, or overrides something --yes cannot reach; its help says which.
@@ -218,15 +214,17 @@ Accepted by every command, before or after the subcommand.
 
 ## Exit codes
 
+From 2.5.0, within 2.x: an exit code keeps its meaning and none is reused; the table here is the whole list. Under `--json` a key keeps its name and type, keys are only added, and a document that is a list stays a list. A code or key that must change moves the minor version and is named in that release's notes. Not stable: the words of messages, the strings in `status`'s `next` and `audit`'s `action` (they are commands for a person), and table layouts. `tapectl --version` says which release a script is talking to.
+
 Every code tapectl exits with. A command's own `--help` names the codes it uses; under `--json` an error is one JSON document on stdout, `{"error": …, "exit_code": N}`, with the same code.
 
 | Exit | Meaning | Commands |
 |---|---|---|
 | 0 | done: the command did what it was asked, or what it checks is clean | every command |
-| 1 | done, with warnings: the work stands and something deserves a look | `audit` (warnings only); `host check` (something tripped); `db fsck` (problems found, repaired or not); `collection sync`, `status`, `plan` and `run` (an entry outside any unit, a folder refused, a unit marked missing or refused); `drive poll` (a TapeAlert or an unrecovered error); `drive cleaned` (the cleaning cartridge at or past its rated life); `unit check-integrity` (a damaged or missing file); `unit init-bulk` and `unit discover` (a folder refused or failed); `restore raw-volume` (a damaged tape, every file named dumped and checked); `catalog rebuild` (a unit's name or owner disagrees with the catalog's, left as it is) |
+| 1 | done, with warnings: the work stands and something deserves a look | `audit` (warnings only); `host check` (something tripped); `db fsck` (problems found, repaired or not); `collection sync`, `status`, `plan` and `run` (an entry outside any unit, a folder refused, a unit marked missing or refused); `drive poll` (a TapeAlert or an unrecovered error); `drive cleaned` (the cleaning cartridge at or past its rated life); `unit check-integrity` (a damaged or missing file); `unit discover` (a folder refused or failed); `restore raw-volume` (a damaged tape, every file named dumped and checked); `catalog rebuild` (a unit's name or owner disagrees with the catalog's, left as it is, or a version on the tape is not the catalog's version of that number) |
 | 2 | an error, a usage error included: nothing was decided | every command, except the meanings below |
 | 2 | a verdict, not an error: at least one violation (`audit`); the medium proven bad and the volume quarantined (`volume verify`); the configuration invalid (`config check`); the database's integrity broken (`db fsck`); the catalog unreadable (`status`) | `audit`, `volume verify`, `config check`, `db fsck`, `status` |
-| 2 | refused, the medium untouched | the commands that write a tape (`volume write`, `volume resume`, `volume rewrite`, `volume compact-write`, `volume compact`, `collection run`) and `cartridge erase` |
+| 2 | refused, the medium untouched | the commands that write a tape (`volume write`, `volume resume`, `collection run`) and `cartridge erase` |
 | 3 | inconclusive: no verdict about the medium, which is untouched; every error of `volume verify`, a usage error after `verify` included | `volume verify`; the commands that write a tape (sealed, the confirm inconclusive); `cartridge erase` (erased, the read-back inconclusive) |
 | 4 | interrupted: `volume resume` continues the session (`cartridge erase`: the erase failed part-way, run it again) | the commands that write a tape, `cartridge erase` |
 | 5 | aborted: the session cannot resume, write the label again | the commands that write a tape |

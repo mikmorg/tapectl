@@ -20,6 +20,8 @@ Environment=HOME=/var/lib/tapectl
 # Set it in a drop-in (sudo systemctl edit tapectl-audit.service), not here: install-systemd.sh
 # replaces this file on every re-run and leaves drop-ins alone (ADR-0012 item 191).
 #Environment=TAPECTL_HEALTHCHECK_URL=https://hc-ping.com/YOUR-UUID
+# A second check, red while the audit is not clean; the first stays green on warnings.
+#Environment=TAPECTL_WARNINGS_HEALTHCHECK_URL=https://hc-ping.com/YOUR-WARNINGS-UUID
 
 # Absolute path to the wrapper (adjust to wherever you installed it).
 ExecStart=/usr/local/lib/tapectl/tapectl-scheduled-audit.sh

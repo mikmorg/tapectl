@@ -447,7 +447,9 @@ pub enum VolumeCommands {
         // One declaration cannot drift from itself.
     },
 
-    /// Verify volume contents via the keyless chain walk (seal -> front index -> content).
+    /// Verify volume contents against its seal and front index (no key needed)
+    ///
+    /// The keyless chain walk: seal -> front index -> content.
     ///
     /// Default tier is `--full` (integrity: hashes every content file);
     /// `--quick` opts down to navigable (seal binding + front index
@@ -457,7 +459,7 @@ pub enum VolumeCommands {
     /// files the volume's latest readback (this command's or a write's
     /// `--full-confirm`) already read back clean are not read again, as
     /// long as the front index on the tape is the one they were checked
-    /// against.
+    /// against and no `cartridge erase` has begun on the cartridge since.
     ///
     /// A full verify that passes also records the volume's write figures
     /// (bytes written, data files, write dates) when the write that sealed
@@ -563,11 +565,11 @@ pub enum VolumeCommands {
     /// Refused, with nothing changed: a volume that is not retired; one whose
     /// cartridge was erased or marked erased (`cartridge erase`, `cartridge
     /// mark-erased`); one retired another way (`cartridge retire`, whose way
-    /// back is `cartridge unretire`; `volume rewrite` and `volume
-    /// compact-finish`, which retire a source once its data is on another
-    /// volume; a catalog rebuilt from tape, which records no retirement); one
-    /// on a retired_permanent cartridge; and, as `volume retire` is, a volume
-    /// a write, resume or verify holds right now.
+    /// back is `cartridge unretire`; `volume compact-finish`, which retires
+    /// a source once its data is on another volume; a catalog rebuilt from
+    /// tape, which records no retirement); one on a retired_permanent
+    /// cartridge; and, as `volume retire` is, a volume a write, resume or
+    /// verify holds right now.
     ///
     /// Exit status: 0 = done; 2 = an error or a refusal; 75 = the catalog was
     /// busy, or a session holds the volume.
@@ -610,6 +612,9 @@ pub enum VolumeCommands {
 
     /// Read live encrypted slices from a volume to staging (compaction step 1)
     ///
+    /// Step 2 is `volume write` onto the destination, which writes everything
+    /// staged, these slices included; step 3 is `volume compact-finish`.
+    ///
     /// Exit status: 0 = done; 2 = an error or a refusal; 75 = the catalog was busy.
     CompactRead {
         /// Source volume label
@@ -620,41 +625,6 @@ pub enum VolumeCommands {
         /// is configured.
         #[arg(long)]
         device: Option<String>,
-    },
-
-    /// Write everything staged, compact-read's slices included (compaction step 2)
-    ///
-    /// It writes everything staged to the destination, as `volume write`
-    /// does, not only the slices `compact-read` staged.
-    ///
-    /// Exit status: `volume write`'s (0 sealed and confirmed, 2 nothing
-    /// written, 3 confirm inconclusive, 4 interrupted, 5 aborted, 6
-    /// quarantined, 75 catalog busy).
-    CompactWrite {
-        /// Destination volume label
-        #[arg(long = "to", value_name = "LABEL")]
-        destination: String,
-        /// Tape device (by-id path).
-        ///
-        /// Defaults to the only configured drive; required when more than one
-        /// is configured.
-        #[arg(long)]
-        device: Option<String>,
-        /// See `volume write --allow-missing-escrow`.
-        ///
-        /// A compaction whose source volume predates the escrow recipient needs
-        /// this to proceed.
-        #[arg(long)]
-        allow_missing_escrow: bool,
-        /// See `volume write --prewrite-hash`.
-        #[arg(long)]
-        prewrite_hash: bool,
-        /// See `volume write --fill-ceiling`: this write only.
-        #[arg(long, value_parser = crate::config::parse_fill_ceiling)]
-        fill_ceiling: Option<f64>,
-        /// See `volume write --full-confirm`.
-        #[arg(long)]
-        full_confirm: bool,
     },
 
     /// Show bin-packing plan for pending staged data
@@ -730,170 +700,6 @@ pub enum VolumeCommands {
         /// them.
         #[arg(long)]
         force: bool,
-    },
-
-    /// Interactive compaction: read + write + finish in one flow
-    ///
-    /// One drive (`--device`) serves both the read and the write, so the
-    /// flow PAUSES after step 1 for you to unload the source and load the
-    /// destination — always, with or without `--to`. It therefore needs a
-    /// terminal, and without one it refuses before reading anything. To
-    /// compact unattended, run the steps separately: `volume compact-read
-    /// <SOURCE>`, swap cartridges, `volume compact-write --to
-    /// <DEST>`, then `volume compact-finish <SOURCE>`.
-    ///
-    /// Step 3 applies `compact-finish`'s ADR-0008 Tier-2 gate and may
-    /// refuse non-interactively without `--force`. When it does, the
-    /// destination tape is already written and sealed and nothing is lost:
-    /// `volume compact-finish <SOURCE> --force` completes the flow without
-    /// re-reading or re-writing anything.
-    ///
-    /// Exit status: `volume write`'s, for step 2's write (0 sealed and
-    /// confirmed, 2 nothing written, 3 confirm inconclusive, 4 interrupted,
-    /// 5 aborted, 6 quarantined, 75 catalog busy). A step 1 failure exits 2:
-    /// step 1 writes nothing. Step 3 refused for consent (no terminal, no
-    /// --yes) exits 0 with a warning naming `volume compact-finish --force`:
-    /// the destination is sealed, confirmed and a full carry-forward. Step 3
-    /// refused because content was not carried forward exits 2.
-    Compact {
-        /// Source volume label
-        label: String,
-        /// Destination volume label (already initialised).
-        ///
-        /// With it, the pause after step 1 only asks you to swap cartridges and
-        /// press Enter; without it, that pause also asks for the label. It
-        /// never skips the swap: the destination is written through the same
-        /// drive the source was read from.
-        #[arg(long)]
-        to: Option<String>,
-        /// Tape device (by-id path).
-        ///
-        /// Defaults to the only configured drive; required when more than one
-        /// is configured.
-        #[arg(long)]
-        device: Option<String>,
-        /// See `volume write --allow-missing-escrow`.
-        #[arg(long)]
-        allow_missing_escrow: bool,
-        /// See `volume write --prewrite-hash` (step 2's write).
-        #[arg(long)]
-        prewrite_hash: bool,
-        /// See `volume write --fill-ceiling` (step 2's write).
-        #[arg(long, value_parser = crate::config::parse_fill_ceiling)]
-        fill_ceiling: Option<f64>,
-        /// See `volume write --full-confirm` (step 2's write).
-        #[arg(long)]
-        full_confirm: bool,
-        /// Waive step 3's Tier-2 prompt, as `volume compact-finish --force`.
-        ///
-        /// See `volume compact-finish --force`: step 3's ADR-0008 Tier-2 gate.
-        ///
-        /// With this (or the global `--yes`) step 3 asks nothing; the cartridge
-        /// swap after step 1 still waits for you.
-        #[arg(long)]
-        force: bool,
-    },
-
-    /// Compact a volume IN PLACE, on its own cartridge (stage, retire, erase, write back)
-    ///
-    /// Reads the live slices into staging, retires the volume, erases its
-    /// cartridge and writes the slices back to the same cartridge as a new
-    /// volume. One drive (`--device`), the source loaded. The space held by
-    /// reclaimable and purged versions is freed without a second cartridge,
-    /// even when the volume holds the only copy of a unit. In order:
-    ///
-    /// 1. Checks that need no tape: the source is sealed and trusted, `--label`
-    ///    is free, the cartridge carries no other live volume, the drive can
-    ///    write its generation, the live data fits one tape, and staging has
-    ///    room for it. A consent the run could never be given is refused here,
-    ///    before anything is read.
-    ///
-    /// 2. The live slices are read into staging (`compact-read`'s read), then
-    ///    each is read back from the staging disk and matched against its
-    ///    recorded hash. A mismatch refuses, the source untouched.
-    ///
-    /// 3. Consent. If every live slice has a copy on another sealed volume,
-    ///    the usual Tier-2 prompt for a version left below its policy (a
-    ///    terminal asks; the global `--yes` confirms in advance; no terminal and
-    ///    no `--yes` refuses). If some live slice has NO copy anywhere else,
-    ///    the retire family's zero floor is amended for this command alone: the
-    ///    units and versions, the staging path and the window are shown, and the
-    ///    source's label must be typed at a terminal, or given as
-    ///    `--only-copy-on-staging LABEL` for an unattended run. `--yes` does not
-    ///    give it. Every other way to retire a volume keeps its absolute floor.
-    ///
-    /// 4. The source is retired, its cartridge erased (`cartridge erase`'s
-    ///    own checks), `NEW` initialised on it, the staged slices written with
-    ///    the FULL confirm (every file read back), and only then is staging
-    ///    released.
-    ///
-    /// From the erase until `NEW` passes that readback the staging disk may
-    /// hold the ONLY copy of some units. That window is named in the events
-    /// and the session log. If the command stops in it, the staged slices
-    /// stay staged and nothing releases them (`stage clean --force`
-    /// included); the error names the command that finishes the job:
-    /// `volume rewrite --resume NEW`.
-    ///
-    /// `--dry-run` runs the checks of step 1 and shows the plan and the
-    /// consent it would need, touching nothing.
-    ///
-    /// Exit status: `volume write`'s (0 sealed and confirmed, 2 refused with
-    /// the tape untouched, 3 confirm inconclusive, 4 stopped after the tape
-    /// was touched and resumable, 5 aborted, 6 quarantined, 75 catalog busy).
-    Rewrite {
-        /// Source volume label (not with --resume)
-        #[arg(required_unless_present = "resume", conflicts_with = "resume")]
-        source: Option<String>,
-        /// The label of the NEW volume written on the same cartridge (not with --resume).
-        #[arg(
-            long,
-            value_name = "NEW",
-            required_unless_present = "resume",
-            conflicts_with = "resume"
-        )]
-        label: Option<String>,
-        /// Finish a rewrite that stopped, from wherever the catalog says it stopped.
-        ///
-        /// Finish the rewrite that was to write NEW and stopped: erase, init
-        /// and write from wherever the catalog says it stopped, then lift
-        /// the hold on the staged slices once NEW has passed a full readback
-        #[arg(
-            long,
-            value_name = "NEW",
-            conflicts_with_all = ["source", "label", "only_copy_on_staging", "with_staged"]
-        )]
-        resume: Option<String>,
-        /// Consent to rewriting a volume that holds a unit's only copy: the SOURCE label.
-        ///
-        /// Consent, for an unattended run, to rewriting a volume that holds
-        /// the only copy of some unit: the SOURCE volume's label, exactly. A
-        /// different label refuses. `--yes` does not give this consent.
-        #[arg(long, value_name = "SOURCE_LABEL", requires = "label")]
-        only_copy_on_staging: Option<String>,
-        /// Tape device (by-id path).
-        ///
-        /// Defaults to the only configured drive; required when more than one
-        /// is configured.
-        #[arg(long)]
-        device: Option<String>,
-        /// See `volume write --allow-missing-escrow`.
-        #[arg(long)]
-        allow_missing_escrow: bool,
-        /// See `volume write --prewrite-hash`.
-        #[arg(long)]
-        prewrite_hash: bool,
-        /// See `volume write --fill-ceiling`: this command only.
-        #[arg(long, value_parser = crate::config::parse_fill_ceiling)]
-        fill_ceiling: Option<f64>,
-        /// Write whatever else is staged beside the rewrite's slices.
-        ///
-        /// Without it the new volume carries the rewrite's slices and nothing
-        /// else.
-        #[arg(long)]
-        with_staged: bool,
-        /// Release nothing from staging after the full readback.
-        #[arg(long)]
-        keep_staging: bool,
     },
 
     /// Record and inspect WAREHOUSE DEPOSITS of sealed volumes (ADR-0006).
@@ -1396,9 +1202,6 @@ pub(crate) fn render_staging_release(
                         labels.join(", ")
                     ));
                 }
-                for (id, hold) in &c.held_by_pending_rewrite {
-                    out.push(format!("  {}", hold.describe(*id)));
-                }
                 err.extend(stranded_lines(label, &c.stranded));
             }
             out.extend(slice_release_lines(slices));
@@ -1437,9 +1240,6 @@ pub(crate) fn render_staging_release(
                     },
                     labels.join(", ")
                 ));
-            }
-            for (id, hold) in &r.held_by_pending_rewrite {
-                out.push(format!("  {}", hold.describe(*id)));
             }
             out.extend(slice_release_lines(r));
             err.extend(stranded_lines(label, &r.stranded));
@@ -2290,6 +2090,29 @@ fn write_done_json(label: &str, done: &WriteDone) -> serde_json::Value {
     base
 }
 
+/// The keys that say how a tape ended, as `volume write --json` has them
+/// (#420, #478): `ending`, `ended_after`, `range_units`, `deferred_units`
+/// and `keep_together`. `volume resume --json` and `collection run --json`
+/// carry the same (review 16 WP-9).
+pub(crate) fn insert_ending_json(base: &mut serde_json::Value, ending: &recorded::RecordedEnding) {
+    if let Some(obj) = base.as_object_mut() {
+        obj.insert("ending".into(), ending.kind().into());
+        obj.insert("ended_after".into(), ending.ended_after.into());
+        obj.insert(
+            "range_units".into(),
+            serde_json::to_value(&ending.range_units).unwrap_or_default(),
+        );
+        obj.insert(
+            "deferred_units".into(),
+            serde_json::to_value(&ending.deferred_units).unwrap_or_default(),
+        );
+        obj.insert(
+            "keep_together".into(),
+            serde_json::to_value(&ending.keep_together).unwrap_or_default(),
+        );
+    }
+}
+
 /// The move keys `volume write --json` and `volume resume --json` share:
 /// `moved_to`, `move_warning`, `moved_cartridge` and `volumes_moved`, null
 /// or empty unless a move was asked for.
@@ -2323,8 +2146,15 @@ pub(crate) struct ResumeDone {
     /// What followed the seal: the resume's flags with what the interrupted
     /// write recorded (ADR-0012 item 215).
     pub(crate) post_seal: write::PostSeal,
+    /// How the tape ended, as [`WriteDone`] has it (review 16 WP-9): read
+    /// from the catalog before the release.
+    pub(crate) ending: recorded::RecordedEnding,
     pub(crate) release: StagingRelease,
     pub(crate) moved: MoveAfterWrite,
+    /// What the volume holds, and what its units still need, as
+    /// [`WriteDone`] has them; `None` when the catalog could not say.
+    pub(crate) summary: Option<recorded::CopySummary>,
+    pub(crate) next: Option<crate::policy::coverage::NextCopy>,
 }
 
 /// What follows a resume that returned `Ok` — sealed and confirmed: the
@@ -2338,19 +2168,31 @@ pub(crate) fn follow_resume(
     label: &str,
     post_seal: write::PostSeal,
 ) -> ResumeDone {
+    // As `write_and_follow`: the ending before the release, the summary and
+    // the next copy after the move. A catalog that cannot answer is an empty
+    // answer, never a failed resume: the copy stands.
+    let ending = recorded::recorded_ending(conn, label).unwrap_or_default();
     let post_seal::Followed { moved, release } =
         post_seal::follow(conn, config, label, AfterSeal::from(&post_seal));
+    let summary = recorded::copy_summary(conn, label).ok();
+    let next = next_copy_after(conn, config, label);
     ResumeDone {
         post_seal,
+        ending,
         release,
         moved,
+        summary,
+        next,
     }
 }
 
 /// `volume resume --json`: the keys it always had, plus — additive — the
 /// move keys `volume write --json` has and `kept_from_write`, the flags of
 /// the interrupted write the resume kept (ADR-0012 item 215), as one string,
-/// or null when it kept none.
+/// or null when it kept none. Review 16 WP-9, additive: how the tape ended
+/// ([`insert_ending_json`]), `summary` and `next_command`, each as `volume
+/// write --json` has it, so a script that resumed a write reads a short seal
+/// the way it reads one after a write.
 pub(crate) fn resume_done_json(label: &str, loaded: bool, done: &ResumeDone) -> serde_json::Value {
     let mut base = staging_release_json(
         serde_json::json!({
@@ -2359,9 +2201,12 @@ pub(crate) fn resume_done_json(label: &str, loaded: bool, done: &ResumeDone) -> 
             "resumed": true,
             "loaded": loaded,
             "kept_from_write": done.post_seal.kept_flags(),
+            "summary": done.summary,
+            "next_command": done.next.as_ref().and_then(next_copy_command),
         }),
         &done.release,
     );
+    insert_ending_json(&mut base, &done.ending);
     insert_move_json(&mut base, &done.moved);
     base
 }
@@ -3388,50 +3233,6 @@ pub fn run(
             }
         }
 
-        VolumeCommands::CompactWrite {
-            destination,
-            device,
-            allow_missing_escrow,
-            prewrite_hash,
-            fill_ceiling,
-            full_confirm,
-        } => {
-            // Issue #241: same reasoning as `volume write` — a real
-            // preview would have to open the drive and re-derive the
-            // write-session layout for the staged compaction slices.
-            if dry_run {
-                return Err(crate::cli::refuse_dry_run(
-                    "volume compact-write",
-                    "a real preview would have to open the drive and re-derive the write \
-                     session layout for the staged compaction slices.",
-                ));
-            }
-            let device = write_device(config, device.as_deref())?;
-            // Issue #391: `--fill-ceiling` for this write only.
-            let config = &config.with_fill_ceiling(*fill_ceiling);
-            recovery::compact_write(
-                conn,
-                paths,
-                config,
-                destination,
-                write::WriteFlags {
-                    force: false,
-                    allow_missing_escrow: *allow_missing_escrow,
-                    prewrite_hash: *prewrite_hash,
-                    full_confirm: *full_confirm,
-                    assume_yes: yes,
-                },
-                write::WriteDrive::device(&device, DEFAULT_BLOCK_SIZE),
-            )?;
-            if json_output {
-                crate::render::print_json(
-                    &serde_json::json!({"destination": destination, "status": "completed"}),
-                );
-            } else {
-                println!("compact-write to \"{destination}\" completed");
-            }
-        }
-
         VolumeCommands::CompactFinish { label, force } => {
             // Issue #241: `compact_finish` (src/volume/write.rs) is
             // outside this fix's file scope, and it already shows its
@@ -3448,296 +3249,33 @@ pub fn run(
                      mutating anything; run it interactively (without --force/--yes) to see it.",
                 ));
             }
-            let report = recovery::compact_finish(conn, config, label, *force || yes)?;
+            // Review of r33, N3: the source's open marks, read before it is
+            // given up, in both `--json` objects, as its three siblings'.
+            let conflicts: Vec<serde_json::Value> =
+                match crate::db::queries::volume_id(conn, label)? {
+                    Some(id) => crate::volume::rebuild::version_conflicts_pending(conn, Some(id))?
+                        .iter()
+                        .map(|c| c.json())
+                        .collect(),
+                    None => Vec::new(),
+                };
+            let report =
+                recovery::compact_finish(conn, config, label, *force || yes).map_err(|e| {
+                    TapectlError::with_json(
+                        serde_json::json!({ "version_conflicts": conflicts }),
+                        e,
+                    )
+                })?;
             if json_output {
                 crate::render::print_json(&serde_json::json!({
                     "label": label,
                     "status": "retired",
                     "affected_units": compact_finish_evidence_json(&report),
+                    "version_conflicts": conflicts,
                 }));
             } else {
                 println!("compact-finish \"{label}\": volume retired");
                 print_compact_finish_evidence(&report);
-            }
-        }
-
-        VolumeCommands::Compact {
-            label,
-            to,
-            device,
-            allow_missing_escrow,
-            prewrite_hash,
-            fill_ceiling,
-            full_confirm,
-            force,
-        } => {
-            // Issue #241: the interactive 3-step flow opens the drive
-            // twice (read, then write) and only its own step-3 prompt
-            // (compact-finish) previews anything — refuse for the whole
-            // command rather than half-honour it. `volume compact-read`
-            // done for real, then `volume compact-finish --force`, is the
-            // way to inspect each step without committing further.
-            if dry_run {
-                return Err(crate::cli::refuse_dry_run(
-                    "volume compact",
-                    "this runs all three compaction steps, two of which open the drive to \
-                     read then write; there is no cheap preview of the whole flow.",
-                ));
-            }
-            // Interactive: run all 3 steps. Strict resolution (ADR-0010):
-            // step 2 writes, so this needs a real backend even though step 1
-            // only reads.
-            let device = write_device(config, device.as_deref())?;
-            // Issue #358: ONE drive serves both steps, so someone must swap
-            // cartridges between them. With no terminal nobody can, and the
-            // refusal comes now — before step 1's read, not after it.
-            let to = refuse_unattended_compact(
-                crate::cli::consent::stdin_is_terminal(),
-                label,
-                to.as_deref(),
-            )?;
-            // Issue #166: step 1 only reads, so it gets the same fact check
-            // as every other read path, before its store is opened.
-            //
-            // `Operation::VolumeCompact`, not `VolumeCompactRead`: this is
-            // step 1 of the interactive three-step command, and step 2 makes
-            // a SECOND, separate contact through `volume_write` (the
-            // read-only store must close first — the st driver refuses a
-            // second concurrent open), which is physically what happens.
-            // Review 15 #39: a typo is refused before the drive is reached
-            // (after the no-terminal refusal, which needs no catalog).
-            recovery::refuse_before_tape(conn, label, None)?;
-            let check = ReadCheck::check(conn, config, Operation::VolumeCompact, &device)?;
-            compact_say(
-                json_output,
-                &format!("=== Step 1: Reading live slices from \"{label}\" ==="),
-            );
-            // Scoped so the read-only store (and its device fd) closes
-            // before step 2 opens the same device for writing — the st
-            // driver refuses a second concurrent open (EBUSY).
-            let report = {
-                let mut drive = check.open(DEFAULT_BLOCK_SIZE)?;
-                let (store, site) = drive.parts();
-                recovery::compact_read(conn, config, label, store, site)?
-            };
-            compact_say(
-                json_output,
-                &format!(
-                    "  Read {} ({})",
-                    crate::render::plural(report.slices_read as i64, "slice", "slices"),
-                    crate::util::format_bytes_binary(report.bytes_read),
-                ),
-            );
-
-            // Issue #358: the swap. Step 1's store has closed; the source is
-            // still in the drive. `--to` names the destination — it never
-            // skips this pause.
-            let dest_label = swap_to_destination(to.as_deref(), label, &device, json_output)?;
-            let dest_label = dest_label.as_str();
-
-            compact_say(
-                json_output,
-                &format!("=== Step 2: Writing compaction slices to \"{dest_label}\" ==="),
-            );
-            recovery::compact_write(
-                conn,
-                paths,
-                // Issue #391: `--fill-ceiling` for step 2's write only.
-                &config.with_fill_ceiling(*fill_ceiling),
-                dest_label,
-                write::WriteFlags {
-                    force: false,
-                    allow_missing_escrow: *allow_missing_escrow,
-                    prewrite_hash: *prewrite_hash,
-                    full_confirm: *full_confirm,
-                    assume_yes: yes,
-                },
-                write::WriteDrive::device(&device, DEFAULT_BLOCK_SIZE),
-            )?;
-            compact_say(json_output, "  Write completed");
-
-            compact_say(
-                json_output,
-                &format!("=== Step 3: Retiring source volume \"{label}\" ==="),
-            );
-            // Step 2 has already written and sealed the destination by now,
-            // so a step-3 consent refusal must not read as "the compaction
-            // failed" — it read as that in every earlier draft, and the
-            // operator's rational response would have been to redo a
-            // multi-hour write that had already succeeded.
-            //
-            // A PRE-FLIGHT gate was considered and rejected: before step 2
-            // the destination holds nothing, so `retire_impacts` reports
-            // ZERO other copies for every LIVE unit on the source (its only
-            // copy IS the source, which is what compaction is about to fix).
-            // Gating there would demand `--force` for ordinary compaction
-            // and invert the gate's meaning. Only after step 2 does the
-            // at-risk set narrow to units whose content was not carried
-            // forward — exactly the issue #147 case that should gate.
-            //
-            // ADR-0012 2026-10-07 item 33 (and the CTO's ruling on its
-            // question 2): a consent refusal of step 3 leaves a destination
-            // that is sealed, confirmed and a full carry-forward, so the
-            // command warns, naming `volume compact-finish --force`, and
-            // exits 0. A Tier-3 refusal means content was NOT carried
-            // forward — the copy does not stand in item 33's sense — so it
-            // keeps its error and its non-zero exit
-            // (`compact_step3_outcome`).
-            match recovery::compact_finish(conn, config, label, *force || yes) {
-                Ok(report) => {
-                    compact_say(json_output, &format!("  Volume \"{label}\" retired"));
-                    if json_output {
-                        crate::render::print_json(&serde_json::json!({
-                            "source": label,
-                            "destination": dest_label,
-                            "status": "completed",
-                            "source_retired": true,
-                            "affected_units": compact_finish_evidence_json(&report),
-                        }));
-                    } else {
-                        print_compact_finish_evidence(&report);
-                        println!("\ncompaction complete: {label} → {dest_label}");
-                    }
-                }
-                Err(e) => {
-                    let warning = compact_step3_outcome(label, dest_label, e)?;
-                    eprintln!("{warning}");
-                    if json_output {
-                        crate::render::print_json(&serde_json::json!({
-                            "source": label,
-                            "destination": dest_label,
-                            "status": "source_not_retired",
-                            "source_retired": false,
-                            "warning": warning,
-                        }));
-                    } else {
-                        println!(
-                            "\ncompaction written: {label} → {dest_label}; \"{label}\" is not retired"
-                        );
-                    }
-                }
-            }
-        }
-
-        VolumeCommands::Rewrite {
-            source,
-            label,
-            resume,
-            only_copy_on_staging,
-            device,
-            allow_missing_escrow,
-            prewrite_hash,
-            fill_ceiling,
-            with_staged,
-            keep_staging,
-        } => {
-            use crate::volume::rewrite;
-            // A resume decides what to do from what the drive and the catalog
-            // say when it runs: there is nothing to preview. First statement,
-            // before any lookup (issue #241's rule for a refusal).
-            if dry_run && resume.is_some() {
-                return Err(crate::cli::refuse_dry_run(
-                    "volume rewrite --resume",
-                    "what it would do depends on what the drive and the catalog say \
-                     when it runs; `tapectl stage list` shows the held slices.",
-                ));
-            }
-            // Strict, as every write path: a rewrite erases and writes.
-            let device = write_device(config, device.as_deref())?;
-            // Issue #391: `--fill-ceiling` for this command only (the
-            // capacity check and the write).
-            let config = &config.with_fill_ceiling(*fill_ceiling);
-            let opts = |source, destination| rewrite::RewriteOptions {
-                source,
-                destination,
-                device: device.as_str(),
-                only_copy_on_staging: only_copy_on_staging.as_deref(),
-                // The global `--yes` answers the Tier-2 prompt and the
-                // quiet-host question. It never reaches the typed consent.
-                assume_yes: yes,
-                with_staged: *with_staged,
-                keep_staging: *keep_staging,
-            };
-            if dry_run {
-                let (Some(src), Some(dest)) = (source.as_deref(), label.as_deref()) else {
-                    return Err(TapectlError::Other(
-                        "volume rewrite needs SOURCE and --label NEW, or --resume NEW".into(),
-                    ));
-                };
-                let plan = rewrite::plan(conn, config, &opts(src, dest))?;
-                if json_output {
-                    crate::render::print_json(&plan.to_json(src, dest));
-                } else {
-                    for line in plan.describe(src, dest) {
-                        println!("{line}");
-                    }
-                    println!("\n  DRY RUN — nothing read, nothing changed.");
-                }
-                return Ok(exit_code);
-            }
-            let steps = rewrite::DriveRewriteSteps {
-                conn,
-                paths,
-                config,
-                device: device.as_str(),
-                allow_missing_escrow: *allow_missing_escrow,
-                prewrite_hash: *prewrite_hash,
-                assume_yes: yes,
-            };
-            let report = match (resume.as_deref(), source.as_deref(), label.as_deref()) {
-                (Some(dest), _, _) => rewrite::resume(conn, config, &steps, dest, *keep_staging)?,
-                (None, Some(src), Some(dest)) => {
-                    rewrite::rewrite(conn, config, &steps, &opts(src, dest))?
-                }
-                _ => {
-                    return Err(TapectlError::Other(
-                        "volume rewrite needs SOURCE and --label NEW, or --resume NEW".into(),
-                    ))
-                }
-            };
-            if json_output {
-                let mut base = serde_json::json!({
-                    "source": report.source,
-                    "destination": report.destination,
-                    "status": "completed",
-                    "consent": report.consent.as_str(),
-                    "slices": report.slices,
-                    "bytes": report.bytes,
-                    "reclaimed_bytes": report.reclaimed_bytes,
-                    "resumed": report.resumed,
-                });
-                if let Some(release) = &report.release {
-                    base = staging_release_json(base, release);
-                }
-                crate::render::print_json(&base);
-            } else {
-                println!(
-                    "volume rewrite \"{}\" -> \"{}\" complete: {}{}, sealed and fully read \
-                     back{}",
-                    report.source,
-                    report.destination,
-                    crate::render::plural(report.slices as i64, "slice", "slices"),
-                    if report.bytes > 0 {
-                        format!(" ({})", crate::util::format_bytes_binary(report.bytes))
-                    } else {
-                        String::new()
-                    },
-                    if report.resumed { " (resumed)" } else { "" },
-                );
-                if report.reclaimed_bytes > 0 {
-                    println!(
-                        "  freed on the cartridge: {} (reclaimable and purged versions)",
-                        crate::util::format_bytes_binary(report.reclaimed_bytes)
-                    );
-                }
-                println!(
-                    "  \"{}\" is retired and erased; the window is closed — the new volume is \
-                     the copy of record",
-                    report.source
-                );
-                if let Some(release) = &report.release {
-                    print_staging_release(&report.destination, release);
-                }
             }
         }
 
@@ -3789,41 +3327,6 @@ pub fn run(
         }
     }
     Ok(exit_code)
-}
-
-/// What `volume compact` does when step 3 — retiring `source` — fails
-/// after step 2 sealed and confirmed `dest` (ADR-0012 2026-10-07 item 33,
-/// and the CTO's ruling on its question 2):
-///
-/// - a **consent refusal** (no terminal and no `--yes`, or a "no" at the
-///   prompt): `dest` is a full carry-forward and counts as a copy, so this
-///   is `Ok(warning)` — printed, and the command exits 0. The warning names
-///   `volume compact-finish <source> --force`, which finishes step 3
-///   without re-reading or re-writing anything.
-/// - anything else, notably `compact_finish`'s **Tier-3 refusals** (an
-///   unprotected live slice; the last eligible copy of a live version):
-///   after a successful compact-write either means content was NOT carried
-///   forward, so the copy does not stand in item 33's sense. `Err(err)`,
-///   unchanged: the same message and non-zero exit as before item 33.
-///   Naming `--force` for an absolute floor is the confusion ADR-0008 warns
-///   about, and neither refusal's text contains the consent substrings.
-fn compact_step3_outcome(
-    source: &str,
-    dest: &str,
-    err: crate::error::TapectlError,
-) -> std::result::Result<String, crate::error::TapectlError> {
-    let msg = err.to_string();
-    let consent =
-        msg.contains("refused: non-interactive session") || msg.contains("aborted, not confirmed");
-    if !consent {
-        return Err(err);
-    }
-    Ok(crate::error::unfinished_after_seal(
-        dest,
-        &format!("step 3, retiring the source \"{source}\","),
-        &msg,
-        Some(&format!("tapectl volume compact-finish {source} --force")),
-    ))
 }
 
 /// `volume deposit` (ADR-0006, issue #73).
@@ -4082,169 +3585,6 @@ fn run_deposit(conn: &Connection, command: &DepositCommands, globals: Globals) -
     Ok(())
 }
 
-/// `volume compact`'s unattended refusal, taken BEFORE step 1 (issue #358),
-/// and the `--to` check that belongs with it. Returns `--to`, trimmed.
-///
-/// `volume compact` has ONE `--device`: step 1 reads the source through it
-/// and step 2 writes the destination through the same drive, so a person has
-/// to unload one cartridge and load the other in between. With no terminal
-/// there is nobody to do that or to say it is done, and ADR-0008's
-/// non-hanging rule forbids waiting for them. Until #358 `--to` made the
-/// command run straight through anyway — issue #146 had added it so
-/// compaction could run from a script — and on its one drive step 2 then
-/// wrote to the SOURCE tape still loaded, where File 0 refused it, after a
-/// read that can take hours. Refusing here costs nothing: no drive has been
-/// touched. The three separate steps are the unattended recipe, and the
-/// refusal names them — `compact-read`, the swap, `compact-write`,
-/// `compact-finish` — with the destination filled in when `--to` gave one.
-///
-/// An empty `--to` is refused here too, before step 1 rather than after it.
-fn refuse_unattended_compact(
-    is_tty: bool,
-    source: &str,
-    to: Option<&str>,
-) -> Result<Option<String>> {
-    let to = match to.map(str::trim) {
-        Some("") => {
-            return Err(TapectlError::Other(
-                "--to was given an empty destination label".into(),
-            ))
-        }
-        other => other.map(str::to_string),
-    };
-    if is_tty {
-        return Ok(to);
-    }
-    let dest = to.as_deref().unwrap_or("<DEST>");
-    Err(TapectlError::Other(format!(
-        "volume compact refused: it reads \"{source}\" and writes the destination through \
-         ONE drive, so someone has to swap cartridges between the two steps, and stdin is \
-         not a terminal — there is nobody to do it or to say it is done. Nothing was read. \
-         Run the three steps separately, which works unattended:\n    \
-         tapectl volume compact-read {source}\n    \
-         (unload \"{source}\", load the destination)\n    \
-         tapectl volume compact-write --to {dest}\n    \
-         tapectl volume compact-finish {source}"
-    )))
-}
-
-/// One line of `volume compact`'s progress. Under `--json` it goes to stderr,
-/// so stdout keeps to the one document (ADR-0012 item 212; finding U1), as
-/// `collection run --init`'s interim line does; in text mode it is a
-/// `println!` as before.
-fn compact_say_to(
-    json_output: bool,
-    line: &str,
-    out: &mut impl std::io::Write,
-    err: &mut impl std::io::Write,
-) {
-    let _ = if json_output {
-        writeln!(err, "{line}")
-    } else {
-        writeln!(out, "{line}")
-    };
-}
-
-fn compact_say(json_output: bool, line: &str) {
-    compact_say_to(
-        json_output,
-        line,
-        &mut std::io::stdout(),
-        &mut std::io::stderr(),
-    );
-}
-
-/// The pause between `volume compact`'s step 1 and step 2: the operator
-/// swaps cartridges, and the destination label is settled (issue #358).
-///
-/// **Always a pause, `--to` or not.** One `--device` serves both steps, so
-/// the source is still in the drive when step 1 ends. With `--to` the
-/// operator only confirms the swap (Enter); without it the one prompt is
-/// both the swap and the label, as it always was (issue #146). An end of
-/// input (Ctrl-D) is not a confirmed swap: nothing is written, and the
-/// message says how to finish from the slices step 1 staged.
-///
-/// Never reads a non-terminal (ADR-0008's non-hanging rule; issue #146's
-/// crux). `run` refuses that case before step 1 via
-/// [`refuse_unattended_compact`], so this arm is the belt to its braces.
-fn swap_to_destination(
-    to: Option<&str>,
-    source: &str,
-    device: &str,
-    json_output: bool,
-) -> Result<String> {
-    swap_to_destination_with(
-        to,
-        source,
-        device,
-        crate::cli::consent::stdin_is_terminal(),
-        &mut |line| compact_say(json_output, line),
-        || {
-            let mut input = String::new();
-            std::io::stdin().read_line(&mut input)?;
-            Ok(input)
-        },
-    )
-}
-
-/// [`swap_to_destination`] with the TTY answer and the read injected, so the
-/// pause is provably taken and the non-interactive branch provably never
-/// reads — the same testing discipline as `cli::consent::confirm_with`.
-fn swap_to_destination_with(
-    to: Option<&str>,
-    source: &str,
-    device: &str,
-    is_tty: bool,
-    say: &mut dyn FnMut(&str),
-    read_answer: impl FnOnce() -> Result<String>,
-) -> Result<String> {
-    let finish_later = |dest: &str| {
-        format!(
-            "the live slices of \"{source}\" are staged; to finish, load the destination and \
-             run `tapectl volume compact-write --to {dest}`, then \
-             `tapectl volume compact-finish {source}`"
-        )
-    };
-    if !is_tty {
-        return Err(TapectlError::Other(format!(
-            "volume compact stopped before step 2: stdin is not a terminal, so nobody can swap \
-             cartridges — {}",
-            finish_later(to.unwrap_or("<DEST>"))
-        )));
-    }
-    match to {
-        Some(dest) => {
-            say(&format!(
-                "\nUnload \"{source}\" from {device} and load the destination \"{dest}\", then \
-                 press Enter to write it (Ctrl-D stops here):"
-            ));
-            let answer = read_answer()?;
-            if answer.is_empty() {
-                return Err(TapectlError::Other(format!(
-                    "volume compact stopped before step 2: no answer at the swap prompt — {}",
-                    finish_later(dest)
-                )));
-            }
-            Ok(dest.to_string())
-        }
-        None => {
-            say(&format!(
-                "\nUnload \"{source}\" from {device}, load the destination tape, and enter its \
-                 volume label:"
-            ));
-            let input = read_answer()?;
-            let label = input.trim();
-            if label.is_empty() {
-                return Err(TapectlError::Other(format!(
-                    "no destination label provided — {}",
-                    finish_later("<DEST>")
-                )));
-            }
-            Ok(label.to_string())
-        }
-    }
-}
-
 /// ADR-0004 Tier 1: print the remaining-coverage evidence for every unit
 /// `compact_finish` retired coverage for. Display-only, matching
 /// `cli::volume::retire::print_retire_impact`'s evidence lines -- compaction
@@ -4314,12 +3654,10 @@ pub fn error_contract(command: &VolumeCommands) -> crate::error::ErrorContract {
     match command {
         VolumeCommands::Verify { .. } => crate::error::ErrorContract::Verify,
         // ADR-0012, 2026-10-07 item 20 (issue #408): the write family's
-        // one exit table. `compact` writes in its step 2.
-        VolumeCommands::Write { .. }
-        | VolumeCommands::Resume { .. }
-        | VolumeCommands::CompactWrite { .. }
-        | VolumeCommands::Compact { .. }
-        | VolumeCommands::Rewrite { .. } => crate::error::ErrorContract::Write,
+        // one exit table.
+        VolumeCommands::Write { .. } | VolumeCommands::Resume { .. } => {
+            crate::error::ErrorContract::Write
+        }
         _ => crate::error::ErrorContract::Ordinary,
     }
 }
@@ -4678,10 +4016,16 @@ struct VolumeInfo {
     unit_count: i64,
     unit_total_bytes: i64,
     tenants: Vec<String>,
+    /// The oldest and newest day a version carried here was taken
+    /// (`db::version_dates`). Null when no unit is carried, and when any
+    /// version's day is not recorded: the oldest or newest may be that one.
     #[serde(serialize_with = "crate::render::json_time_opt_ser")]
     units_first_seen: Option<String>,
     #[serde(serialize_with = "crate::render::json_time_opt_ser")]
     units_last_seen: Option<String>,
+    /// How many of the units have a version here whose day is not recorded.
+    #[serde(skip)]
+    units_undated: usize,
     /// The largest few units by bytes carried (top 5), shown regardless of
     /// `--units` so the summary is never empty just because the full list
     /// was not requested.
@@ -4828,10 +4172,11 @@ fn volume_info(conn: &Connection, label: &str, include_units: bool) -> Result<Vo
     // Units carried: one row per unit, aggregated across every completed
     // write of it that landed on THIS volume. Sorted largest-first so the
     // summary's "top few" is just this list's head.
-    let mut units_stmt = conn.prepare(
+    let taken_at = crate::db::version_dates::taken_at_sql("s");
+    let mut units_stmt = conn.prepare(&format!(
         "SELECT u.name, t.name, MAX(s.version),
                 COALESCE(SUM(ss.total_encrypted_size), 0),
-                MIN(s.created_at), MAX(s.created_at)
+                MIN({taken_at}), MAX({taken_at}), MAX({taken_at} IS NULL)
          FROM writes w
          JOIN stage_sets ss ON ss.id = w.stage_set_id
          JOIN snapshots s ON s.id = ss.snapshot_id
@@ -4840,9 +4185,17 @@ fn volume_info(conn: &Connection, label: &str, include_units: bool) -> Result<Vo
          WHERE w.volume_id = ?1 AND w.status = 'completed'
          GROUP BY u.id
          ORDER BY 4 DESC, u.name",
-    )?;
+    ))?;
     #[allow(clippy::type_complexity)]
-    let unit_rows: Vec<(String, String, i64, i64, Option<String>, Option<String>)> = units_stmt
+    let unit_rows: Vec<(
+        String,
+        String,
+        i64,
+        i64,
+        Option<String>,
+        Option<String>,
+        bool,
+    )> = units_stmt
         .query_map(rusqlite::params![vol_id], |row| {
             Ok((
                 row.get(0)?,
@@ -4851,12 +4204,17 @@ fn volume_info(conn: &Connection, label: &str, include_units: bool) -> Result<Vo
                 row.get(3)?,
                 row.get(4)?,
                 row.get(5)?,
+                row.get(6)?,
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
     let unit_count = unit_rows.len() as i64;
-    let unit_total_bytes = unit_rows.iter().map(|(_, _, _, bytes, _, _)| bytes).sum();
+    let unit_total_bytes = unit_rows
+        .iter()
+        .map(|(_, _, _, bytes, _, _, _)| bytes)
+        .sum();
+    let units_undated = unit_rows.iter().filter(|r| r.6).count();
     let mut tenants: Vec<String> = unit_rows
         .iter()
         .map(|(_, tenant, ..)| tenant.clone())
@@ -4865,15 +4223,17 @@ fn volume_info(conn: &Connection, label: &str, include_units: bool) -> Result<Vo
     tenants.dedup();
     let units_first_seen = unit_rows
         .iter()
-        .filter_map(|(_, _, _, _, first, _)| first.clone())
-        .min();
+        .filter_map(|(_, _, _, _, first, _, _)| first.clone())
+        .min()
+        .filter(|_| units_undated == 0);
     let units_last_seen = unit_rows
         .iter()
-        .filter_map(|(_, _, _, _, _, last)| last.clone())
-        .max();
+        .filter_map(|(_, _, _, _, _, last, _)| last.clone())
+        .max()
+        .filter(|_| units_undated == 0);
     let all_units: Vec<UnitOnVolume> = unit_rows
         .into_iter()
-        .map(|(unit, tenant, version, bytes, _, _)| UnitOnVolume {
+        .map(|(unit, tenant, version, bytes, _, _, _)| UnitOnVolume {
             unit,
             tenant,
             version,
@@ -4987,6 +4347,7 @@ fn volume_info(conn: &Connection, label: &str, include_units: bool) -> Result<Vo
         tenants,
         units_first_seen,
         units_last_seen,
+        units_undated,
         largest_units,
         units,
         writes,
@@ -5206,6 +4567,21 @@ fn render_verification_history(verifications: &[VerificationRow]) -> String {
     out
 }
 
+/// The end of `volume info`'s "Units carried" line: the oldest and newest day
+/// a version here was taken, or, when any of them has none, how many units
+/// that is.
+fn units_taken(first: Option<&str>, last: Option<&str>, undated: usize) -> String {
+    use crate::render::{table_time, NOT_RECORDED};
+    match (first, last) {
+        (Some(a), Some(b)) if a != b => format!(", {} .. {}", table_time(a), table_time(b)),
+        (Some(a), _) => format!(", {}", table_time(a)),
+        _ => format!(
+            ", when {undated} of them {} taken is {NOT_RECORDED}",
+            if undated == 1 { "was" } else { "were" }
+        ),
+    }
+}
+
 fn print_volume_info(info: &VolumeInfo) {
     println!("Volume: {}", info.label);
     println!("{}", info.status_line());
@@ -5278,15 +4654,11 @@ fn print_volume_info(info: &VolumeInfo) {
             info.unit_count,
             crate::util::format_bytes_binary(info.unit_total_bytes),
             crate::render::plural(info.tenants.len() as i64, "tenant", "tenants"),
-            match (&info.units_first_seen, &info.units_last_seen) {
-                (Some(a), Some(b)) if a != b => format!(
-                    ", {} .. {}",
-                    crate::render::table_time(a),
-                    crate::render::table_time(b)
-                ),
-                (Some(a), _) => format!(", {}", crate::render::table_time(a)),
-                _ => String::new(),
-            },
+            units_taken(
+                info.units_first_seen.as_deref(),
+                info.units_last_seen.as_deref(),
+                info.units_undated,
+            ),
         );
         let shown = info.units.as_deref().unwrap_or(&info.largest_units);
         for u in shown {
@@ -5803,6 +5175,26 @@ fn abort_json(label: &str, seal: &write::AbortSeal) -> serde_json::Value {
 mod tests {
     use super::*;
 
+    /// `volume info`'s days are the versions' own; one undated version and
+    /// neither end is known, which the line says.
+    #[test]
+    fn the_units_carried_line_says_when_a_day_is_not_recorded() {
+        let (a, b) = ("2021-01-01 00:00:00", "2022-02-02 02:02:02");
+        assert_eq!(
+            units_taken(Some(a), Some(b), 0),
+            ", 2021-01-01 00:00 UTC .. 2022-02-02 02:02 UTC"
+        );
+        assert_eq!(units_taken(Some(a), Some(a), 0), ", 2021-01-01 00:00 UTC");
+        assert_eq!(
+            units_taken(None, None, 1),
+            ", when 1 of them was taken is not recorded"
+        );
+        assert_eq!(
+            units_taken(None, None, 3),
+            ", when 3 of them were taken is not recorded"
+        );
+    }
+
     /// review10 A8 (item 360 Q99): `writable: false` only on the one outcome
     /// whose volume cannot be written again; the others keep their four keys.
     #[test]
@@ -6056,6 +5448,7 @@ mod tests {
                 unit_uuid: name.into(),
                 tenant_id: 1,
                 tar_version: None,
+                recorded: Default::default(),
                 stream_bytes: 0,
                 compression: None,
                 snapshot_version: 1,
@@ -6207,6 +5600,27 @@ mod tests {
         /// of its own, never among the units carried whole; and `volume
         /// list` counts its unit's copies, so the tape does not read as
         /// holding no data.
+        /// A volume rebuilt from a tape that holds one version in two
+        /// stagings: one unit, one copy of it, and every slice counted.
+        #[test]
+        fn info_and_list_show_one_unit_for_two_stagings_of_its_version() {
+            let (conn, _dir, label) = crate::volume::restaged_proofs::rebuilt();
+            let info = volume_info(&conn, label, true).unwrap();
+            assert_eq!(info.unit_count, 1);
+            assert_eq!(info.units.unwrap().len(), 1);
+            assert!(info.range_units.is_empty());
+            let bytes: i64 = conn
+                .query_row("SELECT SUM(encrypted_bytes) FROM stage_slices", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(info.unit_total_bytes, bytes, "both stagings are on it");
+            let held = recorded::copy_summary(&conn, label).unwrap();
+            assert_eq!((held.units, held.bytes), (1, bytes));
+            let rows = volume_rows(&conn, None).unwrap();
+            assert_eq!(rows[0].copies, Some(1));
+        }
+
         #[test]
         fn info_and_list_show_a_range_the_volume_holds() {
             let conn = crate::db::open_memory().unwrap();
@@ -6791,9 +6205,9 @@ mod tests {
                 seq.contains("AfterSeal::from(&post_seal)"),
                 "the move and the keep are the ones the resume kept or was told"
             );
-            // And nowhere else in the library: `collection run` and
-            // `volume compact*` reach `volume_write` directly and have
-            // their own release step, so a release inside it would double up.
+            // And nowhere else in the library: `collection run` reaches
+            // `volume_write` directly and has its own release step, so a
+            // release inside it would double up.
             // Its production code only: its tests may build a catalog with
             // the release module's fixtures (the copy summary's does).
             let write_rs = crate::source_walk::production_text(include_str!("../volume/write.rs"));
@@ -6811,15 +6225,14 @@ mod tests {
             );
             // Every other production file under volume/, read from the tree
             // (review round 2's A3) so a file split out next is read without
-            // a list edit: verify.rs, recovery.rs (`volume compact-write`
-            // reaches `volume_write` from there), quarantine.rs (on the write
+            // a list edit: verify.rs, recovery.rs (compaction's
+            // read and finish), quarantine.rs (on the write
             // path) and recorded.rs, which A5 moved out of write.rs, among
-            // them. `volume rewrite` (rewrite.rs) is a command, which follows
-            // its own seal through post_seal like this one.
+            // them.
             let sources = crate::source_walk::production_sources();
             for (name, control) in [
                 ("volume/verify.rs", "pub fn volume_verify("),
-                ("volume/recovery.rs", "pub fn compact_write<'c>("),
+                ("volume/recovery.rs", "pub fn compact_read("),
                 (
                     "volume/quarantine.rs",
                     "pub(crate) fn quarantine_on_medium_evidence(",
@@ -6834,10 +6247,7 @@ mod tests {
                 );
             }
             for (name, prod) in &sources {
-                if !name.starts_with("volume/")
-                    || name == "volume/write.rs"
-                    || name == "volume/rewrite.rs"
-                {
+                if !name.starts_with("volume/") || name == "volume/write.rs" {
                     continue;
                 }
                 assert!(
@@ -7192,6 +6602,103 @@ mod tests {
             assert_eq!(json["ended_after"], 9);
             assert_eq!(json["deferred_units"], serde_json::json!(["testlib/beta"]));
             assert_eq!(json["label"], NEW);
+
+            // Review 16 WP-9 (ruled 2026-12-22): a `volume resume` that
+            // finishes the same tape says how it ended in the same keys, with
+            // the same values, and `collection run --json` gets them from the
+            // same place.
+            let resumed = follow_resume(&conn, &config, NEW, write::PostSeal::default());
+            let resume_json = resume_done_json(NEW, false, &resumed);
+            for key in ENDING_KEYS {
+                assert!(
+                    resume_json.get(key).is_some(),
+                    "volume resume --json lacks {key:?}: {resume_json}"
+                );
+                assert_eq!(resume_json[key], json[key], "{key}");
+            }
+            assert_eq!(resume_json["ending"], "short");
+            assert_eq!(resume_json["ended_after"], 9);
+            for key in ["summary", "next_command"] {
+                assert!(
+                    resume_json.get(key).is_some(),
+                    "volume resume --json lacks {key:?}: {resume_json}"
+                );
+            }
+            assert_eq!(resume_json["summary"], json["summary"]);
+            // The keys it always had stay.
+            assert_eq!(resume_json["resumed"], true);
+            assert_eq!(resume_json["status"], "completed");
+
+            // `collection run --json`: its destination document takes the
+            // same keys from the same catalog, with the same values, and
+            // `run_batch` is where they are put in.
+            let mut run_doc = serde_json::json!({ "destination": NEW });
+            crate::cli::collection::insert_write_keys(
+                &conn,
+                NEW,
+                &MoveAfterWrite::NotAsked,
+                &mut run_doc,
+            );
+            for key in ENDING_KEYS {
+                assert_eq!(run_doc[key], json[key], "collection run --json, {key}");
+            }
+            assert_eq!(run_doc["moved_to"], serde_json::Value::Null);
+            let collection = include_str!("collection.rs");
+            let collection = crate::source_walk::production_text(collection);
+            let run = &collection[collection.find("fn run_batch(").unwrap()..];
+            assert!(
+                run.contains("insert_write_keys(conn, destination, &report.moved, &mut doc);"),
+                "collection run --json carries the ending keys"
+            );
+        }
+
+        /// The keys `volume write --json` says a tape's ending in (#420,
+        /// #478), which `volume resume --json` and `collection run --json`
+        /// carry too (review 16 WP-9).
+        const ENDING_KEYS: [&str; 5] = [
+            "ending",
+            "ended_after",
+            "range_units",
+            "deferred_units",
+            "keep_together",
+        ];
+
+        /// `insert_ending_json` writes exactly the ending keys, as `volume
+        /// write --json` has them, and leaves the document's own keys.
+        #[test]
+        fn the_ending_keys_are_one_shape_for_every_write_command() {
+            let ending = recorded::RecordedEnding {
+                ended_after: Some(7),
+                range_units: vec![recorded::RecordedRange {
+                    unit: "b".into(),
+                    version: 1,
+                    first_slice: 3,
+                    last_slice: 3,
+                }],
+                deferred_units: vec!["c".into()],
+                keep_together: Vec::new(),
+            };
+            let write = write_done_json(
+                "SP-3",
+                &WriteDone {
+                    loaded: false,
+                    initialized: None,
+                    ending: ending.clone(),
+                    release: StagingRelease::NothingWritten,
+                    moved: MoveAfterWrite::NotAsked,
+                    summary: None,
+                    next: None,
+                },
+            );
+            let mut doc = serde_json::json!({"collection": "keep"});
+            insert_ending_json(&mut doc, &ending);
+            assert_eq!(doc["collection"], "keep");
+            assert_eq!(doc.as_object().unwrap().len(), 1 + ENDING_KEYS.len());
+            for key in ENDING_KEYS {
+                assert_eq!(doc[key], write[key], "{key}");
+            }
+            assert_eq!(doc["ending"], "short");
+            assert_eq!(doc["ended_after"], 7);
         }
 
         /// An init that refuses: the write is never attempted, nothing is
@@ -7664,20 +7171,36 @@ mod tests {
             let tmp = tempfile::TempDir::new().unwrap();
             let paths = TapectlPaths::new(tmp.path().join("home"));
             add_shelf(&conn, "offsite");
+            let attempt = || {
+                run(
+                    &conn,
+                    &paths,
+                    &config,
+                    &write_cmd(NEW, true, Some("offsite")),
+                    Globals {
+                        yes: true,
+                        ..Globals::default()
+                    },
+                )
+            };
 
-            let err = run(
-                &conn,
-                &paths,
-                &config,
-                &write_cmd(NEW, true, Some("offsite")),
-                Globals {
-                    yes: true,
-                    ..Globals::default()
-                },
-            )
-            .expect_err("no cartridge: the init is refused");
+            // Review 16 WP-14: with nothing staged the pre-flight refuses
+            // first and `volume init` is never called, so every assertion
+            // below held of that refusal alone. Named here as the control,
+            // then something is staged so the init is what refuses.
+            const NOTHING_STAGED: &str = "no staged data to write";
+            let err = attempt().expect_err("nothing staged: the pre-flight refuses");
+            assert!(err.to_string().contains(NOTHING_STAGED), "{err}");
+            let alpha = unit(&conn, tenant(&conn), "testlib/alpha");
+            staged_version(&conn, alpha, 1, "current", dir.path(), 0);
+
+            let err = attempt().expect_err("no cartridge: the init is refused");
 
             let text = err.to_string();
+            assert!(
+                !text.contains(NOTHING_STAGED),
+                "the pre-flight passed, the init refused: {text}"
+            );
             assert!(
                 !text.contains("volume not found"),
                 "the init failed, not the write: {text}"
@@ -8137,77 +7660,6 @@ mod tests {
             })
         }
 
-        /// Issue #483: `volume rewrite`'s flag surface. SOURCE and `--label`
-        /// together, or `--resume` alone; the typed consent has its own flag
-        /// and there is no `--force` (the Tier-2 waiver is the global
-        /// `--yes`, which does not reach the typed consent).
-        #[test]
-        fn rewrite_takes_a_source_and_a_label_or_a_resume() {
-            let VolumeCommands::Rewrite {
-                source,
-                label,
-                resume,
-                only_copy_on_staging,
-                with_staged,
-                keep_staging,
-                ..
-            } = try_parse(&["rewrite", "L6-0001", "--label", "L6-0009"]).unwrap()
-            else {
-                panic!("a rewrite");
-            };
-            assert_eq!(source.as_deref(), Some("L6-0001"));
-            assert_eq!(label.as_deref(), Some("L6-0009"));
-            assert!(resume.is_none() && only_copy_on_staging.is_none());
-            assert!(!with_staged && !keep_staging, "both default off");
-
-            let VolumeCommands::Rewrite {
-                resume,
-                source,
-                label,
-                ..
-            } = try_parse(&["rewrite", "--resume", "L6-0009"]).unwrap()
-            else {
-                panic!("a rewrite");
-            };
-            assert_eq!(resume.as_deref(), Some("L6-0009"));
-            assert!(source.is_none() && label.is_none());
-
-            let VolumeCommands::Rewrite {
-                only_copy_on_staging,
-                with_staged,
-                keep_staging,
-                ..
-            } = try_parse(&[
-                "rewrite",
-                "L6-0001",
-                "--label",
-                "L6-0009",
-                "--only-copy-on-staging",
-                "L6-0001",
-                "--with-staged",
-                "--keep-staging",
-            ])
-            .unwrap()
-            else {
-                panic!("a rewrite");
-            };
-            assert_eq!(only_copy_on_staging.as_deref(), Some("L6-0001"));
-            assert!(with_staged && keep_staging);
-
-            for bad in [
-                &["rewrite", "L6-0001"][..],
-                &["rewrite", "--label", "L6-0009"],
-                &["rewrite"],
-                &["rewrite", "L6-0001", "--label", "N", "--resume", "N"],
-                &["rewrite", "--resume", "N", "--only-copy-on-staging", "S"],
-                &["rewrite", "--resume", "N", "--with-staged"],
-                &["rewrite", "L6-0001", "--label", "N", "--force"],
-                &["rewrite", "--resume", "N", "--force"],
-            ] {
-                assert!(try_parse(bad).is_err(), "{bad:?} must be a usage error");
-            }
-        }
-
         #[test]
         fn verify_takes_a_label_or_none() {
             let VolumeCommands::Verify { label, .. } = try_parse(&["verify", "L6-0002"]).unwrap()
@@ -8346,108 +7798,6 @@ mod tests {
                 .query_row("SELECT COUNT(*) FROM writes", [], |r| r.get(0))
                 .unwrap();
             assert_eq!(n, 0);
-        }
-    }
-
-    /// ADR-0012 2026-10-07 item 33 and the ruling on its question 2:
-    /// `volume compact`'s step 3 refused for CONSENT after step 2 sealed and
-    /// confirmed the destination is a warning naming `volume compact-finish
-    /// --force`, and the command exits 0. A Tier-3 refusal (content not
-    /// carried forward) is not: it stays the error it was, non-zero.
-    mod compact_step3_outcome_by_refusal {
-        use super::*;
-
-        #[test]
-        fn a_consent_refusal_is_a_warning_naming_compact_finish_with_force() {
-            for text in [
-                "retire volume \"L6-SRC\" refused: non-interactive session",
-                "retire volume \"L6-SRC\": aborted, not confirmed",
-            ] {
-                let w = compact_step3_outcome("L6-SRC", "L6-DST", TapectlError::Other(text.into()))
-                    .unwrap_or_else(|e| panic!("{text}: a consent refusal warns, got {e}"));
-                assert!(
-                    w.starts_with(
-                        "warning: volume \"L6-DST\" is sealed and confirmed and counts as a \
-                         copy, but step 3, retiring the source \"L6-SRC\", did not finish: "
-                    ),
-                    "{w}"
-                );
-                assert!(
-                    w.ends_with("To finish it: tapectl volume compact-finish L6-SRC --force"),
-                    "{w}"
-                );
-            }
-        }
-
-        /// #618's pin: `compact_step3_outcome` tells a consent refusal by
-        /// two substrings of `cli::consent`'s own texts. The test above
-        /// writes those texts by hand, so it would go on passing if consent's
-        /// wording changed and the outcome stopped matching it. Here the
-        /// refusals are made by consent itself, for compaction's own action
-        /// (`compact_finish`'s), with and without facts: off a terminal with
-        /// no `--yes`, and a "no" at the prompt. Each must still be the
-        /// warning, and so exit 0.
-        #[test]
-        fn consents_own_refusals_are_still_a_warning() {
-            let action = "retire volume \"L6-SRC\" (compact-finish)";
-            let facts =
-                ["unit \"u\" v1 would be left with 1 copy, below its policy of 2".to_string()];
-            for facts in [&[][..], &facts[..]] {
-                let refusals = [
-                    crate::cli::consent::confirm_with(action, facts, false, false, || {
-                        panic!("off a terminal, consent never reads stdin")
-                    }),
-                    crate::cli::consent::confirm_with(action, facts, false, true, || {
-                        Ok("n\n".to_string())
-                    }),
-                ];
-                for refusal in refusals {
-                    let err = refusal.expect_err("no --yes and no \"y\": consent refuses");
-                    let text = err.to_string();
-                    let w = compact_step3_outcome("L6-SRC", "L6-DST", err).unwrap_or_else(|e| {
-                        panic!(
-                            "consent's refusal ({text}) is no longer matched by \
-                             compact_step3_outcome, which returned it as an error: {e}"
-                        )
-                    });
-                    assert!(
-                        w.ends_with("To finish it: tapectl volume compact-finish L6-SRC --force"),
-                        "{w}"
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn a_tier3_refusal_keeps_its_error_and_its_non_zero_exit() {
-            let text = "refusing to retire \"L6-SRC\": it holds the last eligible copy";
-            let err = compact_step3_outcome("L6-SRC", "L6-DST", TapectlError::Other(text.into()))
-                .expect_err("content not carried forward does not stand: no exit 0");
-            assert_eq!(err.to_string(), text, "the message is unchanged");
-            assert_eq!(
-                crate::error::ErrorContract::Write.exit_code(&anyhow::Error::from(err)),
-                crate::error::EXIT_ERROR,
-                "the exit it had before item 33"
-            );
-        }
-
-        /// The Compact arm routes step 3's failure through
-        /// `compact_step3_outcome`, propagating its `Err` with `?`.
-        #[test]
-        fn the_compact_arm_routes_step_3_through_the_outcome() {
-            const SRC: &str = include_str!("volume.rs");
-            let start = SRC.find("VolumeCommands::Compact {\n").unwrap();
-            let arm = &SRC[start..start + SRC[start..].find("VolumeCommands::Deposit").unwrap()];
-            assert!(
-                arm.contains(
-                    "match recovery::compact_finish(conn, config, label, *force || yes) {"
-                ),
-                "{arm}"
-            );
-            assert!(
-                arm.contains("compact_step3_outcome(label, dest_label, e)?"),
-                "{arm}"
-            );
         }
     }
 
@@ -8610,374 +7960,6 @@ mod tests {
             "the finding names the fault: {finding}"
         );
         assert_eq!(rows[1].finding, None);
-    }
-
-    /// Issue #146: `volume compact`'s destination-label prompt had no
-    /// terminal check, so a non-interactive run blocked forever on a handle
-    /// nobody would ever write to — the issue #33 failure shape ADR-0008
-    /// names by name. Issue #358: `--to` then skipped the prompt — and with
-    /// it the only pause in the flow — so on its one drive step 2 wrote to
-    /// the source tape still loaded. Every test here injects both the TTY
-    /// answer and the read; the real stdin is never touched, exactly as
-    /// `cli::consent`'s own tests avoid the ambient terminal.
-    mod compact_destination {
-        use super::*;
-        use std::cell::Cell;
-
-        const SRC: &str = "L6-SRC";
-        const DEV: &str = "/nonexistent/tapectl-compact-nst";
-
-        /// U1: under `--json` the compact progress lines go to stderr so
-        /// stdout keeps to the one document; in text mode they stay on stdout.
-        #[test]
-        fn compact_progress_goes_to_stderr_under_json() {
-            let (mut out, mut err) = (Vec::new(), Vec::new());
-            compact_say_to(true, "  Write completed", &mut out, &mut err);
-            assert!(out.is_empty(), "stdout must stay empty under --json");
-            assert_eq!(err, b"  Write completed\n");
-            // Positive control: text mode is unchanged, on stdout.
-            let (mut out, mut err) = (Vec::new(), Vec::new());
-            compact_say_to(false, "  Write completed", &mut out, &mut err);
-            assert_eq!(out, b"  Write completed\n");
-            assert!(err.is_empty());
-        }
-
-        /// U1: the swap prompts are said through the caller's `say`, which
-        /// is what routes them to stderr under `--json`.
-        #[test]
-        fn swap_prompts_are_said_not_printed() {
-            let mut said = Vec::new();
-            swap_to_destination_with(
-                Some("L6-DST"),
-                SRC,
-                DEV,
-                true,
-                &mut |l| said.push(l.to_string()),
-                || Ok("\n".to_string()),
-            )
-            .unwrap();
-            assert_eq!(said.len(), 1);
-            assert!(said[0].starts_with("\nUnload \"L6-SRC\""));
-            let mut said = Vec::new();
-            swap_to_destination_with(
-                None,
-                SRC,
-                DEV,
-                true,
-                &mut |l| said.push(l.to_string()),
-                || Ok("L6-DST\n".to_string()),
-            )
-            .unwrap();
-            assert!(said[0].contains("enter its volume label:"));
-        }
-
-        /// Issue #358, the crux: `--to` names the destination, it does not
-        /// skip the swap. One `--device` serves both steps, so the flow must
-        /// stop for the operator to unload the source and load the
-        /// destination — with `--to` exactly as without it.
-        #[test]
-        fn to_still_pauses_for_the_cartridge_swap() {
-            let read = Cell::new(false);
-            let label =
-                swap_to_destination_with(Some("L6-DST"), SRC, DEV, true, &mut |_| {}, || {
-                    read.set(true);
-                    Ok("\n".to_string())
-                })
-                .unwrap();
-            assert_eq!(label, "L6-DST");
-            assert!(
-                read.get(),
-                "the flow must wait for the operator to swap cartridges, --to or not"
-            );
-        }
-
-        /// Ctrl-D at the swap prompt is not "I swapped": nothing is written,
-        /// and the refusal says how to finish later from the staged slices.
-        #[test]
-        fn end_of_input_at_the_swap_prompt_stops_before_writing() {
-            let err = swap_to_destination_with(Some("L6-DST"), SRC, DEV, true, &mut |_| {}, || {
-                Ok(String::new())
-            })
-            .expect_err("no answer is not a confirmed swap");
-            let msg = err.to_string();
-            assert!(msg.contains("volume compact-write --to L6-DST"), "{msg}");
-        }
-
-        /// Never reached through `run` (the up-front refusal comes first),
-        /// but the rule is absolute: a non-terminal is never read.
-        #[test]
-        fn non_tty_never_reads_stdin_at_the_swap() {
-            for to in [None, Some("L6-DST")] {
-                let err = swap_to_destination_with(to, SRC, DEV, false, &mut |_| {}, || {
-                    panic!("must never attempt to read stdin when non-TTY")
-                });
-                assert!(err.is_err(), "{to:?}");
-            }
-        }
-
-        /// Issue #358: with no terminal nobody can swap cartridges, so the
-        /// whole command is refused BEFORE step 1 — not after a multi-hour
-        /// read — naming the three separate steps that do work unattended.
-        #[test]
-        fn non_tty_refuses_before_step_1_naming_the_three_step_recipe() {
-            for (to, dest) in [(Some("L6-DST"), "L6-DST"), (None, "<DEST>")] {
-                let err = refuse_unattended_compact(false, SRC, to)
-                    .expect_err("no terminal, nobody to swap cartridges");
-                let msg = err.to_string();
-                assert!(msg.contains("refused"), "{msg}");
-                assert!(msg.contains("terminal"), "{msg}");
-                for step in [
-                    format!("tapectl volume compact-read {SRC}"),
-                    format!("tapectl volume compact-write --to {dest}"),
-                    format!("tapectl volume compact-finish {SRC}"),
-                ] {
-                    assert!(msg.contains(&step), "missing `{step}`: {msg}");
-                }
-            }
-        }
-
-        #[test]
-        fn a_tty_is_not_refused_up_front() {
-            assert_eq!(
-                refuse_unattended_compact(true, SRC, Some(" L6-DST\n")).unwrap(),
-                Some("L6-DST".to_string()),
-                "--to is trimmed"
-            );
-            assert_eq!(refuse_unattended_compact(true, SRC, None).unwrap(), None);
-        }
-
-        /// An empty `--to` is a mistake, not a request to prompt — and it is
-        /// caught before step 1 now, not after the read.
-        #[test]
-        fn an_empty_to_is_rejected_before_step_1() {
-            for is_tty in [true, false] {
-                let err = refuse_unattended_compact(is_tty, SRC, Some("   "))
-                    .expect_err("an empty --to is a mistake");
-                assert!(err.to_string().contains("--to"), "{err}");
-            }
-        }
-
-        /// Without `--to` the one prompt is still both the swap and the
-        /// label, and it names the source to unload.
-        #[test]
-        fn a_tty_without_to_prompts_and_trims_the_answer() {
-            let label = swap_to_destination_with(None, SRC, DEV, true, &mut |_| {}, || {
-                Ok("  L6-DST \n".to_string())
-            })
-            .unwrap();
-            assert_eq!(label, "L6-DST");
-        }
-
-        /// A bare Enter is not a destination. It used to be caught after
-        /// the read; it still is.
-        #[test]
-        fn an_empty_answer_on_a_tty_is_refused() {
-            assert!(
-                swap_to_destination_with(
-                    None,
-                    SRC,
-                    DEV,
-                    true,
-                    &mut |_| {},
-                    || Ok("\n".to_string())
-                )
-                .is_err()
-            );
-        }
-
-        /// Through the real command arm: `volume compact --to` with no
-        /// terminal (every test build — `stdin_is_terminal` is false under
-        /// `cfg(test)`) refuses before step 1 touches the drive: no MAM
-        /// read is journalled and no contact is recorded. Until #358 this
-        /// read the whole source volume and then failed at File 0 of the
-        /// source tape still loaded.
-        #[test]
-        fn volume_compact_to_without_a_terminal_refuses_before_touching_the_drive() {
-            let conn = crate::db::open_memory().unwrap();
-            let tmp = tempfile::TempDir::new().unwrap();
-            let paths = TapectlPaths::new(tmp.path().join("home"));
-            let mut config = Config::default();
-            config.backends.lto.push(crate::config::LtoBackendConfig {
-                name: "lto0".into(),
-                device_tape: DEV.into(),
-                device_sg: "/nonexistent/tapectl-compact-sg".into(),
-                generation: "LTO-6".into(),
-                capacity_override: None,
-                fill_ceiling: 1.0,
-                enospc_buffer: "0".into(),
-                post_warning_bytes: None,
-            });
-            let cmd = VolumeCommands::Compact {
-                label: SRC.into(),
-                to: Some("L6-DST".into()),
-                device: Some(DEV.into()),
-                allow_missing_escrow: false,
-                prewrite_hash: false,
-                fill_ceiling: None,
-                full_confirm: false,
-                force: true,
-            };
-            let err = run(
-                &conn,
-                &paths,
-                &config,
-                &cmd,
-                Globals {
-                    yes: true,
-                    ..Globals::default()
-                },
-            )
-            .expect_err("no terminal: nobody can swap the cartridges");
-            let msg = err.to_string();
-            assert!(
-                msg.contains("tapectl volume compact-read L6-SRC"),
-                "the refusal names the unattended recipe: {msg}"
-            );
-            let touched: i64 = conn
-                .query_row(
-                    "SELECT (SELECT COUNT(*) FROM mam_journal)
-                          + (SELECT COUNT(*) FROM cartridge_contacts)",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(touched, 0, "refused before step 1 read anything");
-        }
-
-        /// The code of `src` with comment lines dropped and every string
-        /// literal's contents blanked, so a word in a message or a doc is
-        /// neither a call nor a use of `to`.
-        fn code_only(src: &str) -> String {
-            let mut out = String::new();
-            for line in src.lines().filter(|l| !l.trim_start().starts_with("//")) {
-                let (mut in_str, mut escaped) = (false, false);
-                for c in line.chars() {
-                    if in_str {
-                        match (escaped, c) {
-                            (true, _) => escaped = false,
-                            (false, '\\') => escaped = true,
-                            (false, '"') => {
-                                in_str = false;
-                                out.push('"');
-                            }
-                            _ => {}
-                        }
-                    } else {
-                        in_str = c == '"';
-                        out.push(c);
-                    }
-                }
-                out.push('\n');
-            }
-            out
-        }
-
-        /// Where `run`'s Compact arm takes the swap, or why it does not take
-        /// it unconditionally.
-        fn swap_is_unconditional(arm: &str) -> std::result::Result<(), String> {
-            let code = code_only(arm);
-            const SWAP: &str = "swap_to_destination(";
-            if code.matches(SWAP).count() != 1 {
-                return Err(format!(
-                    "{} swap calls, not one",
-                    code.matches(SWAP).count()
-                ));
-            }
-            // At the arm's own statement level (12 spaces), so it sits in no
-            // `if`, `match` arm or closure — and fed `--to` itself.
-            let stmt =
-                "            let dest_label = swap_to_destination(to.as_deref(), label, &device, json_output)?;";
-            if !code.lines().any(|l| l == stmt) {
-                return Err("the swap is not an unconditional statement of the arm".into());
-            }
-            let (read, swap, write) = (
-                code.find("recovery::compact_read(").ok_or("no step 1")?,
-                code.find(SWAP).unwrap(),
-                code.find("recovery::compact_write(").ok_or("no step 2")?,
-            );
-            if !(read < swap && swap < write) {
-                return Err("the swap is not between step 1's read and step 2's write".into());
-            }
-            // `to` is bound, checked once before step 1, and handed to the
-            // swap — any other use is a decision taken on it.
-            let uses = code
-                .match_indices("to")
-                .filter(|(i, _)| {
-                    let ident = |c: char| c.is_alphanumeric() || c == '_';
-                    !code[..*i].ends_with(ident) && !code[i + 2..].starts_with(ident)
-                })
-                .count();
-            if uses != 4 {
-                return Err(format!(
-                    "`to` appears {uses} times: the binding, `let to =`, the pre-step-1 \
-                     check and the swap make 4"
-                ));
-            }
-            Ok(())
-        }
-
-        /// Issue #358's review: the pause with `--to` is proved above only at
-        /// function level (`swap_to_destination_with`), and a test through
-        /// `run` cannot reach it — under `cfg(test)` stdin is never a
-        /// terminal, so `run` refuses before step 1. So nothing pinned that
-        /// `run` still routes `--to` THROUGH the swap: a short-circuit there
-        /// (`match to { Some(t) => t, None => swap_to_destination(..)? }`),
-        /// the exact regression #358 fixed, would have left every test green.
-        /// Pinned by source, with the checker's own negative controls.
-        #[test]
-        fn run_routes_to_through_the_swap_unconditionally() {
-            let src = include_str!("volume.rs");
-            assert!(src.contains("#[cfg(test)]\nmod tests"));
-            let prod = crate::source_walk::production_text(src);
-            let start = prod
-                .find("        VolumeCommands::Compact {")
-                .expect("run's Compact arm");
-            let end = start
-                + prod[start..]
-                    .find("\n        VolumeCommands::Deposit {")
-                    .expect("the arm after it");
-            let arm = &prod[start..end];
-            assert!(
-                arm.contains("refuse_unattended_compact("),
-                "positive control: the slice is the real arm"
-            );
-            assert_eq!(swap_is_unconditional(arm), Ok(()));
-
-            // The fixed arm, reduced to the lines the checker reads, and
-            // three ways back to the bug.
-            let good = "        VolumeCommands::Compact {\n            to,\n        } => {\n            \
-                        let to = refuse_unattended_compact(tty, label, to.as_deref())?;\n            \
-                        let report = recovery::compact_read(conn)?;\n            \
-                        let dest_label = swap_to_destination(to.as_deref(), label, &device, json_output)?;\n            \
-                        recovery::compact_write(conn, &dest_label)?;\n        }\n";
-            assert_eq!(swap_is_unconditional(good), Ok(()), "calibration");
-            for (shape, bad) in [
-                (
-                    "a match that skips the swap for --to",
-                    good.replace(
-                        "            let dest_label = swap_to_destination(to.as_deref(), label, &device, json_output)?;",
-                        "            let dest_label = match to {\n                Some(t) => t,\n                \
-                         None => swap_to_destination(to.as_deref(), label, &device, json_output)?,\n            };",
-                    ),
-                ),
-                (
-                    "an early return when --to is given",
-                    good.replace(
-                        "            let report",
-                        "            if to.is_some() {\n                return Ok(());\n            }\n            let report",
-                    ),
-                ),
-                (
-                    "the swap after the write",
-                    good.replace(
-                        "            let dest_label = swap_to_destination(to.as_deref(), label, &device, json_output)?;\n",
-                        "",
-                    ) + "            let dest_label = swap_to_destination(to.as_deref(), label, &device, json_output)?;\n",
-                ),
-            ] {
-                assert!(swap_is_unconditional(&bad).is_err(), "not rejected: {shape}");
-            }
-        }
     }
 
     /// `volume deposit` validation (issue #73 / ADR-0006). These are the
@@ -9446,7 +8428,7 @@ mod tests {
         }
     }
 
-    /// ADR-0012, 2026-10-07 item 20 (issue #408): the four volume
+    /// ADR-0012, 2026-10-07 item 20 (issue #408): the volume
     /// subcommands that write share the write family's exit table.
     #[test]
     fn the_volume_writes_take_the_write_family_contract() {
@@ -9475,24 +8457,6 @@ mod tests {
                 full_confirm: false,
                 keep_staging: false,
                 move_to: None,
-            },
-            VolumeCommands::CompactWrite {
-                destination: "L".into(),
-                device: None,
-                allow_missing_escrow: false,
-                prewrite_hash: false,
-                fill_ceiling: None,
-                full_confirm: false,
-            },
-            VolumeCommands::Compact {
-                label: "S".into(),
-                to: None,
-                device: None,
-                allow_missing_escrow: false,
-                prewrite_hash: false,
-                fill_ceiling: None,
-                full_confirm: false,
-                force: false,
             },
         ] {
             assert_eq!(

@@ -6,6 +6,7 @@ pub mod heir_age;
 pub mod identity;
 pub mod keys;
 pub mod recipient;
+pub(crate) mod sealing;
 
 /// The most bytes an age header and its 16-byte payload nonce may take in
 /// anything tapectl writes (ADR-0012 item 336, step 2b): 64 KiB.
