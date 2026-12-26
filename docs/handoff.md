@@ -1,7 +1,7 @@
 # Handoff: tapectl 2.5.0 on home2, and what only you can do
 
-> **Wait for the tag.** These steps are for `v2.5.0`, which is not tagged yet. Until the
-> coordinator tags it and says so, do not run them on home2. On 2026-12-07 the CTO required
+> **Only from the tag, and only once the hold is lifted.** These steps are for `v2.5.0`:
+> `git describe --tags` must read `v2.5.0`. On 2026-12-07 the CTO required
 > everything tapectl writes to be post-quantum (ADR-0012 items 336 and 337): that is 2.2.0. On
 > 2026-12-08 the CTO put the fixes of the review of 2.2.0 ahead of home2 (item 339): that is
 > 2.3.0. On 2026-12-09 the CTO put the fixes of the review of 2.3.0 ahead of home2 too (item
