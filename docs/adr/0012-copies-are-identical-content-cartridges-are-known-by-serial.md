@@ -6120,6 +6120,8 @@ clean (one medium, the rest low or nit). The coordinator put six questions to th
        on the development machine at 881e0b1a, whose program is the same: 6,084 passed; 5 tests with a
        stand-in `rm` failed only under that shell's `rm` wrapper, and pass in CI. On mhvtl: the gate 85
        of 85 (run-20261225-235707), first-run re-entry 35 checks, the upgrade from v2.4.0 30, the
-       lifecycle suite 453 passed, 17 skipped, 0 failed, all GREEN. The recorded pair was written at
-       881e0b1a. Each new test was seen to fail on the code before its fix. Not yet run: the
+       lifecycle suite 453 passed, 17 skipped, 0 failed, all GREEN. In the Ubuntu 26.04 container as uid
+       1000, with the real age: 468 passed, 0 failed (heir_restore 291, heir_restore_s6 123,
+       file1_as_written 20, heir_orphans 4, the recorded tapes 8, 12 and 10). The recorded pair was
+       written at 881e0b1a. Each new test was seen to fail on the code before its fix. Not yet run: the
        real-drive test of Q2.
