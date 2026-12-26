@@ -6123,5 +6123,6 @@ clean (one medium, the rest low or nit). The coordinator put six questions to th
        lifecycle suite 453 passed, 17 skipped, 0 failed, all GREEN. In the Ubuntu 26.04 container as uid
        1000, with the real age: 468 passed, 0 failed (heir_restore 291, heir_restore_s6 123,
        file1_as_written 20, heir_orphans 4, the recorded tapes 8, 12 and 10). The recorded pair was
-       written at 881e0b1a. Each new test was seen to fail on the code before its fix. Not yet run: the
-       real-drive test of Q2.
+       written at 881e0b1a. Each new test was seen to fail on the code before its fix. **Q2's
+       real-drive test:** at 03d453cf, 2026-12-26, a static release build on home2's drive: 53 of 53
+       (`docs/runs/2026-12-26-2.5.0-real-drive.md`).
