@@ -6838,6 +6838,8 @@ fn a_signal_at_the_prompt_or_mid_slice_leaves_no_work_directory_and_no_partial_f
                 );
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
+            let at = if mid { "mid-slice" } else { "at the prompt" };
+            r.in_case(&format!("SIG{sig} {at}"));
             r.send(sig, false);
             if mid {
                 held.release(&h);
@@ -6848,6 +6850,41 @@ fn a_signal_at_the_prompt_or_mid_slice_leaves_no_work_directory_and_no_partial_f
             assert!(no_work_dir_in(&dest), "{what}");
             assert!(!dest.join(LARGE).exists(), "no partial file: {what}");
         }
+    }
+}
+
+/// A run that does not end names its case and its signals, and shows what the
+/// script is doing (#646: a hang once seen in CI said none of these). A stopped
+/// script stands for the hang.
+#[test]
+fn a_run_that_does_not_end_says_which_case_and_what_it_was_doing() {
+    let t = span3();
+    let h = Heir::of_series(&[&t[0], &t[1], &t[2]]);
+    let dest = h.dest("out");
+    let ka = key(&h, Who::TenantA);
+    let args = restore_all(&ka, &dest);
+    let mut r = h.spawn(&args, &[]);
+    r.wait_for(heir::PROMPT, 1, 60);
+    r.in_case("a stop at the prompt");
+    r.signal("STOP");
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        r.finish_within(std::time::Duration::from_secs(1))
+    }));
+    let _ = r.child.wait();
+    let said = match ended {
+        Ok(o) => panic!("the stopped run ended: {}", o.all()),
+        Err(e) => *e.downcast::<String>().expect("a formatted panic"),
+    };
+    for want in [
+        "case: a stop at the prompt",
+        "sent SIGSTOP ",
+        "RESTORE.sh --restore",
+        "State:\tT (stopped)",
+        "SigIgn:",
+        "wchan: ",
+        heir::PROMPT,
+    ] {
+        assert!(said.contains(want), "no {want:?} in: {said}");
     }
 }
 

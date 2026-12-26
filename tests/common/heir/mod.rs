@@ -1259,9 +1259,17 @@ pub struct Running {
     stdin: Option<std::process::ChildStdin>,
     out_path: PathBuf,
     asked: usize,
+    /// What the test is doing in this run, for [`Running::finish`]'s panic.
+    case: String,
+    /// Each signal sent to the script, and when.
+    sent: std::cell::RefCell<Vec<(String, std::time::Instant)>>,
 }
 
 impl Running {
+    /// Name the case, so that a run that never ends says which one it was.
+    pub fn in_case(&mut self, case: &str) {
+        self.case = case.to_string();
+    }
     /// Everything it has said so far, both streams.
     pub fn text(&self) -> String {
         fs::read_to_string(&self.out_path).unwrap_or_default()
@@ -1330,6 +1338,7 @@ impl Running {
     }
     /// Send `kill -SIG` to the script alone.
     pub fn signal(&self, sig: &str) {
+        self.note_sent(sig);
         let st = Command::new("kill")
             .args([format!("-{sig}"), self.child.id().to_string()])
             .status()
@@ -1340,6 +1349,7 @@ impl Running {
     /// sends Ctrl-C (a run from [`Heir::spawn_group`] only: any other shares
     /// the test's group).
     pub fn signal_group(&self, sig: &str) {
+        self.note_sent(sig);
         let st = Command::new("kill")
             .args([
                 format!("-{sig}"),
@@ -1350,9 +1360,50 @@ impl Running {
             .unwrap();
         assert!(st.success(), "kill -{sig} -- -pgid");
     }
+    fn note_sent(&self, sig: &str) {
+        self.sent
+            .borrow_mut()
+            .push((format!("SIG{sig}"), std::time::Instant::now()));
+    }
+    /// What a run that does not end is doing (#646): the case, the signals it
+    /// was sent, and each process of its tree with its signal masks and what it
+    /// waits for. Read BEFORE the script is killed.
+    fn why_still_running(&self) -> String {
+        let mut said = format!("case: {}\n", self.case);
+        for (sig, at) in self.sent.borrow().iter() {
+            said += &format!("sent {sig} {:.1} s ago\n", at.elapsed().as_secs_f32());
+        }
+        let mut todo = vec![self.child.id().to_string()];
+        while let Some(pid) = todo.pop() {
+            let read = |f: &str| fs::read(format!("/proc/{pid}/{f}")).unwrap_or_default();
+            let text = |f: &str| String::from_utf8_lossy(&read(f)).replace('\0', " ");
+            said += &format!("--- {pid}: {}\n", text("cmdline").trim());
+            for line in text("status").lines() {
+                if [
+                    "State:", "SigPnd:", "ShdPnd:", "SigBlk:", "SigIgn:", "SigCgt:",
+                ]
+                .iter()
+                .any(|k| line.starts_with(k))
+                {
+                    said += &format!("{line}\n");
+                }
+            }
+            said += &format!("wchan: {}\n", text("wchan"));
+            todo.extend(
+                text(&format!("task/{pid}/children"))
+                    .split_whitespace()
+                    .map(String::from),
+            );
+        }
+        said
+    }
     /// Wait for the end (at most 60 s) and return what it said.
     pub fn finish(&mut self) -> Out {
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        self.finish_within(std::time::Duration::from_secs(60))
+    }
+    /// [`Running::finish`] with a limit of the caller's.
+    pub fn finish_within(&mut self, limit: std::time::Duration) -> Out {
+        let until = std::time::Instant::now() + limit;
         loop {
             if let Some(code) = self.try_wait() {
                 return Out {
@@ -1362,8 +1413,9 @@ impl Running {
                 };
             }
             if std::time::Instant::now() > until {
+                let why = self.why_still_running();
                 let _ = self.child.kill();
-                panic!("still running:\n{}", self.text());
+                panic!("still running after {limit:?}:\n{why}{}", self.text());
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -1576,6 +1628,8 @@ impl Heir {
             stdin,
             out_path,
             asked: 0,
+            case: "not named".into(),
+            sent: Default::default(),
         }
     }
 
