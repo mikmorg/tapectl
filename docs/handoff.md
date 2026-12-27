@@ -97,18 +97,19 @@ them.
 
 | | Step | Who |
 |---|---|---|
-| 1 | Tag `v2.6.0`, on the owner's word, once the whole proof of `docs/design/v2.6-install-plan.md` (section 11) has passed; the release carries the package, the tarball and the static program, listed in one `SHA256SUMS`. (`v2.5.0` was tagged on 2026-12-26 and its fresh start on home2 stopped before `init`, item 372; `v2.4.0` was tagged on 2026-12-10 and is never installed, items 343 and 346; `v2.3.0` was tagged on 2026-12-09 and is never installed, item 341; `v2.2.0` was tagged on 2026-12-08 and is never installed, item 339; `v2.1.1` was tagged on 2026-12-07 and is never installed, item 336; `v2.1.0` on 2026-12-01, item 328; `v2.0.0` on 2026-11-30, item 322) | the coordinator |
+| 1 | Tag `v2.6.0`, on the owner's word, once the whole proof of `docs/design/v2.6-install-plan.md` (section 11) has passed; the release carries the package and the tarball, each with its own `.sha256`, and the static program with its one-line `SHA256SUMS`. (`v2.5.0` was tagged on 2026-12-26 and its fresh start on home2 stopped before `init`, item 372; `v2.4.0` was tagged on 2026-12-10 and is never installed, items 343 and 346; `v2.3.0` was tagged on 2026-12-09 and is never installed, item 341; `v2.2.0` was tagged on 2026-12-08 and is never installed, item 339; `v2.1.1` was tagged on 2026-12-07 and is never installed, item 336; `v2.1.0` on 2026-12-01, item 328; `v2.0.0` on 2026-11-30, item 322) | the coordinator |
 | 2 | The fresh start on home2: the package, `tapectl setup --system`, the rehearsal | **you** (sudo, the escrow paper, the cartridges) |
 | 3 | Erase L6-0001 with the typed label and write copy 1 at real scale; copy 2 on L6-0002 only once copy 1 has passed part 1 of the drill | **you** |
 | 4 | The drill: a second person restores from the paper alone, copy 1 whole, then a part of copy 2, against written pass criteria; record it | **you, and someone who is not you** |
 | 5 | The verdict: a pass makes the cartridges production and ends the on-tape authorization (item 268) | the CTO |
 
+<!-- 2.6.0-check: row 1, before the tag: whether the candidate is proven on home2's real drive first, as item 371 Q2 did for 2.5.0, is the owner's to rule (docs/design/v2.6-install-plan.md section 12); the row follows the ruling -->
+
 ## Before you start
 
-- **Work inside tmux, on home2.** The program comes from the release page, not from a
-  checkout. A checkout of `v2.6.0` is needed for one file, the answers file
-  `contrib/hosts/home2.toml`: `git fetch --tags && git checkout v2.6.0`; `git describe --tags`
-  must read `v2.6.0`.
+- **Work inside tmux, on home2.** Everything comes from the release page: the package carries
+  the program and home2's answers file, `/usr/share/doc/tapectl/examples/hosts/home2.toml`.
+  No checkout is needed on home2.
 - **A new escrow paper.** The old escrow identity is X25519, and 2.2.0 and later write to none
   (item 336): step 5 of the setup mints a NEW post-quantum escrow, because you pass
   `--mint-escrow` (below). `home2.toml` names no escrow key, and an answers file cannot carry
@@ -143,23 +144,26 @@ them.
 In this order. Never run the setup under `script` or `tee`: when its step 5 mints an escrow
 identity, the secret prints there once.
 
-1. **Clear what the stopped 2.5.0 start left.** It installed the 2.5.0 program into
-   `/usr/local/bin` and made the service user, and went no further. The package refuses to
-   install beside a script-made program, wrapper or unit, so look, then remove:
+1. **Clear what the stopped 2.5.0 start left.** home2 has, of tapectl, exactly this: the
+   2.5.0 program in `/usr/local/bin/tapectl`; the pointer `/etc/tapectl/home`, in an
+   `/etc/tapectl` that is root's; the sudoers rule `/etc/sudoers.d/tapectl-operator`; and the
+   service user `tapectl`, whose home is on the encrypted volume. It has no unit, no rule in
+   `/etc/tmpfiles.d` and no wrapper. The package refuses to install beside the old program,
+   so look, then remove that one file:
 
    ```bash
    pgrep -a -u tapectl                                   # nothing may be running
    ls /etc/systemd/system/ | grep '^tapectl-'            # nothing may be listed
-   ls -l /usr/local/bin/tapectl* /etc/tmpfiles.d/tapectl.conf /etc/tapectl/home
-   sudo rm -f /usr/local/bin/tapectl /usr/local/bin/tapectl-op
-   sudo rm -f /etc/tmpfiles.d/tapectl.conf /etc/tapectl/home
+   ls -d /usr/local/bin/tapectl-op /usr/local/lib/tapectl /etc/tmpfiles.d/tapectl.conf   # none may exist
+   sudo rm -f /usr/local/bin/tapectl
    ```
 
-   A unit that is still listed is taken off as [install.md](install.md) §10, "A host the old
-   script installed", says. A `tapectl-1.9.2` kept in `/usr/local/bin` for the old tapes may
-   stay: the package looks for the two names above only. The old rule in `/etc/tmpfiles.d`
-   would override the package's own, and the old pointer `/etc/tapectl/home` names a home that
-   no longer exists. The service user stays: the package finds it and leaves it as it is.
+   If one of the names that may not exist does, take it off as [install.md](install.md) §10,
+   "A host the old script installed", says: the package refuses beside each of them. A
+   `tapectl-1.9.2` kept in `/usr/local/bin` for the old tapes may stay. Leave the pointer, the
+   sudoers rule and `/etc/tapectl` as they are: step 1 of the setup names each and removes or
+   corrects it after a yes (step 6 below). The service user stays: the package finds it and
+   leaves it as it is, its home too.
 2. **Check the host's tar** (items 274, 275). home2's own tar is GNU tar 1.30, below the
    writer's floor of 1.35 built with ACL support, and the package carries no tar. The upstream
    1.35 was built into `/usr/local` on this host, leaving `/bin/tar` alone:
@@ -203,15 +207,15 @@ identity, the secret prints there once.
    sudo find "$D" -name .tapectl-unit.toml -delete
    ```
 
-5. **Install the package.** Download it and the release's `SHA256SUMS`, check it, and install
+5. **Install the package.** Download it and its `.sha256`, check it, and install
    it ([install.md](install.md) §2 says what installing does: no question, no tape, no timer
    enabled):
 
    ```bash
    U=https://github.com/mikmorg/tapectl/releases/download/v2.6.0
    curl -fLO "$U/tapectl_2.6.0_amd64.deb"
-   curl -fLO "$U/SHA256SUMS"
-   sha256sum -c --ignore-missing SHA256SUMS     # tapectl_2.6.0_amd64.deb: OK
+   curl -fLO "$U/tapectl_2.6.0_amd64.deb.sha256"
+   sha256sum -c tapectl_2.6.0_amd64.deb.sha256  # tapectl_2.6.0_amd64.deb: OK
    sudo apt install ./tapectl_2.6.0_amd64.deb
    tapectl --version                            # tapectl 2.6.0 (v2.6.0, <date>)
    ```
@@ -219,11 +223,10 @@ identity, the secret prints there once.
    The program is the release's static build, the one CI proved to run without AVX (ADR-0012
    item 339): no compiler and no build on home2. The install ends with
    `next: tapectl setup --system`.
-6. **Set the host up.** As yourself, never as root, in the `v2.6.0` checkout, with the paper
-   ready:
+6. **Set the host up.** As yourself, never as root, with the paper ready:
 
    ```bash
-   tapectl setup --system --answers contrib/hosts/home2.toml --mint-escrow
+   tapectl setup --system --answers /usr/share/doc/tapectl/examples/hosts/home2.toml --mint-escrow
    ```
 
    It shows each root command before it runs it, and each step asks once before its first.
@@ -231,7 +234,10 @@ identity, the secret prints there once.
 
    - **step 1** checks what the package made, adds your login to `tapectl-ops`, and installs
      the operators' sudo rule, `/etc/sudoers.d/tapectl-ops`: the verify that follows a
-     days-long write must not wait at a password prompt;
+     days-long write must not wait at a password prompt. It also names the three things the
+     older installs left, and puts each right after a yes: it removes the pointer
+     `/etc/tapectl/home` and the older, wider rule `/etc/sudoers.d/tapectl-operator`, and
+     corrects the root-owned `/etc/tapectl`. Say yes to each;
    - **step 2** checks the tar against the floor and proves an ACL through it, and checks the
      package's age;
    - **step 3** makes the four folders named above, the service user's, and writes
@@ -255,24 +261,25 @@ identity, the secret prints there once.
      `status`;
    - **step 12** offers the rehearsal on the test cartridge EW7VWMVKF6. Load it now, say yes,
      and type its serial. It runs `tapectl rehearse`, which stops the drive-poll timer for its
-     length, refuses a cartridge the catalog knows, and records a green run in the state
-     folder. Take the cartridge out when it is done (`tapectl-op drive eject`): a drive poll
+     length, checks the serial you typed against the cartridge's chip, refuses a cartridge
+     the catalog knows, and records a green run in the state folder. Its throwaway homes go
+     to `/srv/acache/tapectl/rehearsal`, which `home2.toml` names (`rehearse-work`). Take the cartridge out when it is done (`tapectl-op drive eject`): a drive poll
      with it loaded records it in the production catalog, and no rehearsal takes it after that;
    - **step 13** prints the first tape's commands. They are the ones below.
 
-   <!-- 2.6.0-check: each bullet against the built setup run with contrib/hosts/home2.toml: that the file names no escrow key and no collection, sets operator-sudo, the four folders and the tar; where step 9 puts the kit on home2 (/var is nearly full there, and the plan names no other folder); and how the rehearsal's work folder /srv/acache/tapectl/rehearsal reaches step 12 (the plan names no setup flag for it) -->
+   <!-- 2.6.0-check: each bullet against the built setup run with the packaged home2.toml: that the file names no escrow key, no collection and no kit-out, and sets operator-sudo, the four folders, rehearse-work and the tar -->
 
    A step that stops says why. Run the same command again: a step that is done is skipped.
    The host remembers its answers file (the path goes into `/etc/default/tapectl`), and a
-   later run of the setup without `--answers` is refused and names it: keep the checkout
-   where it is. To run the rehearsal later, or again:
+   later run of the setup without `--answers` is refused and names it. To run the rehearsal
+   later, or again (it uses the work folder the setup recorded):
 
    ```bash
-   tapectl rehearse --device /dev/tape/by-id/scsi-HUJ808A5L4-nst --work /srv/acache/tapectl/rehearsal
+   tapectl rehearse --device /dev/tape/by-id/scsi-HUJ808A5L4-nst
    ```
 
-   Until this build has a green rehearsal on home2, `tapectl-op status` and `tapectl-op audit`
-   say so; nothing else stops a write. **Do not write a tape before it is green.** Then log
+   Until this build has a green rehearsal on home2, `tapectl-op status` says so (`audit` does
+   not); nothing else stops a write. **Do not write a tape before it is green.** Then log
    out and in again (your new group), and look:
 
    ```bash
@@ -282,7 +289,7 @@ identity, the secret prints there once.
    tapectl-op location list                 # home2-rack and offsite
    tapectl-op config get post_warning_bytes # "99008M"
    tapectl status                           # as a member of tapectl-ops, without sudo
-   sudo rm -f /etc/sudoers.d/tapectl-operator   # the older, wider rule of the 1.x installs; step 1's replaces it
+   ls /etc/tapectl/home /etc/sudoers.d/tapectl-operator   # both gone: step 1 removed them
    ```
 
 7. **Register keepsake.** The setup made the tenants and not the collection, and a
@@ -428,7 +435,7 @@ ruling of 2026-12-25).
    item 339; the release builds up to 2.2.0 died on a CPU without AVX, home2's Westmere
    included). So no second build is added to the kit with `--static-binary`.
 
-   <!-- 2.6.0-check: the name the kit gives the program it carries (tapectl-2.6.0, or the release asset's name), that a by-hand `key escrow-kit` finds the package's age in /usr/lib/tapectl without --age-dir, and that COVER.txt names that file -->
+   <!-- 2.6.0-check: the name the kit gives the program it carries (tapectl-2.6.0, or the release asset's name), and that COVER.txt names that file -->
 
    The kit's folder is the service user's and readable by `tapectl-ops`. Print the new
    `/var/cache/tapectl/heir-kit/COVER.txt` and replace the one in each envelope, with the new
@@ -614,7 +621,7 @@ step 5 excepted) for the run record.
 | Hardware facts from the first LTO-6 session | `docs/lto6-session-journal-2026-09-10.md` |
 | The forensics record: every contact sweeps and journals verbatim | ADR-0013 and its amendments |
 | The install procedure | [install.md](install.md); its design, `docs/design/v2.6-install-plan.md` |
-| home2's answers for the setup | `contrib/hosts/home2.toml` |
+| home2's answers for the setup | `/usr/share/doc/tapectl/examples/hosts/home2.toml` on the host; `contrib/hosts/home2.toml` in the repository |
 | What each 1.x run did on home2 | `docs/runs/` |
 
 ## Hazards to keep in mind
