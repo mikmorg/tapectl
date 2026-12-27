@@ -10,8 +10,9 @@ catalog or tape of tapectl 1.x (a 1.x catalog is refused by name, and a 1.x tape
 with tapectl 1.9.2 or the `RESTORE.sh` on the tape itself). Run `tapectl setup` on a
 machine, or a home, that has never had one.
 
-A host run by a dedicated service user (the layout home2 uses) is installed by
-`scripts/first-run.sh` instead: see [Installing tapectl](install.md).
+A host run by a dedicated service user (the layout home2 uses) is installed from the
+release's package and set up with `tapectl setup --system` instead: see
+[Installing tapectl](install.md).
 
 ## 1. Install
 
@@ -95,7 +96,8 @@ what it is about to do, then what it did. In order: where the catalog lives
 (`~/.tapectl`); a staging directory, on a big disk that is not the one your data is
 on; the drive, found under `/dev/tape/by-id/` (only its identity is read; the tape is
 never opened); your keys and the **escrow identity**, whose secret is shown once for
-you to copy onto paper; two places to keep cartridges;
+you to copy onto paper, and setup waits there until you type the word `written`; two
+places to keep cartridges;
 your first collection, a folder whose subfolders become the units; a daily
 catalog-backup timer and a weekly audit timer; a check of the config.
 
@@ -268,6 +270,16 @@ two places, as [Keys and recovery](keys-and-recovery.md#the-escrow-recipient) sa
 Do not run setup under `script` or `tee`, which would write the secret into a file,
 and clear a `tmux` or `screen` scrollback once the paper is checked
 ([the escrow recipient](keys-and-recovery.md#the-escrow-recipient) says how).
+
+**Setup waits for the paper (2.6.0).** After the box it goes no further until you type
+the word `written`: copy the secret, check the copy, and only then type it. Before it
+shows the secret, setup leaves a mark in the home, `escrow-not-confirmed`, and removes
+it when you have typed the word. If the run ended in between (a closed terminal, a
+Ctrl-C), the next `tapectl setup` asks again before it does anything else, and
+`tapectl status` says that the escrow secret is not yet confirmed.
+
+<!-- 2.6.0-check: the prompt's words and how often it asks, what `setup` and `status` print for a run that ended before the word, and the transcript above (recorded with 2.5.0) taken again with the wait in it -->
+
 If the box scrolled away before you copied it, nothing can show it again. No tape
 has been written yet, so start over: remove the new home (`~/.tapectl`), delete the
 `.tapectl-unit.toml` file setup's sync wrote in each unit folder of your collection
@@ -346,7 +358,31 @@ short a cartridge until the next write. `tapectl status` names every cartridge s
 The labels follow the drive's generation (`L6-…` on LTO-6). The last lines of setup
 give them for your drive.
 
-**Optional, with a spare cartridge:** `scripts/lto-profile.sh` in the tapectl
+**Optional, with a spare cartridge: a rehearsal.** `tapectl rehearse` runs the first
+year of an archive (writes, restores, a catalog rebuild) on a test cartridge, with the
+exact build you installed, in throwaway homes that never touch your catalog. It erases
+that cartridge: it asks you to type the medium serial, checks it against the cartridge's
+chip, and refuses a cartridge your catalog knows.
+
+The suite it runs is not in the bare program. It is in the release's tarball,
+`tapectl-<X.Y.Z>-x86_64-linux.tar.gz`: download it with its `.sha256`, check it
+(`sha256sum -c tapectl-<X.Y.Z>-x86_64-linux.tar.gz.sha256`), unpack it anywhere, and
+name the suite's folder in it with `--suite`. Without a suite `rehearse` says where it
+comes from. Load a cartridge you can spare, one you have never written with this home,
+and run:
+
+```bash
+tapectl rehearse --device /dev/tape/by-id/<drive>-nst --suite /path/to/the/suite
+```
+
+A green run is recorded in the home, for that build. Until there is one, `tapectl
+status` says that this build has no green rehearsal on this host. In a single-user home
+that line is advice: nothing waits for it. A host with a service user rehearses every
+build before it writes a production tape ([Installing tapectl](install.md)).
+
+<!-- 2.6.0-check: the suite's folder inside the unpacked tarball (what `--suite` is given), and where a single-user home's throwaway homes go without `--work` -->
+
+**Optional, with a spare cartridge: the drive's profile.** `scripts/lto-profile.sh` in the tapectl
 repository measures your drive and gives its profile. It erases that cartridge and
 takes about 4.5 hours on LTO-6. Without it, each copy's full readback
 (`--full-confirm`) is the proof that the tape is good, and planning stays at the fill
@@ -356,8 +392,9 @@ ceiling. See [LTO profiling](lto-profiling.md).
 
 What setup installed is one binary, `~/.local/bin/tapectl`, and two user timers that
 run it by that path. An upgrade replaces the binary in place, so the timers run the
-new one; the home, the keys, the catalog and the tapes stay. (`scripts/first-run.sh
---upgrade` is for a host `first-run.sh` installed, and refuses this one.) The new
+new one; the home, the keys, the catalog and the tapes stay. (A host with a service
+user is upgraded by its package instead:
+[Installing tapectl, "Upgrading in place"](install.md#10-upgrading-in-place).) The new
 binary moves the catalog forward at its first open, and an older binary then refuses
 the catalog, so the backup comes first and is made by the old binary.
 
@@ -388,7 +425,11 @@ the catalog, so the backup comes first and is made by the old binary.
    install -m 0755 tapectl-*-x86_64-linux-musl ~/.local/bin/tapectl
    ```
 5. **Check it, then start the timers again.** `config check` is the new binary's first
-   open of the catalog, where it applies its migrations:
+   open of the catalog, where it applies its migrations. From 2.6.0 a binary that changes
+   the catalog's schema first writes its own copy beside the catalog,
+   `tapectl.db.before-schema-<n>`, and says so; if it cannot write the copy, it stops
+   before it changes anything. The backup of step 3 is still the one to rely on: it is on
+   another disk:
    ```bash
    tapectl --version
    tapectl config check

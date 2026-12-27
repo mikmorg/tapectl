@@ -9,8 +9,8 @@ is written on a tape. It is not a tutorial: for a first run end to end, see
 [the command reference](cli/README.md).
 
 > [!NOTE]
-> Commands on this page are written `tapectl …`. If you installed with
-> `scripts/first-run.sh`, tapectl runs as a service user, so the same command is
+> Commands on this page are written `tapectl …`. If you installed the package and ran
+> `tapectl setup --system`, tapectl runs as a service user, so the same command is
 > `tapectl-op …` (or `sudo -u tapectl -H tapectl …`).
 
 The examples are real output from a session on a virtual tape library (paths shortened to
