@@ -59,9 +59,11 @@ use std::process::Command;
 use tempfile::TempDir;
 
 const TREE: &str = "packaging/tree";
-/// Where the package puts its units (the plan's 3.2). The one place that
-/// names it here.
-const UNIT_DIR: &str = "packaging/tree/lib/systemd/system";
+/// Where the package puts its units (the plan's 3.2): under `/usr/lib`, never
+/// `/lib` (Debian Policy 10.1; the plan's T2.1 and R5 section 4). `UNIT_REL`
+/// is the same folder inside the tree.
+const UNIT_DIR: &str = "packaging/tree/usr/lib/systemd/system";
+const UNIT_REL: &str = "usr/lib/systemd/system/";
 const WRAPPER_DIR: &str = "packaging/tree/usr/lib/tapectl";
 const TAR_BUILD: &str = "packaging/tree/usr/share/doc/tapectl/build-gnu-tar.sh";
 /// The units and wrappers the old installer renders, while they exist.
@@ -193,13 +195,13 @@ fn placeholders(text: &str) -> Vec<String> {
 #[test]
 fn the_tree_holds_the_files_of_the_layout_with_their_modes() {
     let want: &[(&str, bool)] = &[
-        ("lib/systemd/system/tapectl-audit.service", false),
-        ("lib/systemd/system/tapectl-audit.timer", false),
-        ("lib/systemd/system/tapectl-backup.service", false),
-        ("lib/systemd/system/tapectl-backup.timer", false),
-        ("lib/systemd/system/tapectl-drive-poll.service", false),
-        ("lib/systemd/system/tapectl-drive-poll.timer", false),
         ("usr/bin/tapectl-op", true),
+        ("usr/lib/systemd/system/tapectl-audit.service", false),
+        ("usr/lib/systemd/system/tapectl-audit.timer", false),
+        ("usr/lib/systemd/system/tapectl-backup.service", false),
+        ("usr/lib/systemd/system/tapectl-backup.timer", false),
+        ("usr/lib/systemd/system/tapectl-drive-poll.service", false),
+        ("usr/lib/systemd/system/tapectl-drive-poll.timer", false),
         ("usr/lib/tapectl/tapectl-scheduled-audit.sh", true),
         ("usr/lib/tapectl/tapectl-scheduled-backup.sh", true),
         ("usr/lib/tapectl/tapectl-scheduled-drive-poll.sh", true),
@@ -207,6 +209,16 @@ fn the_tree_holds_the_files_of_the_layout_with_their_modes() {
         ("usr/share/doc/tapectl/build-gnu-tar.sh", true),
     ];
     let have = tree_files();
+    // The package installs under /usr alone: a path under /lib, /bin or /sbin
+    // is one a merged-/usr host aliases, which a package must not ship, and
+    // the folders under /etc and /var are made by the maintainer scripts.
+    let outside: Vec<&String> = have.iter().filter(|f| !f.starts_with("usr/")).collect();
+    assert!(outside.is_empty(), "outside usr/ in {TREE}: {outside:?}");
+    assert_eq!(
+        have.iter().filter(|f| f.starts_with(UNIT_REL)).count(),
+        6,
+        "the three pairs, and no other unit"
+    );
     for (path, executable) in want {
         assert!(have.iter().any(|f| f == path), "{path} is not in {TREE}");
         let mode = std::fs::metadata(repo().join(TREE).join(path))
@@ -666,7 +678,7 @@ fn the_timers_keep_their_schedules() {
 fn documentation_points_at_files_the_package_installs() {
     let mut seen = 0;
     for f in tree_files() {
-        if !f.starts_with("lib/systemd/system/") {
+        if !f.starts_with(UNIT_REL) {
             continue;
         }
         let u = unit_text(&read(&format!("{TREE}/{f}")));
@@ -735,7 +747,7 @@ fn every_key_is_one_systemd_reads_in_that_section() {
     ];
     let mut n = 0;
     for f in tree_files() {
-        if !f.starts_with("lib/systemd/system/") {
+        if !f.starts_with(UNIT_REL) {
             continue;
         }
         for (sec, line) in unit_text(&read(&format!("{TREE}/{f}"))) {
