@@ -388,6 +388,9 @@ fn each_service_is_the_packages_account_program_and_wrapper() {
             ["-/etc/default/tapectl"],
             "{name}"
         );
+        // It outranks --config (the guarantees ledger's G19), and systemd
+        // applies this after Environment= and EnvironmentFile=, a drop-in's too.
+        assert_eq!(service("UnsetEnvironment"), ["TAPECTL_HOME"], "{name}");
         let wrapper = format!("{}.sh", name.replace("tapectl-", "tapectl-scheduled-"));
         assert_eq!(
             service("ExecStart"),
@@ -726,6 +729,7 @@ fn every_key_is_one_systemd_reads_in_that_section() {
                 "User",
                 "Environment",
                 "EnvironmentFile",
+                "UnsetEnvironment",
                 "ExecStart",
                 "SuccessExitStatus",
                 "Nice",

@@ -11,7 +11,8 @@
 # drive wants an even feed, and a busy host starves it. A process cannot raise its own priority, so
 # the raise is made as root and the command then drops to the service user:
 #
-#   sudo nice -n N ionice ARGS runuser -u tapectl -- tapectl --config FILE ...
+#   sudo nice -n N ionice ARGS runuser -u tapectl -- \
+#     env -u TAPECTL_HOME tapectl --config FILE ...
 #
 # runuser sets HOME, USER and LOGNAME to the service user's, as `sudo -u USER -H`
 # does. Every other command is the plain `sudo -u tapectl -H tapectl --config
@@ -21,6 +22,12 @@
 # Every command is given --config /etc/tapectl/config.toml, so which archive it
 # works on never depends on the service user's $HOME or on a stray ~/.tapectl
 # there: the file's [paths] table says where the catalog and the logs are.
+# TAPECTL_HOME outranks --config, so the caller's is dropped here, before a sudo
+# rule that keeps it (env_keep) could hand it on. The raised form drops it once
+# more beside the program. The plain form does not: sudo's command there must be
+# the program itself, or the sudoers rule setup offers, which names that one
+# program, would no longer match and every command would ask for a password.
+unset TAPECTL_HOME
 SVC_USER=tapectl
 TAPECTL=/usr/bin/tapectl
 CONFIG=/etc/tapectl/config.toml
@@ -204,9 +211,9 @@ if [ "$tape" = 1 ] && [ -n "$TAPE_NICE" ]; then
   fi
   if [ "$ready" = 1 ]; then
     if [ -n "$IO_C" ]; then
-      exec sudo nice -n "$TAPE_NICE" ionice "$IO_C" ${IO_N:+"$IO_N"} runuser -u "$SVC_USER" -- "$@"
+      exec sudo nice -n "$TAPE_NICE" ionice "$IO_C" ${IO_N:+"$IO_N"} runuser -u "$SVC_USER" -- env -u TAPECTL_HOME "$@"
     fi
-    exec sudo nice -n "$TAPE_NICE" runuser -u "$SVC_USER" -- "$@"
+    exec sudo nice -n "$TAPE_NICE" runuser -u "$SVC_USER" -- env -u TAPECTL_HOME "$@"
   fi
   echo "tapectl-op: this tape command runs at NORMAL priority: raising it (sudo nice ionice runuser) did not work here without a password: root's sudo may ask for one, or runuser is not on sudo's PATH (docs/install.md, 'The wrapper')" >&2
 fi

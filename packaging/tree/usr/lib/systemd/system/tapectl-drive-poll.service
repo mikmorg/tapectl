@@ -21,6 +21,10 @@ Environment=TAPECTL_BIN=/usr/bin/tapectl
 # Host values, written by `tapectl setup --system`. A host that has none yet
 # runs on the defaults, so a missing file is not an error (the leading -).
 EnvironmentFile=-/etc/default/tapectl
+# TAPECTL_HOME outranks --config, so one that got in by any way (a line added
+# to that file, a drop-in) would send the run to another archive: it is taken
+# out last, after everything above.
+UnsetEnvironment=TAPECTL_HOME
 
 # Optional healthchecks.io-style endpoint for THIS check — a second check,
 # with its own UUID, separate from the audit's: a raised TapeAlert is a

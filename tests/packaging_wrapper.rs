@@ -107,6 +107,9 @@ struct Run {
     stderr: String,
     /// Every stub call in order: the tool's name, then its arguments.
     calls: Vec<Vec<String>>,
+    /// What each `sudo` call found in `TAPECTL_HOME`, in order: `unset`, or
+    /// `set:` and the value.
+    homes: Vec<String>,
 }
 
 impl Run {
@@ -132,6 +135,7 @@ impl Rig {
         std::fs::create_dir(&bin).unwrap();
         let log = dir.path().join("calls");
         let asked = dir.path().join("password-given");
+        let homes = dir.path().join("homes");
         // One line a call: the name, then each argument after a tab.
         let record = |name: &str| {
             format!(
@@ -152,8 +156,9 @@ impl Rig {
         stub::executable(
             &bin.join("sudo"),
             &format!(
-                "{}case \"$1\" in\n  -u) exit \"${{STUB_RC:-0}}\" ;;\n  -v) {v} ;;\nesac\n{as_root}\n[ \"$1\" = -n ] && shift\nexec \"$@\"\n",
-                record("sudo")
+                "{}if [ \"${{TAPECTL_HOME+set}}\" ]; then echo \"set:$TAPECTL_HOME\"; else echo unset; fi >> '{}'\ncase \"$1\" in\n  -u) exit \"${{STUB_RC:-0}}\" ;;\n  -v) {v} ;;\nesac\n{as_root}\n[ \"$1\" = -n ] && shift\nexec \"$@\"\n",
+                record("sudo"),
+                homes.display()
             ),
         );
         stub::executable(
@@ -212,7 +217,9 @@ impl Rig {
 
     fn finish(&self, mut c: Command) -> Run {
         let log = self.dir.path().join("calls");
+        let homes = self.dir.path().join("homes");
         let _ = std::fs::remove_file(&log);
+        let _ = std::fs::remove_file(&homes);
         let out = c.output().expect("the command starts");
         let calls = std::fs::read_to_string(&log)
             .unwrap_or_default()
@@ -224,6 +231,11 @@ impl Rig {
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
             calls,
+            homes: std::fs::read_to_string(&homes)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect(),
         }
     }
 
@@ -286,11 +298,15 @@ fn raised<'a>(priority: &[&'a str], words: &[&'a str]) -> Vec<Vec<&'a str>> {
     };
     let mut probe = vec!["-n"];
     probe.extend(chain(vec!["true"]));
-    vec![probe, chain(service_command(words))]
+    let mut command = vec!["env", "-u", "TAPECTL_HOME"];
+    command.extend(service_command(words));
+    vec![probe, chain(command)]
 }
 
 /// The one call of a plain command: as the service user, at the caller's own
-/// priority.
+/// priority. sudo's command is the program itself, with no `env` before it: the
+/// sudoers rule setup offers (the plan's 3.4) names `/usr/bin/tapectl` alone,
+/// and any other command there would ask for a password.
 fn plain<'a>(words: &[&'a str]) -> Vec<Vec<&'a str>> {
     let mut call = vec!["-u", "tapectl", "-H"];
     call.extend(service_command(words));
@@ -536,7 +552,10 @@ fn the_config_is_given_on_every_route_and_the_words_are_unchanged() {
     ] {
         assert_eq!(text.lines().filter(|l| *l == line).count(), 1, "{line}");
     }
-    assert!(!text.contains("TAPECTL_HOME"), "no home is baked or passed");
+    assert!(
+        !text.contains("TAPECTL_HOME="),
+        "no home is baked or passed"
+    );
 }
 
 /// tapectl's exit status is the wrapper's, raised or plain (`exec`): 75 is
@@ -994,6 +1013,38 @@ fn the_callers_environment_chooses_nothing_but_through_the_seam() {
         raised(&["nice", "-n", "-3", "ionice", "-c2", "-n0"], &w),
         "the seam's file is the one read"
     );
+}
+
+/// `TAPECTL_HOME` outranks `--config` (the guarantees ledger's G19), so the
+/// caller's never reaches a `sudo`, whatever that sudo's rules would keep: on
+/// the raised route, the plain one, and the fallback. The raised route drops
+/// it again beside the program (`raised`, above). Positive control: the same
+/// stub, called without the wrapper, sees the variable.
+#[test]
+fn the_callers_tapectl_home_reaches_no_sudo() {
+    let mut routes = 0;
+    for (root, line, calls) in [
+        (Root::Open, "volume write L1", 2),
+        (Root::Open, "status", 1),
+        (Root::Closed, "volume write L1", 2),
+    ] {
+        let rig = Rig::new(root);
+        let mut c = rig.command("setsid");
+        c.arg("-w").arg("sh").arg(repo().join(OP)).args(words(line));
+        c.env("TAPECTL_HOME", "/tmp/other-home");
+        let r = rig.finish(c);
+        assert_eq!(r.code, 0, "{r:?}");
+        assert_eq!(r.homes, vec!["unset"; calls], "{root:?} {line}: {r:?}");
+        routes += 1;
+    }
+    assert_eq!(routes, 3);
+
+    let rig = Rig::new(Root::Open);
+    let stub = rig.dir.path().join("bin").join("sudo");
+    let mut c = rig.command(stub.to_str().unwrap());
+    c.args(["-u", "tapectl", "-H", "true"])
+        .env("TAPECTL_HOME", "/tmp/other-home");
+    assert_eq!(rig.finish(c).homes, ["set:/tmp/other-home"]);
 }
 
 /// `sh -n` under every shell, and shellcheck with nothing to say where it is

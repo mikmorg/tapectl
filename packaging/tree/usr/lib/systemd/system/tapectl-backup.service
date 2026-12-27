@@ -30,6 +30,10 @@ Environment=TAPECTL_BIN=/usr/bin/tapectl
 # wrapper refuses a folder that is not there rather than make one on the
 # filesystem below an unmounted disk.
 EnvironmentFile=-/etc/default/tapectl
+# TAPECTL_HOME outranks --config, so one that got in by any way (a line added
+# to that file, a drop-in) would send the run to another archive: it is taken
+# out last, after everything above.
+UnsetEnvironment=TAPECTL_HOME
 
 # Private keys are NOT copied by default (issue #40): a key copy makes the
 # backup destination a key-escrow point. Set to 1 only for a destination you
