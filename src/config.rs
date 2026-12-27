@@ -61,17 +61,303 @@ pub fn default_home_from(home_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> 
 /// archive nobody chose, so [`crate::startup::resolve`] refuses instead of
 /// calling this. What remains here is the serde default for
 /// `[staging] directory` ([`default_staging_dir`]), which is a config
-/// *value* — written by `init`, which immediately overwrites it with the
-/// real home — and cannot return a `Result`.
+/// *value* and cannot return a `Result`. It stands only for a config built
+/// in memory: `init` overwrites it with the real home, and a config read
+/// from a file that omits the key gets that file's own default instead
+/// ([`Config::place_default_staging`]).
 pub fn default_home() -> PathBuf {
     let home_env = std::env::var_os("HOME");
     default_home_from(home_env.as_deref()).unwrap_or_else(|| PathBuf::from("/root/.tapectl"))
+}
+
+/// The folder that holds `file`, with `.` for a bare file name.
+///
+/// Issue #228, finding 4: `Path::new("config.toml").parent()` is `Some("")`,
+/// not `None`, and an empty folder renders as nothing in the messages that
+/// name it and resolves against the working directory anyway. `""` and `.`
+/// name the same folder, so the answer is the same either way.
+pub(crate) fn folder_of(file: &Path) -> PathBuf {
+    file.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf()
+}
+
+/// `[paths]`: where the rest of an archive is when it is not all beside its
+/// `config.toml` (2.6.0, ADR-0012 item 372; `docs/design/v2.6-install-plan.md`
+/// 3.1). A config without the table has everything beside it, as every
+/// config before 2.6.0 has. Both keys are optional and both are absolute
+/// paths: the table is read for every account and from every working
+/// directory, so a relative value would name a different archive each time
+/// ([`PathsConfig::validate`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathsConfig {
+    /// The state folder: `tapectl.db`, `keys/`, `stage-reports/`, `locks/`
+    /// and `tmp/`. Absent: the folder of this `config.toml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<PathBuf>,
+    /// The session logs. Absent: `<state>/logs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logs: Option<PathBuf>,
+}
+
+impl PathsConfig {
+    /// Refuse a value that is not an absolute path, naming its key and
+    /// `file`. The strict loader and [`PathsConfig::peek`] both ask here, so
+    /// the two cannot disagree about what a valid table is.
+    pub fn validate(&self, file: &Path) -> std::result::Result<(), LayoutRefusal> {
+        for (key, value) in [("state", &self.state), ("logs", &self.logs)] {
+            if let Some(value) = value.as_ref().filter(|v| !v.is_absolute()) {
+                return Err(LayoutRefusal::RelativePath {
+                    config_file: file.to_path_buf(),
+                    key,
+                    value: value.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// `[paths]` alone from the config file at `file`, read leniently like
+    /// `startup::peek_logging_config`: a stale key or a bad value in any
+    /// OTHER table, which the strict loader refuses, does not stop the
+    /// program from finding the archive, where `config check` can then name
+    /// that fault. `Ok(None)` for a file that is not there and for one with
+    /// no `[paths]` table: everything is beside the config.
+    ///
+    /// Unlike the other peeks this one can fail, because a wrong answer here
+    /// is a different archive, not a different verbosity: a file that cannot
+    /// be read, one that is not TOML at all, a `[paths]` that is not a table
+    /// of the two keys, and a relative value are each a [`LayoutRefusal`]
+    /// naming the file. The caller decides what an unreadable file means
+    /// for it ([`crate::startup`]).
+    pub fn peek(file: &Path) -> std::result::Result<Option<PathsConfig>, LayoutRefusal> {
+        let bytes = match std::fs::read(file) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(LayoutRefusal::ConfigUnreadable {
+                    config_file: file.to_path_buf(),
+                    why: e.to_string(),
+                })
+            }
+        };
+        let text = std::str::from_utf8(&bytes).map_err(|_| LayoutRefusal::ConfigNotToml {
+            config_file: file.to_path_buf(),
+            why: "it is not valid UTF-8".to_string(),
+        })?;
+        Self::peek_text(text, file)
+    }
+
+    /// [`PathsConfig::peek`] on text already in hand; `file` is named in the
+    /// refusals and never read.
+    pub fn peek_text(
+        text: &str,
+        file: &Path,
+    ) -> std::result::Result<Option<PathsConfig>, LayoutRefusal> {
+        let doc: toml::Table = text.parse().map_err(|e: toml::de::Error| {
+            let line = e
+                .span()
+                .map(|span| text[..span.start.min(text.len())].matches('\n').count() + 1);
+            LayoutRefusal::ConfigNotToml {
+                config_file: file.to_path_buf(),
+                why: match line {
+                    Some(line) => format!("line {line}: {}", e.message()),
+                    None => e.message().to_string(),
+                },
+            }
+        })?;
+        let Some(table) = doc.get("paths") else {
+            return Ok(None);
+        };
+        let paths: PathsConfig = table.clone().try_into().map_err(|e: toml::de::Error| {
+            LayoutRefusal::PathsMalformed {
+                config_file: file.to_path_buf(),
+                why: e.message().to_string(),
+            }
+        })?;
+        paths.validate(file)?;
+        Ok(Some(paths))
+    }
+}
+
+/// A refusal about where an archive's files are (2.6.0, ADR-0012 item 372):
+/// what [`crate::error::TapectlError::Layout`] carries. Each names the file
+/// or folder at fault and says what to do; none is a fall-through to another
+/// archive (`docs/design/v2.6-install-plan.md` 3.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayoutRefusal {
+    /// The config file is there and this account cannot read it, so its
+    /// `[paths]` is unknown.
+    ConfigUnreadable { config_file: PathBuf, why: String },
+    /// The config file is not TOML at all, so its `[paths]` is unknown.
+    ConfigNotToml { config_file: PathBuf, why: String },
+    /// The file is TOML and its `[paths]` is not a table of `state` and
+    /// `logs` (an unknown key, a value that is not a string).
+    PathsMalformed { config_file: PathBuf, why: String },
+    /// `[paths] <key>` is not an absolute path.
+    RelativePath {
+        config_file: PathBuf,
+        key: &'static str,
+        value: PathBuf,
+    },
+    /// `[paths] state` names a folder that is not there. Never created:
+    /// an empty mount point would get a second archive.
+    StateMissing {
+        config_file: PathBuf,
+        state: PathBuf,
+    },
+    /// `[paths] state` names something that is not a folder.
+    StateNotAFolder {
+        config_file: PathBuf,
+        state: PathBuf,
+    },
+    /// This account has a `~/.tapectl` and also owns the state folder the
+    /// system config places: two archives answer for it.
+    TwoArchives {
+        own_home: PathBuf,
+        system_config: PathBuf,
+        state: PathBuf,
+    },
+    /// Root, on a host with a system config, with no home named (ADR-0012
+    /// items 62 and 213). `state` is the folder the config places, when it
+    /// could be read.
+    RootBesideSystemConfig {
+        system_config: PathBuf,
+        state: Option<PathBuf>,
+    },
+    /// The config writer could not make its new file in the config's
+    /// folder (T1.4). Nothing was changed.
+    ConfigFolderNotWritable {
+        config_file: PathBuf,
+        folder: PathBuf,
+        why: String,
+    },
+}
+
+impl std::fmt::Display for LayoutRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        /// What every "cannot tell where the archive is" refusal ends with.
+        const UNKNOWN: &str = "so tapectl cannot tell where this archive is: a `[paths]` table \
+             in that file may place the catalog and the keys somewhere else, and looking beside \
+             the file would be a guess";
+        match self {
+            LayoutRefusal::ConfigUnreadable { config_file, why } => write!(
+                f,
+                "the config file {} cannot be read ({why}), {UNKNOWN}. Run the command as the \
+                 account the archive belongs to (`tapectl-op <command>` runs it as the service \
+                 user), or name an archive of your own with --home <dir>.",
+                config_file.display()
+            ),
+            LayoutRefusal::ConfigNotToml { config_file, why } => write!(
+                f,
+                "the config file {} is not valid TOML ({why}), {UNKNOWN}. Fix the file \
+                 (`tapectl config check` names each fault), then run this again.",
+                config_file.display()
+            ),
+            LayoutRefusal::PathsMalformed { config_file, why } => write!(
+                f,
+                "{}: [paths] is not a table of `state` and `logs`, each an absolute path \
+                 ({why}), {UNKNOWN}. Fix the table (`tapectl config check` names each fault), \
+                 then run this again.",
+                config_file.display()
+            ),
+            LayoutRefusal::RelativePath {
+                config_file,
+                key,
+                value,
+            } => write!(
+                f,
+                "{}: paths.{key} = {:?} is not an absolute path. [paths] is read for every \
+                 account and from every working directory, so a relative path would name a \
+                 different folder each time: write the whole path, from `/`.",
+                config_file.display(),
+                value.display().to_string()
+            ),
+            LayoutRefusal::StateMissing { config_file, state } => write!(
+                f,
+                "the state folder {} does not exist (`[paths] state` in {} names it): is its \
+                 filesystem mounted? tapectl does not create it, because a catalog made in an \
+                 empty mount point would be a second archive. Mount it, or correct `[paths] \
+                 state`.",
+                state.display(),
+                config_file.display()
+            ),
+            LayoutRefusal::StateNotAFolder { config_file, state } => write!(
+                f,
+                "the state folder {} is not a folder (`[paths] state` in {} names it). It holds \
+                 the catalog and the keys: correct `[paths] state`.",
+                state.display(),
+                config_file.display()
+            ),
+            LayoutRefusal::TwoArchives {
+                own_home,
+                system_config,
+                state,
+            } => write!(
+                f,
+                "two archives answer for this account: its own {}, and this host's, which the \
+                 system config {} places in {}, a folder this account owns. tapectl will not \
+                 choose between them. Name the one you mean, `tapectl --config {} <command>` \
+                 for this host's or `tapectl --home {} <command>` for the other, and move the \
+                 one that should not be there out of the way.",
+                own_home.display(),
+                system_config.display(),
+                state.display(),
+                crate::unit::shell_word(&system_config.display().to_string()),
+                crate::unit::shell_word(&own_home.display().to_string())
+            ),
+            LayoutRefusal::RootBesideSystemConfig {
+                system_config,
+                state,
+            } => write!(
+                f,
+                "refusing to run as root: the system config {} places this host's archive{}, \
+                 which belongs to the service user, and as root tapectl would open \
+                 /root/.tapectl instead. Run it as the service user: tapectl-op <command>, e.g. \
+                 `tapectl-op status`. To act on a home as root on purpose, name it with --home \
+                 <dir> or TAPECTL_HOME.",
+                system_config.display(),
+                state
+                    .as_ref()
+                    .map(|s| format!(" ({})", s.display()))
+                    .unwrap_or_default()
+            ),
+            LayoutRefusal::ConfigFolderNotWritable {
+                config_file,
+                folder,
+                why,
+            } => write!(
+                f,
+                "cannot write {}: this account cannot make a file in its folder {} ({why}). \
+                 tapectl writes a config by making a new file beside it and renaming that into \
+                 place, so the account that runs tapectl must be able to write the folder. \
+                 Nothing was changed.",
+                config_file.display(),
+                folder.display()
+            ),
+        }
+    }
+}
+
+impl From<LayoutRefusal> for TapectlError {
+    fn from(refusal: LayoutRefusal) -> Self {
+        TapectlError::Layout(refusal)
+    }
 }
 
 /// Root configuration — maps to ~/.tapectl/config.toml.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// `[paths]`: where the state folder and the session logs are, for a
+    /// config that does not have them beside it (2.6.0). `None`, the table
+    /// absent, is the single folder every config before 2.6.0 describes; it
+    /// is not serialized, so `init`'s config has no such table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<PathsConfig>,
+
     /// GNU tar, the writer of Layout 3's data zone (`volume-format-v3.md`
     /// §3.1; D11). A `[dar]` table is an unknown key, refused by name
     /// (ADR-0012 item 258(d)).
@@ -1074,9 +1360,13 @@ fn default_stage_jobs() -> usize {
 /// ran `init`, which creates it with the same 0700 discipline as the rest of
 /// the home. This free function cannot see `--home`/`TAPECTL_HOME` (it is a
 /// serde default, invoked with no context), so it answers for the DEFAULT
-/// home; `init` overwrites it with the real one before saving. That only
-/// matters for a config that omits `[staging] directory` entirely under a
-/// non-default home — a case `config check` still reports honestly.
+/// home; `init` overwrites it with the real one before saving.
+///
+/// 2.6.0: it is the answer only for a config built in memory. A config read
+/// from a file that omits `[staging] directory` gets `<state>/staging` of
+/// that file's own layout ([`Config::place_default_staging`]), which for a
+/// config in `~/.tapectl` is this same folder and for any other is not a
+/// `~/.tapectl` that the archive does not live in.
 fn default_staging_dir() -> String {
     default_home()
         .join("staging")
@@ -1585,6 +1875,10 @@ impl Config {
         // too so `config check` and the operator can find it.
         let mut config: Config = toml::from_str(content)
             .map_err(|e| TapectlError::Config(format!("{}: {e}", path.display())))?;
+        // `[paths]` first: it says where everything else is, and the staging
+        // default below is placed by it.
+        config.validate_paths(path)?;
+        config.place_default_staging(content, path);
         // Issue #431: a backend without `device_sg` gets the node the kernel
         // binds to its `device_tape`, before any reader sees the config.
         config.fill_derived_sg_nodes();
@@ -1593,6 +1887,54 @@ impl Config {
         config.validate_closed_sets(path)?;
         config.validate_ranges(path)?;
         Ok(config)
+    }
+
+    /// Refuse a `[paths]` value that is not an absolute path, by its typed
+    /// refusal ([`PathsConfig::validate`]).
+    fn validate_paths(&self, path: &Path) -> Result<()> {
+        match &self.paths {
+            Some(paths) => Ok(paths.validate(path)?),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Config::validate_paths`]'s refusal as `config check` lists it, in
+    /// the words `Config::load` raises it with.
+    fn paths_problems(&self, path: &Path) -> Vec<String> {
+        self.validate_paths(path)
+            .err()
+            .map(|e| e.to_string())
+            .into_iter()
+            .collect()
+    }
+
+    /// Give `[staging] directory` this file's own default, `<state>/staging`
+    /// ([`TapectlPaths::default_staging_dir`]), when `content`, the text of
+    /// the config at `path`, does not write the key.
+    ///
+    /// The serde default cannot see which file it is filling in, so it
+    /// answers `$HOME/.tapectl/staging` for every one (issue #140). For a
+    /// config in `~/.tapectl` that is this same folder. For any other it
+    /// named, and the first stage then created, a `~/.tapectl` beside an
+    /// archive that lives elsewhere, and an account that has a `~/.tapectl`
+    /// is sent to it before the system config or the pointer is read
+    /// (`docs/research/2026-12-27-install/03-program-paths.md`, risks 11
+    /// and 12). The state folder is `[paths] state`, or the config's own
+    /// folder: `--home DIR --config FILE` is the one case where that is not
+    /// the home, and `init` writes the key there as everywhere.
+    fn place_default_staging(&mut self, content: &str, path: &Path) {
+        let written = content
+            .parse::<toml::Table>()
+            .ok()
+            .and_then(|doc| doc.get("staging")?.get("directory").map(|_| ()))
+            .is_some();
+        if !written {
+            let layout = self.paths.clone().unwrap_or_default();
+            self.staging.directory = TapectlPaths::with_layout(path.to_path_buf(), &layout)
+                .default_staging_dir()
+                .to_string_lossy()
+                .into_owned();
+        }
     }
 
     /// Reject unparseable size strings (issue #59) at config-load time,
@@ -2157,7 +2499,8 @@ impl Config {
     }
 
     /// Every semantic problem `Config::load` would reject on an otherwise
-    /// structurally-parseable config — [`Config::size_problems`] then
+    /// structurally-parseable config — [`Config::paths_problems`] then
+    /// [`Config::size_problems`] then
     /// [`Config::closed_set_problems`] then [`Config::range_problems`] then
     /// [`Config::backend_problems`], in the same relative order
     /// `Config::load` checks them in, so the FIRST entry here is always
@@ -2167,7 +2510,8 @@ impl Config {
     /// (`policy::lenient_config`) reads for "is this value legal" — it must
     /// never grow a second opinion of its own on that question.
     pub(crate) fn semantic_problems(&self, path: &Path) -> Vec<String> {
-        let mut problems = self.size_problems(path);
+        let mut problems = self.paths_problems(path);
+        problems.extend(self.size_problems(path));
         problems.extend(self.closed_set_problems(path));
         problems.extend(self.range_problems(path));
         problems.extend(self.backend_problems(path));
@@ -2697,9 +3041,19 @@ fn resolve_device_unchecked<'a>(
     }
 }
 
-/// Resolved paths for the tapectl home directory.
+/// Resolved paths for one archive.
+///
+/// Two shapes (2.6.0, `docs/design/v2.6-install-plan.md` 3.1). A single
+/// folder, [`TapectlPaths::new`]: everything is a child of `home`, as in
+/// every release before. A config with a `[paths]` table,
+/// [`TapectlPaths::with_layout`]: `home` is the state folder, and
+/// `config_file` and `logs_dir` are the two fields that may be elsewhere.
+/// Nothing else is built from a path by hand: a caller that wants the work
+/// folder or the default staging folder asks here.
 #[derive(Debug, Clone)]
 pub struct TapectlPaths {
+    /// The state folder: the catalog, `keys/`, `stage-reports/`, `locks/`
+    /// and `tmp/` are its children. For a single-folder home it is the home.
     pub home: PathBuf,
     pub config_file: PathBuf,
     pub db_file: PathBuf,
@@ -2709,6 +3063,12 @@ pub struct TapectlPaths {
     /// stage set was encrypted to (CONTEXT.md, issue #361).
     pub stage_reports_dir: PathBuf,
     pub logs_dir: PathBuf,
+    /// `<state>/tmp`: the work folder. It holds plaintext file names (the
+    /// write's catalog snapshot, the index files, a rebuild's decrypted
+    /// envelope), so it stays on the catalog's device, beside the catalog
+    /// (the 2026-10-06 ruling); `locks/` stays there too, found from the
+    /// catalog's own path (`staging::lock`).
+    pub work_dir: PathBuf,
 }
 
 impl TapectlPaths {
@@ -2719,8 +3079,40 @@ impl TapectlPaths {
             keys_dir: home.join("keys"),
             stage_reports_dir: home.join("stage-reports"),
             logs_dir: home.join("logs"),
+            work_dir: home.join("tmp"),
             home,
         }
+    }
+
+    /// The paths of the archive whose config is `config_file`, placed by
+    /// that file's `[paths]` table: the state folder is `layout.state`, or
+    /// the config file's own folder when the key is absent; the logs are
+    /// `layout.logs`, or `<state>/logs`. The catalog, the keys, the stage
+    /// reports and the work folder are the state folder's children, as in
+    /// [`TapectlPaths::new`]. An empty table next to a `config.toml` is
+    /// therefore exactly `new(<its folder>)`.
+    ///
+    /// Nothing is checked or created here, and no path is made absolute:
+    /// [`PathsConfig::validate`] has refused a relative value before this
+    /// is called, and [`crate::startup`] says what a missing state folder
+    /// means.
+    pub fn with_layout(config_file: PathBuf, layout: &PathsConfig) -> Self {
+        let state = layout
+            .state
+            .clone()
+            .unwrap_or_else(|| folder_of(&config_file));
+        let mut paths = Self::new(state);
+        paths.config_file = config_file;
+        if let Some(logs) = &layout.logs {
+            paths.logs_dir = logs.clone();
+        }
+        paths
+    }
+
+    /// Where staging goes when the config does not say: `<state>/staging`.
+    /// The one place that joins the name (R3 2.4 counted four).
+    pub fn default_staging_dir(&self) -> PathBuf {
+        self.home.join("staging")
     }
 
     /// Create all directories if they don't exist, and tighten every one
@@ -2771,14 +3163,13 @@ impl TapectlPaths {
         // member could open a lockfile and `flock` it — stalling a writer —
         // until the next command's sweep closed them.
         let locks_dir = self.home.join("locks");
-        let tmp_dir = self.home.join("tmp");
         for dir in [
             &self.home,
             &self.keys_dir,
             &self.stage_reports_dir,
             &self.logs_dir,
             &locks_dir,
-            &tmp_dir,
+            &self.work_dir,
         ] {
             std::fs::create_dir_all(dir)?;
             let mut mode = match gid {
@@ -5304,5 +5695,414 @@ mod tests {
         let cfg = Config::load(&path).expect("the mhvtl harness's own config shape must load");
         assert_eq!(cfg.backends.lto.len(), 1);
         assert_eq!(cfg.compaction.utilization_threshold, 0.95);
+    }
+
+    // ---- 2.6.0: `[paths]`, the two layouts, and the staging default ----
+    //
+    // ADR-0012 item 372; `docs/design/v2.6-install-plan.md` 3.1 and T1.1.
+
+    /// Load `body` as the config at `<tmp>/etc/config.toml`.
+    fn load_at_etc(tmp: &TempDir, body: &str) -> Result<Config> {
+        let etc = tmp.path().join("etc");
+        std::fs::create_dir_all(&etc).unwrap();
+        let path = etc.join("config.toml");
+        std::fs::write(&path, body).unwrap();
+        Config::load(&path)
+    }
+
+    /// The table is optional, each of its keys is optional, and a config
+    /// without it serializes without it: `init`'s config and every config
+    /// written before 2.6.0 are unchanged.
+    #[test]
+    fn the_paths_table_is_optional_and_so_is_each_key() {
+        let tmp = TempDir::new().unwrap();
+        let rows: [(&str, Option<PathsConfig>); 5] = [
+            ("", None),
+            (
+                "[paths]\n",
+                Some(PathsConfig {
+                    state: None,
+                    logs: None,
+                }),
+            ),
+            (
+                "[paths]\nstate = \"/var/lib/tapectl\"\n",
+                Some(PathsConfig {
+                    state: Some("/var/lib/tapectl".into()),
+                    logs: None,
+                }),
+            ),
+            (
+                "[paths]\nlogs = \"/var/log/tapectl\"\n",
+                Some(PathsConfig {
+                    state: None,
+                    logs: Some("/var/log/tapectl".into()),
+                }),
+            ),
+            (
+                "[paths]\nstate = \"/var/lib/tapectl\"\nlogs = \"/var/log/tapectl\"\n",
+                Some(PathsConfig {
+                    state: Some("/var/lib/tapectl".into()),
+                    logs: Some("/var/log/tapectl".into()),
+                }),
+            ),
+        ];
+        for (body, want) in rows {
+            let cfg = load_at_etc(&tmp, body).unwrap_or_else(|e| panic!("{body:?}: {e}"));
+            assert_eq!(cfg.paths, want, "{body:?}");
+            // What the strict loader reads, the peek reads.
+            assert_eq!(
+                PathsConfig::peek_text(body, Path::new("/x/config.toml")).unwrap(),
+                want,
+                "{body:?}"
+            );
+        }
+        let written = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(!written.contains("paths"), "{written}");
+        // And a table that is there survives a save.
+        let cfg = Config {
+            paths: Some(PathsConfig {
+                state: Some("/var/lib/tapectl".into()),
+                logs: None,
+            }),
+            ..Config::default()
+        };
+        let path = tmp.path().join("saved.toml");
+        cfg.save(&path).unwrap();
+        assert_eq!(Config::load(&path).unwrap().paths, cfg.paths);
+    }
+
+    /// `deny_unknown_fields`, as every other table: a typo under `[paths]`
+    /// is refused by name, never read as "no such key, so beside the config".
+    #[test]
+    fn an_unknown_key_under_paths_is_refused() {
+        assert_refused_as_unknown("[paths]\nstatee = \"/var/lib/tapectl\"\n", "statee");
+        assert_refused_as_unknown("[paths]\ncache = \"/var/cache/tapectl\"\n", "cache");
+    }
+
+    /// A relative value is the typed refusal, naming the key and the file,
+    /// from the strict loader and from `config check`'s list alike.
+    #[test]
+    fn a_relative_paths_value_is_refused_naming_the_key_and_the_file() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("etc/config.toml");
+        for (body, key, value) in [
+            (
+                "[paths]\nstate = \"var/lib/tapectl\"\n",
+                "state",
+                "var/lib/tapectl",
+            ),
+            ("[paths]\nlogs = \"./logs\"\n", "logs", "./logs"),
+            ("[paths]\nstate = \"\"\n", "state", ""),
+            (
+                "[paths]\nstate = \"/var/lib/tapectl\"\nlogs = \"~/logs\"\n",
+                "logs",
+                "~/logs",
+            ),
+        ] {
+            let want = LayoutRefusal::RelativePath {
+                config_file: file.clone(),
+                key,
+                value: PathBuf::from(value),
+            };
+            match load_at_etc(&tmp, body) {
+                Err(TapectlError::Layout(refusal)) => assert_eq!(refusal, want, "{body:?}"),
+                other => panic!("{body:?}: expected the typed refusal, got {other:?}"),
+            }
+            assert_eq!(
+                PathsConfig::peek(&file),
+                Err(want.clone()),
+                "{body:?}: the peek refuses what the loader refuses"
+            );
+            let said = want.to_string();
+            assert!(said.contains(&format!("paths.{key}")), "{said}");
+            assert!(said.contains(&file.display().to_string()), "{said}");
+            // `config check` lists it in the loader's own words.
+            let cfg: Config = toml::from_str(body).unwrap();
+            assert_eq!(
+                cfg.semantic_problems(&file).first(),
+                Some(&said),
+                "{body:?}"
+            );
+        }
+        // Positive control: the same shape with absolute values loads.
+        load_at_etc(&tmp, "[paths]\nstate = \"/s\"\nlogs = \"/l\"\n").unwrap();
+    }
+
+    /// The peek returns `[paths]` from a file whose other tables the strict
+    /// loader refuses, so a stale key elsewhere cannot hide where the
+    /// archive is; and it is `None`, the single folder, for a file that is
+    /// not there or has no table.
+    #[test]
+    fn the_peek_reads_paths_from_a_config_the_strict_loader_refuses() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("config.toml");
+        assert_eq!(PathsConfig::peek(&file), Ok(None), "no file");
+        std::fs::write(&file, "[logging]\nlevel = \"info\"\n").unwrap();
+        assert_eq!(PathsConfig::peek(&file), Ok(None), "no table");
+
+        let body = "[packing]\nmin_free_for_append = \"1G\"\n\n\
+                    [paths]\nstate = \"/var/lib/tapectl\"\n\n\
+                    [defaults]\nslice_size = \"not a size\"\ncompression = 7\n";
+        std::fs::write(&file, body).unwrap();
+        assert!(
+            Config::load(&file).is_err(),
+            "positive control: the strict loader refuses this file"
+        );
+        assert_eq!(
+            PathsConfig::peek(&file),
+            Ok(Some(PathsConfig {
+                state: Some("/var/lib/tapectl".into()),
+                logs: None,
+            }))
+        );
+    }
+
+    /// What the peek refuses, each by its own typed refusal naming the file:
+    /// not TOML at all (with the line), a `[paths]` that is not the table of
+    /// two paths, a file that cannot be read.
+    #[test]
+    fn the_peek_refuses_a_config_that_cannot_say_where_the_archive_is() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("config.toml");
+
+        std::fs::write(&file, "[paths]\nstate = \"/s\"\n\nthis is not toml\n").unwrap();
+        match PathsConfig::peek(&file) {
+            Err(LayoutRefusal::ConfigNotToml { config_file, why }) => {
+                assert_eq!(config_file, file);
+                assert!(why.starts_with("line 4: "), "{why}");
+                assert!(!why.contains('\n'), "one line, no excerpt: {why}");
+            }
+            other => panic!("expected ConfigNotToml, got {other:?}"),
+        }
+        std::fs::write(&file, [0xff, 0xfe, b'\n']).unwrap();
+        assert!(
+            matches!(
+                PathsConfig::peek(&file),
+                Err(LayoutRefusal::ConfigNotToml { .. })
+            ),
+            "bytes that are not text are not TOML"
+        );
+
+        for body in [
+            "paths = \"/var/lib/tapectl\"\n",
+            "[paths]\nstate = 3\n",
+            "[paths]\nhome = \"/var/lib/tapectl\"\n",
+            "[[paths]]\nstate = \"/var/lib/tapectl\"\n",
+        ] {
+            std::fs::write(&file, body).unwrap();
+            match PathsConfig::peek(&file) {
+                Err(LayoutRefusal::PathsMalformed { config_file, why }) => {
+                    assert_eq!(config_file, file, "{body:?}");
+                    assert!(!why.is_empty(), "{body:?}");
+                }
+                other => panic!("{body:?}: expected PathsMalformed, got {other:?}"),
+            }
+        }
+
+        // A folder where the file should be: it is there, and unreadable
+        // as a file for any account, root included.
+        let folder = tmp.path().join("a-folder");
+        std::fs::create_dir(&folder).unwrap();
+        match PathsConfig::peek(&folder) {
+            Err(LayoutRefusal::ConfigUnreadable { config_file, .. }) => {
+                assert_eq!(config_file, folder)
+            }
+            other => panic!("expected ConfigUnreadable, got {other:?}"),
+        }
+        // Every refusal names the file it is about.
+        for refusal in [
+            LayoutRefusal::ConfigUnreadable {
+                config_file: file.clone(),
+                why: "x".into(),
+            },
+            LayoutRefusal::ConfigNotToml {
+                config_file: file.clone(),
+                why: "x".into(),
+            },
+            LayoutRefusal::PathsMalformed {
+                config_file: file.clone(),
+                why: "x".into(),
+            },
+        ] {
+            let said = TapectlError::from(refusal).to_string();
+            assert!(said.contains(&file.display().to_string()), "{said}");
+            assert!(said.contains("cannot tell where this archive is"), "{said}");
+        }
+    }
+
+    /// `new(home)` is what it was, child for child, with the work folder
+    /// beside the catalog.
+    #[test]
+    fn a_single_folder_home_has_every_child_inside_it() {
+        let p = TapectlPaths::new(PathBuf::from("/srv/h"));
+        assert_eq!(p.home, PathBuf::from("/srv/h"));
+        assert_eq!(p.config_file, PathBuf::from("/srv/h/config.toml"));
+        assert_eq!(p.db_file, PathBuf::from("/srv/h/tapectl.db"));
+        assert_eq!(p.keys_dir, PathBuf::from("/srv/h/keys"));
+        assert_eq!(p.stage_reports_dir, PathBuf::from("/srv/h/stage-reports"));
+        assert_eq!(p.logs_dir, PathBuf::from("/srv/h/logs"));
+        assert_eq!(p.work_dir, PathBuf::from("/srv/h/tmp"));
+        assert_eq!(p.default_staging_dir(), PathBuf::from("/srv/h/staging"));
+        // Nothing is made absolute: a relative home stays relative.
+        let rel = TapectlPaths::new(PathBuf::from("h"));
+        assert_eq!(rel.work_dir, PathBuf::from("h/tmp"));
+    }
+
+    /// The split layout: `home` is the state folder; the config stays where
+    /// it is; the logs go where `logs` says, else under the state; and the
+    /// catalog, keys, stage reports, work folder and default staging are the
+    /// state folder's children whatever the table says.
+    #[test]
+    fn a_layout_places_the_state_and_the_logs_and_nothing_else() {
+        let config = PathBuf::from("/etc/tapectl/config.toml");
+        // (state, logs) as written, then the state folder and the logs expected.
+        let rows: [(Option<&str>, Option<&str>, &str, &str); 4] = [
+            (None, None, "/etc/tapectl", "/etc/tapectl/logs"),
+            (
+                Some("/var/lib/tapectl"),
+                None,
+                "/var/lib/tapectl",
+                "/var/lib/tapectl/logs",
+            ),
+            (
+                None,
+                Some("/var/log/tapectl"),
+                "/etc/tapectl",
+                "/var/log/tapectl",
+            ),
+            (
+                Some("/var/lib/tapectl"),
+                Some("/var/log/tapectl"),
+                "/var/lib/tapectl",
+                "/var/log/tapectl",
+            ),
+        ];
+        for (state, logs, want_state, want_logs) in rows {
+            let layout = PathsConfig {
+                state: state.map(PathBuf::from),
+                logs: logs.map(PathBuf::from),
+            };
+            let p = TapectlPaths::with_layout(config.clone(), &layout);
+            let state_dir = PathBuf::from(want_state);
+            assert_eq!(p.home, state_dir, "{layout:?}");
+            assert_eq!(p.config_file, config, "{layout:?}");
+            assert_eq!(p.logs_dir, PathBuf::from(want_logs), "{layout:?}");
+            assert_eq!(p.db_file, state_dir.join("tapectl.db"), "{layout:?}");
+            assert_eq!(p.keys_dir, state_dir.join("keys"), "{layout:?}");
+            assert_eq!(
+                p.stage_reports_dir,
+                state_dir.join("stage-reports"),
+                "{layout:?}"
+            );
+            assert_eq!(p.work_dir, state_dir.join("tmp"), "{layout:?}");
+            assert_eq!(
+                p.default_staging_dir(),
+                state_dir.join("staging"),
+                "{layout:?}"
+            );
+        }
+        // An empty table beside a config.toml is the single folder exactly.
+        let empty =
+            TapectlPaths::with_layout(PathBuf::from("/srv/h/config.toml"), &PathsConfig::default());
+        let single = TapectlPaths::new(PathBuf::from("/srv/h"));
+        assert_eq!(format!("{empty:?}"), format!("{single:?}"));
+        // A bare file name has `.` for its folder, never the empty path.
+        let bare = TapectlPaths::with_layout(PathBuf::from("alt.toml"), &PathsConfig::default());
+        assert_eq!(bare.home, PathBuf::from("."));
+        assert_eq!(bare.config_file, PathBuf::from("alt.toml"));
+    }
+
+    /// R3 risks 11 and 12: a config that omits `[staging] directory` stages
+    /// under ITS state folder, not under `$HOME/.tapectl`, which the first
+    /// stage would create and which then outranks the system config for
+    /// that account. A config in `~/.tapectl` gets what it always got.
+    #[test]
+    fn the_staging_default_follows_the_config_s_own_state_folder() {
+        let tmp = TempDir::new().unwrap();
+        let etc = tmp.path().join("etc");
+        let home_default = default_staging_dir();
+
+        // Beside the config when nothing says otherwise.
+        let cfg = load_at_etc(&tmp, "[staging]\njobs = 2\n").unwrap();
+        assert_eq!(cfg.staging.directory, etc.join("staging").to_str().unwrap());
+        assert_eq!(cfg.staging.jobs, 2);
+        let cfg = load_at_etc(&tmp, "").unwrap();
+        assert_eq!(cfg.staging.directory, etc.join("staging").to_str().unwrap());
+        assert_ne!(
+            cfg.staging.directory, home_default,
+            "positive control: this config is not in ~/.tapectl"
+        );
+
+        // Under the state folder when `[paths] state` names one.
+        let cfg = load_at_etc(&tmp, "[paths]\nstate = \"/var/lib/tapectl\"\n").unwrap();
+        assert_eq!(cfg.staging.directory, "/var/lib/tapectl/staging");
+        // `logs` alone moves nothing but the logs.
+        let cfg = load_at_etc(&tmp, "[paths]\nlogs = \"/var/log/tapectl\"\n").unwrap();
+        assert_eq!(cfg.staging.directory, etc.join("staging").to_str().unwrap());
+
+        // A key that is written wins, in any of TOML's spellings.
+        for body in [
+            "[staging]\ndirectory = \"/srv/staging\"\n",
+            "staging.directory = \"/srv/staging\"\n",
+            "staging = { directory = \"/srv/staging\" }\n",
+            "[paths]\nstate = \"/var/lib/tapectl\"\n\n[staging]\ndirectory = \"/srv/staging\"\n",
+        ] {
+            let cfg = load_at_etc(&tmp, body).unwrap();
+            assert_eq!(cfg.staging.directory, "/srv/staging", "{body:?}");
+        }
+
+        // The config of the default home: exactly the serde default, as
+        // before 2.6.0, and a config built in memory still carries it.
+        let in_default_home = default_home().join("config.toml");
+        let cfg = Config::from_text("", &in_default_home).unwrap();
+        assert_eq!(cfg.staging.directory, home_default);
+        assert_eq!(Config::default().staging.directory, home_default);
+    }
+
+    /// R3 risk 4: the directory work acts on the state folder, its children
+    /// and the logs, wherever the layout put them, and never on the folder
+    /// that holds the config, with or without an `[ops] group`.
+    #[test]
+    fn preparing_a_split_layout_never_touches_the_config_s_folder() {
+        let tmp = TempDir::new().unwrap();
+        let etc = tmp.path().join("etc");
+        let state = tmp.path().join("state");
+        let logs = tmp.path().join("log");
+        std::fs::create_dir_all(&etc).unwrap();
+        let config = etc.join("config.toml");
+        let beside = etc.join("home");
+        std::fs::write(&config, "").unwrap();
+        std::fs::write(&beside, "/x\n").unwrap();
+        for (p, m) in [(&etc, 0o755), (&config, 0o644), (&beside, 0o644)] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        }
+        let paths = TapectlPaths::with_layout(
+            config.clone(),
+            &PathsConfig {
+                state: Some(state.clone()),
+                logs: Some(logs.clone()),
+            },
+        );
+        let group = nix::unistd::Group::from_gid(nix::unistd::getegid())
+            .unwrap()
+            .unwrap()
+            .name;
+        for ops in [None, Some(group.as_str())] {
+            paths.ensure_dirs_shared(ops).unwrap();
+            assert_eq!(mode_of(&etc), 0o755, "{ops:?}: the config's folder");
+            assert_eq!(mode_of(&config), 0o644, "{ops:?}: the config");
+            assert_eq!(mode_of(&beside), 0o644, "{ops:?}: a file beside the config");
+            assert!(!etc.join("tmp").exists() && !etc.join("locks").exists());
+            for dir in [
+                &state.join("keys"),
+                &state.join("tmp"),
+                &state.join("locks"),
+            ] {
+                assert_eq!(mode_of(dir), 0o700, "{ops:?}: {}", dir.display());
+            }
+            assert!(logs.is_dir(), "{ops:?}: the logs are where the layout says");
+            assert!(!state.join("logs").exists(), "{ops:?}");
+        }
     }
 }

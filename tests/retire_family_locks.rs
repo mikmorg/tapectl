@@ -297,6 +297,7 @@ fn volume_move_is_refused_while_a_session_holds_the_volume() {
         keys_dir: home.join("keys"),
         stage_reports_dir: home.join("stage-reports"),
         logs_dir: home.join("logs"),
+        work_dir: home.join("tmp"),
     };
     let command = VolumeCommands::Move {
         label: LABEL.to_string(),

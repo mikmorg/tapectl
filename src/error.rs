@@ -425,6 +425,15 @@ pub enum TapectlError {
     #[error("configuration file not found: {0}")]
     ConfigNotFound(String),
 
+    /// Where an archive's files are could not be settled, or its config
+    /// could not be written where it is (2.6.0: ADR-0012 item 372,
+    /// `docs/design/v2.6-install-plan.md` 3.1, 3.3 and T1.4). The refusal is
+    /// [`crate::config::LayoutRefusal`], which a caller branches on; its
+    /// text is the whole message, with no prefix and no source, so nothing
+    /// prints twice.
+    #[error("{0}")]
+    Layout(crate::config::LayoutRefusal),
+
     // Tenant
     #[error("tenant not found: {0}")]
     TenantNotFound(String),

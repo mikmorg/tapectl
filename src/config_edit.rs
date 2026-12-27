@@ -455,6 +455,7 @@ enum Shape {
 /// Every table of config.toml, by its dotted name, and how it is written.
 const TABLES: &[(&str, Shape)] = &[
     ("", Shape::Table),
+    ("paths", Shape::Table),
     ("tar", Shape::Table),
     ("backends", Shape::Table),
     ("backends.lto", Shape::List),
