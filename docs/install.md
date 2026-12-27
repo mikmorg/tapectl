@@ -32,8 +32,9 @@ restating them. `CONTEXT.md` is the vocabulary.
 Every `tapectl …` line in a shell block below is checked against the binary by
 `scripts/check-docs.py`: its subcommands and long flags must exist. Every path
 below is the default. A host names its own state, logs, staging and backup
-folders at step 3 of the setup, on the command line or in its answers file (§4),
-and `tapectl-op config check` prints the ones in use.
+folders at step 3 of the setup, on the command line or in its answers file (§4).
+`tapectl-op config check` reports the layout in use, and `/etc/default/tapectl`
+names the backup folder.
 
 ---
 
@@ -173,8 +174,9 @@ keys or `config.toml` itself.
   whole before it runs, and each step asks once before its first.
 - For an archive action it borrows the service user:
   `sudo -u tapectl -H /usr/bin/tapectl --config /etc/tapectl/config.toml COMMAND`,
-  with the public commands (`init`, `drive add`, `location add`, `tenant add`,
-  `collection add`, `key escrow-kit`, `config check`, `db fsck`, `status`).
+  with the public commands (`init`, `config set`, `drive add`, `location add`,
+  `tenant add`, `collection add`, `collection sync`, `key escrow-kit`,
+  `config check`, `db fsck`, `status`).
 
 So no file in the state folder is ever root's, and "can the service user reach
 this folder" is asked as the service user.
