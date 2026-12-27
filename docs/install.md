@@ -336,7 +336,7 @@ Under `--yes` nobody is there to type the word, so the step behaves this way:
 - when an earlier run left the mark, it refuses: run the setup without `--yes`
   and answer the question.
 
-<!-- 2.6.0-check: step 5 under --yes against what first-run.sh --auto did (docs/research/2026-12-27-install/01-first-run-fresh.md, step 7 and 4.4): no mark and no wait with --mint-escrow, a refusal with neither flag, a refusal on a mark that is still there; and that --mint-escrow with --escrow-public-key is refused as a contradiction -->
+<!-- 2.6.0-check: step 5 under --yes against what the retired installer did unattended (the plan's research report R1, its step 7 and section 4.4): no mark and no wait with --mint-escrow, a refusal with neither flag, a refusal on a mark that is still there; and that --mint-escrow with --escrow-public-key is refused as a contradiction -->
 
 - Flags: `--operator NAME` (as the service user, `init` refuses to guess the
   operator's name from the account), `--escrow-public-key KEY_OR_FILE`,
