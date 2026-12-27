@@ -19,8 +19,43 @@
 //! ## Precedence
 //!
 //! `--home` > `TAPECTL_HOME` > `--config`'s parent directory > an existing
-//! `$HOME/.tapectl` > the system home pointer (below) > `$HOME/.tapectl`
-//! as the place a new home will be made.
+//! `$HOME/.tapectl` > the system config (below) > the system home pointer
+//! (below) > `$HOME/.tapectl` as the place a new home will be made.
+//!
+//! ## `[paths]`: one folder, or a config that says where the rest is
+//!
+//! Each rung chooses a config file, and until 2.6.0 everything else was
+//! beside it. Since 2.6.0 (ADR-0012 item 372,
+//! `docs/design/v2.6-install-plan.md` 3.1 and 3.3) a config may carry a
+//! `[paths]` table, and **after any rung has chosen the config file, that
+//! table places the state folder and the session logs**
+//! ([`TapectlPaths::with_layout`]). A config without the table, which is
+//! every config written before 2.6.0, resolves exactly as it did: `--home
+//! DIR`, `TAPECTL_HOME` and `--config FILE` mean what they meant. A table
+//! without `state` leaves the home where the rung put it.
+//!
+//! Reading the table is the one thing here that can go wrong after a rung
+//! has won, and a wrong answer is a different archive. So it is never a
+//! guess: a config that is not TOML, a `[paths]` that is not the table it
+//! must be, and a `state` folder that is not there (an unmounted
+//! filesystem; never created) each leave [`Startup::layout_fault`] set, and
+//! [`Startup::require_layout`] turns it into the typed refusal. It is a fact
+//! on the `Startup` and not an error of [`resolve`] because two commands
+//! must still run: `config check`, which names the fault, and `setup`,
+//! which makes the missing folder. `main` knows which command it has;
+//! nothing here reads the command line.
+//!
+//! The **system config** is `/etc/tapectl/config.toml`, the config of a
+//! host the package installed. It is a rung of its own at the pointer's
+//! rank and under the pointer's rules: used only when nothing above names a
+//! home and this account has no `~/.tapectl`; never read as root, who is
+//! refused on a host that has one ([`root_refusal_beside_system_config`]);
+//! its location a parameter, `TAPECTL_SYSTEM_CONFIG`, read once in
+//! [`resolve`]. A system config that cannot be read at all is a fault like
+//! the others, not a fall-through to a fresh `~/.tapectl`. And an account
+//! that has a `~/.tapectl` AND owns the state folder the system config
+//! places is refused by name, unless the two are the same folder: two
+//! archives would answer for the service user.
 //!
 //! The **system home pointer** (issue #437, ADR-0012 2026-10-15 item 62) is
 //! `/etc/tapectl/home`: one absolute path, the service user's tapectl home,
@@ -71,7 +106,7 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use crate::config::{self, LoggingConfig, TapectlPaths};
+use crate::config::{self, LayoutRefusal, LoggingConfig, PathsConfig, TapectlPaths};
 use crate::error::{Result, TapectlError};
 
 /// Everything the startup path resolves, in one value.
@@ -100,6 +135,24 @@ pub struct Startup {
 
     /// Whether a non-empty `TAPECTL_HOME` was set, whatever outranked it.
     pub tapectl_home_set: bool,
+
+    /// The system config's file when one is present (a stat, never a read),
+    /// whether or not it chose the home, as [`Self::pointer_file`] is for
+    /// the pointer.
+    pub system_config_file: Option<PathBuf>,
+
+    /// The `[paths]` table of this archive's config, as written; `None` for
+    /// a config without one (and for one that is not there), which is the
+    /// single folder.
+    pub layout: Option<PathsConfig>,
+
+    /// Why where this archive is could not be settled, when it could not: a
+    /// config that does not parse, a `[paths]` that is not the table it must
+    /// be, a state folder that is not there. `paths` is then the best the
+    /// rung could say (the single folder beside an unreadable config; the
+    /// layout as written for a missing state folder), for the two commands
+    /// that run anyway. Every other command asks [`Self::require_layout`].
+    pub layout_fault: Option<LayoutRefusal>,
 }
 
 /// The rule that chose an invocation's home, one per rung of the precedence
@@ -114,10 +167,13 @@ pub enum HomeSource {
     ConfigFlag,
     /// This account's `~/.tapectl`, which existed.
     OwnHome,
+    /// The system config, at this path: its `[paths]` places the archive.
+    SystemConfig(PathBuf),
     /// The system home pointer, at this path.
     Pointer(PathBuf),
     /// `~/.tapectl` because nothing else named a home: it did not exist, and
-    /// no pointer named another (or, as root, none was read).
+    /// no system config or pointer named another (or, as root, none was
+    /// read).
     Default,
 }
 
@@ -129,6 +185,9 @@ impl HomeSource {
             HomeSource::TapectlHomeEnv => "named by TAPECTL_HOME".to_string(),
             HomeSource::ConfigFlag => "the directory of --config".to_string(),
             HomeSource::OwnHome => "this account's ~/.tapectl".to_string(),
+            HomeSource::SystemConfig(file) => {
+                format!("named by the system config {}", file.display())
+            }
             HomeSource::Pointer(file) => {
                 format!("named by the home pointer {}", file.display())
             }
@@ -145,6 +204,7 @@ impl HomeSource {
             HomeSource::TapectlHomeEnv => "tapectl_home",
             HomeSource::ConfigFlag => "config_flag",
             HomeSource::OwnHome => "own_home",
+            HomeSource::SystemConfig(_) => "system_config",
             HomeSource::Pointer(_) => "pointer",
             HomeSource::Default => "default",
         }
@@ -154,12 +214,28 @@ impl HomeSource {
 impl Startup {
     /// `home: <path> (<why>)`, the line `status` and `config check` begin
     /// with.
+    ///
+    /// The why is the rule that chose the home, except where the rule chose
+    /// a config and that config's `[paths] state` then placed the home
+    /// elsewhere: "the directory of --config" would be false of
+    /// `/var/lib/tapectl` on every command the wrapper runs, so the line
+    /// names the file that placed it. The system config's own sentence
+    /// already does. The rule stays in `--json` (`home_source`).
     pub fn home_line(&self) -> String {
-        format!(
-            "home: {} ({})",
-            self.paths.home.display(),
-            self.source.describe()
-        )
+        let why = match &self.source {
+            HomeSource::SystemConfig(_) => self.source.describe(),
+            _ if self.state_is_placed() => {
+                format!("placed by [paths] in {}", self.paths.config_file.display())
+            }
+            _ => self.source.describe(),
+        };
+        format!("home: {} ({why})", self.paths.home.display())
+    }
+
+    /// Whether this config's `[paths] state` named the home, as against the
+    /// rung that chose the config.
+    fn state_is_placed(&self) -> bool {
+        self.layout.as_ref().is_some_and(|l| l.state.is_some())
     }
 
     /// How a next command is spelled so that it reaches this home: `tapectl`,
@@ -170,20 +246,41 @@ impl Startup {
     /// the home the same way, as its file's directory, and is spelled
     /// `--home <that directory>`, which is the same home without the
     /// ambiguous-`--config` notice. Every other source is found again
-    /// without a flag (the environment, the pointer, `~/.tapectl`).
+    /// without a flag (the environment, the system config, the pointer,
+    /// `~/.tapectl`).
     /// The directory is printed absolute and as one shell word, so the line
     /// works from another directory and with a space in the path.
+    ///
+    /// A config whose `[paths] state` placed the home is named too: the
+    /// state folder holds no `config.toml`, so `--home <state>` alone would
+    /// reach the catalog with every default in place of this config.
     pub fn command_word(&self) -> String {
+        let word = |path: &Path| {
+            let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+            crate::unit::shell_word(&absolute.display().to_string())
+        };
         match self.source {
             HomeSource::HomeFlag | HomeSource::ConfigFlag => {
-                let home = std::path::absolute(&self.paths.home)
-                    .unwrap_or_else(|_| self.paths.home.clone());
-                format!(
-                    "tapectl --home {}",
-                    crate::unit::shell_word(&home.display().to_string())
-                )
+                let home = format!("tapectl --home {}", word(&self.paths.home));
+                if self.state_is_placed() {
+                    format!("{home} --config {}", word(&self.paths.config_file))
+                } else {
+                    home
+                }
             }
             _ => "tapectl".to_string(),
+        }
+    }
+
+    /// Refuse, by its typed refusal, when where this archive is could not be
+    /// settled ([`Self::layout_fault`]). `main` asks for every command but
+    /// `config check`, which is how the operator learns what is wrong with
+    /// the file, and `setup`, which makes a state folder that is missing:
+    /// any other command would act on a guess.
+    pub fn require_layout(&self) -> Result<()> {
+        match &self.layout_fault {
+            Some(fault) => Err(TapectlError::Layout(fault.clone())),
+            None => Ok(()),
         }
     }
 
@@ -253,26 +350,60 @@ fn pointer_path_from_env(value: Option<&OsStr>) -> PathBuf {
     }
 }
 
+/// Where the system config lives unless `TAPECTL_SYSTEM_CONFIG` says
+/// otherwise (2.6.0, ADR-0012 item 372).
+pub const DEFAULT_SYSTEM_CONFIG: &str = "/etc/tapectl/config.toml";
+
+/// The inputs the system config's rung needs beyond the environment: where
+/// the file is, and who is asking. Passed in for the reason [`HomePointer`]
+/// is: a test names a temp file and any euid, with no root and no `/etc`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemConfigFile {
+    /// The config file: [`DEFAULT_SYSTEM_CONFIG`], or `TAPECTL_SYSTEM_CONFIG`.
+    pub path: PathBuf,
+    /// The effective uid of this process. 0 switches the rung off; any
+    /// other is compared with the owner of the state folder the config
+    /// places, for the two-archives refusal.
+    pub euid: u32,
+}
+
+/// The system config's location from `TAPECTL_SYSTEM_CONFIG`: unset or empty
+/// is the default, anything else is the path, as [`pointer_path_from_env`]
+/// reads the pointer's.
+fn system_config_path_from_env(value: Option<&OsStr>) -> PathBuf {
+    match value {
+        Some(raw) if !raw.is_empty() => PathBuf::from(raw),
+        _ => PathBuf::from(DEFAULT_SYSTEM_CONFIG),
+    }
+}
+
 /// Resolve against the real process environment. The only impure function
-/// in this module; everything it does is [`resolve_from`].
+/// in this module; everything it does is [`resolve_from_host`].
 pub fn resolve(home_flag: Option<&str>, config_flag: Option<&str>) -> Result<Startup> {
     let tapectl_home = std::env::var_os("TAPECTL_HOME");
     let home_env = std::env::var_os("HOME");
+    let euid = nix::unistd::geteuid().as_raw();
     let pointer = HomePointer {
         path: pointer_path_from_env(std::env::var_os("TAPECTL_HOME_POINTER").as_deref()),
-        euid: nix::unistd::geteuid().as_raw(),
+        euid,
     };
-    resolve_from(
+    let system_config = SystemConfigFile {
+        path: system_config_path_from_env(std::env::var_os("TAPECTL_SYSTEM_CONFIG").as_deref()),
+        euid,
+    };
+    resolve_from_host(
         home_flag,
         config_flag,
         tapectl_home.as_deref(),
         home_env.as_deref(),
         Some(&pointer),
+        Some(&system_config),
     )
 }
 
-/// The resolution itself — a function of exactly five inputs, which is what
-/// lets the input table be a unit test rather than a subprocess.
+/// [`resolve_from_host`] on a host with no system config: the five inputs
+/// every release before 2.6.0 resolved from, and still the whole of the
+/// resolution for a test that names its home.
 ///
 /// `tapectl_home_env` and `home_env` are `OsStr`, not `str`, on purpose:
 /// the difference between "unset", "set to the empty string" and "set to
@@ -281,8 +412,7 @@ pub fn resolve(home_flag: Option<&str>, config_flag: Option<&str>) -> Result<Sta
 /// `None`-or-`Some`.
 ///
 /// `pointer` is the system home pointer (issue #437); `None` switches it off
-/// outright. When it is `Some`, the only filesystem reads are the ones its
-/// rule needs, and only when nothing ranked above it has named a home.
+/// outright.
 pub fn resolve_from(
     home_flag: Option<&str>,
     config_flag: Option<&str>,
@@ -290,19 +420,63 @@ pub fn resolve_from(
     home_env: Option<&OsStr>,
     pointer: Option<&HomePointer>,
 ) -> Result<Startup> {
+    resolve_from_host(
+        home_flag,
+        config_flag,
+        tapectl_home_env,
+        home_env,
+        pointer,
+        None,
+    )
+}
+
+/// The resolution itself: a function of exactly six inputs, which is what
+/// lets the input table be a unit test rather than a subprocess. The
+/// environment is never read here.
+///
+/// `system_config` is the system config (2.6.0) and `pointer` the system
+/// home pointer (issue #437); `None` switches either off outright. The
+/// filesystem is read for three things only: whether those two files and
+/// this account's `~/.tapectl` are there (a stat each); the pointer's one
+/// line and the state folder's owner, only when nothing ranked above them
+/// has named a home; and the `[paths]` table of the config file the winning
+/// rung chose, with a stat of the state folder it names. Nothing is
+/// created, and no path is canonicalized or made absolute.
+pub fn resolve_from_host(
+    home_flag: Option<&str>,
+    config_flag: Option<&str>,
+    tapectl_home_env: Option<&OsStr>,
+    home_env: Option<&OsStr>,
+    pointer: Option<&HomePointer>,
+    system_config: Option<&SystemConfigFile>,
+) -> Result<Startup> {
     // Facts the messages need whatever rule wins: a stat of the pointer
-    // file (never a read, so a broken pointer still cannot break what
-    // outranks it) and whether TAPECTL_HOME was set.
+    // file and of the system config (never a read, so a broken one still
+    // cannot break what outranks it) and whether TAPECTL_HOME was set.
     let pointer_file = pointer.map(|p| p.path.clone()).filter(|p| exists(p));
+    let system_config_file = system_config.map(|s| s.path.clone()).filter(|p| exists(p));
     let tapectl_home_set = tapectl_home_env.is_some_and(|v| !v.is_empty());
-    let startup =
-        |paths: TapectlPaths, ambiguous_config_home: Option<PathBuf>, source: HomeSource| Startup {
-            paths,
-            ambiguous_config_home,
+    // `single` is the one folder the rung chose, as every rung chose before
+    // 2.6.0; its config's `[paths]` then places it. `ambiguous`: `--config`
+    // alone chose it.
+    let startup = |single: TapectlPaths, ambiguous: bool, source: HomeSource| {
+        let system = matches!(source, HomeSource::SystemConfig(_));
+        let placed = place(single, system);
+        // A home that `[paths] state` named was not "taken from the config
+        // file's parent directory": the notice would be wrong, and on every
+        // command of a host whose wrapper passes --config.
+        let stated = placed.layout.as_ref().is_some_and(|l| l.state.is_some());
+        Startup {
+            ambiguous_config_home: (ambiguous && !stated).then(|| placed.paths.home.clone()),
+            paths: placed.paths,
             source,
             pointer_file: pointer_file.clone(),
             tapectl_home_set,
-        };
+            system_config_file: system_config_file.clone(),
+            layout: placed.layout,
+            layout_fault: placed.fault,
+        }
+    };
 
     // --home wins outright, and is checked BEFORE the environment: an
     // explicit flag must not be blocked by a broken `TAPECTL_HOME` it
@@ -322,28 +496,51 @@ pub fn resolve_from(
             // file within it. Unambiguous, so no notice.
             paths.config_file = PathBuf::from(non_empty_config(config_path)?);
         }
-        return Ok(startup(paths, None, source));
+        return Ok(startup(paths, false, source));
     }
 
     if let Some(config_path) = config_flag {
         let home = config_home(non_empty_config(config_path)?);
         return Ok(startup(
-            TapectlPaths::new(home.clone()),
-            Some(home),
+            TapectlPaths::new(home),
+            true,
             HomeSource::ConfigFlag,
         ));
     }
 
     // Nothing named a home. An account that already has a `~/.tapectl` keeps
-    // it (the service user, a developer, every harness that sets HOME); only
-    // an account with none of its own is sent to the system pointer.
-    let own_home_exists = || config::default_home_from(home_env).is_some_and(|d| exists(&d));
+    // it (the service user of a 2.5 install, a developer, every harness
+    // that sets HOME); only an account with none of its own is sent to the
+    // system config, and after it to the pointer.
+    let own_home = config::default_home_from(home_env).filter(|d| exists(d));
+    if let Some(system) = system_config.filter(|s| s.euid != 0) {
+        if system_config_file.is_some() {
+            match &own_home {
+                Some(own_home) => {
+                    if let Some(refusal) = two_archives(own_home, system) {
+                        return Err(TapectlError::Layout(refusal));
+                    }
+                }
+                None => {
+                    // The file as given, not `<its folder>/config.toml`:
+                    // unlike `--config` alone, this rung is told the file.
+                    let mut paths = TapectlPaths::new(config::folder_of(&system.path));
+                    paths.config_file = system.path.clone();
+                    return Ok(startup(
+                        paths,
+                        false,
+                        HomeSource::SystemConfig(system.path.clone()),
+                    ));
+                }
+            }
+        }
+    }
     if let Some(pointer) = pointer.filter(|p| p.euid != 0) {
-        if !own_home_exists() {
+        if own_home.is_none() {
             if let Some(home) = read_home_pointer(&pointer.path)? {
                 return Ok(startup(
                     TapectlPaths::new(home),
-                    None,
+                    false,
                     HomeSource::Pointer(pointer.path.clone()),
                 ));
             }
@@ -351,12 +548,116 @@ pub fn resolve_from(
     }
 
     let home = default_home(home_env)?;
-    let source = if own_home_exists() {
+    let source = if own_home.is_some() {
         HomeSource::OwnHome
     } else {
         HomeSource::Default
     };
-    Ok(startup(TapectlPaths::new(home), None, source))
+    Ok(startup(TapectlPaths::new(home), false, source))
+}
+
+/// What [`place`] made of the one folder a rung chose.
+struct Placed {
+    paths: TapectlPaths,
+    layout: Option<PathsConfig>,
+    fault: Option<LayoutRefusal>,
+}
+
+/// `single`, the one folder a rung chose, as the `[paths]` table of its
+/// config file places it (`docs/design/v2.6-install-plan.md` 3.3, rule 1).
+/// A config without the table, or one that is not there, is `single`
+/// unchanged: the resolution of every release before 2.6.0.
+///
+/// A table without `state` leaves the home where the rung put it. That is
+/// the config's own folder on every rung but `--home DIR --config FILE`,
+/// where `--home` chose the archive and a `logs` key must not move it.
+///
+/// A config this account may not read is the single folder too, for every
+/// rung but the system config's (`system`): that is an `[ops] group`
+/// member's view of a single-folder service home, whose `config.toml` the
+/// home's mode sweep closes to the group, and such a member reads
+/// `<home>/logs` today. The system config has no such past: one that cannot
+/// be read is a fault, as a pointer that cannot be read is an error.
+fn place(single: TapectlPaths, system: bool) -> Placed {
+    let unplaced = |paths: TapectlPaths, fault: Option<LayoutRefusal>| Placed {
+        paths,
+        layout: None,
+        fault,
+    };
+    let layout = match PathsConfig::peek(&single.config_file) {
+        Ok(Some(layout)) => layout,
+        Ok(None) => return unplaced(single, None),
+        Err(LayoutRefusal::ConfigUnreadable { .. }) if !system => return unplaced(single, None),
+        Err(fault) => return unplaced(single, Some(fault)),
+    };
+    let fault = layout
+        .state
+        .as_ref()
+        .and_then(|state| state_fault(&single.config_file, state));
+    let paths = TapectlPaths::with_layout(
+        single.config_file,
+        &PathsConfig {
+            state: Some(layout.state.clone().unwrap_or(single.home)),
+            logs: layout.logs.clone(),
+        },
+    );
+    Placed {
+        paths,
+        layout: Some(layout),
+        fault,
+    }
+}
+
+/// What is wrong with the folder `[paths] state` names, if anything: it is
+/// not there ("is its filesystem mounted?"), or it is not a folder. It is
+/// never created here. A folder this account cannot reach is no fault: an
+/// operator's account is not meant to read the state folder, and `status`
+/// says so in its own words.
+fn state_fault(config_file: &Path, state: &Path) -> Option<LayoutRefusal> {
+    let named = || (config_file.to_path_buf(), state.to_path_buf());
+    match std::fs::metadata(state) {
+        Ok(meta) if meta.is_dir() => None,
+        Ok(_) => {
+            let (config_file, state) = named();
+            Some(LayoutRefusal::StateNotAFolder { config_file, state })
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let (config_file, state) = named();
+            Some(LayoutRefusal::StateMissing { config_file, state })
+        }
+        Err(_) => None,
+    }
+}
+
+/// The refusal for an account that has a `~/.tapectl` (`own_home`) on a host
+/// whose system config places a state folder this same account owns: two
+/// archives answer for it (the service user with a stray or an old
+/// `~/.tapectl`), and which one a plain command reached would turn on a
+/// folder's mere existence. `None` when the two are one folder, and for
+/// every account that does not own the state folder: an operator's or a
+/// developer's own `~/.tapectl` is theirs, and outranks the system config
+/// as it outranks the pointer.
+///
+/// A system config that cannot say where its archive is claims nobody: what
+/// outranks it is not broken by it. The same for a state folder that is
+/// not there to be owned.
+fn two_archives(own_home: &Path, system: &SystemConfigFile) -> Option<LayoutRefusal> {
+    use std::os::unix::fs::MetadataExt;
+    let layout = PathsConfig::peek(&system.path).ok()?.unwrap_or_default();
+    let state = layout
+        .state
+        .unwrap_or_else(|| config::folder_of(&system.path));
+    let state_meta = std::fs::metadata(&state).ok()?;
+    if state_meta.uid() != system.euid {
+        return None;
+    }
+    let same_folder = std::fs::metadata(own_home)
+        .is_ok_and(|own| own.dev() == state_meta.dev() && own.ino() == state_meta.ino());
+    (!same_folder).then(|| LayoutRefusal::TwoArchives {
+        own_home: own_home.to_path_buf(),
+        system_config: system.path.clone(),
+        state,
+    })
 }
 
 /// The refusal for root on a host with a home pointer (ADR-0012 item 213,
@@ -393,15 +694,57 @@ pub fn root_refusal(
     ))
 }
 
-/// [`root_refusal`] for this process: its euid, `TAPECTL_HOME_POINTER` and
-/// `TAPECTL_HOME`.
+/// The refusal for root on a host with a system config (2.6.0), or `None`:
+/// [`root_refusal`]'s rule and its exceptions, for the file that takes the
+/// pointer's place. As root the system config is never read as a rung
+/// (item 62: root acting on the service user's archive would leave
+/// root-owned files in it), so a plain command would open `/root/.tapectl`,
+/// an archive nobody chose (item 213). `--home` and a non-empty
+/// `TAPECTL_HOME` name a home on purpose and pass; `--config` does not, as
+/// beside a pointer.
+pub fn root_refusal_beside_system_config(
+    euid: u32,
+    system_config: &Path,
+    home_flag: Option<&str>,
+    tapectl_home_env: Option<&OsStr>,
+) -> Option<LayoutRefusal> {
+    let named = home_flag.is_some() || tapectl_home_env.is_some_and(|v| !v.is_empty());
+    if euid != 0 || named || !exists(system_config) {
+        return None;
+    }
+    // Named when it can be read; the refusal stands either way.
+    let state = PathsConfig::peek(system_config).ok().map(|layout| {
+        layout
+            .and_then(|l| l.state)
+            .unwrap_or_else(|| config::folder_of(system_config))
+    });
+    Some(LayoutRefusal::RootBesideSystemConfig {
+        system_config: system_config.to_path_buf(),
+        state,
+    })
+}
+
+/// The root refusals for this process: its euid, `TAPECTL_SYSTEM_CONFIG`,
+/// `TAPECTL_HOME_POINTER` and `TAPECTL_HOME`. The system config is asked
+/// first, as it is read first.
 pub fn root_refusal_now(home_flag: Option<&str>) -> Option<String> {
-    root_refusal(
-        nix::unistd::geteuid().as_raw(),
-        &pointer_path_from_env(std::env::var_os("TAPECTL_HOME_POINTER").as_deref()),
+    let euid = nix::unistd::geteuid().as_raw();
+    let tapectl_home = std::env::var_os("TAPECTL_HOME");
+    root_refusal_beside_system_config(
+        euid,
+        &system_config_path_from_env(std::env::var_os("TAPECTL_SYSTEM_CONFIG").as_deref()),
         home_flag,
-        std::env::var_os("TAPECTL_HOME").as_deref(),
+        tapectl_home.as_deref(),
     )
+    .map(|refusal| refusal.to_string())
+    .or_else(|| {
+        root_refusal(
+            euid,
+            &pointer_path_from_env(std::env::var_os("TAPECTL_HOME_POINTER").as_deref()),
+            home_flag,
+            tapectl_home.as_deref(),
+        )
+    })
 }
 
 /// The "not initialized" error (ADR-0012 item 213): the path looked at, the
@@ -451,6 +794,7 @@ pub fn not_initialized_message(startup: &Startup) -> String {
                 None => String::new(),
             }
         ),
+        HomeSource::SystemConfig(p) => format!("the system config {} named it", p.display()),
         HomeSource::Pointer(p) => format!("the home pointer {} named it", p.display()),
         HomeSource::Default => {
             "nothing named a home (no --home, TAPECTL_HOME or --config, no ~/.tapectl and no \
@@ -459,10 +803,11 @@ pub fn not_initialized_message(startup: &Startup) -> String {
         }
     };
     if let Some((remains, keys)) = remains {
-        // The home a pointer names is the service user's, reached through
-        // `tapectl-op`; any other is reached as this command reached it.
+        // The home a pointer or the system config names is the service
+        // user's, reached through `tapectl-op`; any other is reached as
+        // this command reached it.
         let tapectl = match &startup.source {
-            HomeSource::Pointer(_) => "tapectl-op".to_string(),
+            HomeSource::Pointer(_) | HomeSource::SystemConfig(_) => "tapectl-op".to_string(),
             _ => startup.command_word(),
         };
         // `init` refuses while key files are there ([`refuse_a_lost_catalog`]).
@@ -500,6 +845,16 @@ pub fn not_initialized_message(startup: &Startup) -> String {
             " TAPECTL_HOME is set, so the archive is meant to be there already: check that it \
              names the directory holding tapectl.db.",
         );
+    } else if let HomeSource::SystemConfig(file) = &startup.source {
+        // As beside a pointer: an installed host's archive is not made with
+        // a plain `init`, which is offered only where nothing says one
+        // should exist.
+        msg.push_str(&format!(
+            " This host has a system config ({}), so its archive is meant to exist already: \
+             check `[paths]` in that file and that the state folder's filesystem is mounted, \
+             or run the command as the service user (`tapectl-op <command>`).",
+            file.display()
+        ));
     } else if let (Some(p), false) = (&startup.pointer_file, startup.source == HomeSource::OwnHome)
     {
         msg.push_str(&format!(
@@ -649,11 +1004,7 @@ fn read_home_pointer(file: &Path) -> Result<Option<PathBuf>> {
 /// parent out is what makes both go away — the resolution is identical
 /// either way, since `""` and `"."` name the same directory.
 fn config_home(config_path: &str) -> PathBuf {
-    Path::new(config_path)
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf()
+    config::folder_of(Path::new(config_path))
 }
 
 /// `TAPECTL_HOME`, read strictly enough that it cannot silently name a
@@ -2155,5 +2506,989 @@ mod tests {
                 "stderr_is_terminal={tty}, NO_COLOR={no_color:?}"
             );
         }
+    }
+
+    // ---- `[paths]` and the system config (2.6.0, ADR-0012 item 372) ----
+    //
+    // As for the pointer: every file is in a temp dir and the euid is a
+    // parameter. Nothing here reads /etc, sets a variable, or needs root.
+
+    /// A host as the package leaves it: `etc/config.toml` (the system
+    /// config), a state folder elsewhere, a logs folder that is named and
+    /// not made, an account with no `~/.tapectl` (`op`) and one with its own
+    /// (`dev`).
+    struct System {
+        dir: tempfile::TempDir,
+    }
+
+    impl System {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            for d in ["etc", "state", "op", "dev/.tapectl"] {
+                std::fs::create_dir_all(dir.path().join(d)).unwrap();
+            }
+            System { dir }
+        }
+
+        fn path(&self, rel: &str) -> PathBuf {
+            self.dir.path().join(rel)
+        }
+
+        fn config(&self) -> PathBuf {
+            self.path("etc/config.toml")
+        }
+
+        fn state(&self) -> PathBuf {
+            self.path("state")
+        }
+
+        /// Named by [`Self::split`] and never created: resolution makes
+        /// no directory.
+        fn logs(&self) -> PathBuf {
+            self.path("log")
+        }
+
+        /// `HOME` of an account with no `~/.tapectl`.
+        fn op(&self) -> OsString {
+            self.path("op").into_os_string()
+        }
+
+        /// `HOME` of an account with a `~/.tapectl` already.
+        fn dev(&self) -> OsString {
+            self.path("dev").into_os_string()
+        }
+
+        fn own_home(&self) -> PathBuf {
+            self.path("dev/.tapectl")
+        }
+
+        /// A `[paths]` table naming this host's state and logs folders.
+        fn split(&self) -> String {
+            paths_table(Some(&self.state()), Some(&self.logs()))
+        }
+
+        /// Write `body` as the system config; the rung's input for `euid`.
+        fn system(&self, body: &str, euid: u32) -> SystemConfigFile {
+            std::fs::write(self.config(), body).unwrap();
+            SystemConfigFile {
+                path: self.config(),
+                euid,
+            }
+        }
+
+        /// The uid that owns `folder`: the account the two-archives rule
+        /// is about. As root the folder is first given to an ordinary uid,
+        /// since uid 0 switches the rung off.
+        fn owner_of(&self, folder: &Path) -> u32 {
+            use std::os::unix::fs::MetadataExt;
+            let uid = std::fs::metadata(folder).unwrap().uid();
+            if uid != 0 {
+                return uid;
+            }
+            std::os::unix::fs::chown(folder, Some(4242), None).unwrap();
+            4242
+        }
+
+        /// The state folder's owner: the service user.
+        fn service(&self) -> u32 {
+            self.owner_of(&self.state())
+        }
+
+        /// An account that is neither root nor the state folder's owner.
+        fn operator(&self) -> u32 {
+            self.service() + 1
+        }
+    }
+
+    /// A `[paths]` table with the keys given.
+    fn paths_table(state: Option<&Path>, logs: Option<&Path>) -> String {
+        let mut text = "[logging]\nlevel = \"info\"\n\n[paths]\n".to_string();
+        if let Some(state) = state {
+            text.push_str(&format!("state = \"{}\"\n", state.display()));
+        }
+        if let Some(logs) = logs {
+            text.push_str(&format!("logs = \"{}\"\n", logs.display()));
+        }
+        text
+    }
+
+    /// The whole ranking with a system config on the host, one row per
+    /// source that can compete with it. The system config and the pointer
+    /// are both valid in every row, so each row shows what outranks the
+    /// system config and the last shows it winning, over the pointer.
+    #[test]
+    fn the_system_config_ranks_below_an_own_home_and_above_the_pointer() {
+        let fx = System::new();
+        let pointer_fx = Pointer::new();
+        let ptr = pointer_fx.good();
+        let sys = fx.system(&fx.split(), fx.operator());
+        let env = os("/mnt/from-env");
+        let (op, dev) = (fx.op(), fx.dev());
+        type Row<'a> = (
+            Option<&'a str>,
+            Option<&'a str>,
+            Option<&'a OsStr>,
+            &'a OsStr,
+            PathBuf,
+            HomeSource,
+            &'a str,
+        );
+        let rows: Vec<Row<'_>> = vec![
+            (
+                Some("/mnt/flag"),
+                None,
+                None,
+                op.as_os_str(),
+                PathBuf::from("/mnt/flag"),
+                HomeSource::HomeFlag,
+                "--home",
+            ),
+            (
+                Some("/mnt/flag"),
+                None,
+                Some(env.as_os_str()),
+                op.as_os_str(),
+                PathBuf::from("/mnt/flag"),
+                HomeSource::HomeFlag,
+                "--home over TAPECTL_HOME",
+            ),
+            (
+                None,
+                None,
+                Some(env.as_os_str()),
+                op.as_os_str(),
+                PathBuf::from("/mnt/from-env"),
+                HomeSource::TapectlHomeEnv,
+                "TAPECTL_HOME",
+            ),
+            (
+                None,
+                Some("/mnt/cfg/config.toml"),
+                None,
+                op.as_os_str(),
+                PathBuf::from("/mnt/cfg"),
+                HomeSource::ConfigFlag,
+                "--config alone",
+            ),
+            (
+                None,
+                None,
+                None,
+                dev.as_os_str(),
+                fx.own_home(),
+                HomeSource::OwnHome,
+                "an existing ~/.tapectl, for an account that does not own the state folder",
+            ),
+            (
+                None,
+                None,
+                None,
+                op.as_os_str(),
+                fx.state(),
+                HomeSource::SystemConfig(fx.config()),
+                "nothing else: the system config, before the pointer",
+            ),
+        ];
+        for (home_flag, config_flag, env_home, home_env, expected, source, what) in rows {
+            let r = resolve_from_host(
+                home_flag,
+                config_flag,
+                env_home,
+                Some(home_env),
+                Some(&ptr),
+                Some(&sys),
+            )
+            .unwrap_or_else(|e| panic!("{what}: should resolve: {e}"));
+            assert_eq!(r.paths.home, expected, "{what}");
+            assert_eq!(r.source, source, "{what}");
+            assert_eq!(r.layout_fault, None, "{what}");
+            // Recorded whatever chose the home, as the pointer's file is.
+            assert_eq!(r.system_config_file, Some(fx.config()), "{what}");
+        }
+
+        // The pointer is still read after it: with no system config file
+        // the same account gets the home the pointer names.
+        let absent = SystemConfigFile {
+            path: fx.path("etc/no-such-config.toml"),
+            euid: fx.operator(),
+        };
+        let r = resolve_from_host(None, None, None, Some(&op), Some(&ptr), Some(&absent)).unwrap();
+        assert_eq!(r.source, HomeSource::Pointer(ptr.path.clone()));
+        assert_eq!(r.paths.home, pointer_fx.svc());
+        assert_eq!(r.system_config_file, None);
+        // With neither, `~/.tapectl` is where a new home would be made.
+        let r = resolve_from_host(
+            None,
+            None,
+            None,
+            Some(&op),
+            Some(&pointer_fx.absent(1000)),
+            Some(&absent),
+        )
+        .unwrap();
+        assert_eq!(r.source, HomeSource::Default);
+        assert_eq!(r.paths.home, fx.path("op/.tapectl"));
+        // An unset HOME is no obstacle to the rung, as for the pointer.
+        let r = resolve_from_host(None, None, None, None, None, Some(&sys)).unwrap();
+        assert_eq!(r.source, HomeSource::SystemConfig(fx.config()));
+        // Switched off (`None`), a host's system config is never looked at:
+        // the five-input resolution every other test in this module uses.
+        let r = resolve_from(None, None, None, Some(&op), None).unwrap();
+        assert_eq!(r.source, HomeSource::Default);
+        assert_eq!(r.system_config_file, None);
+        assert!(!fx.logs().exists(), "resolution creates no directory");
+        assert!(!fx.path("op/.tapectl").exists());
+    }
+
+    /// One rung of the precedence, set up under `dir`: the inputs that reach
+    /// it, the config file it chooses, and the home it chooses for a config
+    /// without `[paths]`.
+    struct Rung {
+        name: &'static str,
+        home_flag: Option<String>,
+        config_flag: Option<String>,
+        tapectl_home: Option<OsString>,
+        home_env: OsString,
+        pointer: Option<HomePointer>,
+        system: Option<SystemConfigFile>,
+        config_file: PathBuf,
+        home: PathBuf,
+        source: HomeSource,
+        ambiguous: bool,
+    }
+
+    impl Rung {
+        fn resolve(&self) -> Result<Startup> {
+            resolve_from_host(
+                self.home_flag.as_deref(),
+                self.config_flag.as_deref(),
+                self.tapectl_home.as_deref(),
+                Some(&self.home_env),
+                self.pointer.as_ref(),
+                self.system.as_ref(),
+            )
+        }
+    }
+
+    /// Every rung that chooses a config file, each in folders of its own
+    /// under `dir`. (`~/.tapectl` as the place a new home is made has no
+    /// config to carry a table: a config there makes it an existing home.)
+    fn rungs(dir: &Path) -> Vec<Rung> {
+        let text = |p: PathBuf| p.to_str().unwrap().to_string();
+        let op = dir.join("op");
+        std::fs::create_dir_all(&op).unwrap();
+        std::fs::create_dir_all(dir.join("dev/.tapectl")).unwrap();
+        std::fs::create_dir_all(dir.join("svc")).unwrap();
+        let pointer = dir.join("pointer");
+        std::fs::write(&pointer, format!("{}\n", dir.join("svc").display())).unwrap();
+        let rung = |name, home: &str, config_file: &str, source: HomeSource| Rung {
+            name,
+            home_flag: None,
+            config_flag: None,
+            tapectl_home: None,
+            home_env: op.clone().into_os_string(),
+            pointer: None,
+            system: None,
+            config_file: dir.join(config_file),
+            home: dir.join(home),
+            source,
+            ambiguous: false,
+        };
+        vec![
+            Rung {
+                home_flag: Some(text(dir.join("a"))),
+                ..rung("--home", "a", "a/config.toml", HomeSource::HomeFlag)
+            },
+            Rung {
+                tapectl_home: Some(dir.join("b").into_os_string()),
+                ..rung(
+                    "TAPECTL_HOME",
+                    "b",
+                    "b/config.toml",
+                    HomeSource::TapectlHomeEnv,
+                )
+            },
+            Rung {
+                config_flag: Some(text(dir.join("c/config.toml"))),
+                ambiguous: true,
+                ..rung(
+                    "--config alone",
+                    "c",
+                    "c/config.toml",
+                    HomeSource::ConfigFlag,
+                )
+            },
+            Rung {
+                home_flag: Some(text(dir.join("d"))),
+                config_flag: Some(text(dir.join("elsewhere/alt.toml"))),
+                ..rung(
+                    "--home with --config",
+                    "d",
+                    "elsewhere/alt.toml",
+                    HomeSource::HomeFlag,
+                )
+            },
+            Rung {
+                home_env: dir.join("dev").into_os_string(),
+                ..rung(
+                    "an existing ~/.tapectl",
+                    "dev/.tapectl",
+                    "dev/.tapectl/config.toml",
+                    HomeSource::OwnHome,
+                )
+            },
+            Rung {
+                system: Some(SystemConfigFile {
+                    path: dir.join("etc/tapectl.toml"),
+                    euid: 1000,
+                }),
+                ..rung(
+                    "the system config",
+                    "etc",
+                    "etc/tapectl.toml",
+                    HomeSource::SystemConfig(dir.join("etc/tapectl.toml")),
+                )
+            },
+            Rung {
+                pointer: Some(HomePointer {
+                    path: pointer.clone(),
+                    euid: 1000,
+                }),
+                ..rung(
+                    "the pointer",
+                    "svc",
+                    "svc/config.toml",
+                    HomeSource::Pointer(pointer.clone()),
+                )
+            },
+        ]
+    }
+
+    /// Plan 3.3, rule 1: after ANY rung has chosen the config file, its
+    /// `[paths]` places the state and the logs. Every rung, with no config,
+    /// a config without the table, and a table with only `state`, only
+    /// `logs`, and both.
+    ///
+    /// A table without `state` leaves the home where the rung put it; the
+    /// `--home with --config` row is the one where that is not the config's
+    /// own folder, and it shows a `logs` key moving the logs and not the
+    /// archive.
+    #[test]
+    fn paths_place_the_state_and_the_logs_on_every_rung() {
+        // What the config holds: `None` is no file; then whether it has the
+        // table, a `state` and a `logs`.
+        let variants: [(&str, Option<(bool, bool, bool)>); 6] = [
+            ("no config file", None),
+            ("a config without [paths]", Some((false, false, false))),
+            ("an empty [paths]", Some((true, false, false))),
+            ("only state", Some((true, true, false))),
+            ("only logs", Some((true, false, true))),
+            ("state and logs", Some((true, true, true))),
+        ];
+        let mut seen = 0;
+        for (variant, config) in variants {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let state = dir.join("state");
+            let logs = dir.join("log");
+            std::fs::create_dir(&state).unwrap();
+            for rung in rungs(dir) {
+                let what = format!("{}, {variant}", rung.name);
+                let system = matches!(rung.source, HomeSource::SystemConfig(_));
+                let (has_state, has_logs) = match config {
+                    // The system config's rung exists only where its file does.
+                    None if system => continue,
+                    None => (false, false),
+                    Some((table, has_state, has_logs)) => {
+                        let body = if table {
+                            paths_table(has_state.then_some(&*state), has_logs.then_some(&*logs))
+                        } else {
+                            "[logging]\nlevel = \"info\"\n".to_string()
+                        };
+                        std::fs::create_dir_all(rung.config_file.parent().unwrap()).unwrap();
+                        std::fs::write(&rung.config_file, body).unwrap();
+                        (has_state, has_logs)
+                    }
+                };
+                let r = rung
+                    .resolve()
+                    .unwrap_or_else(|e| panic!("{what}: should resolve: {e}"));
+                let want_home = if has_state {
+                    state.clone()
+                } else {
+                    rung.home.clone()
+                };
+                let want_logs = if has_logs {
+                    logs.clone()
+                } else {
+                    want_home.join("logs")
+                };
+                assert_eq!(r.source, rung.source, "{what}");
+                assert_eq!(r.paths.home, want_home, "{what}");
+                assert_eq!(r.paths.config_file, rung.config_file, "{what}");
+                assert_eq!(r.paths.logs_dir, want_logs, "{what}");
+                assert_eq!(r.paths.db_file, want_home.join("tapectl.db"), "{what}");
+                assert_eq!(r.paths.keys_dir, want_home.join("keys"), "{what}");
+                assert_eq!(
+                    r.paths.stage_reports_dir,
+                    want_home.join("stage-reports"),
+                    "{what}"
+                );
+                assert_eq!(r.paths.work_dir, want_home.join("tmp"), "{what}");
+                // `--config` alone is announced only while it is what chose
+                // the home; a `state` in the file chose it instead.
+                assert_eq!(
+                    r.ambiguous_config_home,
+                    (rung.ambiguous && !has_state).then(|| want_home.clone()),
+                    "{what}"
+                );
+                assert_eq!(
+                    r.layout,
+                    config.filter(|(table, _, _)| *table).map(|_| PathsConfig {
+                        state: has_state.then(|| state.clone()),
+                        logs: has_logs.then(|| logs.clone()),
+                    }),
+                    "{what}"
+                );
+                assert_eq!(r.layout_fault, None, "{what}");
+                r.require_layout()
+                    .unwrap_or_else(|e| panic!("{what}: nothing is wrong: {e}"));
+                seen += 1;
+            }
+            assert!(!logs.exists(), "{variant}: resolution creates no directory");
+        }
+        assert_eq!(seen, 6 * 7 - 1, "every rung met every variant");
+    }
+
+    /// A row of [`a_config_that_cannot_say_where_the_archive_is_is_a_fault`]:
+    /// what the config holds, and whether the fault is the one expected.
+    type FaultRow<'a> = (&'a str, &'a str, fn(&LayoutRefusal) -> bool);
+
+    /// Plan 3.3: a config that does not parse is never read as "no
+    /// `[paths]`, so beside the file". The resolution succeeds, because
+    /// `config check` and `setup` must still run, and carries the typed
+    /// refusal every other command is refused with. On every rung: the
+    /// wrapper's `--config /etc/tapectl/config.toml` must not look for a
+    /// catalog in `/etc/tapectl` either.
+    #[test]
+    fn a_config_that_cannot_say_where_the_archive_is_is_a_fault() {
+        let rows: [FaultRow<'_>; 4] = [
+            ("not TOML", "[paths\nstate = ", |f| {
+                matches!(f, LayoutRefusal::ConfigNotToml { .. })
+            }),
+            ("a [paths] with a typo", "[paths]\nstat = \"/s\"\n", |f| {
+                matches!(f, LayoutRefusal::PathsMalformed { .. })
+            }),
+            ("a state that is not a path", "[paths]\nstate = 3\n", |f| {
+                matches!(f, LayoutRefusal::PathsMalformed { .. })
+            }),
+            (
+                "a relative state",
+                "[paths]\nstate = \"var/lib/tapectl\"\n",
+                |f| matches!(f, LayoutRefusal::RelativePath { key: "state", .. }),
+            ),
+        ];
+        let mut seen = 0;
+        for (case, body, is_expected) in rows {
+            let tmp = tempfile::tempdir().unwrap();
+            for rung in rungs(tmp.path()) {
+                let what = format!("{}, {case}", rung.name);
+                std::fs::create_dir_all(rung.config_file.parent().unwrap()).unwrap();
+                std::fs::write(&rung.config_file, body).unwrap();
+                let r = rung
+                    .resolve()
+                    .unwrap_or_else(|e| panic!("{what}: config check and setup must run: {e}"));
+                let fault = r
+                    .layout_fault
+                    .clone()
+                    .unwrap_or_else(|| panic!("{what}: no fault"));
+                assert!(is_expected(&fault), "{what}: {fault:?}");
+                match r.require_layout() {
+                    Err(TapectlError::Layout(refused)) => assert_eq!(refused, fault, "{what}"),
+                    other => panic!("{what}: expected the typed refusal, got {other:?}"),
+                }
+                // What the two commands that run are given: the rung, the
+                // file to check, and no layout read from it.
+                assert_eq!(r.source, rung.source, "{what}");
+                assert_eq!(r.paths.config_file, rung.config_file, "{what}");
+                assert_eq!(r.layout, None, "{what}");
+                assert!(
+                    fault
+                        .to_string()
+                        .contains(&rung.config_file.display().to_string()),
+                    "{what}: {fault}"
+                );
+
+                // Positive control: the same rung with the file mended.
+                std::fs::write(&rung.config_file, "[paths]\n").unwrap();
+                let r = rung.resolve().unwrap();
+                assert_eq!(r.layout_fault, None, "{what}, mended");
+                r.require_layout().unwrap();
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 4 * 7);
+    }
+
+    /// A config this account may not read. The system config's is a fault
+    /// naming it: a fresh `~/.tapectl` for an account the host's archive is
+    /// closed to would be a second archive. Under every other rung it is the
+    /// single folder, as before 2.6.0: an `[ops] group` member's view of a
+    /// service home whose `config.toml` is closed to the group, who reads
+    /// `<home>/logs` there today.
+    #[test]
+    fn a_config_that_cannot_be_read_is_a_fault_only_for_the_system_config() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            eprintln!("skipped: root reads a file of any mode");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let mut seen = (0, 0);
+        for rung in rungs(tmp.path()) {
+            std::fs::create_dir_all(rung.config_file.parent().unwrap()).unwrap();
+            std::fs::write(&rung.config_file, "[paths]\nstate = \"/elsewhere\"\n").unwrap();
+            std::fs::set_permissions(&rung.config_file, std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+            let r = rung.resolve().unwrap();
+            assert_eq!(r.paths.config_file, rung.config_file, "{}", rung.name);
+            assert_eq!(r.paths.home, rung.home, "{}", rung.name);
+            if matches!(rung.source, HomeSource::SystemConfig(_)) {
+                assert!(
+                    matches!(
+                        &r.layout_fault,
+                        Some(LayoutRefusal::ConfigUnreadable { config_file, .. })
+                            if config_file == &rung.config_file
+                    ),
+                    "{}: {:?}",
+                    rung.name,
+                    r.layout_fault
+                );
+                assert!(r.require_layout().is_err());
+                seen.0 += 1;
+            } else {
+                assert_eq!(r.layout_fault, None, "{}", rung.name);
+                assert_eq!(r.paths.logs_dir, rung.home.join("logs"), "{}", rung.name);
+                seen.1 += 1;
+            }
+        }
+        assert_eq!(seen, (1, 6));
+    }
+
+    /// Plan 3.3: a `[paths] state` folder that is missing is "is its
+    /// filesystem mounted?", on every rung, and is never created. The paths
+    /// are the layout as written, which is what `setup` needs to make it.
+    #[test]
+    fn a_state_folder_that_is_not_there_is_a_fault_and_is_never_created() {
+        let mut seen = 0;
+        for not_a_folder in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let state = dir.join("not-mounted/state");
+            if not_a_folder {
+                std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+                std::fs::write(&state, "a file").unwrap();
+            }
+            let logs = dir.join("log");
+            for rung in rungs(dir) {
+                let what = format!("{}, not a folder: {not_a_folder}", rung.name);
+                std::fs::create_dir_all(rung.config_file.parent().unwrap()).unwrap();
+                std::fs::write(&rung.config_file, paths_table(Some(&state), Some(&logs))).unwrap();
+                let r = rung.resolve().unwrap_or_else(|e| panic!("{what}: {e}"));
+                let want = if not_a_folder {
+                    LayoutRefusal::StateNotAFolder {
+                        config_file: rung.config_file.clone(),
+                        state: state.clone(),
+                    }
+                } else {
+                    LayoutRefusal::StateMissing {
+                        config_file: rung.config_file.clone(),
+                        state: state.clone(),
+                    }
+                };
+                assert_eq!(r.layout_fault, Some(want.clone()), "{what}");
+                match r.require_layout() {
+                    Err(TapectlError::Layout(refused)) => assert_eq!(refused, want, "{what}"),
+                    other => panic!("{what}: expected the typed refusal, got {other:?}"),
+                }
+                assert_eq!(r.paths.home, state, "{what}: the layout as written");
+                assert_eq!(r.paths.logs_dir, logs, "{what}");
+                assert_eq!(r.source, rung.source, "{what}");
+                if !not_a_folder {
+                    assert!(
+                        want.to_string().contains("is its filesystem mounted?"),
+                        "{want}"
+                    );
+                    assert!(!state.exists(), "{what}: the state folder was created");
+                    assert!(!state.parent().unwrap().exists(), "{what}");
+                }
+                seen += 1;
+            }
+            if !not_a_folder {
+                // Positive control: the same configs once the folder is
+                // there. A logs folder that is missing is no fault: it is
+                // the program's to make.
+                std::fs::create_dir_all(&state).unwrap();
+                for rung in rungs(dir) {
+                    let r = rung.resolve().unwrap();
+                    assert_eq!(r.layout_fault, None, "{}, mounted", rung.name);
+                    assert_eq!(r.paths.home, state, "{}, mounted", rung.name);
+                }
+                assert!(!logs.exists());
+            }
+        }
+        assert_eq!(seen, 2 * 7);
+    }
+
+    /// Plan 3.3: an account that has a `~/.tapectl` and also owns the state
+    /// folder the system config places has two archives, and is refused by
+    /// name; which one a plain command reached would otherwise turn on a
+    /// stray folder's existence.
+    #[test]
+    fn two_archives_for_the_account_that_owns_the_state_folder_are_refused() {
+        let fx = System::new();
+        let service = fx.service();
+        let dev = fx.dev();
+        let resolve = |sys: &SystemConfigFile| {
+            resolve_from_host(None, None, None, Some(&dev), None, Some(sys))
+        };
+
+        let sys = fx.system(&fx.split(), service);
+        let want = LayoutRefusal::TwoArchives {
+            own_home: fx.own_home(),
+            system_config: fx.config(),
+            state: fx.state(),
+        };
+        match resolve(&sys) {
+            Err(TapectlError::Layout(refused)) => assert_eq!(refused, want),
+            other => panic!("expected the typed refusal, got {other:?}"),
+        }
+        let said = want.to_string();
+        for named in [fx.own_home(), fx.config(), fx.state()] {
+            assert!(said.contains(&named.display().to_string()), "{said}");
+        }
+        // No `[paths] state`: the archive is beside the system config, and
+        // the account that owns that folder is refused the same way.
+        let beside = fx.system("", fx.owner_of(&fx.path("etc")));
+        assert!(matches!(
+            resolve(&beside),
+            Err(TapectlError::Layout(LayoutRefusal::TwoArchives { state, .. }))
+                if state == fx.path("etc")
+        ));
+
+        // Every exception resolves to the account's own home, as before.
+        let own = |sys: &SystemConfigFile, what: &str| {
+            let r = resolve(sys).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(r.source, HomeSource::OwnHome, "{what}");
+            assert_eq!(r.paths.home, fx.own_home(), "{what}");
+            assert_eq!(r.layout_fault, None, "{what}");
+        };
+        own(
+            &fx.system(&fx.split(), fx.operator()),
+            "an account that does not own the state folder",
+        );
+        // The two are the same folder: one archive, however it is spelled.
+        let own_owner = fx.owner_of(&fx.own_home());
+        own(
+            &fx.system(&paths_table(Some(&fx.own_home()), None), own_owner),
+            "the state folder is this account's ~/.tapectl",
+        );
+        let link = fx.path("link-to-own");
+        std::os::unix::fs::symlink(fx.own_home(), &link).unwrap();
+        own(
+            &fx.system(&paths_table(Some(&link), None), own_owner),
+            "the state folder is a link to this account's ~/.tapectl",
+        );
+        // What outranks the system config is not broken by it.
+        own(
+            &fx.system("[paths\n", service),
+            "a system config that does not parse",
+        );
+        own(
+            &fx.system(&paths_table(Some(&fx.path("not-mounted")), None), service),
+            "a state folder that is not there to be owned",
+        );
+        own(
+            &SystemConfigFile {
+                path: fx.path("etc/no-such-config.toml"),
+                euid: service,
+            },
+            "no system config",
+        );
+        // And a home that is named is not this rule's business.
+        let sys = fx.system(&fx.split(), service);
+        let named = resolve_from_host(Some("/mnt/flag"), None, None, Some(&dev), None, Some(&sys))
+            .expect("--home names one archive");
+        assert_eq!(named.paths.home, PathBuf::from("/mnt/flag"));
+    }
+
+    /// ADR-0012 items 62 and 213, for the file that takes the pointer's
+    /// place: as root the system config is not read, not even a broken one,
+    /// and root is refused on a host that has one unless `--home` or
+    /// `TAPECTL_HOME` names the home.
+    #[test]
+    fn root_is_refused_beside_a_system_config_unless_the_home_is_named() {
+        let fx = System::new();
+        let op = fx.op();
+        let file = fx.config();
+
+        for body in [fx.split(), "[paths\n".to_string()] {
+            let root = fx.system(&body, 0);
+            let r = resolve_from_host(None, None, None, Some(&op), None, Some(&root))
+                .unwrap_or_else(|e| panic!("root must resolve past {body:?}: {e}"));
+            assert_eq!(r.source, HomeSource::Default, "{body:?}");
+            assert_eq!(r.paths.home, fx.path("op/.tapectl"), "{body:?}");
+            assert_eq!(r.layout_fault, None, "{body:?}");
+        }
+        // The same file for another euid is what root skipped.
+        let operator = fx.system(&fx.split(), fx.operator());
+        let r = resolve_from_host(None, None, None, Some(&op), None, Some(&operator)).unwrap();
+        assert_eq!(r.paths.home, fx.state(), "positive control");
+
+        let refused =
+            root_refusal_beside_system_config(0, &file, None, None).expect("root is refused");
+        assert_eq!(
+            refused,
+            LayoutRefusal::RootBesideSystemConfig {
+                system_config: file.clone(),
+                state: Some(fx.state()),
+            }
+        );
+        let said = refused.to_string();
+        assert!(said.contains("refusing to run as root"), "{said}");
+        assert!(said.contains("tapectl-op"), "{said}");
+        assert!(said.contains(&file.display().to_string()), "{said}");
+        assert!(said.contains(&fx.state().display().to_string()), "{said}");
+        assert!(said.contains("--home"), "{said}");
+
+        // The pointer's exceptions, and only those.
+        let empty = os("");
+        let env = os("/srv/h");
+        assert!(root_refusal_beside_system_config(0, &file, None, Some(&empty)).is_some());
+        assert_eq!(
+            root_refusal_beside_system_config(0, &file, Some("/srv/h"), None),
+            None
+        );
+        assert_eq!(
+            root_refusal_beside_system_config(0, &file, None, Some(&env)),
+            None
+        );
+        assert_eq!(
+            root_refusal_beside_system_config(1000, &file, None, None),
+            None
+        );
+        let absent = fx.path("etc/no-such-config.toml");
+        assert_eq!(
+            root_refusal_beside_system_config(0, &absent, None, None),
+            None
+        );
+        // An archive beside its config is named as that folder, and a file
+        // that cannot say names none: the refusal stands either way.
+        fx.system("", 0);
+        assert_eq!(
+            root_refusal_beside_system_config(0, &file, None, None),
+            Some(LayoutRefusal::RootBesideSystemConfig {
+                system_config: file.clone(),
+                state: Some(fx.path("etc")),
+            })
+        );
+        fx.system("[paths\n", 0);
+        assert_eq!(
+            root_refusal_beside_system_config(0, &file, None, None),
+            Some(LayoutRefusal::RootBesideSystemConfig {
+                system_config: file.clone(),
+                state: None,
+            })
+        );
+    }
+
+    /// The system config names itself as the source: in `status`'s first
+    /// line, its `--json` word, and the "not initialized" error, which sends
+    /// the operator to `tapectl-op` and offers no `init`, as beside a
+    /// pointer.
+    #[test]
+    fn the_system_config_names_itself_as_the_source() {
+        let fx = System::new();
+        let op = fx.op();
+        let sys = fx.system(&fx.split(), fx.operator());
+        let r = resolve_from_host(None, None, None, Some(&op), None, Some(&sys)).unwrap();
+        let file = fx.config().display().to_string();
+        assert_eq!(r.source.key(), "system_config");
+        assert_eq!(
+            r.source.describe(),
+            format!("named by the system config {file}")
+        );
+        assert_eq!(
+            r.home_line(),
+            format!(
+                "home: {} (named by the system config {file})",
+                fx.state().display()
+            )
+        );
+        // Found again without a flag, like the pointer's home.
+        assert_eq!(r.command_word(), "tapectl");
+
+        let m = not_initialized_message(&r);
+        assert!(
+            m.contains(&format!("the system config {file} named it")),
+            "{m}"
+        );
+        assert!(m.contains(&fx.state().display().to_string()), "{m}");
+        // The way back is spelled through the wrapper, as for a pointer's
+        // home, and nothing offers a new archive.
+        assert!(m.contains("`tapectl-op db import BACKUP`"), "{m}");
+        assert!(!m.contains("To start a new archive there"), "{m}");
+
+        // A system config that is no file leaves nothing of an archive to
+        // see. Even then a host that has one is not offered `init`.
+        let odd = SystemConfigFile {
+            path: fx.path("etc"),
+            euid: fx.operator(),
+        };
+        let r = resolve_from_host(None, None, None, Some(&op), None, Some(&odd)).unwrap();
+        assert!(matches!(
+            r.layout_fault,
+            Some(LayoutRefusal::ConfigUnreadable { .. })
+        ));
+        let m = not_initialized_message(&r);
+        assert!(m.contains("This host has a system config"), "{m}");
+        assert!(m.contains("`tapectl-op <command>`"), "{m}");
+        assert!(!m.contains("To start a new archive there"), "{m}");
+        assert!(
+            !m.contains("tapectl init") && !m.contains("tapectl setup"),
+            "{m}"
+        );
+    }
+
+    /// A printed next command must reach the same archive. With the home
+    /// placed by `[paths] state`, `--home <state>` alone would find the
+    /// catalog and none of this config; the word names both, and resolving
+    /// it gives the same paths.
+    #[test]
+    fn a_home_placed_by_paths_is_reached_again_through_its_config() {
+        let fx = System::new();
+        let op = fx.op();
+        std::fs::write(fx.config(), fx.split()).unwrap();
+        let config = fx.config();
+        let etc = fx.path("etc");
+        let quoted = |p: &Path| crate::unit::shell_word(&p.display().to_string());
+        let word = format!(
+            "tapectl --home {} --config {}",
+            quoted(&fx.state()),
+            quoted(&config)
+        );
+        for (home_flag, config_flag, what) in [
+            (None, Some(config.to_str().unwrap()), "--config alone"),
+            (Some(etc.to_str().unwrap()), None, "--home"),
+        ] {
+            let r = resolve_from(home_flag, config_flag, None, Some(&op), None).unwrap();
+            assert_eq!(r.paths.home, fx.state(), "{what}");
+            assert_eq!(r.command_word(), word, "{what}");
+            // And the line `status` begins with names the file that placed
+            // the home, not a rule that no longer describes it.
+            assert_eq!(
+                r.home_line(),
+                format!(
+                    "home: {} (placed by [paths] in {})",
+                    fx.state().display(),
+                    config.display()
+                ),
+                "{what}"
+            );
+            // The state folder was named by the file, not taken from the
+            // file's folder: no notice, on any command of a host whose
+            // wrapper passes --config.
+            assert_eq!(r.ambiguous_config_home, None, "{what}");
+
+            let again = resolve_from(
+                Some(fx.state().to_str().unwrap()),
+                Some(config.to_str().unwrap()),
+                None,
+                Some(&op),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                format!("{:?}", again.paths),
+                format!("{:?}", r.paths),
+                "{what}"
+            );
+            assert_eq!(again.command_word(), word, "{what}");
+        }
+
+        // Without `state` the home is still the config's folder, and the
+        // word and the notice are what they were.
+        std::fs::write(&config, paths_table(None, Some(&fx.logs()))).unwrap();
+        let r = resolve_from(None, config.to_str(), None, Some(&op), None).unwrap();
+        assert_eq!(r.command_word(), format!("tapectl --home {}", quoted(&etc)));
+        assert_eq!(r.ambiguous_config_home, Some(etc.clone()));
+        assert_eq!(r.paths.logs_dir, fx.logs());
+        assert_eq!(
+            r.home_line(),
+            format!("home: {} (the directory of --config)", etc.display())
+        );
+    }
+
+    /// Everything above the system config wins even when the system config
+    /// is broken: it must not turn a working invocation into a fault.
+    #[test]
+    fn a_broken_system_config_cannot_break_what_outranks_it() {
+        let fx = System::new();
+        let broken = fx.system("[paths\n", fx.operator());
+        let env = os("/mnt/from-env");
+        let (op, dev) = (fx.op(), fx.dev());
+        let ok = |home_flag, config_flag, env_home, home_env: &OsString| {
+            let r = resolve_from_host(
+                home_flag,
+                config_flag,
+                env_home,
+                Some(home_env),
+                None,
+                Some(&broken),
+            )
+            .expect("outranks the system config, so it is never read");
+            assert_eq!(r.layout_fault, None);
+            r.paths.home
+        };
+        assert_eq!(
+            ok(Some("/mnt/flag"), None, None, &op),
+            PathBuf::from("/mnt/flag")
+        );
+        assert_eq!(
+            ok(None, None, Some(env.as_os_str()), &op),
+            PathBuf::from("/mnt/from-env")
+        );
+        assert_eq!(
+            ok(None, Some("/mnt/cfg/config.toml"), None, &op),
+            PathBuf::from("/mnt/cfg")
+        );
+        assert_eq!(ok(None, None, None, &dev), fx.own_home());
+        // Positive control: for the account it does decide for, it is the
+        // fault it is.
+        let r = resolve_from_host(None, None, None, Some(&op), None, Some(&broken)).unwrap();
+        assert!(matches!(
+            r.layout_fault,
+            Some(LayoutRefusal::ConfigNotToml { .. })
+        ));
+    }
+
+    /// `TAPECTL_SYSTEM_CONFIG` is the test seam, read as the pointer's is:
+    /// unset means the standard location.
+    #[test]
+    fn the_system_config_location_defaults_and_is_overridable() {
+        assert_eq!(DEFAULT_SYSTEM_CONFIG, "/etc/tapectl/config.toml");
+        assert_eq!(
+            system_config_path_from_env(None),
+            PathBuf::from("/etc/tapectl/config.toml")
+        );
+        assert_eq!(
+            system_config_path_from_env(Some(OsStr::new(""))),
+            PathBuf::from("/etc/tapectl/config.toml"),
+            "an empty variable is an unexpanded one: the default"
+        );
+        assert_eq!(
+            system_config_path_from_env(Some(OsStr::new("/tmp/x/config.toml"))),
+            PathBuf::from("/tmp/x/config.toml")
+        );
     }
 }

@@ -1,0 +1,324 @@
+//! The system config (`/etc/tapectl/config.toml`; 2.6.0, ADR-0012 item 372),
+//! through the real binary. `startup`'s unit tests prove the rung, its rank
+//! and its refusals on `resolve_from_host`; this proves the only thing they
+//! cannot: that `resolve()` reads the file's location from
+//! `TAPECTL_SYSTEM_CONFIG` and the euid from the process, and that the whole
+//! binary then works on the archive that file's `[paths]` places.
+//!
+//! No test touches `/etc`: every invocation names its own system config in a
+//! temp dir through the child's environment (the parent's is never changed).
+//! The probe for "which archive did this resolve to" is `tests/home_pointer.rs`'s:
+//! `tapectl init` refuses an initialized archive by name and, when it does
+//! not, makes the home it resolved.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use tempfile::TempDir;
+
+fn is_root() -> bool {
+    nix::unistd::geteuid().is_root()
+}
+
+/// A host in the system layout: `etc/config.toml`, whose `[paths]` puts the
+/// state in `state/` and the logs in `log/`; an archive initialized there;
+/// and an operator's `HOME` with no `~/.tapectl`.
+struct Host {
+    _tmp: TempDir,
+    config: PathBuf,
+    state: PathBuf,
+    logs: PathBuf,
+    op_home: PathBuf,
+}
+
+impl Host {
+    fn new() -> Host {
+        let tmp = TempDir::new().unwrap();
+        let host = Host {
+            config: tmp.path().join("etc/config.toml"),
+            state: tmp.path().join("state"),
+            logs: tmp.path().join("log"),
+            op_home: tmp.path().join("op"),
+            _tmp: tmp,
+        };
+        std::fs::create_dir_all(&host.op_home).unwrap();
+        std::fs::create_dir_all(host.config.parent().unwrap()).unwrap();
+        // The archive, made the way every test makes one (`--home`), in what
+        // becomes the state folder. Its config then moves out to `etc/` and
+        // gains the table: the by-hand move of the plan's section 7.3.
+        let init = Command::new(env!("CARGO_BIN_EXE_tapectl"))
+            .arg("--home")
+            .arg(&host.state)
+            .args(["init", "--operator", "svc"])
+            .env_remove("TAPECTL_HOME")
+            .output()
+            .expect("spawn tapectl");
+        assert!(
+            init.status.success(),
+            "{}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+        let made = host.state.join("config.toml");
+        let text = std::fs::read_to_string(&made).unwrap();
+        std::fs::remove_file(&made).unwrap();
+        std::fs::write(
+            &host.config,
+            format!(
+                "[paths]\nstate = \"{}\"\nlogs = \"{}\"\n\n{text}",
+                host.state.display(),
+                host.logs.display()
+            ),
+        )
+        .unwrap();
+        host
+    }
+
+    /// A command as the operator would run it: `HOME` is theirs, there is no
+    /// `TAPECTL_HOME` and no pointer, and the system config is
+    /// `system_config`.
+    fn command(&self, system_config: &Path) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tapectl"));
+        cmd.env("HOME", &self.op_home)
+            .env_remove("TAPECTL_HOME")
+            .env("TAPECTL_HOME_POINTER", self.absent())
+            .env("TAPECTL_SYSTEM_CONFIG", system_config);
+        cmd
+    }
+
+    fn run(&self, system_config: &Path, args: &[&str]) -> Output {
+        self.command(system_config)
+            .args(args)
+            .output()
+            .expect("spawn tapectl")
+    }
+
+    /// A path with nothing at it: the rung switched off.
+    fn absent(&self) -> PathBuf {
+        self.config.with_file_name("no-such-file")
+    }
+
+    fn own_home(&self) -> PathBuf {
+        self.op_home.join(".tapectl")
+    }
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn first_line(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The whole point: a plain command, with no `--home` and no `--config`,
+/// reaches the archive the system config places, and `status` says where it
+/// found it and why.
+#[test]
+fn status_names_the_archive_the_system_config_places() {
+    if is_root() {
+        eprintln!("skipped: as root beside a system config tapectl refuses (see the root test)");
+        return;
+    }
+    let host = Host::new();
+
+    let status = host.run(&host.config, &["status"]);
+    assert!(status.status.success(), "{}", stderr(&status));
+    assert_eq!(
+        first_line(&status),
+        format!(
+            "home: {} (named by the system config {})",
+            host.state.display(),
+            host.config.display()
+        )
+    );
+
+    let json: serde_json::Value =
+        serde_json::from_slice(&host.run(&host.config, &["status", "--json"]).stdout).unwrap();
+    assert_eq!(json["home"], host.state.display().to_string());
+    assert_eq!(json["home_source"], "system_config");
+    assert_eq!(json["home_pointer"], serde_json::Value::Null);
+    // The logs are where `[paths] logs` says, not under the state folder.
+    assert_eq!(json["logs_dir"], host.logs.display().to_string());
+    // The catalog was read: it is the archive `init` made in the state folder.
+    assert!(json["units"]["active"].is_number(), "{json}");
+
+    // `init` is the probe: it names the archive it found initialized.
+    let init = host.run(&host.config, &["init", "--operator", "x"]);
+    assert!(!init.status.success());
+    assert!(
+        stderr(&init).contains(&format!("already initialized at {}", host.state.display())),
+        "{}",
+        stderr(&init)
+    );
+    assert!(!host.own_home().exists(), "the operator got no ~/.tapectl");
+    assert!(
+        !host.config.with_file_name("tapectl.db").exists(),
+        "nothing made a catalog beside the config"
+    );
+
+    // The same archive named on purpose, by the flag and by the variable,
+    // each with the config that is no longer beside the catalog.
+    let (state, config) = (host.state.to_str().unwrap(), host.config.to_str().unwrap());
+    let named = host.run(
+        &host.config,
+        &["--home", state, "--config", config, "unit", "list"],
+    );
+    assert!(named.status.success(), "{}", stderr(&named));
+    let env = host
+        .command(&host.config)
+        .env("TAPECTL_HOME", &host.state)
+        .args(["--config", config, "unit", "list"])
+        .output()
+        .unwrap();
+    assert!(env.status.success(), "{}", stderr(&env));
+}
+
+/// Positive control for the above: with no system config file the same
+/// command makes the operator's own fresh `~/.tapectl`, as before 2.6.0.
+#[test]
+fn without_a_system_config_file_nothing_changes() {
+    let host = Host::new();
+    let status = host.run(&host.absent(), &["status"]);
+    assert_eq!(status.status.code(), Some(2), "{}", stderr(&status));
+    assert_eq!(
+        first_line(&status),
+        format!(
+            "home: {} (~/.tapectl, the default: nothing named another home)",
+            host.own_home().display()
+        )
+    );
+    let init = host.run(&host.absent(), &["init", "--operator", "x"]);
+    assert!(init.status.success(), "{}", stderr(&init));
+    assert!(host.own_home().join("tapectl.db").exists());
+}
+
+/// The account that owns the state folder and also has a `~/.tapectl` has
+/// two archives: a plain command is refused by name, and each archive is
+/// still reached by naming it. (Every folder here is this test's own, so
+/// the operator's account is also the state folder's owner.)
+#[test]
+fn the_state_folder_s_owner_is_refused_a_second_archive() {
+    if is_root() {
+        eprintln!("skipped: as root the system config is not read (see the root test)");
+        return;
+    }
+    let host = Host::new();
+    let made = host.run(&host.absent(), &["init", "--operator", "x"]);
+    assert!(made.status.success(), "{}", stderr(&made));
+
+    for args in [&["status"][..], &["unit", "list"], &["config", "check"]] {
+        let out = host.run(&host.config, args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stderr(&out));
+        let said = stderr(&out);
+        assert!(said.contains("two archives answer"), "{args:?}: {said}");
+        for named in [&host.own_home(), &host.config, &host.state] {
+            assert!(
+                said.contains(&named.display().to_string()),
+                "{args:?}: {said}"
+            );
+        }
+    }
+
+    // Named, each is reached: the host's through its config, as the wrapper
+    // and the units reach it, and the other through --home.
+    let by_config = host.run(
+        &host.config,
+        &["--config", host.config.to_str().unwrap(), "status"],
+    );
+    assert!(by_config.status.success(), "{}", stderr(&by_config));
+    assert_eq!(
+        first_line(&by_config),
+        format!(
+            "home: {} (placed by [paths] in {})",
+            host.state.display(),
+            host.config.display()
+        )
+    );
+    assert!(
+        !stderr(&by_config).contains("--config given without --home"),
+        "the file's [paths] named the state folder, so nothing is ambiguous: {}",
+        stderr(&by_config)
+    );
+    let by_home = host.run(
+        &host.config,
+        &["--home", host.own_home().to_str().unwrap(), "status"],
+    );
+    assert!(by_home.status.success(), "{}", stderr(&by_home));
+    assert_eq!(
+        first_line(&by_home),
+        format!("home: {} (named by --home)", host.own_home().display())
+    );
+}
+
+/// ADR-0012 items 62 and 213, for the system config: as root only a home
+/// that is named runs.
+#[test]
+fn as_root_beside_a_system_config_only_a_named_home_runs() {
+    if !is_root() {
+        eprintln!(
+            "skipped: needs euid 0 (unit test `root_is_refused_beside_a_system_config_unless_the_home_is_named` covers the rule)"
+        );
+        return;
+    }
+    let host = Host::new();
+    for args in [
+        &["status"][..],
+        &["init", "--operator", "x"],
+        &["unit", "list"],
+    ] {
+        let out = host.run(&host.config, args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains("tapectl-op"),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+        assert!(!host.own_home().exists(), "{args:?}: made /root's home");
+    }
+    // The host's archive named on purpose, by the flag and by the variable:
+    // the commands the non-root test above shows working.
+    let (state, config) = (host.state.to_str().unwrap(), host.config.to_str().unwrap());
+    let named = host.run(
+        &host.config,
+        &["--home", state, "--config", config, "unit", "list"],
+    );
+    assert!(named.status.success(), "{}", stderr(&named));
+    let env = host
+        .command(&host.config)
+        .env("TAPECTL_HOME", &host.state)
+        .args(["--config", config, "unit", "list"])
+        .output()
+        .unwrap();
+    assert!(env.status.success(), "{}", stderr(&env));
+    for args in [
+        &["host", "check"][..],
+        &["completions", "bash"],
+        &["--version"],
+        &["--help"],
+    ] {
+        let out = host.run(&host.config, args);
+        assert!(
+            !stderr(&out).contains("refusing to run as root"),
+            "{args:?} is exempt: {}",
+            stderr(&out)
+        );
+    }
+}
+
+/// `.cargo/config.toml` switches the system config's rung off for every test
+/// binary, so a HOME-isolated test can never resolve to a real archive on a
+/// host that has `/etc/tapectl/config.toml`. If this fails, the suite is no
+/// longer isolated.
+#[test]
+fn the_suite_runs_with_the_system_config_switched_off() {
+    let p = std::env::var_os("TAPECTL_SYSTEM_CONFIG")
+        .expect("TAPECTL_SYSTEM_CONFIG is unset: .cargo/config.toml [env] is not in force");
+    assert!(
+        !std::path::Path::new(&p).exists(),
+        "TAPECTL_SYSTEM_CONFIG names {p:?}, which exists: the suite could read a real archive"
+    );
+}
