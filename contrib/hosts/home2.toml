@@ -1,0 +1,120 @@
+# contrib/hosts/home2.toml: the answers of `tapectl setup --system` for home2,
+# the production host (Debian 10, kernel 4.19, the HP LTO-6 on the PERC's SAS
+# port). It replaces contrib/hosts/home2.profile; the package carries it as
+# /usr/share/doc/tapectl/examples/hosts/home2.toml.
+#
+#   tapectl setup --system --answers /usr/share/doc/tapectl/examples/hosts/home2.toml
+#
+# A flag on the command line wins over a key here. Every key is a flag's name;
+# a key that is not one is refused by name.
+#
+# The command line must still give what a file may not carry or does not know:
+#
+#   --mint-escrow, --escrow-public-key FILE, or --no-escrow
+#       The escrow answer. A file cannot carry the consent to mint one or to
+#       go without (ADR-0012 items 188, 320). The fresh start mints a new
+#       post-quantum escrow (items 336, 337): --mint-escrow, or answer the
+#       question with paper ready. Once it exists, a reinstall adopts it:
+#       --escrow-public-key /path/to/escrow.pub. Its public key is kept out
+#       of git (item 50), so no `escrow-public-key` line is here; a host's
+#       own copy of this file may name the path, never the key.
+#   --rehearse-serial EW7VWMVKF6
+#       The standing test cartridge, which step 12 erases. Typed when the
+#       rehearsal asks; on the command line only under --yes.
+#   --operator-sudo or --no-operator-sudo
+#       Whether members of tapectl-ops may run tapectl as the service user
+#       without a password. Asked; under --yes it must be given.
+#
+# What the profile set and this file does not, and why:
+#   LABEL (L6-0001)        the first tape is not setup's: `volume init --label`
+#   KIT_OUT                the Heir Kit goes to /var/cache/tapectl/heir-kit, the
+#                          service user's; setup says to copy it out
+#   ADOPT_KEYS_FROM        unset there too: the fresh start mints every key (item 41)
+#   CONTENDER_UNITS=()     no flag; config's own default is the empty list
+#   OPS_GROUP              always tapectl-ops, the package's group
+#   SVC_HOME_WANT          the account is the package's; the state folder is `state`
+#   COLLECTIONS            none: a fresh install configures no collection (item 204)
+
+# Decided with the operator on 2026-09-28; the reason for each is beside it.
+
+operator = "mikmorg"
+
+# The state folder (the catalog and the keys) is on /srv/archive_meta (sda,
+# LUKS), not /var, which is 95% full. Session logs are beside it, outside it:
+# the state folder is the service user's alone and the operators' group reads
+# the logs.
+state = "/srv/archive_meta/tapectl"
+logs = "/srv/archive_meta/tapectl-logs"
+
+# Staging holds one tape's encrypted slices: /srv/acache, an unencrypted md
+# RAID0 of 5.5 TB. Staging holds no plaintext (slices are encrypted in memory,
+# #370), so the disk's own encryption added nothing tapectl relies on
+# (ADR-0012 item 198). /srv/acache is root:root 0710: the service user reaches
+# its folder through a u:tapectl:x ACL, which step 3 offers when it is missing
+# (item 199).
+staging = "/srv/acache/tapectl/staging"
+
+# No /scratch on this host: the rehearsal's throwaway homes go beside staging.
+rehearse-work = "/srv/acache/tapectl/rehearsal"
+
+# The daily catalog backup goes to a different array from the state folder
+# (md3, LUKS). It is the catalog only, never keys. The scheduled jobs' ping
+# URLs are not here (this file is in git): each is a person's own drop-in for
+# its unit (item 250).
+backup-dir = "/srv/local_backup/tapectl"
+
+# The drive, by serial (the sg node is derived from sysfs; never pin /dev/sgN:
+# a USB stick moved the numbering on this host).
+device = "/dev/tape/by-id/scsi-HUJ808A5L4-nst"
+
+# The room this drive has past its early warning (ADR-0012 item 200): measured
+# by scripts/lto-profile.sh on this HP LTO-6 on 2026-10-20
+# (docs/runs/2026-10-20-lto6-profile-and-lbp.md). With it a write may plan
+# past the fill ceiling to the cartridge's nominal capacity (item 113), and a
+# slice plus the seal must fit in half of it (the slice cap, item 100).
+post-warning-bytes = "99008M"
+
+# Buster ships GNU tar 1.30, below the writer's floor (1.35 with ACL support;
+# ADR-0012 item 274). GNU tar 1.35 is built here and /bin/tar is left alone.
+tar = "/usr/local/bin/tar"
+
+# #368, measured on home2 2026-10-13 (7 keepsake units, about 35 GiB): 1 job
+# 13m08s, 2 jobs 8m02s, 4 jobs 7m29s. Two at once (item 53).
+staging-jobs = 2
+
+# audit's full-readback clock, for each unit and each volume (#453, #454):
+# every tape is read back in full at least once a year. home2 has no archive
+# sets, so this is where the interval lives.
+verify-interval-days = 365
+
+# What `host check` names before a write (item 55): the built-in list plus
+# java, the minecraft server here, which on 2026-10-12 made a write use 1.5
+# times its native tape (#426). The whole list: it replaces the default.
+contender-process = ["cargo", "rustc", "docker", "Runner.Worker", "java"]
+
+# Tape commands run at raised CPU and I/O priority: vm-desk1 shares this
+# host's CPUs and array, and a busy host starves the drive's feed (#426,
+# #432). tapectl-op and the drive-poll unit raise a tape command as root and
+# drop to the service user (item 58). tape-nice = "" never raises.
+tape-nice = -10
+tape-ionice = "-c2 -n0"
+
+# Tape 1 is recorded at the first; copy 2 goes to the second.
+[[location]]
+name = "home2-rack"
+description = "the shelf beside the LTO-6 in home2"
+
+[[location]]
+name = "offsite"
+description = "copy 2, away from home2"
+
+# Rings of trust: the operator (mikmorg) reads everything; parents and family
+# are separate keys. Who holds which key is the ring: a unit belongs to one
+# tenant, and tapectl never encrypts one unit to two tenants.
+[[tenant]]
+name = "parents"
+description = "parents — the second ring"
+
+[[tenant]]
+name = "family"
+description = "family keepsakes — the outer ring"
