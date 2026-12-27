@@ -186,10 +186,16 @@ to package, from the `v2.6.0` tag.
 ## Releases are never replaced
 
 From 2.6.0 a release has three assets, all from the one release build (ADR-0012 item
-230): the static program `tapectl-X.Y.Z-x86_64-linux-musl`, the package
-`tapectl_X.Y.Z_amd64.deb` and the tarball `tapectl-X.Y.Z-x86_64-linux.tar.gz`.
-`release.yml` proves the static program first, then runs `packaging/build.sh` with that
-same file, lists all three in one `SHA256SUMS` and uploads them in one upload.
+230): the static program `tapectl-X.Y.Z-x86_64-linux-musl` with its `SHA256SUMS`, the
+package `tapectl_X.Y.Z_amd64.deb` and the tarball `tapectl-X.Y.Z-x86_64-linux.tar.gz`.
+**`SHA256SUMS` stays the one line it is**, the bare
+program's: the Heir Kit's paper says `sha256sum -c SHA256SUMS`, and a list that named
+files an heir did not download would fail that check. Each new asset has its own
+`<asset>.sha256`, checked the same way (`sha256sum -c <asset>.sha256`). `release.yml`
+proves the static program first, then runs `packaging/build.sh` with that same file, and
+sends every file up in one upload.
+
+<!-- 2.6.0-check: the count of files on the release page (the plan's 4.1 says five; three assets, SHA256SUMS and one .sha256 for each of the package and the tarball make six) -->
 
 A release's binary and `SHA256SUMS` are the only check an heir has on a downloaded
 tapectl, so `release.yml` uploads without `--clobber` and fails when the release
