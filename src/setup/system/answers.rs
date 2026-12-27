@@ -468,10 +468,12 @@ impl Answers {
     /// value of the wrong kind is [`AnswersError::Invalid`]. The values
     /// themselves are checked later, by [`Resolved::resolve`].
     pub fn from_text(text: &str, file: &Path) -> Result<Answers, AnswersError> {
-        let table: toml::Table = text.parse().map_err(|e: toml::de::Error| AnswersError::Syntax {
-            file: file.to_path_buf(),
-            why: e.to_string(),
-        })?;
+        let table: toml::Table =
+            text.parse()
+                .map_err(|e: toml::de::Error| AnswersError::Syntax {
+                    file: file.to_path_buf(),
+                    why: e.to_string(),
+                })?;
         refuse_keys(&table, file)?;
         toml::from_str(text).map_err(|e| AnswersError::Invalid {
             file: file.to_path_buf(),
@@ -1033,23 +1035,19 @@ impl Resolved {
             BackupKeep::new,
         )?);
         let contender_flag = Some(flags.contender_process.clone()).filter(|v| !v.is_empty());
-        let contender_processes = match pick(
-            contender_flag,
-            answers.contender_process.clone(),
-            None,
-        ) {
-            None => None,
-            Some((names, source)) => {
-                let flag = origin("contender-process", source, file_path);
-                let value = names
-                    .iter()
-                    .map(|name| Word::new(&flag, name))
-                    .collect::<Result<Vec<_>, _>>()?;
-                Some(Answer { value, source })
-            }
-        };
-        let tar =
-            key("tar").checked(pick(flags.tar.clone(), answers.tar.clone(), None), path)?;
+        let contender_processes =
+            match pick(contender_flag, answers.contender_process.clone(), None) {
+                None => None,
+                Some((names, source)) => {
+                    let flag = origin("contender-process", source, file_path);
+                    let value = names
+                        .iter()
+                        .map(|name| Word::new(&flag, name))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Some(Answer { value, source })
+                }
+            };
+        let tar = key("tar").checked(pick(flags.tar.clone(), answers.tar.clone(), None), path)?;
 
         let escrow_public_key = key("escrow-public-key").checked(
             pick(
@@ -1461,7 +1459,10 @@ unit-depth = 2
                 "[[collection]]\nname = \"k\"\nroot = \"/k\"\nunit_depth = 1\n",
                 "collection.unit_depth",
             ),
-            ("[[location]]\nname = \"a\"\nkind = \"shelf\"\n", "location.kind"),
+            (
+                "[[location]]\nname = \"a\"\nkind = \"shelf\"\n",
+                "location.kind",
+            ),
         ] {
             let err = parse(text).unwrap_err();
             assert_eq!(
@@ -1473,7 +1474,10 @@ unit-depth = 2
                 "{text}"
             );
             let said = err.to_string();
-            assert!(said.contains(key) && said.contains("/etc/tapectl/host.toml"), "{said}");
+            assert!(
+                said.contains(key) && said.contains("/etc/tapectl/host.toml"),
+                "{said}"
+            );
         }
         // Positive control: the same shapes with the right keys are read.
         assert!(parse("backup-dir = \"/srv/b\"\n").is_ok());
@@ -1489,7 +1493,10 @@ unit-depth = 2
             ("no-escrow = true\n", "no-escrow"),
             ("no_escrow = false\n", "no-escrow"),
             ("rehearse-serial = \"EW7VWMVKF6\"\n", "rehearse-serial"),
-            ("state = \"/s\"\nrehearse_serial = \"X\"\n", "rehearse-serial"),
+            (
+                "state = \"/s\"\nrehearse_serial = \"X\"\n",
+                "rehearse-serial",
+            ),
         ] {
             let err = parse(text).unwrap_err();
             let AnswersError::ConsentInFile {
@@ -1512,8 +1519,16 @@ unit-depth = 2
             ("system = true\n", "system", "setup --system"),
             ("answers = \"/etc/x.toml\"\n", "answers", "--answers FILE"),
             ("through = \"keys\"\n", "through", "--through STEP"),
-            ("collection-root = \"/srv/k\"\n", "collection-root", "[[collection]]"),
-            ("collection_root = \"/srv/k\"\n", "collection-root", "[[collection]]"),
+            (
+                "collection-root = \"/srv/k\"\n",
+                "collection-root",
+                "[[collection]]",
+            ),
+            (
+                "collection_root = \"/srv/k\"\n",
+                "collection-root",
+                "[[collection]]",
+            ),
         ] {
             let err = parse(text).unwrap_err();
             let AnswersError::NotAFileKey {
@@ -1645,7 +1660,10 @@ unit-depth = 2
             ..Default::default()
         };
         let r = resolve(&flags, "").unwrap();
-        assert_eq!(r.staging.value.as_str(), "/srv/archive_meta/tapectl/staging");
+        assert_eq!(
+            r.staging.value.as_str(),
+            "/srv/archive_meta/tapectl/staging"
+        );
         assert_eq!(r.staging.source, Source::Default);
         assert!(r.state.chosen());
     }
@@ -1893,11 +1911,7 @@ name = "file-rack"
         assert!(r.mint_escrow);
         assert_eq!(r.rehearse_serial.unwrap().as_str(), "EW7VWMVKF6");
 
-        let err = resolve(
-            &flags,
-            "escrow-public-key = \"/etc/tapectl/escrow.pub\"\n",
-        )
-        .unwrap_err();
+        let err = resolve(&flags, "escrow-public-key = \"/etc/tapectl/escrow.pub\"\n").unwrap_err();
         assert_eq!(
             err,
             AnswersError::EscrowAnswersDisagree {
@@ -2129,7 +2143,9 @@ name = "file-rack"
         );
         assert_eq!(
             arg(Some("contrib/hosts/home2.toml")).unwrap(),
-            AnswersArg::File(checked("/home/mikmorg/git/tapectl/contrib/hosts/home2.toml"))
+            AnswersArg::File(checked(
+                "/home/mikmorg/git/tapectl/contrib/hosts/home2.toml"
+            ))
         );
         assert_eq!(
             arg(Some("./none")).unwrap(),
@@ -2164,7 +2180,10 @@ name = "file-rack"
         assert_eq!(recorded_answers("TAPECTL_BACKUP_KEEP=14\n"), None);
         assert_eq!(recorded_answers(""), None);
         assert_eq!(recorded_answers("TAPECTL_SETUP_ANSWERS=\n"), None);
-        assert_eq!(defaults_value(text, "TAPECTL_BACKUP_KEEP").as_deref(), Some("14"));
+        assert_eq!(
+            defaults_value(text, "TAPECTL_BACKUP_KEEP").as_deref(),
+            Some("14")
+        );
         assert_eq!(
             defaults_value(text, "TAPECTL_TAPE_IONICE").as_deref(),
             Some("-c2 -n0")

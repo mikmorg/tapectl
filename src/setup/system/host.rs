@@ -276,11 +276,7 @@ pub trait Host {
 
     /// The line [`Host::service`] would print for `args`, without the `+`.
     fn service_line(&self, args: &[&str]) -> String {
-        display_line(&service_argv(
-            self.non_interactive(),
-            self.places(),
-            args,
-        ))
+        display_line(&service_argv(self.non_interactive(), self.places(), args))
     }
 
     /// The line [`Host::root_install`] would print, without the `+`, with
@@ -1108,7 +1104,11 @@ mod tests {
         let under = SystemPlaces::under("/tmp/r");
         assert_eq!(
             service_argv(false, &under, &["status"])[4..7],
-            ["/tmp/r/usr/bin/tapectl", "--config", "/tmp/r/etc/tapectl/config.toml"]
+            [
+                "/tmp/r/usr/bin/tapectl",
+                "--config",
+                "/tmp/r/etc/tapectl/config.toml"
+            ]
         );
     }
 
@@ -1147,7 +1147,14 @@ mod tests {
         assert_eq!(line[..4], ["sudo", "-n", "install", "-m"]);
         assert_eq!(line[4], "2750");
         assert_eq!(
-            install_argv(false, 0o644, "root", "root", Path::new("/t"), Path::new("/d"))[3],
+            install_argv(
+                false,
+                0o644,
+                "root",
+                "root",
+                Path::new("/t"),
+                Path::new("/d")
+            )[3],
             "0644"
         );
     }
@@ -1178,10 +1185,7 @@ mod tests {
         // status, and another failure of sudo's.
         assert!(!sudo_needs_password(0, "sudo: a password is required\n"));
         assert!(!sudo_needs_password(2, "sudo: a password is required\n"));
-        assert!(!sudo_needs_password(
-            1,
-            "tapectl: a password is required\n"
-        ));
+        assert!(!sudo_needs_password(1, "tapectl: a password is required\n"));
         assert!(!sudo_needs_password(1, "sudo: unknown user tapectl\n"));
         assert!(!sudo_needs_password(1, ""));
     }
@@ -1212,7 +1216,10 @@ mod tests {
             host.install_line(Path::new("/etc/default/tapectl"), 0o644, "root", "root"),
             "sudo -n install -m 0644 -o root -g root <temporary file> /etc/default/tapectl"
         );
-        assert!(transcript.lines().is_empty(), "nothing ran, nothing was said");
+        assert!(
+            transcript.lines().is_empty(),
+            "nothing ran, nothing was said"
+        );
     }
 
     #[test]
@@ -1231,11 +1238,8 @@ mod tests {
         std::os::unix::fs::symlink(&file, dir.join("link")).unwrap();
         let tool = tmp.path().join("mt");
         std::fs::write(&tool, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(
-            &tool,
-            std::os::unix::fs::PermissionsExt::from_mode(0o755),
-        )
-        .unwrap();
+        std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
         std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o2750))
             .unwrap();
 
@@ -1270,13 +1274,19 @@ mod tests {
     #[test]
     fn the_fake_records_every_call_in_order_and_answers_from_its_script() {
         let mut host = fake();
-        host.script_root(&["usermod", "-aG", "tapectl-ops", "mikmorg"], Output::ok(""));
+        host.script_root(
+            &["usermod", "-aG", "tapectl-ops", "mikmorg"],
+            Output::ok(""),
+        );
         host.script_service(&["setup-service", "state"], Output::ok("{}"));
         host.script_service(&["status"], Output::exited(2, "not initialized\n"));
 
         assert_eq!(
-            host.root(&["usermod", "-aG", "tapectl-ops", "mikmorg"], "join the group")
-                .unwrap(),
+            host.root(
+                &["usermod", "-aG", "tapectl-ops", "mikmorg"],
+                "join the group"
+            )
+            .unwrap(),
             Output::ok("")
         );
         assert_eq!(
@@ -1374,8 +1384,14 @@ mod tests {
         });
         let dest = host.places().sudoers_file();
         assert_eq!(host.stat(&dest), None);
-        host.root_install("%tapectl-ops ALL=(tapectl) NOPASSWD: /usr/bin/tapectl\n", &dest, 0o440, "root", "tapectl-ops")
-            .unwrap();
+        host.root_install(
+            "%tapectl-ops ALL=(tapectl) NOPASSWD: /usr/bin/tapectl\n",
+            &dest,
+            0o440,
+            "root",
+            "tapectl-ops",
+        )
+        .unwrap();
         assert_eq!(
             host.read(&dest).as_deref(),
             Some("%tapectl-ops ALL=(tapectl) NOPASSWD: /usr/bin/tapectl\n")
@@ -1392,8 +1408,10 @@ mod tests {
         );
         assert_eq!(
             host.lines(),
-            ["sudo install -m 0440 -o root -g tapectl-ops <temporary file> \
-              /etc/sudoers.d/tapectl-ops"]
+            [
+                "sudo install -m 0440 -o root -g tapectl-ops <temporary file> \
+              /etc/sudoers.d/tapectl-ops"
+            ]
         );
         host.remove(&dest);
         assert_eq!((host.stat(&dest), host.read(&dest)), (None, None));
@@ -1448,7 +1466,10 @@ mod tests {
             Some(true)
         );
         // No mount table at all: it cannot be told.
-        assert_eq!(fake().same_filesystem(Path::new("/a"), Path::new("/b")), None);
+        assert_eq!(
+            fake().same_filesystem(Path::new("/a"), Path::new("/b")),
+            None
+        );
     }
 
     #[test]
@@ -1475,7 +1496,13 @@ mod tests {
             Err(HostError::SudoNeedsPassword { .. })
         ));
         assert!(matches!(
-            host.root_install("x", Path::new("/etc/default/tapectl"), 0o644, "root", "root"),
+            host.root_install(
+                "x",
+                Path::new("/etc/default/tapectl"),
+                0o644,
+                "root",
+                "root"
+            ),
             Err(HostError::SudoNeedsPassword { .. })
         ));
         assert_eq!(host.calls().len(), 5, "a refused call is still recorded");

@@ -114,7 +114,9 @@ pub enum ValueError {
     },
 
     /// An ionice argument that is neither `-c CLASS` nor `-n LEVEL`.
-    #[error("{flag} takes only -c CLASS and -n LEVEL (e.g. '-c2 -n0'), got '{argument}' in '{value}'")]
+    #[error(
+        "{flag} takes only -c CLASS and -n LEVEL (e.g. '-c2 -n0'), got '{argument}' in '{value}'"
+    )]
     IoniceArgument {
         flag: String,
         value: String,
@@ -1250,7 +1252,13 @@ mod tests {
 
     #[test]
     fn whitespace_in_a_path_is_refused_a_newline_too() {
-        for bad in ["/srv/my tapes", "/srv/x\ty", "/srv/x\ny", "/srv/x\n", "/srv/x "] {
+        for bad in [
+            "/srv/my tapes",
+            "/srv/x\ty",
+            "/srv/x\ny",
+            "/srv/x\n",
+            "/srv/x ",
+        ] {
             assert_eq!(
                 path(bad),
                 Err(ValueError::Whitespace {
@@ -1371,7 +1379,11 @@ mod tests {
     fn a_backup_folder_in_the_state_folder_is_refused_and_one_beside_it_is_not() {
         let state = path("/var/lib/tapectl").unwrap();
         let flag = "--backup-dir";
-        for inside in ["/var/lib/tapectl", "/var/lib/tapectl/backups", "/var/lib/tapectl/a/b"] {
+        for inside in [
+            "/var/lib/tapectl",
+            "/var/lib/tapectl/backups",
+            "/var/lib/tapectl/a/b",
+        ] {
             assert_eq!(
                 backup_outside_state(flag, &path(inside).unwrap(), &state),
                 Err(ValueError::BackupInsideState {
@@ -1384,7 +1396,12 @@ mod tests {
         }
         // The neighbours: a name that only begins the same, the parent, and
         // another tree.
-        for outside in ["/var/lib/tapectl-backups", "/var/lib", "/var/backups/tapectl", "/"] {
+        for outside in [
+            "/var/lib/tapectl-backups",
+            "/var/lib",
+            "/var/backups/tapectl",
+            "/",
+        ] {
             assert_eq!(
                 backup_outside_state(flag, &path(outside).unwrap(), &state),
                 Ok(()),
@@ -1443,7 +1460,13 @@ mod tests {
         assert_eq!(p.ionice().unwrap().argv(), ["-c2", "-n0"]);
         assert_eq!(p.ionice().unwrap().class_name(), "best-effort");
         // Each spelling ionice takes becomes the one spelling.
-        for spelled in ["-c 2 -n 0", "-n0 -c2", "  -c2   -n0 ", "-c 2 -n0", "-c1 -c2 -n7 -n0"] {
+        for spelled in [
+            "-c 2 -n 0",
+            "-n0 -c2",
+            "  -c2   -n0 ",
+            "-c 2 -n0",
+            "-c1 -c2 -n7 -n0",
+        ] {
             assert_eq!(priority("-10", spelled).unwrap().ionice_text(), "-c2 -n0");
         }
         let idle = priority("5", "-c3").unwrap().ionice().unwrap();
@@ -1773,9 +1796,15 @@ mod tests {
         let flag = "tenant.description";
         for (given, kept) in [
             ("family keepsakes", "family keepsakes"),
-            ("parents \u{2014} the second ring", "parents \u{2014} the second ring"),
+            (
+                "parents \u{2014} the second ring",
+                "parents \u{2014} the second ring",
+            ),
             ("  copy 2, away from home2 ", "copy 2, away from home2"),
-            ("it's 100% \"ours\" & theirs | $HOME", "it's 100% \"ours\" & theirs | $HOME"),
+            (
+                "it's 100% \"ours\" & theirs | $HOME",
+                "it's 100% \"ours\" & theirs | $HOME",
+            ),
             ("a - b", "a - b"),
         ] {
             assert_eq!(Description::new(flag, given).unwrap().as_str(), kept);
@@ -1838,7 +1867,11 @@ mod tests {
                 "{bad}"
             );
         }
-        for bad in ["https://hc-ping.com/a b", "https://hc-ping.com/a\n", "https://x\ty"] {
+        for bad in [
+            "https://hc-ping.com/a b",
+            "https://hc-ping.com/a\n",
+            "https://x\ty",
+        ] {
             let (flag, value) = named(bad);
             assert_eq!(
                 PingUrl::new(&flag, bad),
@@ -1958,7 +1991,9 @@ mod tests {
             EscrowKey::Literal("age1pq1qqqsz3xk0".into())
         );
         assert_eq!(
-            EscrowKey::new(flag, " age1pq1qqqsz3xk0\n").unwrap().as_str(),
+            EscrowKey::new(flag, " age1pq1qqqsz3xk0\n")
+                .unwrap()
+                .as_str(),
             "age1pq1qqqsz3xk0"
         );
         let file = EscrowKey::new(flag, "/etc/tapectl/escrow.pub").unwrap();
