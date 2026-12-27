@@ -1060,8 +1060,10 @@ makes the home in step 3 below.
    `<home>/config.toml`). On a host with a service user it goes back as
    `/etc/tapectl/config.toml` instead (owner `tapectl`, group `tapectl-ops`, mode
    0640), its `[paths]` table says where the home is, and `tapectl setup --system
-   --escrow-public-key escrow.pub` runs this `init` for you, as the service user, at
-   its step 5 ([install.md §8b](install.md#8b-from-the-heir-kit)).
+   --escrow-public-key escrow.pub --through host-values` runs this `init` for you,
+   as the service user, at its step 5, and stops before it would make locations
+   and tenants that the import brings back
+   ([install.md §8b](install.md#8b-from-the-heir-kit)).
    `init` keeps a `config.toml` it finds, never writing the defaults over it,
    and says so on its `config:` line (`kept: the file that was there, not
    replaced`), so its drives, collections, archive sets and defaults are back
@@ -1075,7 +1077,9 @@ makes the home in step 3 below.
 
    If you hold only the operator key and cannot find the escrow public key, run
    `tapectl init --operator mike --no-escrow` now and
-   `tapectl key import --escrow escrow.pub` once you find it. Until then escrow
+   `tapectl key import --escrow escrow.pub` once you find it (on a host with a
+   service user: `tapectl setup --system --no-escrow --through host-values`, then
+   `tapectl-op key import --escrow escrow.pub`). Until then escrow
    coverage cannot be confirmed, and `audit` does **not** say so: with no
    identity to compare against, it skips its escrow checks, so a clean `audit`
    tells you nothing about escrow. `catalog locate` shows `-` in its Escrow
