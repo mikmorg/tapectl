@@ -6161,5 +6161,7 @@ clean (one medium, the rest low or nit). The coordinator put six questions to th
        and its record in the state folder; the new `status` lines; the operators' sudo rule as a setup
        question, narrowed to the one program; no in-place move of a host the script installed, and so no
        upgrade leg in 2.6.0's chain (as item 337 for 2.2.0); the package carrying upstream's age 1.3.2
-       and no tar. Not built: a root helper for priority, the program copying its catalog before a
-       migration, an apt repository.
+       and no tar; the upgrade's safeguards in three places (the package's scripts only refuse, the
+       program copies its catalog before it changes the schema, `setup --system` finishes), the way
+       back being the previous release's package. Not built: a root helper for priority, a static
+       tar in the package, an apt repository.
