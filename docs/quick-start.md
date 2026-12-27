@@ -23,13 +23,11 @@ library from your machine. Download both into one directory, check it, and put i
 on your `PATH` as `tapectl` (here `~/.local/bin`):
 
 ```bash
-sha256sum -c --ignore-missing SHA256SUMS
+sha256sum -c SHA256SUMS
 install -m 0755 tapectl-*-x86_64-linux-musl ~/.local/bin/tapectl
 ```
 
-`sha256sum` should say `OK` for the one file. From 2.6.0 the same `SHA256SUMS` also lists
-the package and the tarball of a host install, and `--ignore-missing` passes over the files
-you did not download. Then `tapectl --version` names the release.
+`sha256sum` should say `OK` for the one file. Then `tapectl --version` names the release.
 
 Not on x86_64, or no release binary? Build it (Rust from <https://rustup.rs>):
 
@@ -280,7 +278,7 @@ it when you have typed the word. If the run ended in between (a closed terminal,
 Ctrl-C), the next `tapectl setup` asks again before it does anything else, and
 `tapectl status` says that the escrow secret is not yet confirmed.
 
-<!-- 2.6.0-check: the prompt's words and how often it asks, what `setup` and `status` print for a run that ended before the word, whether `--yes --mint-escrow` waits too, and the transcript above (recorded with 2.5.0) taken again with the wait in it -->
+<!-- 2.6.0-check: the prompt's words and how often it asks, what `setup` and `status` print for a run that ended before the word, and the transcript above (recorded with 2.5.0) taken again with the wait in it -->
 
 If the box scrolled away before you copied it, nothing can show it again. No tape
 has been written yet, so start over: remove the new home (`~/.tapectl`), delete the
@@ -363,12 +361,18 @@ give them for your drive.
 **Optional, with a spare cartridge: a rehearsal.** `tapectl rehearse` runs the first
 year of an archive (writes, restores, a catalog rebuild) on a test cartridge, with the
 exact build you installed, in throwaway homes that never touch your catalog. It erases
-that cartridge: it reads the cartridge's chip, asks you to type the medium serial, and
-refuses a cartridge your catalog knows. Load a cartridge you can spare, one you have
-never written with this home, and run:
+that cartridge: it asks you to type the medium serial, checks it against the cartridge's
+chip, and refuses a cartridge your catalog knows.
+
+The suite it runs is not in the bare program. It is in the release's tarball,
+`tapectl-<X.Y.Z>-x86_64-linux.tar.gz`: download it with its `.sha256`, check it
+(`sha256sum -c tapectl-<X.Y.Z>-x86_64-linux.tar.gz.sha256`), unpack it anywhere, and
+name the suite's folder in it with `--suite`. Without a suite `rehearse` says where it
+comes from. Load a cartridge you can spare, one you have never written with this home,
+and run:
 
 ```bash
-tapectl rehearse --device /dev/tape/by-id/<drive>-nst
+tapectl rehearse --device /dev/tape/by-id/<drive>-nst --suite /path/to/the/suite
 ```
 
 A green run is recorded in the home, for that build. Until there is one, `tapectl
@@ -376,7 +380,7 @@ status` says that this build has no green rehearsal on this host. In a single-us
 that line is advice: nothing waits for it. A host with a service user rehearses every
 build before it writes a production tape ([Installing tapectl](install.md)).
 
-<!-- 2.6.0-check: that `tapectl rehearse` finds its suite in a single-user home installed from the bare static program (the plan ships the suite in the package, /usr/lib/tapectl/rehearsal/), and where its throwaway homes go there without --work -->
+<!-- 2.6.0-check: the suite's folder inside the unpacked tarball (what `--suite` is given), and where a single-user home's throwaway homes go without `--work` -->
 
 **Optional, with a spare cartridge: the drive's profile.** `scripts/lto-profile.sh` in the tapectl
 repository measures your drive and gives its profile. It erases that cartridge and
@@ -417,7 +421,7 @@ the catalog, so the backup comes first and is made by the old binary.
    way back.
 4. **Replace the binary in place,** checked as in step 1 of the install:
    ```bash
-   sha256sum -c --ignore-missing SHA256SUMS
+   sha256sum -c SHA256SUMS
    install -m 0755 tapectl-*-x86_64-linux-musl ~/.local/bin/tapectl
    ```
 5. **Check it, then start the timers again.** `config check` is the new binary's first
