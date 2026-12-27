@@ -97,8 +97,9 @@ TAPECTL_BIN=/usr/local/bin/tapectl scripts/lifecycle-suite.sh --scenario first-y
       HUJ808A5L4` — every contact names the drive, every closed contact swept exactly the
       pages page 0x00 listed, each once, raw bytes kept, counters present, the cartridge
       sized from its detected generation (2.5e12 for LTO-6).
-- [ ] The release binary, not only debug: `TAPECTL_BIN=` as above; `first-run.sh` step 12
-      does this and records a marker per binary that step 13 requires.
+- [ ] The release binary, not only debug: `TAPECTL_BIN=` as above. On an installed host
+      `tapectl rehearse` does this with the installed program, and records each build's green
+      run in the state folder; `status` names a build that has none.
 
 ## Disaster recovery from the real tape
 
