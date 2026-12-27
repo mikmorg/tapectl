@@ -156,9 +156,9 @@ io_words() {
 # The two priority values, read only for a tape command: no other command uses
 # them, so no other command is held up by them. A host without the file has
 # the defaults; in a file, a line that is not there leaves its default, and an
-# empty TAPECTL_TAPE_NICE means "never raise". The rules are those the
-# installer held them to (scripts/lib/install-values.sh, issue #432): nice an
-# integer from -20 to 19; ionice read only when nice raises.
+# empty TAPECTL_TAPE_NICE means "never raise". The rules are the ones the two
+# values were always held to (issue #432; scripts/lib/install-values.sh until
+# 2.6.0): nice an integer from -20 to 19; ionice read only when nice raises.
 TAPE_NICE='' TAPE_IONICE='' IO_C='' IO_N=''
 if [ "$tape" = 1 ]; then
   TAPE_NICE=-10
