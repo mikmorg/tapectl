@@ -12,7 +12,7 @@
 //! gone on with by running setup again. A record counts only for the mark it
 //! was begun under.
 //!
-//! Everything that could refuse (a value, a changed backup folder) is asked
+//! Everything that could refuse (a value, the backup folder) is asked
 //! before the first change, and every root line is shown before one yes.
 //!
 //! The mark goes last but one, and never on a failure: a run that stops
@@ -139,15 +139,17 @@ pub enum UpgradeRefusal {
     #[error(
         "the catalog was changed by a newer tapectl (schema {schema}; this one knows {latest}). \
          Put back the copy from before that change, which loses what was recorded since: \
-         `tapectl-op db import {copy}`. Or install the newer package again"
+         `tapectl-op db import {copy}`{where_it_is}. Or install the newer package again"
     )]
     CatalogNewer {
         /// The catalog's schema.
         schema: i64,
         /// This program's.
         latest: i64,
-        /// The copy.
+        /// The copy, or `BACKUP` where none is beside the catalog.
         copy: String,
+        /// Where a `BACKUP` is; empty when the copy is named.
+        where_it_is: String,
     },
 
     /// The notes of a release in between are not on the host, and no one is
@@ -181,10 +183,11 @@ pub enum UpgradeRefusal {
         new: String,
     },
 
-    /// A changed backup folder the service user cannot write.
+    /// A backup folder the service user cannot write, or that is not there.
     #[error(
-        "the service user cannot write the new backup folder {dir}. Make it the service user's \
-         (`sudo install -d -m 0700 -o tapectl -g tapectl {dir}`), or keep the folder this host has"
+        "the service user cannot write the backup folder {dir}. If its filesystem is not mounted, \
+         mount it. Else make it the service user's (`sudo install -d -m 0700 -o tapectl -g \
+         tapectl {dir}`), or name another with --backup-dir"
     )]
     BackupFolder {
         /// The folder.
@@ -531,11 +534,23 @@ fn an_archive(cx: &mut Cx) -> Result<bool, StepError> {
             }))
         }
         CatalogState::Newer { schema, latest } => {
-            let copy = shown_path(&schema_copy_file(&state, latest));
+            let there = cx.state.schema_copies.iter().any(|c| c.schema == latest);
+            let (copy, where_it_is) = if there {
+                (shown_path(&schema_copy_file(&state, latest)), String::new())
+            } else {
+                (
+                    "BACKUP".to_string(),
+                    format!(
+                        " (the newest daily copy from before it, in {})",
+                        cx.answers.backup_dir.value
+                    ),
+                )
+            };
             return Err(StepError::refused(UpgradeRefusal::CatalogNewer {
                 schema,
                 latest,
                 copy,
+                where_it_is,
             }));
         }
         CatalogState::Absent => {}
@@ -680,7 +695,9 @@ fn host_files(cx: &mut Cx) -> Result<Files, StepError> {
 
     let value = |key: &str| defaults_value(&text, key).unwrap_or_default();
     let backup_dir = value("TAPECTL_BACKUP_DIR");
-    if changes.iter().any(|c| c.key == "TAPECTL_BACKUP_DIR") && cx.mode != Mode::DryRun {
+    if cx.mode != Mode::DryRun {
+        // Asked whether it changes or not: `db backup` takes a folder that is
+        // not there for the name of a file.
         let probed = cx.service_ok(&["setup-service", "probe-dir", &backup_dir])?;
         if !matches!(serde_json::from_str(&probed), Ok(DirProbe::Writable(_))) {
             return Err(StepError::refused(UpgradeRefusal::BackupFolder {
@@ -1835,6 +1852,26 @@ mod tests {
         printed_commands_parse(&said);
     }
 
+    /// The fake takes any words, so the real command line is asked too.
+    #[test]
+    fn every_command_it_runs_is_one_the_command_line_takes() {
+        let mut up = Upgrade::with_kits(&["bbbb", SHA]);
+        assert!(up.finish().unwrap());
+        let mut parsed = 0;
+        for call in up.bench.host.calls() {
+            if let Call::Service { args } = call {
+                if args[0] != "setup-service" {
+                    crate::cli::remedy_commands::assert_parses(&format!(
+                        "tapectl {}",
+                        args.join(" ")
+                    ));
+                    parsed += 1;
+                }
+            }
+        }
+        assert_eq!(parsed, 7);
+    }
+
     /// Root's lines are shown whole, once, before the first of them.
     #[test]
     fn root_is_asked_for_once_and_a_no_changes_nothing() {
@@ -2372,19 +2409,28 @@ mod tests {
 
     #[test]
     fn a_backup_folder_the_service_user_cannot_write_is_refused_before_any_change() {
-        let mut up = Upgrade::new();
-        up.bench.flags.backup_dir = Some("/srv/copies".into());
-        up.bench.host.script_service(
-            &["setup-service", "probe-dir", "/srv/copies"],
-            Output::ok(r#"{"is":"missing","first_missing":"/srv/copies"}"#),
-        );
-        assert_eq!(
-            up.refusal().1,
-            UpgradeRefusal::BackupFolder {
-                dir: "/srv/copies".into()
+        // Named by this run, and the one the host has had.
+        for by_flag in [true, false] {
+            let mut up = Upgrade::new();
+            if by_flag {
+                up.bench.flags.backup_dir = Some("/srv/copies".into());
+            } else {
+                up.bench
+                    .host
+                    .with_file("/etc/default/tapectl", "TAPECTL_BACKUP_DIR=/srv/copies\n");
             }
-        );
-        assert!(up.bench.host.installed().is_empty());
+            up.bench.host.script_service(
+                &["setup-service", "probe-dir", "/srv/copies"],
+                Output::ok(r#"{"is":"missing","first_missing":"/srv/copies"}"#),
+            );
+            assert_eq!(
+                up.refusal().1,
+                UpgradeRefusal::BackupFolder {
+                    dir: "/srv/copies".into()
+                }
+            );
+            assert!(up.changed_nothing());
+        }
     }
 
     #[test]
@@ -2567,6 +2613,22 @@ mod tests {
                 schema: 42,
                 latest: 40,
             }
+        });
+        // The newer program came from an older schema: no copy at 40.
+        assert!(newer.to_string().contains(
+            "`tapectl-op db import BACKUP` (the newest daily copy from before it, in \
+             /var/backups/tapectl)"
+        ));
+        printed_commands_parse(&newer.to_string());
+        let newer = refusal(|s| {
+            s.catalog = CatalogState::Newer {
+                schema: 42,
+                latest: 40,
+            };
+            s.schema_copies = vec![SchemaCopy {
+                schema: 40,
+                written_at: JUST_NOW,
+            }];
         });
         assert!(newer
             .to_string()
