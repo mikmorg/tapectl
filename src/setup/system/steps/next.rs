@@ -158,7 +158,7 @@ fn first_tape(cx: &Cx) -> Result<Vec<String>, StepError> {
     ]));
     lines.push(
         "Each reads its whole tape back, which is that tape's first full verify. A collection \
-         larger than one cartridge goes on to the next: `tapectl-op status` names each."
+         larger than one cartridge goes on to the next, and `status` names each."
             .to_string(),
     );
     lines.push("Then the Heir Kit again, so that it lists the new tapes:".to_string());
@@ -208,7 +208,10 @@ fn next_of_status(cx: &mut Cx) -> Result<Vec<String>, StepError> {
                 .replace("tapectl-op rehearse", "tapectl rehearse")
                 .replace("tapectl-op setup", "tapectl setup");
             match command.strip_prefix("tapectl setup") {
-                Some(rest) => format!("    {again}{rest}"),
+                Some(rest) => {
+                    let rest = rest.strip_prefix(" --system").unwrap_or(rest);
+                    format!("    {again}{rest}")
+                }
                 None => format!("    {command}"),
             }
         })
@@ -425,7 +428,6 @@ mod tests {
                 "tapectl collection plan",
                 "tapectl collection run photos --label L6-0001 --init --full-confirm --move-to home",
                 "tapectl volume write L6-0002 --init --full-confirm --move-to offsite",
-                "tapectl status",
                 "tapectl key escrow-kit /var/cache/tapectl/heir-kit --age-dir /usr/lib/tapectl",
                 "tapectl db backup /media/usb/tapectl.db --include-keys",
                 "tapectl status",
@@ -450,7 +452,7 @@ mod tests {
             post_warning_bytes: None,
         });
         bench.flags.device = Some("/dev/tape/by-id/scsi-HU5-nst".into());
-        bench.flags.locations = vec!["offsite".into(), "home".into()];
+        bench.flags.location = vec!["offsite".into(), "home".into()];
         let commands = commands(&mut bench);
         assert_eq!(
             commands[..3],
