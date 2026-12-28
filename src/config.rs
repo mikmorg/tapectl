@@ -37,6 +37,17 @@ pub fn share_with_group(path: &Path, gid: nix::unistd::Gid) {
     }
 }
 
+/// Give `dir` the group `gid`, and whether it now has it. Fail closed: a
+/// `chgrp` that did not happen (the service user is not yet a member of the
+/// group) would, with the group bits set, open the directory to whatever
+/// group it already has — a shared `users`, say. Only a directory that
+/// really is the ops group's gets the group bits.
+fn given_to_group(dir: &Path, gid: nix::unistd::Gid) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    share_with_group(dir, gid);
+    std::fs::metadata(dir).is_ok_and(|m| m.gid() == gid.as_raw())
+}
+
 /// The tapectl home implied by a `HOME` value, or `None` when `HOME` names
 /// nothing usable — unset, or set to the empty string.
 ///
@@ -81,6 +92,12 @@ pub(crate) fn folder_of(file: &Path) -> PathBuf {
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf()
+}
+
+/// `path` with its links followed, or as given where it cannot be: for
+/// asking whether two paths are one folder.
+fn real_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// `[paths]`: where the rest of an archive is when it is not all beside its
@@ -1908,6 +1925,17 @@ impl Config {
         Ok(config)
     }
 
+    /// This config's own file, where its `[paths]` puts something elsewhere
+    /// ([`TapectlPaths::is_split`]); `None` for a single folder, whose
+    /// messages keep the words they always had, and for a config built in
+    /// memory.
+    pub fn split_file(&self) -> Option<&Path> {
+        let (file, layout) = (self.source_file.as_deref()?, self.paths.as_ref()?);
+        TapectlPaths::with_layout(file.to_path_buf(), layout)
+            .is_split()
+            .then_some(file)
+    }
+
     /// Refuse a `[paths]` value that is not an absolute path, by its typed
     /// refusal ([`PathsConfig::validate`]).
     fn validate_paths(&self, path: &Path) -> Result<()> {
@@ -3101,6 +3129,9 @@ pub struct TapectlPaths {
     /// (the 2026-10-06 ruling); `locks/` stays there too, found from the
     /// catalog's own path (`staging::lock`).
     pub work_dir: PathBuf,
+    /// Whether `[paths]` put the state or the logs somewhere other than
+    /// beside the config ([`Self::is_split`]).
+    split: bool,
 }
 
 impl TapectlPaths {
@@ -3112,6 +3143,7 @@ impl TapectlPaths {
             stage_reports_dir: home.join("stage-reports"),
             logs_dir: home.join("logs"),
             work_dir: home.join("tmp"),
+            split: false,
             home,
         }
     }
@@ -3134,11 +3166,62 @@ impl TapectlPaths {
             .clone()
             .unwrap_or_else(|| folder_of(&config_file));
         let mut paths = Self::new(state);
+        let beside = Self::new(folder_of(&config_file));
         paths.config_file = config_file;
         if let Some(logs) = &layout.logs {
             paths.logs_dir = logs.clone();
         }
+        paths.split = paths.home != beside.home || paths.logs_dir != beside.logs_dir;
         paths
+    }
+
+    /// Whether this archive is in the split layout: its config's `[paths]`
+    /// put the state folder or the logs somewhere else. False for a single
+    /// folder, `--home DIR --config FILE` with no table in the file included:
+    /// every message and mode of that shape is what it was before 2.6.0.
+    pub fn is_split(&self) -> bool {
+        self.split
+    }
+
+    /// The keys folder as a message names it: `keys` for a single folder,
+    /// whose reader knows the home, and the whole path where the layout is
+    /// split.
+    pub fn keys_shown(&self) -> String {
+        if self.split {
+            self.keys_dir.display().to_string()
+        } else {
+            "keys".to_string()
+        }
+    }
+
+    /// Refuse, by its typed refusal, a split layout's state folder that is
+    /// not there or is not a folder. It is never made: an empty mount point
+    /// would get a second archive (plan 3.3). `Ok` for a single folder.
+    pub fn require_state_folder(&self) -> Result<()> {
+        if !self.split || self.home.is_dir() {
+            return Ok(());
+        }
+        let (config_file, state) = (self.config_file.clone(), self.home.clone());
+        Err(match self.home.symlink_metadata() {
+            // A link to nothing is a folder that is not there, too.
+            Ok(m) if !m.file_type().is_symlink() => {
+                LayoutRefusal::StateNotAFolder { config_file, state }
+            }
+            _ => LayoutRefusal::StateMissing { config_file, state },
+        }
+        .into())
+    }
+
+    /// Whether the session logs are inside the state folder, which a split
+    /// layout keeps closed to everyone: no `[ops] group` can reach them
+    /// there.
+    pub fn logs_in_state_folder(&self) -> bool {
+        real_path(&self.logs_dir).starts_with(real_path(&self.home))
+    }
+
+    /// Whether the state folder is the folder that holds the config.
+    fn state_holds_the_config(&self) -> bool {
+        real_path(&self.home) == real_path(&folder_of(&self.config_file))
     }
 
     /// Where staging goes when the config does not say: `<state>/staging`.
@@ -3178,6 +3261,10 @@ impl TapectlPaths {
     /// failure: `config check` names it. Either way the directory it could
     /// not give the group stays 0700 — fail closed, never open to the group
     /// it happened to have.
+    ///
+    /// A split layout ([`Self::is_split`]) has its logs elsewhere, so its
+    /// state folder is 0700 whatever the group, and so are its children;
+    /// only the logs folder is shared ([`Self::ensure_split_dirs`]).
     pub fn ensure_dirs_shared(&self, ops_group: Option<&str>) -> Result<()> {
         let gid = ops_group.and_then(|name| {
             let found = nix::unistd::Group::from_name(name).ok().flatten();
@@ -3189,6 +3276,9 @@ impl TapectlPaths {
             }
             found.map(|g| g.gid)
         });
+        if self.split {
+            return self.ensure_split_dirs(gid);
+        }
         // `locks/` and `tmp/` are made here too, at 0700, not first by the
         // code that uses them (issue #393): made there, they are born at the
         // umask's mode, and inside a home the `[ops]` group can traverse a
@@ -3210,18 +3300,8 @@ impl TapectlPaths {
                 _ => 0o700,
             };
             if let Some(gid) = gid {
-                if mode != 0o700 {
-                    share_with_group(dir, gid);
-                    // Fail closed: a `chgrp` that did not happen (the
-                    // service user is not yet a member of the group) would
-                    // open the directory to whatever group it already has
-                    // — a shared `users`, say. Only a directory that really
-                    // is the ops group's gets the group bits.
-                    use std::os::unix::fs::MetadataExt;
-                    let given = std::fs::metadata(dir).is_ok_and(|m| m.gid() == gid.as_raw());
-                    if !given {
-                        mode = 0o700;
-                    }
+                if mode != 0o700 && !given_to_group(dir, gid) {
+                    mode = 0o700;
                 }
             }
             secure_path(dir, mode);
@@ -3229,6 +3309,65 @@ impl TapectlPaths {
         if gid.is_some() {
             self.close_home_to_group();
         }
+        Ok(())
+    }
+
+    /// [`Self::ensure_dirs_shared`] for a split layout (plan 3.2, R3 risk 4):
+    /// the state folder and its children at 0700, never 0710, since a member
+    /// of the ops group has nothing to reach there; and, on its own, the logs
+    /// folder, at 2750 with the group `gid` or 0700 without.
+    ///
+    /// The folder that holds the config is never touched, not even where it
+    /// is the state folder too (`[paths]` with `logs` alone): it may hold
+    /// files that are not the archive's, and the ops group reads the config
+    /// there. The children of the state folder are closed all the same.
+    ///
+    /// The state folder is never made ([`Self::require_state_folder`]). A
+    /// logs folder that is not there is made, its last component only, and
+    /// one that cannot be is a warning: a command runs without a session log
+    /// (`progress::start_session`), and it is not stopped for the lack of
+    /// the folder.
+    fn ensure_split_dirs(&self, gid: Option<nix::unistd::Gid>) -> Result<()> {
+        self.require_state_folder()?;
+        if !self.state_holds_the_config() {
+            secure_path(&self.home, 0o700);
+        }
+        let locks_dir = self.home.join("locks");
+        for dir in [
+            &self.keys_dir,
+            &self.stage_reports_dir,
+            &locks_dir,
+            &self.work_dir,
+        ] {
+            std::fs::create_dir_all(dir)?;
+            secure_path(dir, 0o700);
+        }
+        if !self.logs_dir.is_dir() {
+            use std::os::unix::fs::DirBuilderExt;
+            let made = std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&self.logs_dir);
+            if let Err(e) = made {
+                tracing::warn!(
+                    path = %self.logs_dir.display(),
+                    error = %e,
+                    "the logs folder is not there and cannot be made (is its filesystem \
+                     mounted?); continuing without session logs"
+                );
+                return Ok(());
+            }
+        }
+        if real_path(&self.logs_dir) == real_path(&folder_of(&self.config_file)) {
+            return Ok(());
+        }
+        // Logs put on the state folder or inside it never open it.
+        let mode = match gid {
+            Some(gid) if !self.logs_in_state_folder() && given_to_group(&self.logs_dir, gid) => {
+                0o2750
+            }
+            _ => 0o700,
+        };
+        secure_path(&self.logs_dir, mode);
         Ok(())
     }
 
@@ -6138,6 +6277,7 @@ mod tests {
         let state = tmp.path().join("state");
         let logs = tmp.path().join("log");
         std::fs::create_dir_all(&etc).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
         let config = etc.join("config.toml");
         let beside = etc.join("home");
         std::fs::write(&config, "").unwrap();
@@ -6171,6 +6311,191 @@ mod tests {
             }
             assert!(logs.is_dir(), "{ops:?}: the logs are where the layout says");
             assert!(!state.join("logs").exists(), "{ops:?}");
+        }
+    }
+
+    /// A split layout in `tmp`: `etc/config.toml`, `state/`, `log/`, the
+    /// first two made.
+    fn split(tmp: &TempDir) -> TapectlPaths {
+        let etc = tmp.path().join("etc");
+        std::fs::create_dir_all(&etc).unwrap();
+        std::fs::create_dir_all(tmp.path().join("state")).unwrap();
+        std::fs::write(etc.join("config.toml"), "").unwrap();
+        TapectlPaths::with_layout(
+            etc.join("config.toml"),
+            &PathsConfig {
+                state: Some(tmp.path().join("state")),
+                logs: Some(tmp.path().join("log")),
+            },
+        )
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn full_mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    fn own_group() -> String {
+        nix::unistd::Group::from_gid(nix::unistd::getegid())
+            .unwrap()
+            .unwrap()
+            .name
+    }
+
+    /// Plan 3.2: a split layout's state folder is 0700 with or without an
+    /// `[ops] group`, and only the logs folder is the group's. What a hand
+    /// put in the state folder keeps its mode: nobody can reach it there.
+    #[test]
+    fn a_split_layout_s_state_is_private_and_its_logs_are_the_group_s() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = TempDir::new().unwrap();
+        let paths = split(&tmp);
+        let by_hand = paths.home.join("notes");
+        std::fs::write(&by_hand, "x").unwrap();
+        set_mode(&by_hand, 0o644);
+        let group = own_group();
+        for (ops, logs) in [
+            (None, 0o700),
+            (Some(group.as_str()), 0o2750),
+            (Some("no-such-group-of-tapectl-s-tests"), 0o700),
+            (None, 0o700),
+        ] {
+            for dir in [&paths.home, &paths.keys_dir, &paths.work_dir] {
+                std::fs::create_dir_all(dir).unwrap();
+                set_mode(dir, 0o755);
+            }
+            paths.ensure_dirs_shared(ops).unwrap();
+            for dir in [
+                &paths.home,
+                &paths.keys_dir,
+                &paths.stage_reports_dir,
+                &paths.home.join("locks"),
+                &paths.work_dir,
+            ] {
+                assert_eq!(full_mode(dir), 0o700, "{ops:?}: {}", dir.display());
+            }
+            assert_eq!(full_mode(&paths.logs_dir), logs, "{ops:?}");
+            assert_eq!(mode_of(&by_hand), 0o644, "{ops:?}");
+        }
+        assert_eq!(
+            std::fs::metadata(&paths.logs_dir).unwrap().gid(),
+            nix::unistd::getegid().as_raw()
+        );
+        // Positive control: a single folder with the same group is 0710.
+        let single = TapectlPaths::new(tmp.path().join("one"));
+        single.ensure_dirs_shared(Some(&group)).unwrap();
+        assert_eq!(full_mode(&single.home), 0o710);
+    }
+
+    /// Logs in the state folder (`[paths]` with `state` alone, or `logs`
+    /// naming a place in it) open nothing to the group; and `logs` alone,
+    /// which leaves the state beside the config, leaves that folder's own
+    /// mode as it is.
+    #[test]
+    fn the_two_half_split_layouts_open_nothing_and_leave_the_config_s_folder() {
+        let tmp = TempDir::new().unwrap();
+        let etc = tmp.path().join("etc");
+        let state = tmp.path().join("state");
+        for d in [&etc, &state] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(etc.join("config.toml"), "").unwrap();
+        let at = |state: Option<&Path>, logs: Option<&Path>| {
+            TapectlPaths::with_layout(
+                etc.join("config.toml"),
+                &PathsConfig {
+                    state: state.map(Path::to_path_buf),
+                    logs: logs.map(Path::to_path_buf),
+                },
+            )
+        };
+        let group = own_group();
+
+        for logs in [None, Some(state.as_path())] {
+            let paths = at(Some(&state), logs);
+            assert!(paths.is_split() && paths.logs_in_state_folder(), "{logs:?}");
+            paths.ensure_dirs_shared(Some(&group)).unwrap();
+            assert_eq!(full_mode(&state), 0o700, "{logs:?}");
+            assert_eq!(full_mode(&paths.logs_dir), 0o700, "{logs:?}");
+        }
+
+        let paths = at(None, Some(&tmp.path().join("log")));
+        assert!(paths.is_split() && !paths.logs_in_state_folder());
+        set_mode(&etc, 0o750);
+        paths.ensure_dirs_shared(Some(&group)).unwrap();
+        assert_eq!(full_mode(&etc), 0o750, "the config's folder");
+        assert_eq!(full_mode(&etc.join("keys")), 0o700);
+        assert_eq!(full_mode(&paths.logs_dir), 0o2750);
+    }
+
+    /// Plan 3.3: a state folder that is not there is the typed refusal and
+    /// is not made, by the last code that could make it. A logs folder that
+    /// cannot be made stops nothing.
+    #[test]
+    fn a_split_layout_never_makes_its_state_folder() {
+        let tmp = TempDir::new().unwrap();
+        let paths = split(&tmp);
+        std::fs::remove_dir(&paths.home).unwrap();
+        let refused = || match paths.ensure_dirs() {
+            Err(TapectlError::Layout(refusal)) => refusal,
+            other => panic!("{other:?}"),
+        };
+        assert!(matches!(refused(), LayoutRefusal::StateMissing { .. }));
+        assert!(!paths.home.exists() && !paths.logs_dir.exists());
+        std::fs::write(&paths.home, "").unwrap();
+        assert!(matches!(refused(), LayoutRefusal::StateNotAFolder { .. }));
+        std::fs::remove_file(&paths.home).unwrap();
+
+        // Positive control, with a logs folder whose parent is not there.
+        std::fs::create_dir(&paths.home).unwrap();
+        let far = TapectlPaths::with_layout(
+            paths.config_file.clone(),
+            &PathsConfig {
+                state: Some(paths.home.clone()),
+                logs: Some(tmp.path().join("unmounted/log")),
+            },
+        );
+        far.ensure_dirs().unwrap();
+        assert!(far.keys_dir.is_dir() && !tmp.path().join("unmounted").exists());
+    }
+
+    /// Which archives are split, and what a message calls the keys folder:
+    /// `--home DIR --config FILE` with no table, and a table that puts
+    /// everything where it was, are single folders.
+    #[test]
+    fn only_a_table_that_moves_something_splits_the_layout() {
+        let config = PathBuf::from("/srv/h/config.toml");
+        let at = |state: Option<&str>, logs: Option<&str>| {
+            TapectlPaths::with_layout(
+                config.clone(),
+                &PathsConfig {
+                    state: state.map(PathBuf::from),
+                    logs: logs.map(PathBuf::from),
+                },
+            )
+        };
+        let mut elsewhere = TapectlPaths::new("/srv/other".into());
+        elsewhere.config_file = config.clone();
+        for single in [
+            TapectlPaths::new("/srv/h".into()),
+            elsewhere,
+            at(None, None),
+            at(Some("/srv/h"), Some("/srv/h/logs")),
+        ] {
+            assert!(!single.is_split(), "{single:?}");
+            assert_eq!(single.keys_shown(), "keys");
+            single.require_state_folder().unwrap();
+        }
+        for split in [
+            at(Some("/var/lib/t"), None),
+            at(None, Some("/var/log/t")),
+            at(Some("/var/lib/t"), Some("/var/log/t")),
+        ] {
+            assert!(split.is_split(), "{split:?}");
+            assert_eq!(split.keys_shown(), split.keys_dir.display().to_string());
         }
     }
 }
