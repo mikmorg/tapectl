@@ -1,7 +1,7 @@
 //! Staging several units at once (issue #368).
 //!
-//! `stage create` over several units, `collection run` and first-run's
-//! staging step hand their units to [`stage_many`], which runs up to
+//! `stage create` over several units, and `collection run`
+//! hand their units to [`stage_many`], which runs up to
 //! `jobs` of them at the same time, each as an ordinary `stage_create` on its
 //! own thread with its own catalog connection.
 //!

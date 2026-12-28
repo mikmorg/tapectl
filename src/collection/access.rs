@@ -8,8 +8,7 @@
 //!
 //! Nothing is granted here: tapectl runs as the user that lacks the access.
 //! When something fails, [`Access::grant`] gives the `setfacl` lines, the
-//! shape `scripts/first-run.sh`'s `grant_collection` runs, and the command
-//! refuses.
+//! shape `setup --system`'s tenants step runs, and the command refuses.
 
 use std::path::{Path, PathBuf};
 

@@ -7,7 +7,7 @@
 //!
 //! - `tapectl catalog list | head` — `head` exits after ten lines and the next
 //!   `println!` panicked with exit 101.
-//! - `first-run.sh` runs a write as `run … | tee`. A Ctrl-C kills `tee`, the
+//! - A script (first-run.sh, until 2.6.0) ran a write as `run … | tee`. A Ctrl-C kills `tee`, the
 //!   write stops cleanly at its next safe point (or even finishes), and its
 //!   final line panicked — exit 101, which the script read as "did not seal"
 //!   when the catalog had recorded the seal.

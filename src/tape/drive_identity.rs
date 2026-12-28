@@ -799,6 +799,10 @@ mod tests {
             "Ultrium 11-SCSI",
             "ULT3580-TD",
             "ULT3580-TD8X",
+            // Type M media in an LTO-8 drive: the string names a medium, not
+            // the drive's generation.
+            "ULT3580-TD7-M8",
+            "Ultrium 7-M8-SCSI",
             "ULT3592-TD8",
             "LTO-6 HH",
             "VIRTUAL-TAPE",

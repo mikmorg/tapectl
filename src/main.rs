@@ -423,7 +423,7 @@ fn run(
 
     // `host check` reads /proc and systemd and nothing of the tapectl home
     // but its `[host_check]` table (ADR-0012, 2026-09-24 amendment, item
-    // 7), so it runs before the initialization gate: `first-run.sh` and an
+    // 7), so it runs before the initialization gate: a script and an
     // operator can ask whether the host is quiet on a machine not yet
     // `init`ed. A config that exists is still loaded with every check
     // `Config::load` makes but the backend-collision one, which guards

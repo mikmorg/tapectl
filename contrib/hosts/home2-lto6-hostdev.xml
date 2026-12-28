@@ -1,6 +1,6 @@
 <!-- The HP LTO-6 as vm-desk1 saw it: a SCSI hostdev from home2's scsi_host4
-     (the PERC's SAS port), target 4, unit 0. contrib/hosts/home2-prep.sh
-     detaches it (production owns the drive from home2); to lend it back to
+     (the PERC's SAS port), target 4, unit 0. Production owns the drive
+     from home2, so it is detached here; to lend it back to
      vm-desk1 for a real-drive session, on home2:
        virsh -c qemu:///system attach-device vm-desk1 contrib/hosts/home2-lto6-hostdev.xml --live
      and detach it again before the next production contact. The two hosts

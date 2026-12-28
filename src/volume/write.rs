@@ -738,7 +738,7 @@ pub(crate) fn volume_init_in_contact<'c>(
 ///
 /// `first` is the barcode the cartridge took at this init, with the chip
 /// serial it wore as a placeholder before (ADR-0012 item 219). The first
-/// line keeps the shapes `scripts/first-run.sh` step 13 reads: `cartridge
+/// line keeps the shapes scripts read: `cartridge
 /// <barcode> auto-registered from MAM`, and `volume "<label>" bound to
 /// cartridge <barcode>` ending its line.
 fn report_binding(
@@ -5638,8 +5638,8 @@ fn decide_fresh_write_contact_on(
                 )))
             }
         }
-        // ONE literal: `scripts/first-run.sh` step 13 routes on its phrase
-        // (tests/first_run_refusal_phrases.rs), and the way on is its tail.
+        // ONE literal: scripts tell a sealed tape by its phrase, and the way
+        // on is its tail.
         ContactOutcome::AlreadySealed { seal_position } => Err(TapectlError::Other(format!(
             "refusing to write volume \"{label}\": the loaded cartridge already carries a SEALED \
              volume — a valid seal marker parses at tape position {seal_position}. ADR-0003: \
@@ -5652,8 +5652,8 @@ fn decide_fresh_write_contact_on(
         // the tape may carry a sealed volume the drive cannot read just now.
         // No `allow_overwrite` is consulted -- like `AlreadySealed`, no flag
         // reaches it. The wording shares none of the phrases the other four
-        // refusals carry, nor the ADR citation `scripts/first-run.sh` routes
-        // its sealed branch by: this one is not a tape to erase on sight.
+        // refusals carry, nor the ADR citation of the sealed
+        // one: this one is not a tape to erase on sight.
         ContactOutcome::SealUnreadable { position, error } => Err(TapectlError::Other(format!(
             "refusing to write volume \"{label}\" (uuid {volume_uuid}): the seal marker could \
                  not be read at tape position {position} ({error}), and the medium does not show \
@@ -11446,9 +11446,8 @@ mod tests {
         ] {
             assert!(!msg.contains(wrong), "must not say {wrong:?}: {msg}");
         }
-        // `scripts/first-run.sh` routes an init refusal on "ADR-0003" to its
-        // no-flag-helps (sealed) branch; this one IS --force-overridable, so
-        // it must not carry that marker.
+        // "ADR-0003" marks the refusal no flag helps with (a sealed volume);
+        // this one IS --force-overridable, so it must not carry that marker.
         assert!(!msg.contains("ADR-0003"), "{msg}");
     }
 
@@ -11991,8 +11990,8 @@ mod tests {
                 .map_err(|e| e.to_string())
         }
 
-        /// What the operator reads, and what `scripts/first-run.sh` routes
-        /// `volume init` refusals by: none of the four existing refusals'
+        /// What the operator reads, and what a script tells `volume init`'s
+        /// refusals apart by: none of the four existing refusals'
         /// phrases, nor the ADR citation its sealed branch matches.
         fn assert_unreadable_seal_refusal(msg: &str, position: u32) {
             assert!(msg.contains("seal marker could not be read"), "{msg}");
@@ -21925,8 +21924,8 @@ mod tests {
             assert_eq!(barcode_of_serial(&conn, "SER-P"), "L6-0002");
         }
 
-        /// The init's binding lines keep the shapes first-run.sh step 13
-        /// reads (`cartridge X auto-registered from MAM`, and the bound
+        /// The init's binding lines keep the shapes scripts
+        /// read (`cartridge X auto-registered from MAM`, and the bound
         /// line ending in the barcode), and say where the barcode came from.
         #[test]
         fn the_binding_lines_name_the_first_barcode() {

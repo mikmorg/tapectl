@@ -1496,7 +1496,7 @@ impl Default for DefaultsConfig {
 pub struct StagingConfig {
     #[serde(default = "default_staging_dir")]
     pub directory: String,
-    /// How many units `stage create`, `collection run` and first-run stage
+    /// How many units `stage create`, `collection run` stage
     /// at once (issue #368); `stage create --jobs` and `collection run
     /// --jobs` override it. 1 stages one unit after another.
     #[serde(default = "default_stage_jobs")]

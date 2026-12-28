@@ -1,6 +1,6 @@
 //! `tapectl host check` — the quiet-host check on its own (ADR-0012,
-//! 2026-09-24 amendment, item 7), so `scripts/first-run.sh` step 13 and the
-//! operator can ask "is this host quiet enough to write a tape?" at any
+//! 2026-09-24 amendment, item 7), so a script and the operator
+//! can ask "is this host quiet enough to write a tape?" at any
 //! time, not only from inside `volume write`'s pre-flight. Reads `/proc`
 //! and, for configured units, systemd; never the database, the drive or the
 //! catalog.

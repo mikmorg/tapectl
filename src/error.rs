@@ -38,8 +38,8 @@ pub const EXIT_ERROR: i32 = 2;
 ///
 /// CTO ruling, 2026-09-28 (issue #356): exit codes are an interface, and a
 /// failed verify has two outcomes with opposite remedies. Until then both
-/// exited 2, and a script — the systemd timers' health ping, `first-run.sh`
-/// step 13 — could tell them apart only by parsing `--json`. Now 2 is
+/// exited 2, and a script — the systemd timers' health ping, the installer
+/// of the time — could tell them apart only by parsing `--json`. Now 2 is
 /// reachable from `volume verify` ONLY through a quarantine; every other
 /// failure is [`EXIT_VERIFY_INCONCLUSIVE`] — every error the command
 /// returns, and a command line that does not parse, whose usage error clap
@@ -1275,7 +1275,7 @@ pub fn exit_reporting_with(
     }
     // The `error:` line goes to stderr under `--json` too: item 212 puts the
     // error on stdout as JSON for a program, and the person (and every script
-    // that reads a refusal from stderr, first-run.sh among them) still sees
+    // that reads a refusal from stderr) still sees
     // it where it always was.
     eprintln!("error: {text}");
     process::exit(code);

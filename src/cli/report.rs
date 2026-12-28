@@ -1751,8 +1751,8 @@ fn write_check_words(write_lbp: Option<&str>, note: Option<&str>) -> String {
 
 fn verify_status_row_json(row: &VerifyStatusRow) -> serde_json::Value {
     let (label, vtype, outcome, completed, checked, passed, failed, started, lbp, note) = row;
-    // Times in RFC 3339 with `Z` (ADR-0012 item 212); first-run's sealed
-    // re-entry takes the latest `completed`, which sorts the same.
+    // Times in RFC 3339 with `Z` (ADR-0012 item 212): a script
+    // that takes the latest `completed` can sort them.
     serde_json::json!({
         "volume": label,
         "never_verified": outcome.is_none(),

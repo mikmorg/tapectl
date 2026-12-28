@@ -5,7 +5,7 @@
 //! **2 only ever means violations**. An audit that stops on an error reached
 //! no verdict, so it exits 70 (sysexits' `EX_SOFTWARE`) — as #356 did for
 //! `volume verify`'s 3. Before it, every error exited 2, and
-//! `contrib/systemd/tapectl-scheduled-audit.sh` paged "VIOLATIONS" for an
+//! `tapectl-scheduled-audit.sh` paged "VIOLATIONS" for an
 //! audit that never ran. A busy catalog keeps its own 75 (issue #377): the
 //! wrapper logs it without a fail ping.
 //!
