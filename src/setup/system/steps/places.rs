@@ -253,12 +253,13 @@ pub enum PlaceRefusal {
     /// The host has an archive, and the answers ask for its state folder
     /// elsewhere.
     #[error(
-        "this host's archive is, or may be, in {}, and {} was given as the state folder. Setup does not move \
-         an archive. To leave it there, give no other state folder (`--state {}`). To move it, by \
-         hand: stop the three tapectl timers, `sudo mv {} {}`, change `state` under `[paths]` in \
-         {}, then run setup again",
+        "this host's archive is, or may be, in {}, and {} was given as the state folder. Setup \
+         does not move an archive. To leave it there, give no other state folder (`--state {}`). \
+         To move it, by hand: stop the three tapectl timers; `sudo mv -T {} {}` (the new place \
+         has to be absent or an empty folder); in {}, put the new place for the old one in {}; \
+         then run setup again",
         had.display(), asked.display(), had.display(), had.display(), asked.display(),
-        config.display()
+        config.display(), keys.join(", ")
     )]
     ArchiveWouldMove {
         /// The archive's state folder.
@@ -267,6 +268,38 @@ pub enum PlaceRefusal {
         asked: PathBuf,
         /// The config file.
         config: PathBuf,
+        /// The keys of the config that name the folder, or one inside it.
+        keys: Vec<&'static str>,
+    },
+
+    /// The archive is in the config's own folder, which is the operators' to
+    /// read in, where a state folder is the service user's alone.
+    #[error(
+        "this host's archive is in {}, beside its config. A system install keeps it in a folder \
+         of its own, and setup does not move an archive. By hand, once: stop the three tapectl \
+         timers; `sudo install -d -m 0700 -o {SERVICE_USER} -g {SERVICE_GROUP} {}`; move all \
+         that is in {} into it but config.toml and an answers file (tapectl.db with its -wal and \
+         -shm files, keys, and the other folders); in config.toml put `state = \"{}\"` under \
+         `[paths]`, and change every other path that is in {}; then run setup again",
+        dir.display(), new.display(), dir.display(), new.display(), dir.display()
+    )]
+    ArchiveBesideTheConfig {
+        /// `/etc/tapectl`.
+        dir: PathBuf,
+        /// Where it could go.
+        new: PathBuf,
+    },
+
+    /// One of the four is the config's own folder.
+    #[error(
+        "{} is the config's folder and cannot be the {role} too: name another with {}",
+        dir.display(), role.flag()
+    )]
+    TheConfigFolder {
+        /// Which folder.
+        role: Role,
+        /// `/etc/tapectl`.
+        dir: PathBuf,
     },
 
     /// The state folder is a whole home of the older kind, its config in it.
@@ -1159,6 +1192,28 @@ fn check_apart(cx: &Cx) -> Result<(), PlaceRefusal> {
 /// Name each folder of the host's that the answers would change (#502, the
 /// ledger's G3), and refuse to move an archive.
 fn check_changes(cx: &mut Cx, had: &Had, plan: &mut Plan) -> Result<(), Stop> {
+    let config_dir = cx.places.config_dir();
+    if had.get(Role::State).map(Path::new) == Some(&config_dir)
+        && an_archive_would_move(cx, had, &config_dir)?
+    {
+        let asked = cx.answers.state.value.as_path().to_path_buf();
+        return Err(Stop::Refused(PlaceRefusal::ArchiveBesideTheConfig {
+            new: if asked == config_dir {
+                cx.places.default_state_dir()
+            } else {
+                asked
+            },
+            dir: config_dir,
+        }));
+    }
+    for role in Role::ALL {
+        if answer(cx, role).value.as_path() == config_dir {
+            return Err(Stop::Refused(PlaceRefusal::TheConfigFolder {
+                role,
+                dir: config_dir,
+            }));
+        }
+    }
     for role in Role::ALL {
         let asked = answer(cx, role).clone();
         let Some(had_dir) = had.get(role).map(str::to_string) else {
@@ -1167,11 +1222,23 @@ fn check_changes(cx: &mut Cx, had: &Had, plan: &mut Plan) -> Result<(), Stop> {
         if had_dir == asked.value.as_str() {
             continue;
         }
-        if role == Role::State && an_archive_would_move(cx, had, &had_dir)? {
+        if role == Role::State && an_archive_would_move(cx, had, Path::new(&had_dir))? {
+            let inside = |role| {
+                had.get(role)
+                    .is_some_and(|dir| Path::new(dir).starts_with(&had_dir))
+            };
+            let mut keys = vec!["`state` under `[paths]`"];
+            if inside(Role::Logs) {
+                keys.push("`logs` there");
+            }
+            if inside(Role::Staging) {
+                keys.push("`directory` under `[staging]`");
+            }
             return Err(Stop::Refused(PlaceRefusal::ArchiveWouldMove {
                 had: had_dir.into(),
                 asked: asked.value.as_path().to_path_buf(),
                 config: cx.places.config_file(),
+                keys,
             }));
         }
         if cx.mode == Mode::Yes && asked.source != Source::Flag {
@@ -1229,14 +1296,14 @@ fn check_changes(cx: &mut Cx, had: &Had, plan: &mut Plan) -> Result<(), Stop> {
 
 /// Whether the state folder the config names holds an archive, or may: one
 /// that is not there may be on a filesystem that is not mounted.
-fn an_archive_would_move(cx: &mut Cx, had: &Had, dir: &str) -> Result<bool, StepError> {
+fn an_archive_would_move(cx: &mut Cx, had: &Had, dir: &Path) -> Result<bool, StepError> {
     if had.beside_the_config
         || cx.state.catalog != CatalogState::Absent
         || !cx.state.state_dir_exists
     {
         return Ok(true);
     }
-    let keys = Path::new(dir).join("keys");
+    let keys = dir.join("keys");
     Ok(present(cx, &[keys], "whether an archive's keys are there")?[0])
 }
 
@@ -2580,9 +2647,8 @@ mod tests {
         world.probe_once("/var/backups/tapectl");
         let mut moved = World::new("/ /dev/vda1 254:1\n/mnt/usb /dev/sdb1 8:17\n");
         std::mem::swap(&mut moved.state, &mut world.state);
-        for file in ["/etc/default/tapectl"] {
-            moved.host.with_file(file, world.text(file));
-        }
+        let defaults = "/etc/default/tapectl";
+        moved.host.with_file(defaults, world.text(defaults));
         moved.probes("/var/lib/tapectl", &[private()]);
         moved.probes("/var/log/tapectl", &[shared()]);
         moved.probes("/var/lib/tapectl/staging", &[private()]);
@@ -2706,13 +2772,18 @@ mod tests {
             world.flags.state = Some("/data/tapectl".into());
             world.mode = Mode::Yes;
             change(&mut world);
+            let refusal = world.refused();
             assert!(
                 matches!(
-                    world.refused(),
+                    &refusal,
                     PlaceRefusal::ArchiveWouldMove { had, .. } if had == Path::new("/var/lib/tapectl")
                 ),
                 "{what}"
             );
+            // Its staging folder is inside, and moves with it.
+            let said = refusal.to_string();
+            assert!(said.contains("`sudo mv -T /var/lib/tapectl /data/tapectl`"));
+            assert!(said.contains("`state` under `[paths]`, `directory` under `[staging]`;"));
         }
         // Control: with no archive there it is a change like another.
         let mut world = World::finished();
@@ -2729,14 +2800,35 @@ mod tests {
 
     #[test]
     fn a_config_with_no_paths_names_the_archive_beside_it() {
-        // An archive beside it: not moved.
+        // An archive beside it: not moved, and its folder is not closed to
+        // the operators, whatever was asked for.
+        for (asked, new) in [
+            (None, "/var/lib/tapectl"),
+            (Some("/etc/tapectl"), "/var/lib/tapectl"),
+            (Some("/data/tapectl"), "/data/tapectl"),
+        ] {
+            let mut world = World::stock();
+            world.state = configured(None, None, "/etc/tapectl/staging");
+            world.state.catalog = CatalogState::Current { schema: 3 };
+            world.flags.state = asked.map(String::from);
+            assert_eq!(
+                world.refused(),
+                PlaceRefusal::ArchiveBesideTheConfig {
+                    dir: "/etc/tapectl".into(),
+                    new: new.into()
+                }
+            );
+        }
+        // Nor is it made one.
         let mut world = World::stock();
-        world.state = configured(None, None, "/etc/tapectl/staging");
-        world.state.catalog = CatalogState::Current { schema: 3 };
-        assert!(matches!(
-            { world.flags.state = Some("/var/lib/tapectl".into()); world.refused() },
-            PlaceRefusal::ArchiveWouldMove { had, .. } if had == Path::new("/etc/tapectl")
-        ));
+        world.flags.state = Some("/etc/tapectl".into());
+        assert_eq!(
+            world.refused(),
+            PlaceRefusal::TheConfigFolder {
+                role: Role::State,
+                dir: "/etc/tapectl".into()
+            }
+        );
         // None: a config a person put there gets its folders.
         let mut world = World::stock();
         world.state = configured(None, None, "/etc/tapectl/staging");
