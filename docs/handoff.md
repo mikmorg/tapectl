@@ -337,8 +337,9 @@ tmux new -s tapectl
    ```
 
    Until this build has a green rehearsal on home2, `tapectl-op status` says so (`audit` does
-   not); nothing else stops a write. **Do not write a tape before it is green.** Then log
-   out and in again (your new group), and look:
+   not); nothing else stops a write. **Do not write a tape before it is green.** Then end
+   tmux (`exit` in each of its windows: a running one keeps your old groups), log out and in
+   again (your new group: `id -nG` lists `tapectl-ops`), start tmux again, and look:
 
    ```bash
    tapectl-op status                        # no rehearsal owed, no escrow secret unconfirmed

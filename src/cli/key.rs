@@ -1398,7 +1398,7 @@ pub fn escrow_secret_warning_lines(public_key: &str, secret_key: &str) -> Vec<St
         // may take it first).
         "  Check the paper copy without putting it in a file: run (age 1.3 or later)".into(),
         String::new(),
-        "    age-keygen -y | sha256sum".into(),
+        format!("    {}", crate::crypto::heir_age::paper_check_command()),
         String::new(),
         "  type the secret from the paper, without the spaces, press Enter, then".into(),
         "  Ctrl-D. It must print this FINGERPRINT.".into(),

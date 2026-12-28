@@ -306,7 +306,11 @@ fn has_sheet(cx: &mut Cx, dir: &CheckedPath) -> Result<bool, StepError> {
 
 /// What is to be done, looked up as the service user.
 fn plan(cx: &mut Cx) -> Result<Plan, StepError> {
-    if catalog(cx)?.is_some_and(|facts| !facts.escrow_key) {
+    let archive = catalog(cx)?;
+    // A kit in the folder that this archive's catalog knows nothing of was
+    // made for another: one set aside, whose escrow key is not this one's.
+    let ours = archive.is_some_and(|facts| facts.heir_kit_made_at.is_some());
+    if archive.is_some_and(|facts| !facts.escrow_key) {
         return Ok(Plan::Done(
             "no Heir Kit: this archive has no escrow key, so there is no one to seal a kit to. \
              `tapectl-op key generate --escrow` makes the key; run this again after it"
@@ -317,7 +321,7 @@ fn plan(cx: &mut Cx) -> Result<Plan, StepError> {
     let probe = probe_dir(cx, dir.as_str())?;
     let kit = kit_in(cx, &dir)?;
     if let Some(kit) = &kit {
-        if kit.version == cx.version && has_sheet(cx, &dir)? {
+        if ours && kit.version == cx.version && has_sheet(cx, &dir)? {
             // With an ACL the group's bits are its mask: `key escrow-kit`
             // leaves none, and the operators' entry sets both.
             let open = probe
@@ -331,7 +335,10 @@ fn plan(cx: &mut Cx) -> Result<Plan, StepError> {
     }
     refuse_folder(cx, &dir, &probe, kit.is_some())?;
     Ok(Plan::Make {
-        replaces: kit.map(|kit| kit.version),
+        replaces: kit.map(|kit| match ours {
+            true => format!("the kit of {}", kit.version),
+            false => format!("a kit of {} that this archive did not make", kit.version),
+        }),
     })
 }
 
@@ -392,8 +399,8 @@ impl Step for Kit {
             Plan::Share => StepState::Todo(vec![open]),
             Plan::Make { replaces } => {
                 let mut lines = Vec::new();
-                if let Some(version) = replaces {
-                    lines.push(format!("replace the kit of {version} in {dir}"));
+                if let Some(old) = replaces {
+                    lines.push(format!("replace {old} in {dir}"));
                 }
                 lines.extend([make, open]);
                 StepState::Todo(lines)
@@ -431,10 +438,10 @@ impl Step for Kit {
             "  Copy {dir} off this host too, to a USB stick kept with each printed sheet: a kit \
              that is only here is lost with the host."
         ));
-        if let Some(version) = replaces {
+        if let Some(old) = replaces {
             cx.say(&format!(
-                "  It takes the place of the kit of {version}: replace the sheets and the \
-                 sticks made from that one."
+                "  It takes the place of {old}: replace the sheets and the sticks made from \
+                 that one, but keep those of an archive that still has tapes."
             ));
         }
         Ok(())
@@ -545,6 +552,21 @@ mod tests {
             assert_eq!(world.done(&Kit), format!("the kit of 2.6.0 is in {DIR}"));
             assert!(world.changes().is_empty());
         }
+    }
+
+    /// The archive was set aside as step 5 says and another made: the kit in
+    /// the folder is sealed to the first one's escrow key.
+    #[test]
+    fn a_kit_another_archive_made_is_made_again() {
+        let mut world = World::made();
+        world.catalog().heir_kit_made_at = None;
+        probe(&mut world, DIR, DirProbe::Writable(facts(0o750)));
+        kit(&mut world, DIR, Some("2.6.0"), true);
+        script_make(&mut world, DIR);
+        world.run(&Kit).unwrap();
+        assert_eq!(world.changes(), [MAKE, OPEN]);
+        let said = world.said();
+        assert!(said.contains("that this archive did not make"), "{said}");
     }
 
     #[test]

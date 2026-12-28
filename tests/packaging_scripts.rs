@@ -964,6 +964,36 @@ fn an_install_after_a_remove_names_the_setup() {
     assert!(h.active_timers().is_empty());
 }
 
+/// An upgrade was not finished, and the package removed. Another version
+/// installed then is no upgrade, and its setup refuses a mark that names a
+/// program that is not here: the mark is made to name what was installed, or
+/// goes when that is the version it began from.
+#[test]
+fn a_mark_left_by_a_remove_names_what_is_installed_next() {
+    let since = "2026-01-02T03:04:05Z";
+    for (installed, left) in [
+        ("2.6.2", Some(format!("2.6.0 2.6.2 {since}\n"))),
+        ("2.6.1", Some(format!("2.6.0 2.6.1 {since}\n"))),
+        ("2.6.0", None),
+        ("nothing", Some(format!("2.6.0 2.6.1 {since}\n"))),
+    ] {
+        let h = Host::installed();
+        h.put(
+            "etc/tapectl/upgrade-pending",
+            &format!("2.6.0 2.6.1 {since}\n"),
+        );
+        assert_eq!(h.script("prerm", &["remove"]).code, 0);
+        assert_eq!(h.script("postrm", &["remove"]).code, 0);
+        h.old_program(&format!("echo 'tapectl {installed} (abc1234)'"));
+        let args = ["install", "2.6.1", installed];
+        assert_eq!(h.script("preinst", &args).code, 0);
+        let r = h.script("postinst", &["configure", "2.6.1"]);
+        assert_eq!(r.code, 0, "{r:?}");
+        assert_eq!(h.pending(), left, "{installed}");
+        assert_eq!(r.out.contains("not finished"), left.is_some(), "{r:?}");
+    }
+}
+
 /// The config folder is the service user's: root's write follows no link.
 #[test]
 fn the_mark_is_never_written_through_a_link() {

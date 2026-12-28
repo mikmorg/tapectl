@@ -90,6 +90,7 @@ impl World {
             operator: Some("op".into()),
             escrow_key: true,
             tenants: vec!["op".into()],
+            heir_kit_made_at: Some("2027-01-02 03:04:05".into()),
             ..CatalogFacts::default()
         });
         world

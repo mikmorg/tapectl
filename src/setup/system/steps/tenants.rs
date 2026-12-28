@@ -886,7 +886,9 @@ fn give_rights(cx: &mut Cx, all: &[Grants]) -> Result<Vec<String>, StepError> {
         "  The service user has to read these trees. It is given POSIX ACL entries: no owner or \
          group changes, and no one else gets access but where that is said below. `ls -l` then \
          shows the entries in the group's place, so a program that wants a file private, as ssh \
-         does its keys, may refuse one there. A large tree takes a while.",
+         does its keys, may refuse one there. A file made there later takes its group's and \
+         others' access from its folder, and no longer from its maker's umask. A large tree \
+         takes a while.",
     );
     let mut agreed = Vec::new();
     for grants in all {

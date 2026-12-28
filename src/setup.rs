@@ -1960,8 +1960,9 @@ impl Setup<'_> {
                 );
                 println!(
                     "            (the SECRET was printed above, once: copy it onto paper now, \
-                     check it with `age-keygen -y | sha256sum`, typing the secret without the \
-                     spaces, then Enter and Ctrl-D, and keep it in two places; ADR-0005)"
+                     check it with `{}`, typing the secret without the \
+                     spaces, then Enter and Ctrl-D, and keep it in two places; ADR-0005)",
+                    crate::crypto::heir_age::paper_check_command()
                 );
                 if waits {
                     self.escrow_on_paper(ON_PAPER)?;

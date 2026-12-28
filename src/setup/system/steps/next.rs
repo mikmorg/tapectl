@@ -350,7 +350,8 @@ impl Step for Next {
         match operator {
             Operator::Now => {}
             Operator::NewLogin(_) => lines.push(format!(
-                "Log out and in again first: this login does not have the group {OPS_GROUP} yet."
+                "Log out and in again first: this login does not have the group {OPS_GROUP} yet. \
+                 A running tmux keeps the old groups: end it first (`exit` in each of its windows)."
             )),
             Operator::NotAMember => lines.push(format!(
                 "The commands below are for {}, the operator's login.",

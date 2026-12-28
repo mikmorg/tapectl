@@ -753,6 +753,13 @@ impl Staged {
     }
 
     fn version(&self, v: &str) {
+        // The build refuses a program that says another version than the tree.
+        let program = self.at("new/root/usr/bin/tapectl");
+        let old = std::fs::read_to_string(self.at("new/VERSION")).unwrap();
+        let text = std::fs::read_to_string(&program).unwrap();
+        let (is, was) = (format!("tapectl {v} "), format!("tapectl {} ", old.trim()));
+        assert!(text.contains(&was), "{text}");
+        std::fs::write(&program, text.replace(&was, &is)).unwrap();
         std::fs::write(self.at("new/VERSION"), format!("{v}\n")).unwrap();
     }
 

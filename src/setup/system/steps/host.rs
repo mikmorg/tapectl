@@ -1147,7 +1147,8 @@ fn login_and_sudo(cx: &mut Cx, found: &Found) -> Result<bool, StepError> {
     if join.is_some() {
         cx.say(&format!(
             "  {} is in {OPS_GROUP} from the next login on: log out and in again when setup is \
-             done. This run goes on without it.",
+             done. A running tmux keeps the old groups, so end it first (`exit` in each of \
+             its windows). This run goes on without it.",
             found.login
         ));
         let dir = cx.places.config_dir();

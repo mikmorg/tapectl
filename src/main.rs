@@ -1058,8 +1058,9 @@ fn cmd_init(
                 );
                 println!(
                     "            (the SECRET was printed above — transcribe it now onto paper and \
-                     check it with `age-keygen -y | sha256sum`, typing the secret without the \
-                     spaces, then Enter and Ctrl-D; ADR-0005)"
+                     check it with `{}`, typing the secret without the \
+                     spaces, then Enter and Ctrl-D; ADR-0005)",
+                    tapectl::crypto::heir_age::paper_check_command()
                 );
             }
             None => println!(

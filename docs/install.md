@@ -412,7 +412,9 @@ archive already has.
 
 Never run this step under `script` or `tee`, which would write the secret into a
 file. With you there to answer, the step refuses to mint while its error output
-goes to a file or a pipe. When the paper is checked, clear the terminal's scrollback
+goes to a file or a pipe. Check the paper in a second tmux window with the command
+the screen prints (`/usr/lib/tapectl/age-keygen -y | sha256sum`; the package's
+programs are not on `PATH`). When the paper is checked, clear the terminal's scrollback
 (`tmux clear-history`).
 
 **Step 6, host values.** Writes the values that belong to this host:
@@ -446,7 +448,9 @@ is added). Then, for each collection:
    for the unit's dotfile, traverse on each folder above), and applies them
    after one yes. No file changes its owner, and no account loses or gains a
    right but the service user. `ls -l` shows a `+` on such a file, and an ACL's
-   mask where the group's rights were. Where a grant would turn on another
+   mask where the group's rights were. A file made in the tree later takes its
+   group's and others' access from its folder, and no longer from its maker's
+   umask (that is what a default entry does). Where a grant would turn on another
    account's entry that a mask holds back now, the step says so and asks again:
    Enter is no, and `--yes` refuses;
 2. it runs `collection add`;

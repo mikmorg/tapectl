@@ -57,6 +57,32 @@ start_enabled_timers() {
 	done
 }
 
+# A mark an unfinished upgrade left names the version it went to. After a remove
+# another version may be installed, by no upgrade: the finish refuses a mark that
+# names a program that is not here, so it is made to name this one. Back at the
+# version the upgrade began from, there is nothing to finish.
+settle_a_left_mark() {
+	[ -f "$PENDING" ] || return 0
+	first='' second='' began=''
+	read -r first second began <"$PENDING" || :
+	here=$("$ROOT/usr/bin/tapectl" --version 2>/dev/null) || return 0
+	here=${here#tapectl }
+	here=${here%% *}
+	case $here in
+	'' | *[!0-9.]*) return 0 ;;
+	esac
+	[ "$second" != "$here" ] || return 0
+	if [ "$first" = "$here" ]; then
+		rm -f "$PENDING"
+		return 0
+	fi
+	# As preinst writes it: a new file renamed into place follows no link.
+	new=$(mktemp "$PENDING.XXXXXX")
+	echo "$first $here $began" >"$new"
+	chmod 0644 "$new"
+	mv -f "$new" "$PENDING"
+}
+
 case ${1:-} in
 configure)
 	make_accounts
@@ -68,6 +94,7 @@ configure)
 	systemd-tmpfiles ${ROOT:+--root="$ROOT"} --create tapectl.conf ||
 		echo "tapectl: systemd-tmpfiles could not make /run/tapectl; the next boot does" >&2
 	rm -f "$ETC/allow-downgrade" "$ETC/allow-unread-session" "$PENDING.previous"
+	settle_a_left_mark
 	# On a first install no timer is enabled, so this starts none. After the
 	# same version was installed again it starts what `prerm` stopped.
 	start_enabled_timers

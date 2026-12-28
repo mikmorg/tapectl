@@ -98,6 +98,25 @@ pub struct AgeFound {
     pub age_keygen: PathBuf,
 }
 
+/// The `age-keygen` the package installs, which is on no `PATH`
+/// (`docs/design/v2.6-install-plan.md` 4.3).
+pub const PACKAGED_KEYGEN: &str = "/usr/lib/tapectl/age-keygen";
+
+/// The command that checks a paper copy of the escrow secret, typed on its
+/// stdin. On a packaged host it names the package's program: a bare name
+/// that is not found, or that is an age before 1.3, ends at once, and the
+/// secret is then typed at the shell's prompt, into its history.
+pub fn paper_check_command() -> String {
+    check_command_with(Path::new(PACKAGED_KEYGEN))
+}
+
+fn check_command_with(packaged: &Path) -> String {
+    match packaged.is_file() {
+        true => format!("{} -y | sha256sum", packaged.display()),
+        false => "age-keygen -y | sha256sum".to_string(),
+    }
+}
+
 /// The first executable `name` in `path`, as `command -v` finds it: each
 /// entry in order, an empty entry being the current directory; a regular
 /// file (after symlinks) with an execute bit set.
@@ -423,5 +442,20 @@ mod tests {
         // A directory of that name is not a program.
         fs::create_dir(a.join("age-keygen")).unwrap();
         assert_eq!(find_on_path("age-keygen", Some(&path)), None);
+    }
+
+    /// The package's program is named by its path where it is there.
+    #[test]
+    fn the_paper_check_names_the_packaged_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let keygen = dir.path().join("age-keygen");
+        assert_eq!(check_command_with(&keygen), "age-keygen -y | sha256sum");
+        std::fs::write(&keygen, "").unwrap();
+        assert_eq!(
+            check_command_with(&keygen),
+            format!("{} -y | sha256sum", keygen.display())
+        );
+        let places = crate::setup::system::places::SystemPlaces::host();
+        assert_eq!(places.age_keygen(), Path::new(PACKAGED_KEYGEN));
     }
 }
