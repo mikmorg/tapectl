@@ -236,6 +236,17 @@ fn ask_names(
         } else {
             default
         };
+        if copies_at(cx).contains_key(default.name.as_str()) {
+            // A stopped run's name for it: another now would leave copies_at
+            // asking for a copy at a place that is not there.
+            cx.say(&format!(
+                "  config.toml asks for a copy at {} already, so that is the place added",
+                default.name
+            ));
+            places.push(default.name.to_string());
+            named.push(default);
+            continue;
+        }
         let question = match places.is_empty() {
             true => "The first place cartridges are kept".to_string(),
             false => format!("Another place, away from {}", places.join(" and ")),
@@ -258,6 +269,22 @@ fn ask_names(
         });
     }
     Ok(named)
+}
+
+/// The names in `copies_at` that are no location: tapectl refuses to work out
+/// a unit's policy with one.
+fn unknown_places(cx: &Cx, there: &[String]) -> Vec<String> {
+    copies_at(cx)
+        .into_keys()
+        .filter(|name| !there.contains(name))
+        .map(|name| {
+            format!(
+                "config.toml's copies_at names {name}, which is no location here: add it with \
+                 `tapectl-op location add {}`, or take it out of copies_at",
+                crate::unit::shell_word(&name)
+            )
+        })
+        .collect()
 }
 
 fn add_args(location: &LocationSpec) -> Vec<&str> {
@@ -339,7 +366,11 @@ impl Step for Locations {
         let there = names(catalog(cx)?);
         let add = missing(cx, &there);
         if add.is_empty() {
-            return Ok(StepState::Done(format!("{} there", listed(&there))));
+            let mut note = format!("{} there", listed(&there));
+            for unknown in unknown_places(cx, &there) {
+                note.push_str(&format!("; note: {unknown}"));
+            }
+            return Ok(StepState::Done(note));
         }
         let plan = plan(cx, &there, add);
         let mut lines = Vec::new();
@@ -361,7 +392,7 @@ impl Step for Locations {
     }
 
     fn run(&self, cx: &mut Cx) -> Result<(), StepError> {
-        let there = names(Some(catalog_now(cx)?));
+        let mut there = names(Some(catalog_now(cx)?));
         let mut add = missing(cx, &there);
         if cx.mode == Mode::Ask && cx.answers.locations.source == Source::Default {
             add = ask_names(cx, &there, add)?;
@@ -375,6 +406,10 @@ impl Step for Locations {
             }
             cx.service_ok(&add_args(location))?;
             cx.say(&format!("  added the location {}", location.name));
+            there.push(location.name.to_string());
+        }
+        for unknown in unknown_places(cx, &there) {
+            cx.say(&format!("  note: {unknown}"));
         }
         Ok(())
     }
@@ -587,6 +622,32 @@ mod tests {
                 "location add vault"
             ]
         );
+    }
+
+    /// A person is not asked for another name either: config.toml would go on
+    /// naming a place that is not there, and tapectl refuses such a policy.
+    #[test]
+    fn a_copies_at_that_names_no_place_is_never_left_unsaid() {
+        let mut world = World::made();
+        world.locations(&["home"]);
+        for place in ["home", "offsite"] {
+            world.config().copies_at.insert(place.into(), 1);
+        }
+        world.input = "vault\n".into();
+        world.service_ok(&["location", "add", "offsite"]);
+        world.run(&Locations).unwrap();
+        assert_eq!(world.commands(), ["location add offsite"]);
+
+        // Another run that names other places leaves it: that is said, now
+        // and by every run after.
+        let said = "copies_at names offsite, which is no location here: add it with \
+                    `tapectl-op location add offsite`";
+        world.flags.location = vec!["home".into(), "vault".into()];
+        world.service_ok(&["location", "add", "vault"]);
+        world.run(&Locations).unwrap();
+        assert!(world.said().contains(said), "{}", world.said());
+        world.locations(&["home", "vault"]);
+        assert!(world.done(&Locations).contains(said));
     }
 
     #[test]
