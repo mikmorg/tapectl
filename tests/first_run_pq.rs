@@ -81,7 +81,7 @@ impl Rig {
             [r"\[[^\]\n]*\]: $", [""]],
         ]);
         let mut c = Command::new("python3");
-        c.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/common/first_run_tty.py"))
+        c.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/common/script_tty.py"))
             .arg(rules.to_string())
             .args(["bash", "-c", line]);
         self.spawn(c, None)

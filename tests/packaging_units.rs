@@ -3,49 +3,20 @@
 //! and 4.3; task T2.1). Nothing is rendered into them any more, so they are
 //! read here as they lie.
 //!
-//! Four parts:
+//! Three parts:
 //!
 //! 1. the tree as a whole: its files and modes, no placeholder, no host's
 //!    name, no sudoers line (ADR-0012 item 58), every script linted;
 //! 2. the units, the timers and the tmpfiles rule, as data;
-//! 3. the three scheduled wrappers, run for real over a stub `tapectl` and a
-//!    stub `curl`;
-//! 4. `build-gnu-tar.sh`, run for real over a stand-in source.
+//! 3. `build-gnu-tar.sh`, run for real over a stand-in source.
 //!
-//! **What was carried from the tests of the rendered units**
-//! (`tests/scheduled_audit.rs`, `scheduled_drive_poll.rs`,
-//! `scheduled_backup.rs`, which go on holding `contrib/systemd/` until the old
-//! installer is retired). Every test of a wrapper is here under its own name,
-//! in the module of its wrapper, and so are the two of the unit files
-//! (`the_poll_may_open_sg_nodes_only_and_the_audit_still_none`,
-//! `the_units_take_75_as_success_and_let_the_backup_write`). The rest held
-//! `scripts/install-systemd.sh`, which the package has no part of:
-//!
-//! - `a_backup_dir_with_an_ampersand_is_refused`,
-//!   `a_tapectl_home_with_a_single_quote_is_refused`,
-//!   `a_path_systemd_would_reread_is_refused_by_name`,
-//!   `a_relative_or_inside_the_home_backup_dir_is_refused`,
-//!   `clean_paths_still_render`: refusals of a value on its way INTO a unit.
-//!   No value enters a packaged unit. A host's folders reach systemd through
-//!   the drop-in `tapectl setup --system` writes, so these are that command's
-//!   to hold (the plan's 5.1: "every value that reaches a unit, a drop-in,
-//!   /etc/default/tapectl or a sudo command line").
-//! - `the_tape_priority_shapes_are_refused_by_reason`: carried to
-//!   `tests/packaging_wrapper.rs`, where `tapectl-op` now reads the two
-//!   values itself. The poll's unit takes none: its priority is fixed (below).
-//! - `a_rerun_without_backup_dir_refuses_to_move_the_installed_one`,
-//!   `a_backup_dir_under_a_missing_parent_is_refused`,
-//!   `an_existing_backup_dir_not_the_service_users_0700_is_refused`,
-//!   `a_named_backup_dir_moves_the_installed_one_and_says_so`,
-//!   `the_same_disk_under_two_filesystems_is_warned`,
-//!   `a_reinstall_names_the_environment_lines_it_drops`,
-//!   `a_dot_tapectl_beside_the_tapectl_home_is_refused`: what the installer
-//!   did around the units (the backup folder, a re-run, a second home). The
-//!   package's units are never written twice, so there is no re-run here;
-//!   the folder and the second home are `setup --system`'s and the program's.
-//! - `the_installer_installs_the_poll`: its subject was a list in the
-//!   installer. Here the tree itself is the list
-//!   (`the_tree_holds_the_files_of_the_layout_with_their_modes`).
+//! The three scheduled wrappers are run by `tests/scheduled_audit.rs`,
+//! `scheduled_drive_poll.rs` and `scheduled_backup.rs`. Until 2.6.0 a shell
+//! installer rendered these files on each host, and those suites held its
+//! render: where each of its tests went is in
+//! `docs/design/v2.6-guarantees.md`, part 2. A host's own folders now reach
+//! systemd through the drop-in `tapectl setup --system` writes, so the
+//! refusals of a bad path are that command's (`src/setup/system/`).
 //!
 //! Ungated: no device, no catalog, no root, and nothing under `/etc` or `/var`.
 
@@ -66,13 +37,8 @@ const UNIT_DIR: &str = "packaging/tree/usr/lib/systemd/system";
 const UNIT_REL: &str = "usr/lib/systemd/system/";
 const WRAPPER_DIR: &str = "packaging/tree/usr/lib/tapectl";
 const TAR_BUILD: &str = "packaging/tree/usr/share/doc/tapectl/build-gnu-tar.sh";
-/// The units and wrappers the old installer renders, while they exist.
-const OLD: &str = "contrib/systemd";
 
 const SERVICES: [&str; 3] = ["tapectl-audit", "tapectl-backup", "tapectl-drive-poll"];
-
-/// What every tapectl call of a packaged wrapper starts with.
-const CONFIG_FLAG: &str = "--config /etc/tapectl/config.toml";
 
 fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -286,13 +252,6 @@ fn no_placeholder_and_no_host_is_left_in_the_tree() {
         placeholders("User=@SVC_USER@ and @TAPECTL_HOME@, not a@b or @ @"),
         ["@SVC_USER@", "@TAPECTL_HOME@"]
     );
-    if repo().join(OLD).join("tapectl-op.in").exists() {
-        assert_eq!(
-            placeholders(&read(&format!("{OLD}/tapectl-op.in"))).len(),
-            5,
-            "the old wrapper's five values"
-        );
-    }
     let hosts = ["home2", "vm-desk1", "mikmorg", "/srv/", "keepsake"];
     for f in tree_files() {
         let text = read(&format!("{TREE}/{f}"));
@@ -470,8 +429,7 @@ fn hardening(u: &[(String, String)]) -> Vec<String> {
 /// default places, and the ones a host may keep elsewhere carry the leading
 /// `-`: such a host's own folders arrive in the drop-in setup writes, which
 /// adds to the list, and a default folder that is not there must not stop the
-/// unit. Only the backup may write the backup folder. While the old units
-/// exist, each service's fence is the old one's line for line.
+/// unit. Only the backup may write the backup folder.
 #[test]
 fn the_hardening_is_as_strict_as_it_was() {
     let common = "-/var/lib/tapectl -/var/log/tapectl /etc/tapectl";
@@ -507,16 +465,15 @@ fn the_hardening_is_as_strict_as_it_was() {
                 "{name}: {key}"
             );
         }
-        let old = repo().join(OLD).join(format!("{name}.service"));
-        if old.exists() {
-            let old = unit_text(&std::fs::read_to_string(old).unwrap());
-            assert_eq!(h, hardening(&old), "{name}: the old unit's fence");
-            assert_eq!(
-                values(&u, "[Service]", "SuccessExitStatus"),
-                values(&old, "[Service]", "SuccessExitStatus"),
-                "{name}"
-            );
-        }
+        let success: &[&str] = match name {
+            "tapectl-audit" => &["1 75"],
+            _ => &["75"],
+        };
+        assert_eq!(
+            values(&u, "[Service]", "SuccessExitStatus"),
+            success,
+            "{name}"
+        );
     }
 }
 
@@ -635,8 +592,7 @@ fn only_the_poll_runs_at_the_tape_priority_and_at_the_wrappers_defaults() {
 }
 
 /// The timers keep their schedules, catch up after a boot, and start their
-/// own service; they are what `setup --system` enables. While the old timers
-/// exist these are theirs, byte for byte.
+/// own service; they are what `setup --system` enables.
 #[test]
 fn the_timers_keep_their_schedules() {
     let want = [
@@ -662,14 +618,6 @@ fn the_timers_keep_their_schedules() {
             ["WantedBy=timers.target"],
             "{name}"
         );
-        let old = repo().join(OLD).join(format!("{name}.timer"));
-        if old.exists() {
-            assert_eq!(
-                read(&format!("{UNIT_DIR}/{name}.timer")),
-                std::fs::read_to_string(old).unwrap(),
-                "{name}.timer"
-            );
-        }
     }
 }
 
@@ -798,8 +746,9 @@ fn tapectl_calls(wrapper: &str) -> Vec<String> {
 /// is in its wrapper, and each is given the flag, before the command's own
 /// words. The count is the positive control: the search reads every call.
 /// That the flag ARRIVES, and that nothing starts a `tapectl` any other way,
-/// is asserted of each run in part 3: the stub is first on `PATH` there, so a
-/// call that went round `$TAPECTL` would be recorded too, without the flag.
+/// is asserted of each run in `tests/scheduled_*.rs`: the stub is first on
+/// `PATH` there, so a call that went round `$TAPECTL` would be recorded too,
+/// without the flag.
 #[test]
 fn every_tapectl_call_of_a_unit_is_given_the_system_config() {
     for (name, calls) in [("audit", 2), ("backup", 3), ("drive-poll", 1)] {
@@ -830,33 +779,8 @@ fn every_tapectl_call_of_a_unit_is_given_the_system_config() {
     }
 }
 
-/// "Changed only as far as the new units need": while the old wrappers
-/// exist, the code of each packaged one is the old one's, line for line, with
-/// the config named once and given to each call. So every healthcheck
-/// variable and every exit-status rule is where it was (ADR-0012 items 250
-/// and 371 Q6); part 3 holds them by running them.
-#[test]
-fn the_wrappers_code_is_the_old_wrappers_but_for_the_config_flag() {
-    for name in ["audit", "backup", "drive-poll"] {
-        let wrapper = format!("tapectl-scheduled-{name}.sh");
-        let old = repo().join(OLD).join(&wrapper);
-        if !old.exists() {
-            eprintln!("{OLD}/{wrapper} is retired: nothing to compare with");
-            continue;
-        }
-        let old = code(&std::fs::read_to_string(old).unwrap());
-        let new: Vec<String> = code(&read(&format!("{WRAPPER_DIR}/{wrapper}")))
-            .into_iter()
-            .filter(|l| l != "CONFIG=/etc/tapectl/config.toml")
-            .map(|l| l.replace("\"$TAPECTL\" --config \"$CONFIG\" ", "\"$TAPECTL\" "))
-            .collect();
-        assert_eq!(new, old, "{wrapper}");
-        assert!(old.len() > 20, "{wrapper}: the old wrapper was read");
-    }
-}
-
 // ------------------------------------------------------------------------
-// 3. The scheduled wrappers, run
+// 3. build-gnu-tar.sh
 // ------------------------------------------------------------------------
 
 /// A stub `name` in `dir`: a `/bin/sh` script of `body`.
@@ -864,603 +788,7 @@ fn sh_stub(dir: &Path, name: &str, body: &str) {
     stub::executable(&dir.join(name), &format!("#!/bin/sh\n{body}\n"));
 }
 
-/// The first lines of a stub `tapectl`: its words are written to `calls`, and
-/// the config flag is stepped over, so the rest of the stub reads the command
-/// as the old stubs did.
-fn recording(calls: &Path) -> String {
-    format!(
-        "echo \"$*\" >> '{}'\n[ \"$1\" = --config ] && shift 2",
-        calls.display()
-    )
-}
-
-/// Every call the stub `tapectl` recorded was given the system config, first;
-/// returns the calls without it.
-fn calls_with_the_config(calls: &Path) -> Vec<String> {
-    std::fs::read_to_string(calls)
-        .unwrap_or_default()
-        .lines()
-        .map(|l| {
-            l.strip_prefix(CONFIG_FLAG)
-                .unwrap_or_else(|| panic!("a tapectl call without the system config: {l}"))
-                .trim_start()
-                .to_owned()
-        })
-        .collect()
-}
-
-/// `tests/scheduled_audit.rs`, over the packaged wrapper (issue #408; the
-/// warnings check, ADR-0012 item 371 Q6).
-mod audit_wrapper {
-    use super::*;
-
-    /// What one run of the wrapper did.
-    struct Run {
-        code: i32,
-        output: String,
-        /// The healthcheck paths pinged, in order ("" is the success ping).
-        pings: Vec<String>,
-        /// The same of the second check, `TAPECTL_WARNINGS_HEALTHCHECK_URL`.
-        warnings: Vec<String>,
-        /// tapectl's commands, each given the system config.
-        calls: Vec<String>,
-    }
-
-    /// Run the wrapper over a `tapectl` whose `audit` exits `audit_rc`.
-    fn run(audit_rc: i32) -> Run {
-        let dir = TempDir::new().unwrap();
-        let bin = dir.path().join("bin");
-        std::fs::create_dir(&bin).unwrap();
-        let calls = dir.path().join("calls");
-        sh_stub(
-            &bin,
-            "tapectl",
-            &format!(
-                "{}\n[ \"$1\" = audit ] && exit {audit_rc}\nexit 0",
-                recording(&calls)
-            ),
-        );
-        let pings = dir.path().join("pings");
-        // The last argument is the URL; record what follows the base.
-        sh_stub(
-            &bin,
-            "curl",
-            &format!(
-                "for a; do url=$a; done\necho \"${{url#http://hc.invalid/}}\" >> {}",
-                pings.display()
-            ),
-        );
-        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-        let out = Command::new("bash")
-            .arg(format!("{WRAPPER_DIR}/tapectl-scheduled-audit.sh"))
-            .current_dir(repo())
-            .env("PATH", path)
-            .env("TAPECTL_BIN", bin.join("tapectl"))
-            .env("TAPECTL_HEALTHCHECK_URL", "http://hc.invalid/x")
-            .env("TAPECTL_WARNINGS_HEALTHCHECK_URL", "http://hc.invalid/w")
-            .output()
-            .expect("bash must be available");
-        let pinged = std::fs::read_to_string(&pings).unwrap_or_default();
-        let of = |check: &str| -> Vec<String> {
-            pinged
-                .lines()
-                .filter_map(|l| l.strip_prefix(check))
-                .map(str::to_owned)
-                .collect()
-        };
-        Run {
-            code: out.status.code().expect("exited"),
-            output: format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            ),
-            pings: of("x"),
-            warnings: of("w"),
-            calls: calls_with_the_config(&calls),
-        }
-    }
-
-    /// The owner's ruling of 2026-12-25: a second check is red while the
-    /// audit is not clean, warnings included, and green again once it is; a
-    /// run with no verdict leaves it as it was. The first check is as it was.
-    #[test]
-    fn the_warnings_check_is_red_until_the_audit_is_clean() {
-        for (rc, want) in [
-            (0, &[""][..]),
-            (1, &["/fail"]),
-            (2, &["/fail"]),
-            (70, &[]),
-            (75, &[]),
-            (101, &[]),
-        ] {
-            let r = run(rc);
-            assert_eq!(r.warnings, want, "exit {rc}: {}", r.output);
-            assert_eq!(r.code, rc);
-        }
-    }
-
-    /// The audit's own contract, unchanged: 0 clean, 1 warnings (both a
-    /// success ping), 2 violations (a fail ping), 75 catalog busy (no verdict
-    /// ping). The wrapper exits with the audit's code. Both of its tapectl
-    /// calls carry the system config.
-    #[test]
-    fn the_audits_named_codes_keep_their_meaning() {
-        let clean = run(0);
-        assert_eq!(clean.code, 0);
-        assert!(clean.output.contains("audit: clean"), "{}", clean.output);
-        assert_eq!(clean.pings, ["/start", ""]);
-        assert_eq!(clean.calls, ["audit", "report verify-status"]);
-
-        let warn = run(1);
-        assert_eq!(warn.code, 1);
-        assert!(warn.output.contains("warnings only"), "{}", warn.output);
-        assert_eq!(warn.pings, ["/start", ""]);
-
-        let violations = run(2);
-        assert_eq!(violations.code, 2);
-        assert!(
-            violations.output.contains("audit: VIOLATIONS"),
-            "{}",
-            violations.output
-        );
-        assert_eq!(violations.pings, ["/start", "/fail"]);
-        assert_eq!(violations.calls, ["audit", "report verify-status"]);
-
-        let busy = run(75);
-        assert_eq!(busy.code, 75);
-        assert!(busy.output.contains("catalog busy"), "{}", busy.output);
-        assert_eq!(busy.pings, ["/start"]);
-    }
-
-    /// ADR-0012, 2026-10-07 item 19: `tapectl audit` exits 70 (`EX_SOFTWARE`)
-    /// when it stops on an error — the code it used to share with
-    /// violations. The wrapper names it as the audit's own error: no verdict,
-    /// a fail ping, the code passed through, and never "VIOLATIONS".
-    #[test]
-    fn exit_70_is_the_audit_s_own_error_not_violations() {
-        let r = run(70);
-        assert_eq!(r.code, 70);
-        assert!(
-            r.output
-                .contains("audit: no verdict (exit 70) — the audit stopped on an error"),
-            "{}",
-            r.output
-        );
-        assert!(!r.output.contains("VIOLATIONS"), "{}", r.output);
-        assert_eq!(r.pings, ["/start", "/fail"]);
-    }
-
-    /// Any other code is a run that reached no verdict: never reported as
-    /// violations, still a failure (a fail ping, the code passed through) so
-    /// a broken audit does not go quiet.
-    #[test]
-    fn any_other_code_is_no_verdict_never_violations() {
-        for rc in [3, 70, 101, 127] {
-            let r = run(rc);
-            assert_eq!(r.code, rc);
-            assert!(
-                !r.output.contains("VIOLATIONS"),
-                "exit {rc} reported as violations: {}",
-                r.output
-            );
-            assert!(
-                r.output.contains(&format!("audit: no verdict (exit {rc})")),
-                "exit {rc}: {}",
-                r.output
-            );
-            assert_eq!(r.pings, ["/start", "/fail"], "exit {rc}");
-        }
-    }
-}
-
-/// `tests/scheduled_drive_poll.rs`'s wrapper half, over the packaged wrapper
-/// (issue #309; ADR-0012, 2026-10-07 item 29).
-mod drive_poll_wrapper {
-    use super::*;
-
-    struct Run {
-        code: i32,
-        output: String,
-        /// `<path suffix>|<body>` per ping, in order ("" is the success ping).
-        pings: Vec<String>,
-        calls: Vec<String>,
-    }
-
-    /// Run the wrapper over a `tapectl` whose `drive poll` prints a line and
-    /// exits `rc`.
-    fn run(rc: i32) -> Run {
-        let dir = TempDir::new().unwrap();
-        let bin = dir.path().join("bin");
-        std::fs::create_dir(&bin).unwrap();
-        let calls = dir.path().join("calls");
-        sh_stub(
-            &bin,
-            "tapectl",
-            &format!(
-                "{}\n[ \"$1 $2\" = \"drive poll\" ] || exit 64\necho \"poll said {rc}\"\nexit {rc}",
-                recording(&calls)
-            ),
-        );
-        let pings = dir.path().join("pings");
-        sh_stub(
-            &bin,
-            "curl",
-            &format!(
-                "for a; do url=$a; done\nbody=$(cat)\necho \"${{url#http://hc.invalid/x}}|$body\" >> {}",
-                pings.display()
-            ),
-        );
-        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-        let out = Command::new("bash")
-            .arg(format!("{WRAPPER_DIR}/tapectl-scheduled-drive-poll.sh"))
-            .current_dir(repo())
-            .env("PATH", path)
-            .env("TAPECTL_BIN", bin.join("tapectl"))
-            .env("TAPECTL_DRIVE_HEALTHCHECK_URL", "http://hc.invalid/x")
-            .output()
-            .expect("bash must be available");
-        let pings = std::fs::read_to_string(&pings)
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_owned)
-            .collect();
-        Run {
-            code: out.status.code().expect("exited"),
-            output: format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            ),
-            pings,
-            calls: calls_with_the_config(&calls),
-        }
-    }
-
-    /// Negative AND positive control, by name: a clean reading pings success,
-    /// a reported problem pings `/fail` — so the wrapper can pass neither by
-    /// always alerting nor by never alerting. The poll's output is the body.
-    #[test]
-    fn a_reported_problem_fails_and_a_clean_reading_does_not() {
-        let clean = run(0);
-        assert_eq!(clean.code, 0);
-        assert!(
-            clean.output.contains("reported nothing"),
-            "{}",
-            clean.output
-        );
-        assert_eq!(clean.pings, ["/start|", "|poll said 0"]);
-        assert_eq!(clean.calls, ["drive poll"]);
-
-        let raised = run(1);
-        assert_eq!(raised.code, 1);
-        assert!(
-            raised.output.contains("THE DRIVE REPORTED A PROBLEM"),
-            "{}",
-            raised.output
-        );
-        assert_eq!(raised.pings, ["/start|", "/fail|poll said 1"]);
-        assert_eq!(raised.calls, ["drive poll"]);
-    }
-
-    /// 75: a command holds the drive, nothing was read — logged, no verdict
-    /// ping either way.
-    #[test]
-    fn a_held_drive_is_skipped_without_a_ping() {
-        let busy = run(75);
-        assert_eq!(busy.code, 75);
-        assert!(busy.output.contains("skipped"), "{}", busy.output);
-        assert_eq!(busy.pings, ["/start|"]);
-    }
-
-    /// Every other code is no reading: a failure, so a poll that cannot look
-    /// does not go quiet.
-    #[test]
-    fn any_other_code_is_no_reading_and_fails() {
-        for rc in [2, 70, 101] {
-            let r = run(rc);
-            assert_eq!(r.code, rc);
-            assert!(
-                r.output.contains(&format!("no reading (exit {rc})")),
-                "exit {rc}: {}",
-                r.output
-            );
-            assert_eq!(r.pings.len(), 2, "exit {rc}: {:?}", r.pings);
-            assert!(r.pings[1].starts_with("/fail|"), "exit {rc}: {:?}", r.pings);
-        }
-    }
-}
-
-/// `tests/scheduled_backup.rs`'s wrapper half, over the packaged wrapper
-/// (issue #470; review 15 #35).
-mod backup_wrapper {
-    use super::*;
-
-    struct Run {
-        code: i32,
-        output: String,
-        /// The `tapectl-*.db` files left in the backup directory, sorted.
-        left: Vec<String>,
-        calls: Vec<String>,
-    }
-
-    /// The wrapper with the two values the unit's `EnvironmentFile=` gives it
-    /// (`keep` as text, or not set at all), over a `tapectl` whose `db backup
-    /// X` writes a SQLite header to X and exits `backup_rc` (no file when it
-    /// is not 0) and whose `db fsck` exits `fsck_rc`. The backup directory is
-    /// `mnt/backups` under a fresh directory, made with `existing` in it only
-    /// when `make_dir`.
-    fn run_with(
-        backup_rc: i32,
-        fsck_rc: i32,
-        keep: Option<&str>,
-        existing: &[&str],
-        make_dir: bool,
-        extra: &[(&str, &str)],
-    ) -> (Run, TempDir) {
-        let dir = TempDir::new().unwrap();
-        let bin = dir.path().join("bin");
-        let backups = dir.path().join("mnt").join("backups");
-        std::fs::create_dir(&bin).unwrap();
-        let calls = dir.path().join("calls");
-        sh_stub(
-            &bin,
-            "tapectl",
-            &format!(
-                r#"{}
-if [ "$1 $2" = "db backup" ]; then
-  [ {backup_rc} = 0 ] || exit {backup_rc}
-  printf 'SQLite format 3\000 stub' > "$3"; exit 0
-fi
-if [ "$1 $2" = "db fsck" ]; then exit {fsck_rc}; fi
-exit 0"#,
-                recording(&calls)
-            ),
-        );
-        if make_dir {
-            std::fs::create_dir_all(&backups).unwrap();
-            for name in existing {
-                std::fs::write(backups.join(name), b"SQLite format 3\0older").unwrap();
-            }
-        }
-        let mut c = Command::new("bash");
-        c.arg(format!("{WRAPPER_DIR}/tapectl-scheduled-backup.sh"))
-            .current_dir(repo())
-            .env(
-                "PATH",
-                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
-            )
-            .env("TAPECTL_BIN", bin.join("tapectl"))
-            .env("TAPECTL_BACKUP_DIR", &backups)
-            .env_remove("TAPECTL_BACKUP_KEEP")
-            .env_remove("TAPECTL_BACKUP_INCLUDE_KEYS")
-            .env_remove("TAPECTL_HEALTHCHECK_URL");
-        if let Some(keep) = keep {
-            c.env("TAPECTL_BACKUP_KEEP", keep);
-        }
-        for (k, v) in extra {
-            c.env(k, v);
-        }
-        let out = c.output().expect("bash must be available");
-        let mut left: Vec<String> = std::fs::read_dir(&backups)
-            .map(|d| {
-                d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-                    .filter(|n| n.starts_with("tapectl-") && n.ends_with(".db"))
-                    .collect()
-            })
-            .unwrap_or_default();
-        left.sort();
-        // The copy's own path is the run's; the calls are read without it.
-        let calls = calls_with_the_config(&calls)
-            .into_iter()
-            .map(|c| c.replace(&format!("{}/", backups.display()), ""))
-            .collect();
-        (
-            Run {
-                code: out.status.code().unwrap_or(-1),
-                output: format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                ),
-                left,
-                calls,
-            },
-            dir,
-        )
-    }
-
-    fn run(backup_rc: i32, keep: u32, existing: &[&str]) -> Run {
-        run_with(backup_rc, 0, Some(&keep.to_string()), existing, true, &[]).0
-    }
-
-    fn run_fsck(fsck_rc: i32, keep: u32, existing: &[&str], make_dir: bool) -> (Run, TempDir) {
-        run_with(0, fsck_rc, Some(&keep.to_string()), existing, make_dir, &[])
-    }
-
-    /// The name of the copy this run wrote, from its own report line.
-    fn written(r: &Run) -> String {
-        let line = r
-            .output
-            .lines()
-            .find(|l| l.starts_with("backup: /"))
-            .unwrap_or_else(|| panic!("no 'backup: <path>' line:\n{}", r.output));
-        let path = line["backup: ".len()..].split(' ').next().unwrap();
-        Path::new(path)
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned()
-    }
-
-    /// #470: with every existing copy named in the future (a clock that went
-    /// backwards since they were written), the new copy sorts last. It must
-    /// be kept, and count toward KEEP.
-    #[test]
-    fn a_backwards_clock_never_prunes_the_copy_just_written() {
-        let future: Vec<String> = (1..=5)
-            .map(|d| format!("tapectl-299901{d:02}T000000Z.db"))
-            .collect();
-        let refs: Vec<&str> = future.iter().map(String::as_str).collect();
-        let r = run(0, 3, &refs);
-        assert_eq!(r.code, 0, "{}", r.output);
-        let new = written(&r);
-        assert!(
-            r.left.contains(&new),
-            "the copy just written was pruned: {:?}\n{}",
-            r.left,
-            r.output
-        );
-        assert_eq!(r.left.len(), 3, "KEEP=3 counts the new copy: {:?}", r.left);
-        assert!(
-            r.output.contains("named later than this run's copy"),
-            "the future-named copies are not reported:\n{}",
-            r.output
-        );
-    }
-
-    /// The ordinary case is unchanged: the newest KEEP survive, the new one
-    /// first. Both tapectl calls carry the system config.
-    #[test]
-    fn retention_keeps_the_newest_including_the_new_copy() {
-        let past = [
-            "tapectl-20200101T000000Z.db",
-            "tapectl-20200102T000000Z.db",
-            "tapectl-20200103T000000Z.db",
-        ];
-        let r = run(0, 2, &past);
-        assert_eq!(r.code, 0, "{}", r.output);
-        let new = written(&r);
-        assert_eq!(
-            r.left,
-            vec!["tapectl-20200103T000000Z.db".to_string(), new.clone()],
-            "{}",
-            r.output
-        );
-        assert!(!r.output.contains("named later"), "{}", r.output);
-        assert_eq!(r.calls, [format!("db backup {new}"), "db fsck".to_string()]);
-    }
-
-    /// Review 15 #35 (B9-5): when the live catalog fails `db fsck`, the copy
-    /// is written and the run fails, but nothing is pruned: the older copies
-    /// may be the only ones from before the damage. Positive control: a busy
-    /// fsck (75) prunes as ever.
-    #[test]
-    fn a_failed_fsck_prunes_nothing() {
-        let past = [
-            "tapectl-20200101T000000Z.db",
-            "tapectl-20200102T000000Z.db",
-            "tapectl-20200103T000000Z.db",
-        ];
-        let (r, _dir) = run_fsck(1, 2, &past, true);
-        assert_eq!(r.code, 1, "{}", r.output);
-        assert_eq!(r.left.len(), 4, "every older copy kept: {:?}", r.left);
-        assert!(
-            r.output
-                .contains("retention: skipped — the live catalog failed db fsck (exit 1)"),
-            "{}",
-            r.output
-        );
-        let (busy, _dir) = run_fsck(75, 2, &past, true);
-        assert_eq!(busy.code, 0, "{}", busy.output);
-        assert_eq!(busy.left.len(), 2, "{:?}\n{}", busy.left, busy.output);
-    }
-
-    /// Review 15 #35 (B9-2): a backup directory that is not there is refused,
-    /// as `db backup` refuses it, and nothing is made: an unmounted backup
-    /// disk must not grow the directory on the filesystem below. tapectl is
-    /// not even started.
-    #[test]
-    fn a_missing_backup_dir_is_refused_not_made() {
-        let (r, dir) = run_fsck(0, 2, &[], false);
-        assert_eq!(r.code, 1, "{}", r.output);
-        assert!(
-            r.output
-                .contains("does not exist. Is its filesystem mounted?"),
-            "{}",
-            r.output
-        );
-        assert!(!dir.path().join("mnt").exists(), "nothing was made");
-        assert_eq!(r.calls, Vec::<String>::new());
-    }
-
-    /// A busy catalog is 75, with no file left behind and nothing pruned.
-    #[test]
-    fn a_busy_catalog_exits_75_and_prunes_nothing() {
-        let past = ["tapectl-20200101T000000Z.db", "tapectl-20200102T000000Z.db"];
-        let r = run(75, 1, &past);
-        assert_eq!(r.code, 75, "{}", r.output);
-        assert_eq!(
-            r.left.len(),
-            2,
-            "a busy run pruned or left a file: {:?}",
-            r.left
-        );
-    }
-
-    /// The keep count is the host's, from the environment the unit's
-    /// `EnvironmentFile=` fills: a count of its own is used, one that is not
-    /// a number of at least 1 is refused before anything is written (with 0
-    /// the prune would delete the copy just made), and a host that names none
-    /// keeps 14. The opt-in for a copy of the keys is passed to `db backup`
-    /// and to nothing else.
-    #[test]
-    fn the_keep_count_is_the_hosts_and_a_bad_one_writes_nothing() {
-        let past: Vec<String> = (1..=20)
-            .map(|d| format!("tapectl-202001{d:02}T000000Z.db"))
-            .collect();
-        let refs: Vec<&str> = past.iter().map(String::as_str).collect();
-
-        let (r, _dir) = run_with(0, 0, Some("5"), &refs, true, &[]);
-        assert_eq!((r.code, r.left.len()), (0, 5), "{}", r.output);
-
-        for bad in ["0", "abc", "-3", "1.5"] {
-            let (r, _dir) = run_with(0, 0, Some(bad), &refs, true, &[]);
-            assert_eq!(r.code, 1, "{bad}: {}", r.output);
-            assert!(
-                r.output.contains(&format!(
-                    "TAPECTL_BACKUP_KEEP must be an integer >= 1, got '{bad}'"
-                )),
-                "{bad}: {}",
-                r.output
-            );
-            assert_eq!(r.left.len(), 20, "{bad}: nothing written, nothing pruned");
-            assert_eq!(r.calls, Vec::<String>::new(), "{bad}");
-        }
-
-        // No count from the host, or an empty line in its file: 14.
-        for keep in [None, Some("")] {
-            let (r, _dir) = run_with(0, 0, keep, &refs, true, &[]);
-            assert_eq!((r.code, r.left.len()), (0, 14), "{keep:?}: {}", r.output);
-        }
-
-        let (r, _dir) = run_with(
-            0,
-            0,
-            Some("14"),
-            &[],
-            true,
-            &[("TAPECTL_BACKUP_INCLUDE_KEYS", "1")],
-        );
-        let new = written(&r);
-        assert_eq!(
-            r.calls,
-            [
-                format!("db backup {new} --include-keys"),
-                "db fsck".to_string()
-            ],
-            "{}",
-            r.output
-        );
-    }
-}
-
-// ------------------------------------------------------------------------
-// 4. build-gnu-tar.sh
-// ------------------------------------------------------------------------
-
-/// The tar build (the plan's 4.3), from part 7 of
-/// `contrib/hosts/home2-prep.sh`. The real script runs: its download is a
+/// The tar build (the plan's 4.3), which was part 7 of home2's prep script. The real script runs: its download is a
 /// stub `curl` that hands over a stand-in source, whose `configure` and
 /// `make` "build" a copy of this host's own tar, and its `sudo` is a stub
 /// that runs the command as the test's user, into a prefix of the test's.
@@ -1657,7 +985,7 @@ mod tar_build {
                 return None;
             }
             let mut c = self.command("python3");
-            c.arg(repo().join("tests/common/first_run_tty.py"))
+            c.arg(repo().join("tests/common/script_tty.py"))
                 .arg(format!(r#"[["\\[y/N\\] $", ["{answer}"]]]"#))
                 .args(["bash", "-c"])
                 .arg(self.program(Source::Pinned, "main"));
@@ -1669,9 +997,8 @@ mod tar_build {
         }
     }
 
-    /// The source is the release part 7 of `home2-prep.sh` built from: the
-    /// same version, sha256 and place (verified against the GNU keyring on
-    /// 2026-11-17). While that script exists, the pin is read out of it too.
+    /// The source is the release home2's own tar was built from: the version,
+    /// sha256 and place verified against the GNU keyring on 2026-11-17.
     #[test]
     fn the_pin_is_the_release_the_host_prep_built_from() {
         let script = code(&read(TAR_BUILD));
@@ -1683,16 +1010,6 @@ mod tar_build {
             "DEST=\"$PREFIX/bin/tar\"".to_string(),
         ] {
             assert_eq!(script.iter().filter(|l| **l == line).count(), 1, "{line}");
-        }
-        let old = repo().join("contrib/hosts/home2-prep.sh");
-        if old.exists() {
-            let old = code(&std::fs::read_to_string(old).unwrap());
-            for line in ["TAR_VER=1.35".to_string(), format!("TAR_SHA256={PIN}")] {
-                assert!(old.contains(&line), "home2-prep.sh: {line}");
-            }
-            // The same build: the same switches reach configure.
-            let switches = "--prefix=/usr/local --with-posix-acls --with-xattrs --with-selinux=no";
-            assert!(old.iter().any(|l| l.contains(switches)), "home2-prep.sh");
         }
         assert!(
             script.iter().any(|l| {

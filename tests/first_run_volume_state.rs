@@ -988,7 +988,7 @@ fn step_13_never_offers_a_sealed_volumes_label() {
         [r"\[[^\]\n]*\]: $", [""]],
     ]);
     let mut c = Command::new("python3");
-    c.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/common/first_run_tty.py"))
+    c.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/common/script_tty.py"))
         .arg(rules.to_string())
         .arg("bash")
         .arg(&script)

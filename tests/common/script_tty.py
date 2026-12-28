@@ -1,6 +1,6 @@
 """Answer a script's questions on a terminal of its own.
 
-usage: first_run_tty.py RULES COMMAND...
+usage: script_tty.py RULES COMMAND...
 
 RULES is a JSON list of [regex, [answer, ...]]. When the output since the last
 answer matches a regex (the first that does), its next answer is typed; the last

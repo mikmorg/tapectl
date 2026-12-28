@@ -1,37 +1,31 @@
-//! Issue #309 (ADR-0012, 2026-10-07 item 29): the daily drive poll's
-//! systemd units and wrapper.
+//! Issue #309 (ADR-0012, 2026-10-07 item 29): the daily drive poll's wrapper,
+//! the packaged `tapectl-scheduled-drive-poll.sh`. It reads `tapectl drive
+//! poll`'s exit code: 0 a clean reading (success ping), 1 the drive reported a
+//! problem (`/fail`: this check exists to go red), 75 a command holds the
+//! drive (no ping, not a failure), anything else no reading (`/fail`). Run for
+//! real over a stub `tapectl` and a stub `curl`, as `tests/scheduled_audit.rs`
+//! does.
 //!
-//! - `contrib/systemd/tapectl-scheduled-drive-poll.sh` reads `tapectl drive
-//!   poll`'s exit code: 0 a clean reading (success ping), 1 the drive
-//!   reported a problem (`/fail` — this check exists to go red), 75 a command
-//!   holds the drive (no ping, not a failure), anything else no reading
-//!   (`/fail`). Run for real over a stub `tapectl` and a stub `curl`, as
-//!   `tests/scheduled_audit.rs` does.
-//! - The unit files: the poll's service may open `/dev/sg*` and nothing
-//!   else, and the audit's service still carries `PrivateDevices=true` —
-//!   asserted together, so "made the poll work" can never have meant
-//!   "relaxed the audit's guard".
+//! The unit files are `tests/packaging_units.rs`'s
+//! (`the_poll_may_open_sg_nodes_only_and_the_audit_still_none` among them).
 //!
 //! Ungated: no device, no catalog.
 
-#[path = "common/stub.rs"]
-mod stub;
+#[path = "common/scheduled.rs"]
+mod scheduled;
 
-use std::path::Path;
 use std::process::Command;
 
 use tempfile::TempDir;
 
+use scheduled::{calls_with_the_config, recording, repo, sh_stub, WRAPPER_DIR};
+
 struct Run {
     code: i32,
     output: String,
-    /// `<path suffix> <body>` per ping, in order ("" is the success ping).
+    /// `<path suffix>|<body>` per ping, in order ("" is the success ping).
     pings: Vec<String>,
-}
-
-fn stub(dir: &Path, name: &str, body: &str) {
-    let p = dir.join(name);
-    stub::executable(&p, &format!("#!/bin/sh\n{body}\n"));
+    calls: Vec<String>,
 }
 
 /// Run the wrapper over a `tapectl` whose `drive poll` prints a line and
@@ -40,13 +34,17 @@ fn run(rc: i32) -> Run {
     let dir = TempDir::new().unwrap();
     let bin = dir.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
-    stub(
+    let calls = dir.path().join("calls");
+    sh_stub(
         &bin,
         "tapectl",
-        &format!("[ \"$1 $2\" = \"drive poll\" ] || exit 64\necho \"poll said {rc}\"\nexit {rc}"),
+        &format!(
+            "{}\n[ \"$1 $2\" = \"drive poll\" ] || exit 64\necho \"poll said {rc}\"\nexit {rc}",
+            recording(&calls)
+        ),
     );
     let pings = dir.path().join("pings");
-    stub(
+    sh_stub(
         &bin,
         "curl",
         &format!(
@@ -56,8 +54,8 @@ fn run(rc: i32) -> Run {
     );
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
     let out = Command::new("bash")
-        .arg("contrib/systemd/tapectl-scheduled-drive-poll.sh")
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .arg(format!("{WRAPPER_DIR}/tapectl-scheduled-drive-poll.sh"))
+        .current_dir(repo())
         .env("PATH", path)
         .env("TAPECTL_BIN", bin.join("tapectl"))
         .env("TAPECTL_DRIVE_HEALTHCHECK_URL", "http://hc.invalid/x")
@@ -76,6 +74,7 @@ fn run(rc: i32) -> Run {
             String::from_utf8_lossy(&out.stderr)
         ),
         pings,
+        calls: calls_with_the_config(&calls),
     }
 }
 
@@ -92,6 +91,7 @@ fn a_reported_problem_fails_and_a_clean_reading_does_not() {
         clean.output
     );
     assert_eq!(clean.pings, ["/start|", "|poll said 0"]);
+    assert_eq!(clean.calls, ["drive poll"]);
 
     let raised = run(1);
     assert_eq!(raised.code, 1);
@@ -101,6 +101,7 @@ fn a_reported_problem_fails_and_a_clean_reading_does_not() {
         raised.output
     );
     assert_eq!(raised.pings, ["/start|", "/fail|poll said 1"]);
+    assert_eq!(raised.calls, ["drive poll"]);
 }
 
 /// 75: a command holds the drive, nothing was read — logged, no verdict
@@ -127,80 +128,5 @@ fn any_other_code_is_no_reading_and_fails() {
         );
         assert_eq!(r.pings.len(), 2, "exit {rc}: {:?}", r.pings);
         assert!(r.pings[1].starts_with("/fail|"), "exit {rc}: {:?}", r.pings);
-    }
-}
-
-fn unit(name: &str) -> Vec<String> {
-    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("contrib/systemd")
-        .join(name);
-    std::fs::read_to_string(&p)
-        .unwrap_or_else(|e| panic!("{}: {e}", p.display()))
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.starts_with('#') && !l.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
-/// The device boundary, as data: the poll's service opens the sg group and
-/// nothing else, and never hides it behind PrivateDevices; the audit's
-/// service still has PrivateDevices=true and no device allowance at all.
-#[test]
-fn the_poll_may_open_sg_nodes_only_and_the_audit_still_none() {
-    let poll = unit("tapectl-drive-poll.service");
-    let device_lines: Vec<&String> = poll
-        .iter()
-        .filter(|l| l.starts_with("Device") || l.starts_with("PrivateDevices"))
-        .collect();
-    assert_eq!(
-        device_lines,
-        ["DevicePolicy=closed", "DeviceAllow=char-sg rw"],
-        "the poll's service: the sg group and nothing else"
-    );
-    assert!(
-        poll.iter()
-            .any(|l| l == "ExecStart=/usr/local/lib/tapectl/tapectl-scheduled-drive-poll.sh"),
-        "{poll:?}"
-    );
-    assert!(poll.iter().any(|l| l == "SuccessExitStatus=75"), "{poll:?}");
-
-    for audit_side in ["tapectl-audit.service", "tapectl-backup.service"] {
-        let lines = unit(audit_side);
-        assert!(
-            lines.iter().any(|l| l == "PrivateDevices=true"),
-            "{audit_side} keeps PrivateDevices=true: {lines:?}"
-        );
-        assert!(
-            !lines.iter().any(|l| l.starts_with("DeviceAllow")),
-            "{audit_side} allows no device: {lines:?}"
-        );
-    }
-
-    let timer = unit("tapectl-drive-poll.timer");
-    assert!(timer.iter().any(|l| l == "Unit=tapectl-drive-poll.service"));
-    assert!(
-        timer.iter().any(|l| l.starts_with("OnCalendar=*-*-* ")),
-        "daily: {timer:?}"
-    );
-}
-
-/// The installer ships all three: a unit left out of its lists would be in
-/// the repository and never on a host.
-#[test]
-fn the_installer_installs_the_poll() {
-    let script = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install-systemd.sh"),
-    )
-    .unwrap();
-    for needle in [
-        "tapectl-drive-poll.service tapectl-drive-poll.timer)",
-        "TIMERS=(tapectl-audit.timer tapectl-backup.timer tapectl-drive-poll.timer)",
-        "tapectl-scheduled-drive-poll.sh)",
-    ] {
-        assert!(
-            script.contains(needle),
-            "install-systemd.sh lacks {needle:?}"
-        );
     }
 }
