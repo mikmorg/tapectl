@@ -310,7 +310,7 @@ pub trait Host {
     /// Whether `a` and `b` are on one filesystem. Each is judged by itself
     /// when it exists and by its nearest existing ancestor when it does not,
     /// so a folder not made yet has an answer. `None` when it cannot be
-    /// told.
+    /// told: a path this account cannot reach is one.
     fn same_filesystem(&self, a: &Path, b: &Path) -> Option<bool>;
 
     /// The line [`Host::root`] would print for `argv`, without the `+`.
@@ -663,12 +663,19 @@ fn is_not_there(error: &std::io::Error) -> bool {
 }
 
 /// The filesystem `path` is on: its own device when it exists, else its
-/// nearest existing ancestor's.
+/// nearest existing ancestor's. `None` when a part of it is there and cannot
+/// be reached: a filesystem may be mounted below a folder this account cannot
+/// enter, so an ancestor's answer would be a guess.
 fn device_of(path: &Path) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
-    path.ancestors()
-        .find_map(|p| std::fs::metadata(p).ok())
-        .map(|meta| meta.dev())
+    for part in path.ancestors() {
+        match std::fs::metadata(part) {
+            Ok(meta) => return Some(meta.dev()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 impl Host for SudoHost {
@@ -1343,6 +1350,9 @@ impl Host for FakeHost {
     }
 
     fn same_filesystem(&self, a: &Path, b: &Path) -> Option<bool> {
+        if self.is_closed(a) || self.is_closed(b) {
+            return None;
+        }
         Some(self.filesystem_of(a)? == self.filesystem_of(b)?)
     }
 }
@@ -2163,6 +2173,7 @@ mod tests {
         let host = SudoHost::new(host_places(), false, OsString::new(), Transcript::new());
         chmod(0o000);
         let below = host.stat(&closed.join("f"));
+        let same = host.same_filesystem(&closed.join("f"), tmp.path());
         let itself = host.stat(&closed);
         chmod(0o700);
         assert!(
@@ -2170,6 +2181,11 @@ mod tests {
             "{below:?}"
         );
         assert!(itself.unwrap().is_some());
+        assert_eq!(same, None, "a mount may be below it");
         assert_eq!(host.stat(&closed.join("f")).unwrap(), None);
+        assert_eq!(
+            host.same_filesystem(&closed.join("f"), tmp.path()),
+            Some(true)
+        );
     }
 }
