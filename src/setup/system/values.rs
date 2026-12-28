@@ -881,12 +881,18 @@ impl fmt::Display for CollectionName {
 /// `a_location_name_is_judged_as_location_add_judges_it` holds the two to
 /// the same verdict on every name it tries. When the rule is made callable,
 /// this calls it.
+///
+/// Two refusals are this type's own, since the name is a word of a sudo line
+/// here: a control character (a newline would forge a line of `setup.log`)
+/// and a leading dash (clap would read `--help` before `location add` judged
+/// it, and exit 0 with nothing added).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LocationName(String);
 
 impl LocationName {
-    /// Check `value`, which `flag` gave; a refusal is
-    /// [`ValueError::LocationName`].
+    /// Check `value`, which `flag` gave. The refusals:
+    /// [`ValueError::LocationName`], and [`ValueError::ControlCharacter`] and
+    /// [`ValueError::LeadingDash`].
     pub fn new(flag: &str, value: &str) -> Result<LocationName, ValueError> {
         refuse_secret(flag, value)?;
         let name = value.trim();
@@ -903,6 +909,13 @@ impl LocationName {
                 "must not contain ',' or '=' (they separate locations in required_locations \
                  and copies_at)",
             ));
+        }
+        let (flag, value) = named(flag, value);
+        if name.chars().any(char::is_control) {
+            return Err(ValueError::ControlCharacter { flag, value });
+        }
+        if name.starts_with('-') {
+            return Err(ValueError::LeadingDash { flag, value });
         }
         Ok(LocationName(name.to_string()))
     }
@@ -1854,7 +1867,7 @@ mod tests {
             "home2-rack",
             "parents house",
             "  padded  ",
-            "-dash",
+            "mid-dash",
             "a/b",
             "",
             "   ",
@@ -1888,6 +1901,35 @@ mod tests {
             }
         }
         assert!(accepted >= 6 && refused >= 6, "both verdicts were tried");
+    }
+
+    /// Stricter than `location add` by these alone: they never get as far as
+    /// its rule, or forge a line of the record.
+    #[test]
+    fn a_location_name_is_no_option_and_one_line() {
+        let flag = "location.name";
+        for dash in ["--help", "-dash", " -x"] {
+            assert_eq!(
+                LocationName::new(flag, dash),
+                Err(ValueError::LeadingDash {
+                    flag: flag.into(),
+                    value: dash.into()
+                })
+            );
+        }
+        for control in ["rack\n+ sudo rm", "a\tb", "a\u{1b}[2J", "a\u{0}b"] {
+            assert_eq!(
+                LocationName::new(flag, control),
+                Err(ValueError::ControlCharacter {
+                    flag: flag.into(),
+                    value: control.into()
+                })
+            );
+        }
+        assert_eq!(
+            LocationName::new(flag, "rack-2\n").unwrap().as_str(),
+            "rack-2"
+        );
     }
 
     #[test]
