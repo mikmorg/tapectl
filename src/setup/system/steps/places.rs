@@ -635,6 +635,35 @@ fn check_required_mounts(cx: &Cx, mounts: &[Mount]) -> Result<(), PlaceRefusal> 
     }
 }
 
+/// `filesystem` or `disk (NAME)`, when `a` and `b`, with every link followed,
+/// are on one: what loses the one then loses the other. Told from the mount
+/// table, since this account may not be able to reach either.
+pub(in crate::setup::system) fn shared_by(
+    cx: &mut Cx,
+    a: &Path,
+    b: &Path,
+) -> Result<Option<String>, StepError> {
+    let mounts = mounts(cx)?;
+    shared_mount(cx, &mounts, a, b)
+}
+
+/// [`shared_by`], from a table that was read.
+fn shared_mount(
+    cx: &mut Cx,
+    mounts: &[Mount],
+    a: &Path,
+    b: &Path,
+) -> Result<Option<String>, StepError> {
+    let (a, b) = (mount_of(mounts, a), mount_of(mounts, b));
+    if a.device == b.device {
+        return Ok(Some("filesystem".to_string()));
+    }
+    let disks = disks_of(cx, a)?;
+    let others = disks_of(cx, b)?;
+    let one = others.intersection(&disks).next();
+    Ok(one.map(|disk| format!("disk ({disk})")))
+}
+
 /// The disks under `mount`, by name.
 fn disks_of(cx: &mut Cx, mount: &Mount) -> Result<BTreeSet<String>, StepError> {
     // btrfs puts the subvolume in brackets behind the device.
@@ -1686,16 +1715,9 @@ fn warn_about_the_backup(
     if had.get(Role::Backup) == Some(backup.as_str()) {
         return Ok(());
     }
-    let a = mount_of(mounts, &folders[Role::State as usize].real);
-    let b = mount_of(mounts, &folders[Role::Backup as usize].real);
-    let shared = if a.device == b.device {
-        "filesystem".to_string()
-    } else {
-        let disks = disks_of(cx, a)?;
-        match disks_of(cx, b)?.intersection(&disks).next() {
-            Some(disk) => format!("disk ({disk})"),
-            None => return Ok(()),
-        }
+    let real = |role: Role| &folders[role as usize].real;
+    let Some(shared) = shared_mount(cx, mounts, real(Role::State), real(Role::Backup))? else {
+        return Ok(());
     };
     plan.questions.push(Question {
         words: vec![format!(

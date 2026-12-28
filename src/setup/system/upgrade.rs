@@ -41,6 +41,7 @@ use super::state::{
 };
 use super::steps::check::{config_check, db_fsck, shown, CheckRefusal};
 use super::steps::next::setup_again;
+use super::steps::places::shared_by;
 use super::steps::timers::{survey, TimerState};
 use super::transcript::Transcript;
 use super::values::TapePriority;
@@ -780,58 +781,6 @@ fn say_what_the_backup_folder_costs(cx: &mut Cx, change: &Change) -> Result<(), 
         ));
     }
     Ok(())
-}
-
-/// "filesystem" or "disk (NAME)", when `a` and `b` are on one. Told from the
-/// whole mount table, as this account may not be able to reach either.
-fn shared_by(cx: &mut Cx, a: &Path, b: &Path) -> Result<Option<String>, StepError> {
-    const FINDMNT: [&str; 5] = ["findmnt", "-n", "-r", "-o", "TARGET,SOURCE,MAJ:MIN"];
-    let table = cx.host.look(&FINDMNT)?;
-    // The deepest mount above a folder, and of several at one place the
-    // last, which hides the others.
-    let mount = |dir: &Path| {
-        let lines = table.stdout.lines();
-        let mounts = lines.filter_map(|line| {
-            let words: Vec<&str> = line.split(' ').collect();
-            let [target, source, device] = words[..] else {
-                return None;
-            };
-            Some((Path::new(target), source, device))
-        });
-        mounts
-            .filter(|(target, _, _)| dir.starts_with(target))
-            .max_by_key(|(target, _, _)| target.components().count())
-    };
-    let (Some((_, source_a, device_a)), Some((_, source_b, device_b))) = (mount(a), mount(b))
-    else {
-        return Err(StepError::CommandFailed {
-            line: FINDMNT.join(" "),
-            status: table.status,
-        });
-    };
-    if device_a == device_b {
-        return Ok(Some("filesystem".to_string()));
-    }
-    let disks = disks_under(cx, source_a)?;
-    let mut others = disks_under(cx, source_b)?.into_iter();
-    let one = others.find(|disk| disks.contains(disk));
-    Ok(one.map(|disk| format!("disk ({disk})")))
-}
-
-/// The disks under a mount's source, by name; none for what is no device.
-fn disks_under(cx: &mut Cx, source: &str) -> Result<Vec<String>, StepError> {
-    // btrfs puts the subvolume in brackets behind the device.
-    let device = source.split('[').next().unwrap_or_default();
-    if !device.starts_with("/dev/") {
-        return Ok(Vec::new());
-    }
-    let argv = ["lsblk", "-s", "-n", "-r", "-o", "NAME,TYPE", device];
-    let out = cx.host.look(&argv)?;
-    let disks = out
-        .stdout
-        .lines()
-        .filter_map(|line| line.strip_suffix(" disk"));
-    Ok(disks.map(str::to_string).collect())
 }
 
 /// What the new program did to the catalog's schema, as far as going back
