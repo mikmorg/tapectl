@@ -6,6 +6,14 @@
 # debug or check (CLAUDE.md). The Heir Kit names the asset by this name
 # (`key escrow-kit`, item 234), so the name is a contract:
 #   tapectl-<X.Y.Z>-x86_64-linux-musl
+#
+# The package and the tarball (docs/design/v2.6-install-plan.md 4.1) are made
+# from that same file, never from a second build, and go up with it:
+#   tapectl_<X.Y.Z>_amd64.deb                and its .sha256
+#   tapectl-<X.Y.Z>-x86_64-linux.tar.gz      and its .sha256
+# SHA256SUMS stays the static binary's one line: the Heir Kit's paper says
+# `sha256sum -c SHA256SUMS`, which fails on a list that names a file the heir
+# did not download.
 name: Release
 
 on:
@@ -117,6 +125,34 @@ jobs:
           scripts/prove-static-asset.sh --expect-sigill control/tapectl-2.2.0-x86_64-linux-musl
           scripts/prove-static-asset.sh "dist/$NAME"
 
+      - name: Build the package and the tarball
+        # From the file proven above. build.sh needs dpkg-deb (the runner's own dpkg), xz,
+        # curl for the pinned age, and docs/releases/<X.Y.Z>.md. The two programs are then
+        # read back out: they are the proven one, so its proofs are the package's too (G23).
+        env:
+          NAME: ${{ steps.asset.outputs.name }}
+          VERSION: ${{ steps.asset.outputs.version }}
+        run: |
+          set -euo pipefail
+          deb="tapectl_${VERSION}_amd64.deb"
+          top="tapectl-${VERSION}-x86_64-linux"
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          packaging/build.sh --binary "dist/$NAME" --version "$VERSION" --out dist
+          cd dist
+          sha256sum -c SHA256SUMS
+          want="$(sha256sum < "$NAME")"
+          in_deb="$(dpkg-deb --fsys-tarfile "$deb" | tar -xOf - ./usr/bin/tapectl | sha256sum)"
+          in_tar="$(tar -xzOf "$top.tar.gz" "$top/root/usr/bin/tapectl" | sha256sum)"
+          if [ "$in_deb" != "$want" ] || [ "$in_tar" != "$want" ]; then
+            echo "::error::the proven program is $want, the package's $in_deb, the tarball's $in_tar"
+            exit 1
+          fi
+          for asset in "$deb" "$top.tar.gz"; do
+            sha256sum "$asset" > "$asset.sha256"
+            cat "$asset.sha256"
+          done
+
       - name: Attach to the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -134,4 +170,8 @@ jobs:
             fi
           fi
           # No --clobber (#546): an asset that exists fails the upload, so a release is never replaced.
-          gh release upload "$tag" "dist/$NAME" dist/SHA256SUMS
+          # One upload of all six files.
+          deb="dist/tapectl_${VERSION}_amd64.deb"
+          tarball="dist/tapectl-${VERSION}-x86_64-linux.tar.gz"
+          gh release upload "$tag" "dist/$NAME" dist/SHA256SUMS \
+            "$deb" "$deb.sha256" "$tarball" "$tarball.sha256"
