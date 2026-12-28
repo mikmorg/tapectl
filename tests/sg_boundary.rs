@@ -345,6 +345,12 @@ const SPAWNS: &[(&str, &str)] = &[
     // PATH (ADR-0012 item 336, plan step 10): both must be 1.3 or later. The
     // first line only, stdin closed, no device named.
     ("src/setup.rs", "&path"),
+    // `setup --system`'s one way to the host (2.6.0, plan 6.1): `sudo` and the
+    // line shown before it, or a read-only look (`findmnt`, `systemctl
+    // is-enabled`). It starts no tape or SCSI tool of its own, and the service
+    // user's program judges a drive's node by access(2), never by opening it.
+    // `host.rs`'s own test holds every other file of `setup::system` to it.
+    ("src/setup/system/host.rs", "&argv[0]"),
 ];
 
 #[test]

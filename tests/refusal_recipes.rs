@@ -332,6 +332,12 @@ const ALLOWLIST: &[(&str, &str, &str)] = &[
          \"command\" is the ordinary noun in \"command bodies\", not an attempted \
          `db command` subcommand",
     ),
+    (
+        "src/setup/system/state.rs",
+        "tapectl setup-service",
+        "the error \"what `tapectl setup-service` printed is not the document this program \
+         expects\" — \"printed\" is the sentence's verb, not an action of the hidden command",
+    ),
 ];
 
 fn src_root() -> std::path::PathBuf {
