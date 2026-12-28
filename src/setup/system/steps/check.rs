@@ -258,8 +258,7 @@ pub(in crate::setup::system) mod bench {
                 escrow_key: true,
                 locations: vec![place("home"), place("offsite")],
                 tenants: vec!["op".into()],
-                volumes: 0,
-                heir_kit_made_at: None,
+                ..CatalogFacts::default()
             }),
             ..ArchiveState::default()
         }

@@ -434,6 +434,7 @@ mod tests {
             root: "/srv/photos".into(),
             tenant: "op".into(),
             unit_depth: 1,
+            no_dotfiles: false,
         }];
         state.rehearsal = Some(RehearsalRecord {
             at: "2026-12-28T01:02:03Z".into(),

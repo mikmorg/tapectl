@@ -25,7 +25,7 @@ use tapectl::setup::system::host::{
 };
 use tapectl::setup::system::places::SystemPlaces;
 use tapectl::setup::system::transcript::Transcript;
-use tapectl::setup::system::values::{CheckedPath, Word};
+use tapectl::setup::system::values::{CheckedPath, Login, Word};
 use tapectl::setup::Mode;
 
 #[path = "common/stub.rs"]
@@ -93,6 +93,13 @@ impl Host for OneMoreAccount {
     }
     fn service_terminal(&mut self, args: &[&str]) -> Result<i32, HostError> {
         self.0.service_terminal(args)
+    }
+    fn operator_terminal(
+        &mut self,
+        args: &[&str],
+        new_login: Option<&Login>,
+    ) -> Result<i32, HostError> {
+        self.0.operator_terminal(args, new_login)
     }
     fn look(&mut self, argv: &[&str]) -> Result<Output, HostError> {
         self.0.look(argv)
