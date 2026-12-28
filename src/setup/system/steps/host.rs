@@ -178,6 +178,18 @@ pub enum HostRefusal {
     )]
     NoSudoAnswer,
 
+    /// `--yes`, and the operators' sudoers file is not as setup writes it.
+    #[error(
+        "{} says something else than the rule setup puts there, and --yes neither replaces nor \
+         removes it. Run setup without --yes, which shows it and asks, or take it away by hand \
+         (`sudo rm {}`) and run setup again",
+        file.display(), file.display()
+    )]
+    AnotherRule {
+        /// The sudoers file.
+        file: PathBuf,
+    },
+
     /// `--yes`, and only the answers file asks for another answer than the
     /// host has (#502).
     #[error(
@@ -256,25 +268,62 @@ struct Pointer {
     names: Pointed,
 }
 
+/// `/etc/sudoers.d/tapectl-ops`.
+#[derive(Debug, PartialEq, Eq)]
+enum RuleFile {
+    Absent,
+    /// It says what setup writes: the right is in force.
+    Ours,
+    /// It says this, and what that gives is not known.
+    Another(String),
+}
+
 /// The operators' sudo right.
 #[derive(Debug)]
 struct SudoRight {
     /// What `/etc/default/tapectl` says.
     recorded: Option<bool>,
-    /// Whether the sudoers file is there.
-    file: bool,
+    /// What the sudoers file is.
+    file: RuleFile,
     /// The answer, and what gave it; `None`: to be asked.
     want: Option<Answer<bool>>,
 }
 
 impl SudoRight {
-    /// What the host has: its record, else whether the file is there.
+    fn in_force(&self) -> bool {
+        self.file == RuleFile::Ours
+    }
+
+    /// What the host has: its record, else whether the rule is there.
     fn had(&self) -> Option<bool> {
-        self.recorded.or(self.file.then_some(true))
+        self.recorded.or(self.in_force().then_some(true))
     }
 
     fn done(&self, want: bool) -> bool {
-        self.recorded == Some(want) && self.file == want
+        let as_wanted = if want {
+            RuleFile::Ours
+        } else {
+            RuleFile::Absent
+        };
+        self.recorded == Some(want) && self.file == as_wanted
+    }
+
+    /// What a file that is not setup's says, to read before it is replaced
+    /// or removed.
+    fn another_words(&self, places: &SystemPlaces) -> Vec<String> {
+        let RuleFile::Another(text) = &self.file else {
+            return Vec::new();
+        };
+        let mut words = vec![format!(
+            "{} is there, and is not the rule setup puts there. It says:",
+            places.sudoers_file().display()
+        )];
+        let lines = shown(text);
+        if lines.is_empty() {
+            words.push("  (nothing)".to_string());
+        }
+        words.extend(lines.iter().map(|line| format!("  {line}")));
+        words
     }
 }
 
@@ -551,17 +600,27 @@ fn look(cx: &mut Cx) -> Result<Found, Stop> {
     let old = old_rule_file(&cx.places);
     let there = present(
         cx,
-        &[ours, old.clone()],
+        &[ours.clone(), old.clone()],
         "which sudo rules tapectl has here",
     )?;
     let defaults = cx.host.read(&cx.places.defaults_file());
     let recorded = OnHost::read(&ArchiveState::default(), defaults.as_deref()).operator_sudo;
+    let file = if there[0] {
+        let text = root_text(cx, &ours, "what the operators' sudo rule says")?;
+        if is_our_rule(&text, &cx.places) {
+            RuleFile::Ours
+        } else {
+            RuleFile::Another(text)
+        }
+    } else {
+        RuleFile::Absent
+    };
     let mut sudo = SudoRight {
         recorded,
-        file: there[0],
+        file,
         want: cx.answers.operator_sudo.clone(),
     };
-    if sudo.want.is_none() && sudo.file {
+    if sudo.want.is_none() && sudo.in_force() {
         // The file is the answer: a run stopped before it was recorded.
         sudo.want = Some(Answer {
             value: true,
@@ -569,6 +628,9 @@ fn look(cx: &mut Cx) -> Result<Found, Stop> {
         });
     }
     if cx.mode == Mode::Yes {
+        if matches!(sudo.file, RuleFile::Another(_)) {
+            return Err(Stop::Refused(HostRefusal::AnotherRule { file: ours }));
+        }
         match (&sudo.want, sudo.had()) {
             (None, _) => return Err(Stop::Refused(HostRefusal::NoSudoAnswer)),
             (Some(want), Some(had)) if want.source == Source::File && want.value != had => {
@@ -689,18 +751,29 @@ fn shown(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether a line of a sudoers file is a comment. To sudo, `#1000` is an
+/// account's uid and `#include` a directive.
+fn is_comment(line: &str) -> bool {
+    line.trim_start().strip_prefix('#').is_some_and(|rest| {
+        !rest.starts_with(|c: char| c.is_ascii_digit() || c == '-') && !rest.starts_with("include")
+    })
+}
+
+/// Whether the operators' sudoers file says [`sudoers_rule`] and nothing
+/// else, comments aside.
+fn is_our_rule(text: &str, places: &SystemPlaces) -> bool {
+    let mut lines = shown(text);
+    lines.retain(|line| !is_comment(line));
+    lines == [sudoers_rule(places).trim_end()]
+}
+
 /// Whether every line of the old rule's file is a comment, or the rule an
-/// older install wrote: `LOGIN ALL=(tapectl) NOPASSWD: ALL`. To sudo,
-/// `#1000` is an account's uid and `#include` a directive, not comments.
+/// older install wrote: `LOGIN ALL=(tapectl) NOPASSWD: ALL`.
 fn only_the_old_rule(text: &str) -> bool {
     let rule = format!("ALL=({SERVICE_USER}) NOPASSWD: ALL");
     shown(text).iter().all(|line| {
         let words: Vec<&str> = line.split_whitespace().collect();
-        let comment = words[0].strip_prefix('#').is_some_and(|rest| {
-            !rest.starts_with(|c: char| c.is_ascii_digit() || c == '-')
-                && !rest.starts_with("include")
-        });
-        comment || (!words[0].starts_with('#') && words[1..].join(" ") == rule)
+        is_comment(line) || (!words[0].starts_with('#') && words[1..].join(" ") == rule)
     })
 }
 
@@ -735,13 +808,13 @@ impl Found {
         let record = (self.sudo.recorded != Some(want)).then_some(Action::Record(want));
         let mut actions = Vec::new();
         if want {
-            if !self.sudo.file {
+            if !self.sudo.in_force() {
                 actions.push(Action::InstallRule);
             }
             actions.extend(record);
         } else {
             actions.extend(record);
-            if self.sudo.file {
+            if self.sudo.file != RuleFile::Absent {
                 actions.push(Action::remove(
                     &places.sudoers_file(),
                     "operators no longer have the sudo right",
@@ -764,7 +837,7 @@ impl Found {
                 yes_no(want)
             ));
         }
-        if want && !self.sudo.file {
+        if want && !self.sudo.in_force() {
             words.push(format!(
                 "{} will say: {}",
                 places.sudoers_file().display(),
@@ -795,7 +868,11 @@ impl Found {
     }
 
     fn done_note(&self, cx: &Cx) -> String {
-        let right = if self.sudo.file { "with" } else { "without" };
+        let right = if self.sudo.in_force() {
+            "with"
+        } else {
+            "without"
+        };
         let mut note = format!(
             "the package is whole; {} is in {OPS_GROUP}, {right} the sudo right",
             self.login
@@ -812,12 +889,13 @@ impl Found {
     /// `/etc/tapectl` with another group or mode, beside a config: named,
     /// with what puts it right by hand.
     fn folder_left(&self, places: &SystemPlaces) -> Option<String> {
-        let dir = places.config_dir();
-        let dir = dir.display();
+        let (dir, config) = (places.config_dir(), places.config_file());
+        let (dir, config) = (dir.display(), config.display());
         (self.folder == Folder::Left).then(|| {
             format!(
-                "{dir} has another group or mode than the package gave it, and is left so because \
-                 a config is in it: `sudo chgrp {OPS_GROUP} {dir}`, `sudo chmod 2750 {dir}`"
+                "{dir} has another group or mode than the package gave it, and is left so. To let \
+                 members of {OPS_GROUP} read the config: `sudo chgrp {OPS_GROUP} {dir} {config}`, \
+                 `sudo chmod 0640 {config}`, `sudo chmod 2750 {dir}`"
             )
         })
     }
@@ -839,6 +917,11 @@ impl Found {
         if let Some(join) = self.login_action() {
             plan.push(format!("put {} into {OPS_GROUP}", self.login));
             plan.extend(join.lines(cx));
+        }
+        let another = self.sudo.another_words(places);
+        if !another.is_empty() {
+            plan.extend(another);
+            plan.push("ask whether to put setup's rule, or none, in its place".to_string());
         }
         match &self.sudo.want {
             None => plan.push(format!(
@@ -955,17 +1038,21 @@ fn correct_the_folder(cx: &mut Cx, found: &Found) -> Result<(), StepError> {
     if agreed(cx, &actions, "Correct it, as root?", true)? {
         return apply_all(cx, &actions);
     }
-    if roots {
-        return Err(StepError::Declined {
-            what: format!(
-                "{} is still root's, and no step after this one can run until it is \
-                 {SERVICE_USER}'s",
-                dir.display()
-            ),
-        });
-    }
-    cx.say(&format!("  Left as it is: {}.", dir.display()));
-    Ok(())
+    let dir = dir.display();
+    Err(StepError::Declined {
+        what: if roots {
+            format!(
+                "{dir} is still root's, and no step after this one can run until it is \
+                 {SERVICE_USER}'s"
+            )
+        } else {
+            format!(
+                "{dir} has another group or mode than the package gave it, and the config that \
+                 step 3 writes there takes its group from it: members of {OPS_GROUP} could not \
+                 read it"
+            )
+        },
+    })
 }
 
 fn offer_to_remove_the_pointer(cx: &mut Cx, pointer: &Pointer) -> Result<(), StepError> {
@@ -1006,11 +1093,33 @@ fn login_and_sudo(cx: &mut Cx, found: &Found) -> Result<bool, StepError> {
             cx.confirm("Let them?", false)?
         }
     };
+    let another = found.sudo.another_words(&cx.places);
+    let mut keep = false;
+    if !another.is_empty() {
+        say_all(cx, &another);
+        let question = if want {
+            "Put setup's rule in its place?"
+        } else {
+            "Remove it?"
+        };
+        keep = !cx.confirm(question, false)?;
+        if keep {
+            let file = cx.places.sudoers_file();
+            cx.say(&format!(
+                "  Left as it is: {} (`sudo rm {}` removes it).",
+                file.display(),
+                file.display()
+            ));
+        }
+    }
     let join = found.login_action();
     let mut actions: Vec<Action> = join.iter().cloned().collect();
-    actions.extend(found.sudo_actions(want, &cx.places));
+    if !keep {
+        actions.extend(found.sudo_actions(want, &cx.places));
+    }
+    let in_force = if keep { found.sudo.in_force() } else { want };
     if actions.is_empty() {
-        return Ok(want);
+        return Ok(in_force);
     }
     if join.is_some() {
         cx.say(&format!(
@@ -1018,8 +1127,10 @@ fn login_and_sudo(cx: &mut Cx, found: &Found) -> Result<bool, StepError> {
             found.login
         ));
     }
-    let words = found.sudo_words(want, &cx.places);
-    say_all(cx, &words);
+    if !keep {
+        let words = found.sudo_words(want, &cx.places);
+        say_all(cx, &words);
+    }
     if !agreed(cx, &actions, "Do this, as root?", true)? {
         if join.is_some() {
             cx.say(&format!(
@@ -1027,10 +1138,10 @@ fn login_and_sudo(cx: &mut Cx, found: &Found) -> Result<bool, StepError> {
                 found.login
             ));
         }
-        if !found.sudo.done(want) {
+        if !keep && !found.sudo.done(want) {
             cx.say("  Not done: the operators' sudo right is as it was.");
         }
-        return Ok(found.sudo.file);
+        return Ok(found.sudo.in_force());
     }
     apply_all(cx, &actions)?;
     if join.is_some() {
@@ -1050,7 +1161,7 @@ fn login_and_sudo(cx: &mut Cx, found: &Found) -> Result<bool, StepError> {
             }
         }
     }
-    Ok(want)
+    Ok(in_force)
 }
 
 fn offer_to_remove_the_old_rule(
@@ -1977,6 +2088,114 @@ mod tests {
         }
     }
 
+    /// A finished host whose sudoers file was changed to `text`.
+    fn another_rule(text: &str) -> World {
+        let mut world = World::finished(true);
+        world.host.with_file("/etc/sudoers.d/tapectl-ops", text);
+        world
+    }
+
+    #[test]
+    fn a_sudoers_file_that_is_not_setups_is_no_right_and_goes_only_after_a_typed_yes() {
+        const WIDER: &str = "%tapectl-ops ALL=(ALL) NOPASSWD: ALL\n";
+        // Comments change nothing; anything else does.
+        let mut world = another_rule(&format!("# setup's\n\n{RULE}"));
+        assert!(matches!(world.state(), StepState::Done(_)));
+        let twice = format!("{RULE}{WIDER}");
+        for text in ["", "# %tapectl-ops\n", WIDER, &twice, "#includedir /x\n"] {
+            let mut world = another_rule(text);
+            assert!(matches!(world.state(), StepState::Todo(_)), "{text:?}");
+            // Enter leaves it.
+            world.input = "\n";
+            world.run().unwrap();
+            assert_eq!(world.changes(), Vec::<String>::new());
+            assert!(world.says("Left as it is: /etc/sudoers.d/tapectl-ops"));
+            // --yes stops, whatever it was given.
+            world.mode = Mode::Yes;
+            world.flags.operator_sudo = Some(true);
+            assert_eq!(
+                world.refused(),
+                HostRefusal::AnotherRule {
+                    file: "/etc/sudoers.d/tapectl-ops".into()
+                }
+            );
+        }
+        // Shown, and replaced after a yes of its own.
+        let mut world = another_rule(WIDER);
+        world.input = "y\n\n";
+        world.run().unwrap();
+        assert_eq!(world.changes(), [CHECK, INSTALL]);
+        assert!(world.says(&format!("    {WIDER}")));
+        // Or removed.
+        let mut world = another_rule(WIDER);
+        world.root(&["rm", "/etc/sudoers.d/tapectl-ops"]);
+        world.flags.operator_sudo = Some(false);
+        world.input = "y\n\n";
+        world.run().unwrap();
+        assert_eq!(
+            world.changes(),
+            [RECORD, "sudo rm /etc/sudoers.d/tapectl-ops"]
+        );
+        // With no record it is no answer, and the older rule is not said to
+        // be replaced by it.
+        let mut world = another_rule("");
+        world.host.remove(Path::new("/etc/default/tapectl"));
+        world.old_rule(OLD);
+        world.input = "y\n\nn\n";
+        world.run().unwrap();
+        assert_eq!(world.changes(), Vec::<String>::new());
+        assert!(world.says("Let them?: yes"));
+        assert!(world.says("Without it, `sudo -u tapectl` asks for a password."));
+        // A dry run shows it too.
+        let mut world = another_rule(WIDER);
+        world.mode = Mode::DryRun;
+        world.run().unwrap();
+        assert!(world.says(&format!("  would:   {WIDER}")));
+    }
+
+    #[test]
+    fn a_no_to_the_config_folders_group_stops_before_a_config_is_in_it() {
+        let mut world = World::finished(true);
+        world
+            .host
+            .with_stat("/etc/tapectl", FileStat::dir(990, 990, 0o755));
+        world.input = "n\n";
+        let err = world.with(|cx| HostStep.run(cx)).unwrap_err();
+        assert!(matches!(
+            err,
+            StepError::Declined { what } if what.contains("could not read it")
+        ));
+        assert_eq!(world.changes(), Vec::<String>::new());
+        // Beside a config, the way out is the config's too.
+        world.state.config = ConfigState::Loaded(Box::<ConfigFacts>::default());
+        let StepState::Done(note) = world.state() else {
+            panic!("not done");
+        };
+        for way_out in [
+            "`sudo chgrp tapectl-ops /etc/tapectl /etc/tapectl/config.toml`",
+            "`sudo chmod 0640 /etc/tapectl/config.toml`",
+        ] {
+            assert!(note.contains(way_out), "{note}");
+        }
+    }
+
+    /// Step 3's advice for an archive that is to move
+    /// (`an_archive_is_never_moved`) makes this folder again.
+    #[test]
+    fn the_packages_state_folder_is_needed_wherever_the_archive_is() {
+        let mut world = World::finished(true);
+        world.state.paths = Some(PathsFacts {
+            state: Some("/data/tapectl".into()),
+            logs: None,
+        });
+        assert!(matches!(world.state(), StepState::Done(_)));
+        world.host.remove(Path::new("/var/lib/tapectl"));
+        assert!(matches!(
+            world.refused(),
+            HostRefusal::PackageIncomplete { missing, .. } if missing == ["/var/lib/tapectl"]
+        ));
+    }
+
     #[test]
     fn a_closed_sudoers_folder_is_looked_at_as_root() {
         let look = [
@@ -1989,6 +2208,9 @@ mod tests {
         ];
         let mut world = World::finished(true);
         world.host.close_dir("/etc/sudoers.d");
+        world
+            .host
+            .script_root_look(&["cat", "/etc/sudoers.d/tapectl-ops"], Output::ok(RULE));
         world
             .host
             .script_root_look(&look, Output::exited(1, "/\n/etc/sudoers.d/tapectl-ops\n"));
