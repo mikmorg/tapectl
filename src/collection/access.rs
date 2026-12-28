@@ -439,4 +439,23 @@ mod tests {
         );
         assert!(!grant.contains("modes stay as they are"), "{grant}");
     }
+
+    /// The operator guide shows this refusal, and a person may copy its lines.
+    #[test]
+    fn the_operator_guide_shows_the_refusal_as_it_is() {
+        let root = Path::new("/media/movies");
+        let access = Access {
+            user: "tapectl".into(),
+            root: root.into(),
+            unit_depth: 1,
+            dotfiles: true,
+            untraversable: Vec::new(),
+            unreadable: vec![root.join("Alien.1979")],
+            unwritable: vec![root.join("Heat.1995")],
+        };
+        let guide = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/operator-guide.md");
+        let guide = std::fs::read_to_string(guide).unwrap();
+        let shown = format!("\nerror: {}\n```", access.grant().unwrap());
+        assert!(guide.contains(&shown), "the guide does not show: {shown}");
+    }
 }
