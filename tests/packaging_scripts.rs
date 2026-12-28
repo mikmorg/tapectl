@@ -481,6 +481,26 @@ fn an_install_is_refused_beside_a_script_made_install() {
     assert_eq!(h.script("preinst", &["install"]).code, 0);
 }
 
+/// The tarball's install is on the host and dpkg does not know it: to dpkg
+/// this is a first install, and every check of an upgrade would be skipped.
+#[test]
+fn the_package_is_refused_over_the_tarballs_install() {
+    let h = Host::installed();
+    h.put("usr/lib/tapectl/VERSION", "2.6.0\n");
+    h.put("usr/lib/tapectl/INSTALLED-FILES", "usr/bin/tapectl\n");
+    let before = h.snapshot();
+    for args in [vec!["install"], vec!["install", "2.6.0", "2.6.1"]] {
+        let r = h.script("preinst", &args);
+        assert_eq!(r.code, 1, "{r:?}");
+        assert!(r.err.contains("2.6.0"), "{r:?}");
+        assert!(r.err.contains("uninstall.sh"), "{r:?}");
+        assert_eq!(r.err.lines().count(), 1, "{r:?}");
+    }
+    assert_eq!(h.snapshot(), before);
+    // The tarball's own upgrade has that file too, and goes on.
+    assert_eq!(h.script("preinst", &["upgrade", "2.6.0", "2.6.1"]).code, 0);
+}
+
 // ---- preinst upgrade ----
 
 #[test]
@@ -988,6 +1008,31 @@ fn the_real_programs_answers_are_understood() {
     let r = h.script("preinst", &["upgrade", "2.6.0", "2.6.1"]);
     assert_eq!(r.code, 1, "{r:?}");
     assert!(r.err.contains("not initialized"), "{r:?}");
+}
+
+/// A setup that stopped between the config and the archive. An empty state
+/// folder is also what an unmounted one looks like, so it refuses; the refusal
+/// names the setup, and the way round when the setup cannot be finished.
+#[test]
+fn a_setup_that_stopped_before_the_archive_is_told_both_ways_on() {
+    let h = Host::installed();
+    std::fs::remove_file(h.root("usr/bin/tapectl")).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_tapectl"), h.root("usr/bin/tapectl")).unwrap();
+    h.put("etc/tapectl/config.toml", "");
+    let word = "etc/tapectl/allow-unread-session";
+    let r = h.script("preinst", &["upgrade", "2.6.0", "2.6.1"]);
+    assert_eq!(r.code, 1, "{r:?}");
+    assert!(r.err.contains("not initialized"), "{r:?}");
+    let (_, after) = r.err.split_once("tapectl setup --system").expect("setup");
+    assert!(after.contains("no archive"), "{r:?}");
+    assert!(after.contains(word), "{r:?}");
+    assert_eq!(r.err.lines().count(), 1, "{r:?}");
+    assert_eq!(h.pending(), None);
+
+    h.put(word, "");
+    let r = h.script("preinst", &["upgrade", "2.6.0", "2.6.1"]);
+    assert_eq!(r.code, 0, "{r:?}");
+    assert!(h.pending().is_some());
 }
 
 // ---- remove and purge ----

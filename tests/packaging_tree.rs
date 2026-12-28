@@ -33,7 +33,7 @@ const TOP: &str = "tapectl-2.5.0-x86_64-linux";
 
 /// Every file of the package but the three kinds one a source file: the man
 /// pages, the release notes and the example answers files. `true`: 0755.
-const FILES: [(&str, bool); 30] = [
+const FILES: [(&str, bool); 31] = [
     ("usr/bin/tapectl", true),
     ("usr/bin/tapectl-op", true),
     ("usr/lib/systemd/system/tapectl-audit.service", false),
@@ -59,6 +59,7 @@ const FILES: [(&str, bool); 30] = [
     ("usr/share/doc/tapectl/configuration.md", false),
     ("usr/share/doc/tapectl/install.md", false),
     ("usr/share/doc/tapectl/keys-and-recovery.md", false),
+    ("usr/share/doc/tapectl/operator-guide.md", false),
     // One of each kind that follows its source folder, so an empty folder
     // cannot pass.
     ("usr/share/man/man1/tapectl.1.gz", false),
@@ -266,6 +267,27 @@ fn the_package_holds_exactly_the_files_of_the_layout_and_all_are_roots() {
     }
 }
 
+/// A file a unit's `Documentation=` names is in the package itself.
+#[test]
+fn the_documentation_of_each_unit_is_in_the_package() {
+    let Some(b) = built() else { return };
+    let units = b.deb_tree().join("usr/lib/systemd/system");
+    let mut seen = 0;
+    for e in std::fs::read_dir(units).unwrap() {
+        let p = e.unwrap().path();
+        let unit = std::fs::read_to_string(&p).unwrap();
+        for doc in unit
+            .lines()
+            .filter_map(|l| l.strip_prefix("Documentation="))
+        {
+            let file = doc.strip_prefix("file:/").expect("a file");
+            assert!(b.deb_tree().join(file).is_file(), "{}: {doc}", p.display());
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 6);
+}
+
 #[test]
 fn the_control_fields_are_the_plans_and_the_compression_is_xz() {
     let Some(b) = built() else { return };
@@ -276,7 +298,7 @@ fn the_control_fields_are_the_plans_and_the_compression_is_xz() {
     assert_eq!(
         field("Depends"),
         "tar, mt-st, sg3-utils, acl, attr, gzip, xz-utils, zstd, lsscsi, sudo | sudo-rs, \
-         systemd, util-linux"
+         systemd, util-linux, passwd"
     );
     assert_eq!(field("Recommends"), "mtx, python3");
     assert_eq!(
@@ -863,6 +885,46 @@ fn a_real_install_wants_root_and_no_dpkg_package() {
     assert_eq!(o.status.code(), Some(1), "{o:?}");
     assert!(text(&o.stderr).contains("with the .deb"), "{o:?}");
     assert!(s.calls().is_empty());
+}
+
+/// uninstall.sh takes off what install.sh put on, and never the settings of an
+/// install that is somebody else's. The maintainer scripts are stand-ins here:
+/// without `--root` the real ones would act on this host.
+#[test]
+fn an_uninstall_leaves_an_install_it_did_not_make() {
+    let Some(b) = built() else { return };
+    let s = Staged::new(b);
+    for script in ["preinst", "postinst", "prerm", "postrm"] {
+        stub::executable(
+            &s.at("new/maintainer").join(script),
+            &format!(
+                "#!/bin/sh\necho \"{script} $*\" >>'{}'\n",
+                s.at("calls").display()
+            ),
+        );
+    }
+    stub::executable(&s.at("bin/id"), "#!/bin/sh\necho 0\n");
+    stub::executable(&s.at("bin/dpkg-query"), "#!/bin/sh\nprintf installed\n");
+    for args in [&["--purge"][..], &[]] {
+        let o = s.run("uninstall.sh", args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}: {o:?}");
+        assert!(text(&o.stderr).contains("apt purge tapectl"), "{o:?}");
+        assert!(s.calls().is_empty(), "{args:?}");
+    }
+
+    // Below a root dpkg is not asked: a program with no record says enough.
+    std::fs::create_dir_all(s.at("root/usr/bin")).unwrap();
+    s.put("root/usr/bin/tapectl", "somebody's");
+    let o = s.staged("uninstall.sh", &["--purge"]);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert!(text(&o.stderr).contains("usr/bin/tapectl"), "{o:?}");
+    assert!(s.calls().is_empty());
+
+    // The purge after an earlier uninstall: no program, no record.
+    std::fs::remove_file(s.at("root/usr/bin/tapectl")).unwrap();
+    let o = s.staged("uninstall.sh", &["--purge"]);
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(s.calls(), ["postrm purge"]);
 }
 
 #[test]

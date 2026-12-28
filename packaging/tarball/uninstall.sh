@@ -36,6 +36,15 @@ if [ "$STAGED" = yes ]; then
 	[ "$ROOT" != / ] || die "--root / is an uninstall without --root"
 else
 	[ "$(id -u)" = 0 ] || die "run it as root: sudo ./uninstall.sh"
+	# The package's install is dpkg's to take off; a purge here would take the
+	# settings from under it.
+	if command -v dpkg-query >/dev/null 2>&1; then
+		# shellcheck disable=SC2016  # dpkg-query's own format, not the shell's
+		case $(dpkg-query -W -f '${db:Status-Status}' tapectl 2>/dev/null) in
+		'' | not-installed | config-files) ;;
+		*) die "the tapectl package is installed on this host, and nothing was removed: apt remove tapectl, or apt purge tapectl" ;;
+		esac
+	fi
 fi
 export TAPECTL_PKG_ROOT="$ROOT"
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -70,5 +79,8 @@ if [ -f "$RECORD" ]; then
 	"$HERE/maintainer/postrm" remove
 elif [ "$PURGE" = no ]; then
 	die "no install.sh has installed tapectl here ($RECORD is not there)"
+elif [ -e "$ROOT/usr/bin/tapectl" ]; then
+	# After an uninstall there is no program, and a purge may still follow.
+	die "$ROOT/usr/bin/tapectl is there and no install.sh put it there ($RECORD is not there), so its settings stay: nothing was removed"
 fi
 [ "$PURGE" = no ] || "$HERE/maintainer/postrm" purge

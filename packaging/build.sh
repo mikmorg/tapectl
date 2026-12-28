@@ -109,7 +109,7 @@ done
 
 # ---- the docs a host needs without a checkout
 DOC=usr/share/doc/tapectl
-for f in install.md keys-and-recovery.md configuration.md; do
+for f in install.md operator-guide.md keys-and-recovery.md configuration.md; do
 	put 0644 "$REPO/docs/$f" "$DOC/$f"
 done
 put 0644 "$REPO/LICENSE" "$DOC/LICENSE"
