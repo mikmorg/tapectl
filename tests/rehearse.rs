@@ -10,7 +10,7 @@
 //! since it asks the host for the account `tapectl`, which a host that runs
 //! the tests has not got; [`OneMoreAccount`] adds it to the real host.
 
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -492,10 +492,22 @@ fn a_home_of_ones_own_never_stands_for_the_system_archive() {
     }
     let world = World::new();
     // A state folder of another account's, as on a real host: this one's own
-    // would make it the service user, which is refused before this.
+    // would make it the service user, which is refused before this, and so
+    // would root's, which leaves it to who owns the config (this account).
+    // A test cannot give a folder away, so it borrows one a Debian has.
+    let Some(state) = ["/var/lib/apt/lists/partial", "/var/cache/man"]
+        .into_iter()
+        .find(|dir| {
+            std::fs::metadata(dir)
+                .is_ok_and(|m| m.uid() != 0 && m.uid() != nix::unistd::geteuid().as_raw())
+        })
+    else {
+        eprintln!("skipped: no folder here belongs to an account other than root and this one");
+        return;
+    };
     std::fs::write(
         world.at("etc/tapectl/config.toml"),
-        "[paths]\nstate = \"/usr\"\n",
+        format!("[paths]\nstate = \"{state}\"\n"),
     )
     .unwrap();
     std::fs::create_dir_all(world.at("me/.tapectl")).unwrap();

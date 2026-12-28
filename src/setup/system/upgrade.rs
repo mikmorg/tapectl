@@ -1986,16 +1986,11 @@ mod tests {
         let mut parsed = 0;
         for call in up.bench.host.calls() {
             if let Call::Service { args } = call {
-                if args[0] != "setup-service" {
-                    crate::cli::remedy_commands::assert_parses(&format!(
-                        "tapectl {}",
-                        args.join(" ")
-                    ));
-                    parsed += 1;
-                }
+                crate::cli::remedy_commands::assert_parses(&format!("tapectl {}", args.join(" ")));
+                parsed += 1;
             }
         }
-        assert_eq!(parsed, 7);
+        assert_eq!(parsed, 13);
     }
 
     /// Root's lines are shown whole, once, before the first of them.

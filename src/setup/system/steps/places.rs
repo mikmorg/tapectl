@@ -673,8 +673,8 @@ enum Seen {
     },
 }
 
-fn probe(cx: &mut Cx, dir: &CheckedPath) -> Result<DirProbe, StepError> {
-    let printed = cx.service_ok(&["setup-service", "probe-dir", dir.as_str()])?;
+pub(super) fn probe(cx: &mut Cx, dir: &str) -> Result<DirProbe, StepError> {
+    let printed = cx.service_ok(&["setup-service", "probe-dir", dir])?;
     serde_json::from_str(&printed)
         .map_err(|e| SetupError::NotTheDocument(NotTheDocument::from(e)).into())
 }
@@ -1045,7 +1045,7 @@ fn look_at_folders(
         .collect();
     let mut probes = Vec::new();
     for (_, dir) in &asked {
-        probes.push(probe(cx, dir)?);
+        probes.push(probe(cx, dir.as_str())?);
     }
     let stopped: Vec<&CheckedPath> = asked
         .iter()
@@ -1344,7 +1344,7 @@ impl Action {
             }
             Action::Recheck(folders) => {
                 for (role, dir) in folders {
-                    let found = match probe(cx, dir)? {
+                    let found = match probe(cx, dir.as_str())? {
                         DirProbe::Writable(_) => continue,
                         DirProbe::NotTraversable { ancestor } => {
                             format!("{} does not let it through", ancestor.display())
@@ -1637,7 +1637,8 @@ fn check_what_the_state_folder_holds(
         return Ok(());
     }
     let asked = [
-        dir.join("config.toml"),
+        // The config of a single-folder home, which is what is looked for.
+        crate::config::TapectlPaths::new(dir.to_path_buf()).config_file,
         dir.join("tapectl.db"),
         dir.join("keys"),
     ];

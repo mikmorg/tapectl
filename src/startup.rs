@@ -46,6 +46,10 @@
 //! which makes the missing folder. `main` knows which command it has;
 //! nothing here reads the command line.
 //!
+//! One pair of flags is refused outright, for every command: `--home DIR`
+//! with a `--config FILE` whose `[paths] state` is another folder names two
+//! archives ([`LayoutRefusal::HomeAndConfigDisagree`]).
+//!
 //! The **system config** is `/etc/tapectl/config.toml`, the config of a
 //! host the package installed. It is a rung of its own at the pointer's
 //! rank and under the pointer's rules: used only when nothing above names a
@@ -537,8 +541,10 @@ pub fn resolve_from_host(
         let mut paths = TapectlPaths::new(home.clone());
         if let Some(config_path) = config_flag {
             // Both given: --home selects the archive, --config selects the
-            // file within it. Unambiguous, so no notice.
+            // file within it. Unambiguous, so no notice, unless the file
+            // says that its archive is somewhere else.
             paths.config_file = PathBuf::from(non_empty_config(config_path)?);
+            refuse_two_named(&paths, source == HomeSource::TapectlHomeEnv)?;
         }
         let mut named = startup(paths, false, source);
         // Root passed `main`'s first refusal because it named the home. A
@@ -706,6 +712,65 @@ fn state_fault(config_file: &Path, state: &Path) -> Option<LayoutRefusal> {
             Some(LayoutRefusal::StateMissing { config_file, state })
         }
         Err(_) => None,
+    }
+}
+
+/// Refuse `--home DIR --config FILE`, or `TAPECTL_HOME` in `--home`'s place
+/// (the plan's section 16), where FILE's `[paths] state` is another
+/// folder than DIR: two archives were named, and acting on either would be a
+/// choice the command did not make. The same folder named twice is one
+/// archive ([`Startup::command_word`] prints such a line). A file whose
+/// `[paths]` cannot be read is [`place`]'s to judge.
+fn refuse_two_named(paths: &TapectlPaths, by_env: bool) -> Result<()> {
+    let Ok(Some(PathsConfig {
+        state: Some(state), ..
+    })) = PathsConfig::peek(&paths.config_file)
+    else {
+        return Ok(());
+    };
+    if same_folder(&paths.home, &state) {
+        return Ok(());
+    }
+    Err(TapectlError::Layout(LayoutRefusal::HomeAndConfigDisagree {
+        home: paths.home.clone(),
+        config_file: paths.config_file.clone(),
+        state,
+        by_env,
+    }))
+}
+
+/// Whether `a` and `b` name one folder: by the folder itself when both are
+/// there, by the path when one is not.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => {
+            let whole = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+            // Compared part by part, so a closing slash is no difference.
+            whole(a).components().eq(whole(b).components())
+        }
+    }
+}
+
+/// What on the command line, or in `TAPECTL_HOME`, names an archive, by the
+/// module's order: for `setup --system`, which works on none but this host's
+/// and must be able to say so where [`resolve`] itself would fail (an older
+/// install's pointer that names a folder gone since is one of the things its
+/// first step removes). [`HomeSource::Default`] when nothing does.
+pub fn named_source(
+    home_flag: Option<&str>,
+    config_flag: Option<&str>,
+    tapectl_home_env: Option<&OsStr>,
+) -> HomeSource {
+    if home_flag.is_some() {
+        HomeSource::HomeFlag
+    } else if tapectl_home_env.is_some_and(|v| !v.is_empty()) {
+        HomeSource::TapectlHomeEnv
+    } else if config_flag.is_some() {
+        HomeSource::ConfigFlag
+    } else {
+        HomeSource::Default
     }
 }
 
@@ -1053,7 +1118,7 @@ fn archive_remains(paths: &TapectlPaths) -> Option<(String, bool)> {
 
 /// Whether the keys folder holds anything; one this account may not list
 /// counts as one that does.
-fn holds_keys(paths: &TapectlPaths) -> bool {
+pub(crate) fn holds_keys(paths: &TapectlPaths) -> bool {
     match std::fs::read_dir(&paths.keys_dir) {
         Ok(mut entries) => entries.next().is_some(),
         Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
@@ -3009,7 +3074,9 @@ mod tests {
     /// A table without `state` leaves the home where the rung put it; the
     /// `--home with --config` row is the one where that is not the config's
     /// own folder, and it shows a `logs` key moving the logs and not the
-    /// archive.
+    /// archive. With a `state` that row names two archives, `--home`'s and
+    /// the file's, and is refused naming both (the plan's section 15; until
+    /// that ruling this test pinned `state` as the winner).
     #[test]
     fn paths_place_the_state_and_the_logs_on_every_rung() {
         // What the config holds: `None` is no file; then whether it has the
@@ -3023,7 +3090,7 @@ mod tests {
             ("only logs", Some((true, false, true))),
             ("state and logs", Some((true, true, true))),
         ];
-        let mut seen = 0;
+        let (mut seen, mut refused) = (0, 0);
         for (variant, config) in variants {
             let tmp = tempfile::tempdir().unwrap();
             let dir = tmp.path();
@@ -3048,6 +3115,23 @@ mod tests {
                         (has_state, has_logs)
                     }
                 };
+                if has_state && rung.home_flag.is_some() && rung.config_flag.is_some() {
+                    match rung.resolve() {
+                        Err(TapectlError::Layout(refusal)) => assert_eq!(
+                            refusal,
+                            LayoutRefusal::HomeAndConfigDisagree {
+                                home: rung.home.clone(),
+                                config_file: rung.config_file.clone(),
+                                state: state.clone(),
+                                by_env: false,
+                            },
+                            "{what}"
+                        ),
+                        other => panic!("{what}: two archives were named: {other:?}"),
+                    }
+                    refused += 1;
+                    continue;
+                }
                 let r = rung
                     .resolve()
                     .unwrap_or_else(|e| panic!("{what}: should resolve: {e}"));
@@ -3096,7 +3180,81 @@ mod tests {
             }
             assert!(!logs.exists(), "{variant}: resolution creates no directory");
         }
-        assert_eq!(seen, 6 * 7 - 1, "every rung met every variant");
+        assert_eq!(refused, 2, "`state` and `state and logs`");
+        assert_eq!(seen + refused, 6 * 7 - 1, "every rung met every variant");
+    }
+
+    /// `--home DIR --config FILE` where the file's `state` is DIR: one
+    /// archive, named twice, by another spelling too, and before the folder
+    /// is there. It is the line [`Startup::command_word`] prints. Any other
+    /// folder is refused, one that is not there included.
+    #[test]
+    fn home_and_a_config_that_agrees_are_one_archive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let config = tmp.path().join("etc.toml");
+        std::fs::write(&config, paths_table(Some(&state), None)).unwrap();
+        let config = config.to_str().unwrap();
+        let resolve = |home: &str| resolve_from(Some(home), Some(config), None, None, None);
+        let plain = state.to_str().unwrap().to_string();
+
+        // Not there yet: the state folder that is missing is what is said.
+        for home in [plain.clone(), format!("{plain}/")] {
+            let r = resolve(&home).unwrap();
+            assert!(
+                matches!(r.layout_fault, Some(LayoutRefusal::StateMissing { .. })),
+                "{home}: {:?}",
+                r.layout_fault
+            );
+        }
+        std::fs::create_dir(&state).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&state, &link).unwrap();
+        for home in [plain.clone(), link.to_str().unwrap().to_string()] {
+            let r = resolve(&home).unwrap();
+            assert_eq!(r.paths.home, state, "{home}");
+            assert_eq!(r.layout_fault, None, "{home}");
+        }
+        assert_eq!(
+            resolve(&plain).unwrap().command_word(),
+            format!("tapectl --home {plain} --config {config}")
+        );
+        for other in [tmp.path().join("gone"), tmp.path().to_path_buf()] {
+            let refused = resolve(other.to_str().unwrap()).unwrap_err();
+            let said = refused.to_string();
+            assert!(
+                matches!(
+                    refused,
+                    TapectlError::Layout(LayoutRefusal::HomeAndConfigDisagree { .. })
+                ),
+                "{said}"
+            );
+            for named in [other.to_str().unwrap(), config, &plain] {
+                assert!(said.contains(named), "{named}: {said}");
+            }
+        }
+    }
+
+    /// What names an archive, by the same order as the resolution, without
+    /// resolving it.
+    #[test]
+    fn the_source_the_command_names_is_known_without_resolving() {
+        let env = OsStr::new("/e");
+        for (home, config, tapectl_home, want) in [
+            (Some("/h"), Some("/c"), Some(env), HomeSource::HomeFlag),
+            (None, Some("/c"), Some(env), HomeSource::TapectlHomeEnv),
+            (None, Some("/c"), None, HomeSource::ConfigFlag),
+            (
+                None,
+                Some("/c"),
+                Some(OsStr::new("")),
+                HomeSource::ConfigFlag,
+            ),
+            (None, None, Some(OsStr::new("")), HomeSource::Default),
+            (None, None, None, HomeSource::Default),
+        ] {
+            assert_eq!(named_source(home, config, tapectl_home), want);
+        }
     }
 
     /// A row of [`a_config_that_cannot_say_where_the_archive_is_is_a_fault`]:
@@ -3250,8 +3408,21 @@ mod tests {
     /// Plan 3.3: a `[paths] state` folder that is missing is "is its
     /// filesystem mounted?", on every rung, and is never created. The paths
     /// are the layout as written, which is what `setup` needs to make it.
+    ///
+    /// `--home` with `--config` names the state folder too here: another
+    /// folder would be a second archive, refused before this is asked
+    /// (`home_and_a_config_that_agrees_are_one_archive`).
     #[test]
     fn a_state_folder_that_is_not_there_is_a_fault_and_is_never_created() {
+        let agreeing = |dir: &Path, state: &Path| {
+            let mut rungs = rungs(dir);
+            for rung in &mut rungs {
+                if rung.home_flag.is_some() && rung.config_flag.is_some() {
+                    rung.home_flag = Some(state.to_str().unwrap().to_string());
+                }
+            }
+            rungs
+        };
         let mut seen = 0;
         for not_a_folder in [false, true] {
             let tmp = tempfile::tempdir().unwrap();
@@ -3262,7 +3433,7 @@ mod tests {
                 std::fs::write(&state, "a file").unwrap();
             }
             let logs = dir.join("log");
-            for rung in rungs(dir) {
+            for rung in agreeing(dir, &state) {
                 let what = format!("{}, not a folder: {not_a_folder}", rung.name);
                 std::fs::create_dir_all(rung.config_file.parent().unwrap()).unwrap();
                 std::fs::write(&rung.config_file, paths_table(Some(&state), Some(&logs))).unwrap();
@@ -3301,7 +3472,7 @@ mod tests {
                 // there. A logs folder that is missing is no fault: it is
                 // the program's to make.
                 std::fs::create_dir_all(&state).unwrap();
-                for rung in rungs(dir) {
+                for rung in agreeing(dir, &state) {
                     let r = rung.resolve().unwrap();
                     assert_eq!(r.layout_fault, None, "{}, mounted", rung.name);
                     assert_eq!(r.paths.home, state, "{}, mounted", rung.name);
@@ -3571,7 +3742,7 @@ mod tests {
             .require_layout()
         };
         for by_env in [false, true] {
-            for (home, file) in [(&other, Some(&*config)), (&fx.path("etc"), None)] {
+            for (home, file) in [(&fx.path("etc"), None)] {
                 let what = format!("env {by_env}, {}", home.display());
                 let said = resolve(by_env, home, file, Some(&sys(0)))
                     .expect_err(&what)
@@ -3588,6 +3759,31 @@ mod tests {
                 // no system config.
                 resolve(by_env, home, file, Some(&sys(fx.operator()))).expect(&what);
                 resolve(by_env, home, file, None).expect(&what);
+            }
+            // With a config of another archive named beside it, two were named:
+            // refused before it is asked who asks, root or not.
+            for euid in [0, fx.operator()] {
+                let flag = other.to_str().filter(|_| !by_env);
+                let env = by_env.then_some(other.as_os_str());
+                let refused = resolve_from_host(
+                    flag,
+                    config.to_str(),
+                    env,
+                    Some(&op),
+                    None,
+                    Some(&sys(euid)),
+                )
+                .unwrap_err();
+                assert!(
+                    matches!(
+                        refused,
+                        TapectlError::Layout(LayoutRefusal::HomeAndConfigDisagree {
+                            by_env: named, ..
+                        }) if named == by_env
+                    ),
+                    "{refused}"
+                );
+                assert_eq!(refused.to_string().contains("env -u TAPECTL_HOME"), by_env);
             }
             for home in [&fx.state(), &link] {
                 resolve(by_env, home, Some(&config), Some(&sys(0))).expect("named on purpose");

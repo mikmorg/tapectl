@@ -232,6 +232,7 @@ exit "$(cat "$S/status.rc")""#,
             // The real program, where a test installs it, sees no real host.
             .env("TAPECTL_HOME_POINTER", d.join("no-pointer"))
             .env("TAPECTL_SYSTEM_CONFIG", d.join("no-system-config"))
+            .env("TAPECTL_SYSTEM_ROOT", d.join("root"))
             .current_dir(d)
             .output()
             .unwrap();
@@ -519,7 +520,7 @@ fn a_clean_upgrade_writes_the_mark_last_and_starts_nothing() {
     let calls = h.calls();
     let config = h.root("etc/tapectl/config.toml");
     let asked = format!(
-        "old-tapectl in / HOME=/var/lib/tapectl: --config {} --json status",
+        "old-tapectl in / HOME=/var/lib/tapectl: --config {} setup-service sessions",
         config.display()
     );
     assert_eq!(
@@ -997,7 +998,8 @@ fn units_changed_by_hand_are_named() {
 }
 
 /// The words the script looks for are the real program's: a change of
-/// `status --json` fails here.
+/// `setup-service sessions` fails here. The question changes nothing, on a
+/// catalog whose schema this program would migrate at any other command.
 #[test]
 fn the_real_programs_answers_are_understood() {
     let h = Host::installed();
@@ -1020,6 +1022,22 @@ fn the_real_programs_answers_are_understood() {
     assert_eq!((r.code, r.err.as_str()), (0, ""), "{r:?}");
 
     let db = h.root("etc/tapectl/tapectl.db");
+    let remove_the_catalog = || {
+        for f in ["tapectl.db", "tapectl.db-wal", "tapectl.db-shm"] {
+            let _ = std::fs::remove_file(h.root("etc/tapectl").join(f));
+        }
+    };
+    remove_the_catalog();
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(include_str!("../src/db/migrations/001_baseline.sql"))
+            .unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+    }
+    let before = std::fs::read(&db).unwrap();
+    let r = h.script("preinst", &["upgrade", "2.6.0", "2.6.1"]);
+    assert_eq!((r.code, r.err.as_str()), (0, ""), "{r:?}");
+    assert!(std::fs::read(&db).unwrap() == before, "a pass changed it");
     {
         let conn = rusqlite::Connection::open(&db).unwrap();
         conn.execute_batch(
@@ -1031,31 +1049,46 @@ fn the_real_programs_answers_are_understood() {
         )
         .unwrap();
     }
+    let before = std::fs::read(&db).unwrap();
     let r = h.script("preinst", &["upgrade", "2.6.0", "2.6.1"]);
     assert_eq!(r.code, 1, "{r:?}");
     assert!(r.err.contains("interrupted on L6-0009."), "{r:?}");
+    assert!(
+        std::fs::read(&db).unwrap() == before,
+        "a refusal changed it"
+    );
 
-    for f in ["tapectl.db", "tapectl.db-wal", "tapectl.db-shm"] {
-        let _ = std::fs::remove_file(h.root("etc/tapectl").join(f));
-    }
+    // The keys are there and the catalog is not: a lost one, not a new host.
+    remove_the_catalog();
     let r = h.script("preinst", &["upgrade", "2.6.0", "2.6.1"]);
     assert_eq!(r.code, 1, "{r:?}");
-    assert!(r.err.contains("not initialized"), "{r:?}");
+    assert!(r.err.contains("keys and no catalog"), "{r:?}");
 }
 
-/// A setup that stopped between the config and the archive. An empty state
-/// folder is also what an unmounted one looks like, so it refuses; the refusal
-/// names the setup, and the way round when the setup cannot be finished.
+/// A setup that stopped between the config and the archive has no session, so
+/// it is upgraded. Without its state folder, which may be on a disk that is not
+/// mounted, it is refused; the refusal names the setup, and the way round when
+/// the setup cannot be finished.
 #[test]
 fn a_setup_that_stopped_before_the_archive_is_told_both_ways_on() {
     let h = Host::installed();
     std::fs::remove_file(h.root("usr/bin/tapectl")).unwrap();
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_tapectl"), h.root("usr/bin/tapectl")).unwrap();
-    h.put("etc/tapectl/config.toml", "");
     let word = "etc/tapectl/allow-unread-session";
+    let state = h.root("srv/state");
+    h.put(
+        "etc/tapectl/config.toml",
+        &format!("[paths]\nstate = {state:?}\n"),
+    );
+    std::fs::create_dir_all(&state).unwrap();
+    let r = h.script("preinst", &["upgrade", "2.6.0", "2.6.1"]);
+    assert_eq!((r.code, r.err.as_str()), (0, ""), "{r:?}");
+    std::fs::remove_file(h.root("etc/tapectl/upgrade-pending")).unwrap();
+
+    std::fs::remove_dir(&state).unwrap();
     let r = h.script("preinst", &["upgrade", "2.6.0", "2.6.1"]);
     assert_eq!(r.code, 1, "{r:?}");
-    assert!(r.err.contains("not initialized"), "{r:?}");
+    assert!(r.err.contains("srv/state"), "{r:?}");
     let (_, after) = r.err.split_once("tapectl setup --system").expect("setup");
     assert!(after.contains("no archive"), "{r:?}");
     assert!(after.contains(word), "{r:?}");

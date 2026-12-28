@@ -73,6 +73,8 @@ fn index_tree() -> HashMap<Vec<String>, Node> {
     let global_flags: HashSet<String> = root
         .get_arguments()
         .filter_map(|a| a.get_long().map(str::to_string))
+        // clap gives every command `--help` when it parses, not before.
+        .chain(["help".to_string()])
         .collect();
 
     let mut out = HashMap::new();
@@ -332,6 +334,12 @@ const ALLOWLIST: &[(&str, &str, &str)] = &[
          \"command\" is the ordinary noun in \"command bodies\", not an attempted \
          `db command` subcommand",
     ),
+    (
+        "src/setup/system/state.rs",
+        "tapectl setup-service",
+        "the error \"what `tapectl setup-service` printed is not the document this program \
+         expects\" — \"printed\" is the sentence's verb, not an action of the hidden command",
+    ),
 ];
 
 fn src_root() -> std::path::PathBuf {
@@ -438,6 +446,7 @@ fn the_scan_flags_a_removed_spelling() {
         "`tapectl drive add` first",
         "see `tapectl status`",
         "`tapectl unit export u --to d`",
+        "`tapectl setup --help` lists the flags",
     ] {
         let mentions = find_mentions(text, &index);
         assert_eq!(mentions.len(), 1, "{text}");

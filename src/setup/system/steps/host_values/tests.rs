@@ -1,5 +1,5 @@
 use super::super::super::host::{Call, Output};
-use super::super::super::state::DriveFacts;
+use super::super::super::service::DirFacts;
 use super::testing::{root_dir, World};
 use super::*;
 use std::path::Path;
@@ -26,8 +26,28 @@ fn after_step_3() -> World {
     world
 }
 
+const WORK: &str = "/srv/acache/tapectl/rehearsal";
+
+/// What the service user finds at `dir`, from now on.
+fn probes(world: &mut World, dir: &str, found: DirProbe) {
+    world.host.script_service(
+        &["setup-service", "probe-dir", dir],
+        Output::ok(found.to_json()),
+    );
+}
+
+fn facts(uid: u32, mode: u32) -> DirFacts {
+    DirFacts {
+        uid,
+        gid: uid,
+        mode,
+        readable: true,
+    }
+}
+
 fn script_home2(world: &mut World) {
     world.file(HOME2);
+    probes(world, WORK, DirProbe::Writable(facts(990, 0o700)));
     world.service_ok(&["config", "set", "staging.jobs", "2"]);
     world.service_ok(&["config", "set", "defaults.verify_interval_days", "180"]);
     world.service_ok(&[
@@ -88,7 +108,7 @@ fn a_fresh_host_gets_every_value_asked_for_after_one_yes() {
         world.mode = mode;
         world.input = input.into();
         world.run(&HostValues).unwrap();
-        assert_eq!(world.commands(), HOME2_COMMANDS);
+        assert_eq!(world.changes(), HOME2_COMMANDS);
         world.every_command_parses();
         let files = world.host.installed();
         assert_eq!(
@@ -123,10 +143,10 @@ fn a_fresh_host_gets_every_value_asked_for_after_one_yes() {
 fn a_finished_host_is_left_as_it_is() {
     for mode in [Mode::Ask, Mode::Yes, Mode::DryRun] {
         let mut world = home2_set();
-        let before = world.commands().len();
+        let before = world.changes().len();
         world.mode = mode;
         assert_eq!(world.done(&HostValues), "the values are as asked");
-        assert_eq!(world.commands().len(), before);
+        assert_eq!(world.changes().len(), before);
     }
 }
 
@@ -143,10 +163,10 @@ fn a_half_done_host_gets_only_what_is_missing() {
     let mut world = home2_set();
     world.config().tar_binary = "tar".into();
     world.host.remove(Path::new(DROPIN));
-    let before = world.commands().len();
+    let before = world.changes().len();
     world.run(&HostValues).unwrap();
     assert_eq!(
-        world.commands()[before..],
+        world.changes()[before..],
         [
             "config set tar.binary /usr/local/bin/tar",
             "install /etc/systemd/system/tapectl-drive-poll.service.d/10-paths.conf",
@@ -160,20 +180,20 @@ fn a_half_done_host_gets_only_what_is_missing() {
 #[test]
 fn a_reload_that_was_not_made_is_made() {
     let mut world = home2_set_reload("yes");
-    let before = world.commands().len();
+    let before = world.changes().len();
     world.mode = Mode::DryRun;
     assert_eq!(world.todo(&HostValues), ["sudo systemctl daemon-reload"]);
-    assert_eq!(world.commands().len(), before);
+    assert_eq!(world.changes().len(), before);
     world.mode = Mode::Ask;
     world.run(&HostValues).unwrap();
-    assert_eq!(world.commands()[before..], ["root systemctl daemon-reload"]);
+    assert_eq!(world.changes()[before..], ["root systemctl daemon-reload"]);
 }
 
 /// No flag gives an empty list, so the refusal names a command that does.
 #[test]
 fn an_empty_list_in_the_answers_file_has_a_way_out_under_yes() {
     let mut world = home2_set();
-    let before = world.commands().len();
+    let before = world.changes().len();
     world.file("contender-process = []\n");
     let err = world.run(&HostValues).unwrap_err();
     let Some(HostValuesRefusal::ReplacesUnasked {
@@ -190,7 +210,7 @@ fn an_empty_list_in_the_answers_file_has_a_way_out_under_yes() {
             .contains(&format!(". Run `{command}` to replace it")),
         "{err}"
     );
-    assert_eq!(world.commands().len(), before);
+    assert_eq!(world.changes().len(), before);
     // `config set` takes it, and the step is then done.
     let edit = crate::config_edit::Edit::Set {
         key: "host_check.contender_processes".into(),
@@ -212,7 +232,7 @@ fn a_no_changes_nothing_and_says_so() {
     script_home2(&mut world);
     world.input = "n\n".into();
     world.run(&HostValues).unwrap();
-    assert!(world.commands().is_empty());
+    assert!(world.changes().is_empty());
     let said = world.said();
     assert!(said.contains("Nothing was changed"), "{said}");
     // Root's lines were shown whole, before the question.
@@ -231,7 +251,7 @@ fn a_no_changes_nothing_and_says_so() {
 #[test]
 fn a_dry_run_says_each_value_and_root_line_and_runs_nothing() {
     let mut world = after_step_3();
-    world.file(HOME2);
+    script_home2(&mut world);
     world.mode = Mode::DryRun;
     assert_eq!(
         world.todo(&HostValues),
@@ -250,7 +270,7 @@ fn a_dry_run_says_each_value_and_root_line_and_runs_nothing() {
             "sudo systemctl daemon-reload",
         ]
     );
-    assert!(world.commands().is_empty());
+    assert!(world.changes().is_empty());
 }
 
 #[test]
@@ -277,7 +297,7 @@ fn a_missing_drop_in_folder_is_made_first() {
     world.mode = Mode::Yes;
     world.run(&HostValues).unwrap();
     assert_eq!(
-        world.commands(),
+        world.changes(),
         [
             "install /etc/default/tapectl",
             &format!("root install -d -m 0755 -o root -g root {DROPIN_DIR}"),
@@ -296,7 +316,7 @@ fn a_value_the_host_has_is_named_and_asked_about_before_it_is_replaced() {
         world.service_ok(&["config", "set", "staging.jobs", "4"]);
     };
     let mut world = home2_set();
-    let before = world.commands().len();
+    let before = world.changes().len();
     other(&mut world);
     world.mode = Mode::Ask;
     world.input = "y\n".into();
@@ -310,12 +330,12 @@ fn a_value_the_host_has_is_named_and_asked_about_before_it_is_replaced() {
     assert_eq!(said.matches("Change the values named above").count(), 1);
     // The poll's drop-in has the right priority: it is not written again.
     assert_eq!(
-        world.commands()[before..],
+        world.changes()[before..],
         ["config set staging.jobs 4", "install /etc/default/tapectl"]
     );
 
     let mut world = home2_set();
-    let before = world.commands().len();
+    let before = world.changes().len();
     other(&mut world);
     let err = world.run(&HostValues).unwrap_err();
     let Some(HostValuesRefusal::ReplacesUnasked { changes, flags, .. }) = err.refusal() else {
@@ -329,19 +349,19 @@ fn a_value_the_host_has_is_named_and_asked_about_before_it_is_replaced() {
         ]
     );
     assert_eq!(flags, &["--staging-jobs 4", "--backup-keep 7"]);
-    assert_eq!(world.commands().len(), before);
+    assert_eq!(world.changes().len(), before);
 
     // The way out works.
     world.flags.staging_jobs = Some(4);
     world.flags.backup_keep = Some(7);
     world.run(&HostValues).unwrap();
-    assert_eq!(world.commands().len(), before + 2);
+    assert_eq!(world.changes().len(), before + 2);
 }
 
 #[test]
 fn turning_the_raise_off_and_on_moves_the_file_and_the_drop_in_together() {
     let mut world = home2_set();
-    let before = world.commands().len();
+    let before = world.changes().len();
     world.file("");
     world.flags.tape_nice = Some("".into());
     world.run(&HostValues).unwrap();
@@ -350,7 +370,7 @@ fn turning_the_raise_off_and_on_moves_the_file_and_the_drop_in_together() {
         "install /etc/systemd/system/tapectl-drive-poll.service.d/10-paths.conf",
         "root systemctl daemon-reload",
     ];
-    assert_eq!(world.commands()[before..], files);
+    assert_eq!(world.changes()[before..], files);
     let defaults = &world.host.installed()[Path::new("/etc/default/tapectl")].content;
     // The ionice arguments stay for when it is turned on again.
     assert!(defaults.contains("TAPECTL_TAPE_NICE=\n"), "{defaults}");
@@ -368,7 +388,7 @@ fn turning_the_raise_off_and_on_moves_the_file_and_the_drop_in_together() {
 
     world.flags.tape_nice = Some("-5".into());
     world.run(&HostValues).unwrap();
-    assert_eq!(world.commands()[before + 3..], files);
+    assert_eq!(world.changes()[before + 3..], files);
     assert!(world.host.installed()[Path::new(DROPIN)]
         .content
         .contains("Nice=-5\nIOSchedulingClass=best-effort\nIOSchedulingPriority=0\n"));
@@ -398,93 +418,6 @@ fn the_drop_in_keeps_the_folders_the_host_has() {
     assert!(!dropin.contains("/srv/other"), "{dropin}");
 }
 
-fn drive(name: &str, device: &str, bytes: Option<&str>) -> DriveFacts {
-    DriveFacts {
-        name: name.into(),
-        device: device.into(),
-        generation: "LTO-6".into(),
-        post_warning_bytes: bytes.map(str::to_string),
-    }
-}
-
-/// The guarantees ledger's G28 (ADR-0012 item 200).
-#[test]
-fn a_drive_without_post_warning_bytes_is_said_once_and_nothing_is_set() {
-    let mut world = home2_set();
-    world.config().drives = vec![drive("lto6", "/dev/nst0", None)];
-    let before = world.commands().len();
-    let note = world.done(&HostValues);
-    assert_eq!(note.matches("has no post_warning_bytes").count(), 1);
-    assert_eq!(world.commands().len(), before);
-}
-
-#[test]
-fn post_warning_bytes_is_set_once_and_never_replaced() {
-    let set = [
-        "config",
-        "set",
-        "backends.lto[lto6].post_warning_bytes",
-        "99008M",
-    ];
-    let mut world = home2_set();
-    world.config().drives = vec![drive("lto6", "/dev/nst0", None)];
-    world.file(&format!("{HOME2}post-warning-bytes = \"99008M\"\n"));
-    world.service_ok(&set);
-    let before = world.commands().len();
-    world.run(&HostValues).unwrap();
-    assert_eq!(
-        world.commands()[before..],
-        ["config set 'backends.lto[lto6].post_warning_bytes' 99008M"]
-    );
-    world.every_command_parses();
-
-    // The same number in another spelling is the same.
-    world.config().drives = vec![drive("lto6", "/dev/nst0", Some("99008000000"))];
-    world.done(&HostValues);
-
-    world.config().drives = vec![drive("lto6", "/dev/nst0", Some("50G"))];
-    world.flags.post_warning_bytes = Some("99008M".into());
-    let err = world.state_of(&HostValues).unwrap_err();
-    assert!(
-        matches!(
-            err.refusal(),
-            Some(HostValuesRefusal::DriveHasAnother { has, asked, .. })
-                if has == "50G" && asked == "99008M"
-        ),
-        "{err}"
-    );
-}
-
-#[test]
-fn with_two_drives_the_value_goes_to_the_one_named() {
-    let mut world = home2_set();
-    world.config().drives = vec![
-        drive("a", "/dev/tape/by-id/a-nst", None),
-        drive("b", "/dev/tape/by-id/b-nst", None),
-    ];
-    world.flags.post_warning_bytes = Some("99008M".into());
-    let err = world.state_of(&HostValues).unwrap_err();
-    assert!(
-        matches!(err.refusal(), Some(HostValuesRefusal::WhichDrive { devices }) if devices.len() == 2)
-    );
-    // A drive that is not there is never taken for one that is.
-    world.config().drives.pop();
-    world.flags.device = Some("/dev/tape/by-id/b-nst".into());
-    let err = world.state_of(&HostValues).unwrap_err();
-    assert!(
-        matches!(err.refusal(), Some(HostValuesRefusal::WhichDrive { devices }) if devices.len() == 1)
-    );
-    world
-        .config()
-        .drives
-        .push(drive("b", "/dev/tape/by-id/b-nst", None));
-    world.mode = Mode::DryRun;
-    assert_eq!(
-        world.todo(&HostValues),
-        ["set backends.lto[b].post_warning_bytes = 99008M"]
-    );
-}
-
 #[test]
 fn a_config_value_tapectl_refuses_stops_the_step() {
     let mut world = after_step_3();
@@ -496,7 +429,7 @@ fn a_config_value_tapectl_refuses_stops_the_step() {
     );
     let err = world.run(&HostValues).unwrap_err();
     assert!(matches!(err, StepError::CommandFailed { status: 2, .. }));
-    assert_eq!(world.commands().len(), 1);
+    assert_eq!(world.changes().len(), 1);
 }
 
 #[test]
@@ -504,7 +437,7 @@ fn without_a_config_there_is_nothing_to_set_a_value_in() {
     let mut world = World::bare();
     let err = world.run(&HostValues).unwrap_err();
     assert!(matches!(err.refusal(), Some(HostValuesRefusal::NoConfig)));
-    assert!(world.commands().is_empty());
+    assert!(world.changes().is_empty());
 }
 
 /// Each key and value is one `config set` takes, and the config then says it.
@@ -523,7 +456,9 @@ fn config_set_takes_every_key_and_value_as_they_are_given() {
         .calls()
         .iter()
         .filter_map(|call| match call {
-            Call::Service { args } => Some((args[2].clone(), args[3].clone())),
+            Call::Service { args } if args[0] == "config" => {
+                Some((args[2].clone(), args[3].clone()))
+            }
             _ => None,
         })
         .collect();
@@ -545,4 +480,56 @@ fn config_set_takes_every_key_and_value_as_they_are_given() {
     assert_eq!(config.host_check().contender_processes, ["cargo", "java"]);
     assert_eq!(config.tar.binary, "/usr/local/bin/tar");
     assert_eq!(config.defaults.copies_at["home2-rack"], 1);
+}
+
+/// home2's: the folder above is root's, so the service user cannot make it.
+#[test]
+fn the_rehearsals_folder_is_made_once_where_the_service_user_could_not() {
+    let missing = |first: &str| DirProbe::Missing {
+        first_missing: first.into(),
+    };
+    let host = || {
+        let mut world = home2_set();
+        world.root_ok(&["mkdir", "-m", "0700", WORK]);
+        world.root_ok(&["chown", "tapectl:tapectl", WORK]);
+        world.mode = Mode::Ask;
+        world
+            .host
+            .forget_service(&["setup-service", "probe-dir", WORK]);
+        probes(&mut world, WORK, missing(WORK));
+        world
+    };
+    let above = "/srv/acache/tapectl";
+    let made = [
+        "root mkdir -m 0700 /srv/acache/tapectl/rehearsal",
+        "root chown tapectl:tapectl /srv/acache/tapectl/rehearsal",
+    ];
+
+    let mut world = host();
+    probes(&mut world, above, DirProbe::ReadOnly(facts(0, 0o755)));
+    assert_eq!(
+        world.todo(&HostValues),
+        made.map(|line| line.replacen("root", "sudo", 1))
+    );
+    let before = world.changes().len();
+    world.input = "n\n".into();
+    world.run(&HostValues).unwrap();
+    assert_eq!(world.changes().len(), before, "a no makes nothing");
+    world.input = "y\n".into();
+    world.run(&HostValues).unwrap();
+    assert_eq!(world.changes()[before..], made);
+
+    // It can make its own there, as in the default place.
+    let mut world = host();
+    probes(&mut world, above, DirProbe::Writable(facts(990, 0o700)));
+    assert_eq!(world.done(&HostValues), "the values are as asked");
+
+    // Never a folder above it: that one may be another filesystem's.
+    let mut world = host();
+    world
+        .host
+        .forget_service(&["setup-service", "probe-dir", WORK]);
+    probes(&mut world, WORK, missing(above));
+    let note = world.done(&HostValues);
+    assert!(note.contains("/srv/acache/tapectl is not there"), "{note}");
 }

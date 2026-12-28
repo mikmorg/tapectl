@@ -15,14 +15,14 @@
 //! Three places hold them, each written its own way:
 //!
 //! - `config.toml`: `config set`, as the service user, for a value a flag or
-//!   the answers file gave and the config does not have. The drive's
-//!   `post_warning_bytes` is one, by the drive's own key. It is set when the
-//!   drive has none and never replaced (the guarantees ledger's G28; ADR-0012
-//!   item 200).
+//!   the answers file gave and the config does not have. (The drive's
+//!   `post_warning_bytes` is step 4's.)
 //! - `/etc/default/tapectl`: the priority pair, `TAPECTL_BACKUP_KEEP` and
 //!   `TAPECTL_REHEARSE_WORK` (plan section 15), as root.
 //! - the drive poll's drop-in, whose priority systemd cannot read from that
 //!   file: written again when its priority is not the host's.
+//!
+//! The rehearsal's folder is made here too, where only root can make it.
 //!
 //! A value the host already has is named with the new one and asked about
 //! before it is replaced; under `--yes` only the command line may replace one
@@ -31,9 +31,11 @@
 use super::super::answers::{defaults_value, Answer, Source};
 use super::super::host_files::{defaults_with, unit_dropin, PollPriority};
 use super::super::places::Unit;
-use super::super::state::{ConfigFacts, DriveFacts};
-use super::super::values::{CheckedPath, Size, TapePriority};
+use super::super::service::DirProbe;
+use super::super::state::ConfigFacts;
+use super::super::values::{CheckedPath, TapePriority};
 use super::super::ServiceSide;
+use super::places::probe;
 use super::{Cx, Step, StepError, StepState};
 use crate::config::{DefaultsConfig, HostCheckConfig, StagingConfig, TarConfig};
 use crate::setup::Mode;
@@ -75,35 +77,6 @@ pub enum HostValuesRefusal {
         flags: Vec<String>,
         /// The commands for a value no flag can give.
         commands: Vec<String>,
-    },
-
-    /// The drive has another `post_warning_bytes`.
-    #[error(
-        "the drive {drive} has post_warning_bytes = {has}, and {asked} was asked for: setup \
-         never replaces a measured value. To keep it, give {has} in place of {asked}; to \
-         replace it, run `tapectl-op config set 'backends.lto[{drive}].post_warning_bytes' \
-         {asked}` and then this again"
-    )]
-    DriveHasAnother {
-        /// The drive's name.
-        drive: String,
-        /// What it has.
-        has: String,
-        /// What was asked for.
-        asked: String,
-    },
-
-    /// `post_warning_bytes` was given, and which drive it is for is not told
-    /// by the drives there are and `--device`.
-    #[error(
-        "--post-warning-bytes is one drive's own measure, and this host has {}: say which with \
-         --device PATH, one of {}",
-        crate::render::plural(devices.len() as i64, "drive", "drives"),
-        devices.join(", ")
-    )]
-    WhichDrive {
-        /// The drives' nodes, as configured.
-        devices: Vec<String>,
     },
 }
 
@@ -181,13 +154,18 @@ struct Plan {
     /// Whether systemd has to read the drop-in again: it changes, or a run
     /// stopped after it was put in place.
     reload: bool,
+    /// The rehearsal's folder, when it is to be made for the service user.
+    work: Option<String>,
     /// What the person is told, once.
     notes: Vec<String>,
 }
 
 impl Plan {
     fn is_done(&self) -> bool {
-        self.config.is_empty() && self.defaults_text.is_none() && !self.reload
+        self.config.is_empty()
+            && self.defaults_text.is_none()
+            && !self.reload
+            && self.work.is_none()
     }
 
     fn changes(&self) -> impl Iterator<Item = &Change> {
@@ -214,9 +192,16 @@ impl Plan {
         if self.reload {
             lines.push(cx.host.root_line(&DAEMON_RELOAD));
         }
+        if let Some(work) = &self.work {
+            lines.push(cx.host.root_line(&["mkdir", "-m", "0700", work]));
+            lines.push(cx.host.root_line(&["chown", WORK_OWNER, work]));
+        }
         lines
     }
 }
+
+/// Who owns the rehearsal's folder.
+const WORK_OWNER: &str = "tapectl:tapectl";
 
 const DAEMON_RELOAD: [&str; 2] = ["systemctl", "daemon-reload"];
 
@@ -320,76 +305,6 @@ fn config_changes(cx: &Cx, has: &ConfigFacts) -> Vec<Change> {
         );
     }
     changes
-}
-
-/// The drive a `post_warning_bytes` is for: the one `--device` names, or
-/// without it the only one. Never another than the one named: the value is
-/// that drive's own measure. In a dry run step 4 has not added it yet.
-fn the_drive<'a>(
-    cx: &Cx,
-    drives: &'a [DriveFacts],
-) -> Result<Option<&'a DriveFacts>, HostValuesRefusal> {
-    if let Some(device) = &cx.answers.device {
-        let named = drives.iter().find(|d| d.device == device.value.as_str());
-        if named.is_some() || drives.is_empty() || cx.mode == Mode::DryRun {
-            return Ok(named);
-        }
-        return Err(HostValuesRefusal::WhichDrive {
-            devices: drives.iter().map(|d| d.device.clone()).collect(),
-        });
-    }
-    match drives {
-        [] => Ok(None),
-        [one] => Ok(Some(one)),
-        several => Err(HostValuesRefusal::WhichDrive {
-            devices: several.iter().map(|d| d.device.clone()).collect(),
-        }),
-    }
-}
-
-/// `post_warning_bytes` (G28): set when it was given and the drive has none,
-/// never replaced, and what a drive without it loses said once.
-fn drive_change(cx: &Cx, has: &ConfigFacts, plan: &mut Plan) -> Result<(), StepError> {
-    let Some(asked) = &cx.answers.post_warning_bytes else {
-        for drive in has.drives.iter().filter(|d| d.post_warning_bytes.is_none()) {
-            plan.notes.push(format!(
-                "the drive {} has no post_warning_bytes, so a write stops at its fill ceiling \
-                 and does not use the room past the drive's early warning; once that is \
-                 measured (docs/lto-profiling.md), give it with --post-warning-bytes",
-                drive.name
-            ));
-        }
-        return Ok(());
-    };
-    let Some(drive) = the_drive(cx, &has.drives).map_err(StepError::refused)? else {
-        plan.notes.push(format!(
-            "post_warning_bytes = {} waits for its drive, which is not configured yet",
-            asked.value
-        ));
-        return Ok(());
-    };
-    match &drive.post_warning_bytes {
-        None => plan.config.push(Change {
-            key: format!("backends.lto[{}].post_warning_bytes", drive.name),
-            old: String::new(),
-            new: asked.value.to_string(),
-            source: asked.source,
-            way: Way::Flag(format!("--post-warning-bytes {}", asked.value)),
-            replaces: false,
-        }),
-        Some(has) => {
-            let same = Size::new("post_warning_bytes", has)
-                .is_ok_and(|has| has.bytes() == asked.value.bytes());
-            if !same {
-                return Err(StepError::refused(HostValuesRefusal::DriveHasAnother {
-                    drive: drive.name.clone(),
-                    has: has.clone(),
-                    asked: asked.value.to_string(),
-                }));
-            }
-        }
-    }
-    Ok(())
 }
 
 /// The keys of the defaults file to be given a value: each with the value,
@@ -525,6 +440,34 @@ fn dropin_change(cx: &mut Cx, defaults: &str, plan: &mut Plan) -> Result<(), Ste
     Ok(())
 }
 
+/// The rehearsal's folder (plan section 8), made here only where the service
+/// user could not make it: `tapectl rehearse` makes it otherwise, as in the
+/// default place, whose parent is that user's. Root makes the one folder and
+/// none above it, and one that is there is never given to another owner.
+fn rehearse_work_change(cx: &mut Cx, plan: &mut Plan) -> Result<(), StepError> {
+    let work = &cx.answers.rehearse_work;
+    if cx.service_side != ServiceSide::Ready || work.source == Source::Default {
+        return Ok(());
+    }
+    let work = work.value.clone();
+    let DirProbe::Missing { first_missing } = probe(cx, work.as_str())? else {
+        return Ok(());
+    };
+    let parent = work.as_path().parent().unwrap_or(work.as_path());
+    if first_missing != work.as_path() {
+        plan.notes.push(format!(
+            "the rehearsal's folder {work} cannot be made: {} is not there. Is its filesystem \
+             mounted?",
+            first_missing.display()
+        ));
+        return Ok(());
+    }
+    if !matches!(probe(cx, &parent.to_string_lossy())?, DirProbe::Writable(_)) {
+        plan.work = Some(work.to_string());
+    }
+    Ok(())
+}
+
 /// What is not as asked, from the archive's state and the host. Nothing is
 /// changed for it.
 fn plan(cx: &mut Cx) -> Result<Plan, StepError> {
@@ -532,9 +475,6 @@ fn plan(cx: &mut Cx) -> Result<Plan, StepError> {
     let program = program_defaults();
     let has = cx.state.config.facts().unwrap_or(&program);
     plan.config = config_changes(cx, has);
-    if cx.service_side == ServiceSide::Ready {
-        drive_change(cx, has, &mut plan)?;
-    }
 
     // Read again, not from the run's start: step 3 may have written it.
     let current = cx.host.read(&cx.places.defaults_file());
@@ -562,6 +502,7 @@ fn plan(cx: &mut Cx) -> Result<Plan, StepError> {
         plan.defaults_text = Some(text.clone());
     }
     dropin_change(cx, &text, &mut plan)?;
+    rehearse_work_change(cx, &mut plan)?;
     Ok(plan)
 }
 
@@ -664,6 +605,11 @@ impl Step for HostValues {
         }
         if plan.reload {
             cx.root_ok(&DAEMON_RELOAD, "systemd reads the drop-in")?;
+        }
+        if let Some(work) = &plan.work {
+            // Without -p: this one folder, where the one above it still is.
+            cx.root_ok(&["mkdir", "-m", "0700", work], "the rehearsal's folder")?;
+            cx.root_ok(&["chown", WORK_OWNER, work], "it is the service user's")?;
         }
         cx.say("  The values are set.");
         for note in &plan.notes {

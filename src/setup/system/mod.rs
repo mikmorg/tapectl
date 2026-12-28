@@ -86,23 +86,9 @@ pub enum StepState {
     Todo(Vec<String>),
 }
 
-impl StepState {
-    /// The state of a step no one has built.
-    pub fn not_built() -> StepState {
-        StepState::Todo(vec!["not built yet".to_string()])
-    }
-}
-
 /// Why a step stopped.
 #[derive(Debug, thiserror::Error)]
 pub enum StepError {
-    /// The step has no body yet.
-    #[error("the step `{step}` is not built yet")]
-    NotBuilt {
-        /// Its name.
-        step: &'static str,
-    },
-
     /// A command could not be run (sudo needs a password under `--yes`).
     #[error(transparent)]
     Host(#[from] HostError),
@@ -539,7 +525,9 @@ pub struct Invocation<'a> {
 /// 3. Read the archive's state; a config that does not load stops the run.
 /// 4. Settle the answers: `--through`, the recorded-answers rule, the file,
 ///    [`Resolved::resolve`], the escrow key.
-/// 5. Run the steps ([`drive`]).
+/// 5. Ask about an escrow secret an earlier run showed, and refuse `--yes`
+///    with no word about the escrow identity
+///    ([`steps::keys::before_the_steps`]); then run the steps ([`drive`]).
 /// 6. Hand `setup.log` the transcript, whether the run went well or not.
 ///
 /// A dry run does 1, 3, 4 and 5 and writes no log. `host` and this share
@@ -613,6 +601,7 @@ fn run_these(
             if upgrade::finish(steps, &mut cx)? {
                 return Ok(());
             }
+            steps::keys::before_the_steps(steps, &mut cx, through.as_deref())?;
             drive(steps, &mut cx, through.as_deref())
         },
     );

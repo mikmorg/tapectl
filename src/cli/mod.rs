@@ -298,6 +298,21 @@ pub fn command() -> clap::Command {
         .mut_subcommands(|sub| hide_global_options(split_rare(sub)))
 }
 
+/// The command line the completion scripts are made from: [`Cli`] without
+/// its hidden commands, which clap_complete would offer.
+pub fn completions_command() -> clap::Command {
+    use clap::CommandFactory;
+    let full = Cli::command();
+    clap::Command::new("tapectl")
+        .version(crate::build_info::VERSION)
+        .args(full.get_arguments().cloned())
+        .subcommands(
+            full.get_subcommands()
+                .filter(|sub| !sub.is_hide_set())
+                .cloned(),
+        )
+}
+
 /// The global options are listed once, in `tapectl --help` (UX-16, ADR-0012
 /// item 339): below the top they are hidden from the help, and parse as
 /// before. The man pages and the CLI reference are generated from [`Cli`]
@@ -467,9 +482,8 @@ fn split_rare(group: clap::Command) -> clap::Command {
 pub enum Commands {
     /// Set up tapectl for one drive on your own account, step by step
     ///
-    /// For one person with one tape drive on their own Linux account (a host
-    /// with a service user is set up by scripts/first-run.sh instead). Each
-    /// step says what it is about to do, then what it did: the home
+    /// For one person with one tape drive on their own Linux account; with
+    /// --system, for a host with a service user, below. Each step says what it is about to do, then what it did: the home
     /// (~/.tapectl unless --home names another; a config.toml already there
     /// is kept, never replaced); a staging directory; the
     /// drive, found under /dev/tape/by-id/ with its generation read from its
@@ -489,8 +503,23 @@ pub enum Commands {
     /// question that has none, naming its flag; --dry-run says what each step
     /// would do and changes nothing. Without a terminal, setup needs --yes or
     /// --dry-run.
+    ///
+    /// --system sets up this host's one system archive instead, on a host the
+    /// tapectl package is installed on: its config is
+    /// /etc/tapectl/config.toml, the service user `tapectl` owns it, and the
+    /// members of the group `tapectl-ops` use it through `tapectl-op`. Run it
+    /// as yourself, never as root: it shows each command root has to run,
+    /// asks, and runs it with sudo. --answers FILE answers the questions from
+    /// a file, and a flag given beside it wins.
     #[command(after_long_help = setup::SETUP_AFTER_LONG_HELP)]
-    Setup(setup::SetupArgs),
+    Setup(Box<setup::SetupArgs>),
+
+    /// The service user's half of `setup --system`: not for a person to type
+    #[command(hide = true)]
+    SetupService {
+        #[command(subcommand)]
+        action: setup::ServiceAction,
+    },
 
     /// Prove this build on a test cartridge, which it ERASES
     ///
@@ -699,6 +728,14 @@ pub enum Commands {
     /// full readback, or past the verify_interval_days of a unit on them),
     /// and at most three next commands: an interrupted write to resume,
     /// pending units, staged or under-copied units, a volume to verify.
+    ///
+    /// Under the home it says what `setup` or an upgrade left to finish: an
+    /// upgrade by package that is not finished, an escrow secret no one has
+    /// said is on paper, and, on a host with the system config, a build that
+    /// has not passed `tapectl rehearse` there. In JSON these are
+    /// `upgrade_pending` (`null`, or its `from` and `to`),
+    /// `escrow_not_confirmed` and `rehearsed`, each `null` where it is not
+    /// known or does not apply.
     ///
     /// An account in the home's `[ops] group` reads the session logs but not
     /// the catalog: it is shown the home and the sessions, and is told that
@@ -1289,11 +1326,12 @@ mod tests {
 
     /// `tapectl completions SHELL`'s script, as `main` generates it.
     fn completion_script(shell: clap_complete::Shell) -> String {
+        script_of(shell, completions_command())
+    }
+
+    fn script_of(shell: clap_complete::Shell, mut cmd: clap::Command) -> String {
         let mut script = Vec::new();
-        {
-            use clap::CommandFactory;
-            clap_complete::generate(shell, &mut Cli::command(), "tapectl", &mut script);
-        }
+        clap_complete::generate(shell, &mut cmd, "tapectl", &mut script);
         String::from_utf8(script).unwrap()
     }
 
@@ -1358,12 +1396,35 @@ mod tests {
         }
     }
 
-    /// No command of the tree is hidden (1.x's stubs of removed spellings
-    /// are gone, ADR-0012 item 258(d)), and completion offers the live
-    /// commands in every shell.
+    /// 2.6.0 T3.4: a command that prints the escrow secret opens no session
+    /// log, so there is none its tracing could be copied to.
     #[test]
-    fn completions_offer_the_live_commands_and_nothing_is_hidden() {
-        assert_eq!(hidden_paths(), Vec::<Vec<String>>::new());
+    fn a_command_that_shows_the_escrow_secret_has_no_session_log() {
+        let name = |args: &[&str]| {
+            let args = std::iter::once("tapectl").chain(args.iter().copied());
+            progress_session_name(&Cli::try_parse_from(args).unwrap().command)
+        };
+        for args in [
+            &["init"][..],
+            &["key", "generate", "--escrow"],
+            &["setup"],
+            &["setup", "--system"],
+        ] {
+            assert_eq!(name(args), None, "{args:?}");
+        }
+        assert_eq!(
+            name(&["stage", "create", "photos"]).as_deref(),
+            Some("stage create photos")
+        );
+    }
+
+    /// One command of the tree is hidden, `setup --system`'s own half
+    /// (2.6.0, plan 5.1; 1.x's stubs of removed spellings are gone, ADR-0012
+    /// item 258(d)), and completion offers the live commands in every shell
+    /// and never that one.
+    #[test]
+    fn completions_offer_the_live_commands_and_not_the_hidden_one() {
+        assert_eq!(hidden_paths(), [["setup-service"]]);
         let live: &[&[&str]] = &[
             &["drive"],
             &["status"],
@@ -1383,6 +1444,10 @@ mod tests {
             for path in live {
                 assert!(offers(shell, &script, path), "{shell} lacks {path:?}");
             }
+            assert!(!script.contains("setup-service"), "{shell}");
+            // The control: from the whole tree it would be offered.
+            let whole = script_of(shell, <Cli as clap::CommandFactory>::command());
+            assert!(offers(shell, &whole, &["setup-service"]), "{shell}");
         }
     }
 

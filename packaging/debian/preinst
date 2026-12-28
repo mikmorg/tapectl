@@ -122,6 +122,9 @@ refuse_while_running() {
 # does not hold the list refuses, unless root has said to go on without one. A
 # program that cannot open the catalog is what a rollback or a fixed release is
 # installed for. No word gets past a session that is known to be open.
+#
+# `setup-service sessions` and never `status`: this may still refuse, and
+# `status` opens the catalog as every command does, which can change its schema.
 refuse_an_interrupted_session() {
 	program=$ROOT/usr/bin/tapectl
 	config=$ETC/config.toml
@@ -135,7 +138,7 @@ refuse_an_interrupted_session() {
 		unset TAPECTL_HOME
 		HOME=/var/lib/tapectl
 		export HOME
-		runuser -u tapectl -- "$program" --config "$config" --json status 2>"$errors"
+		runuser -u tapectl -- "$program" --config "$config" setup-service sessions 2>"$errors"
 	) || rc=$?
 	said=$(tr '\n' ' ' <"$errors" | cut -c 1-300)
 	rm -f "$errors"
@@ -151,7 +154,7 @@ refuse_an_interrupted_session() {
 	esac
 	why=$(printf '%s' "$answer" | tr '\n' ' ' | sed -n 's/.*[{,][[:space:]]*"error"[[:space:]]*:[[:space:]]*"\(\([^"\\]\|\\.\)*\)".*/\1/p' | cut -c 1-300)
 	[ "$rc" != 75 ] || refuse "the catalog is busy, so the installed $OLD could not say whether a write session is interrupted (${why:-$said}). Another tapectl holds it: install again when it is done"
-	why="the installed $OLD could not say whether a write session is interrupted (status --json, exit $rc: ${why:-${said:-it printed no list of them}})"
+	why="the installed $OLD could not say whether a write session is interrupted (setup-service sessions, exit $rc: ${why:-${said:-it printed no list of them}})"
 	# A downgrade got here on root's word for it.
 	word=$UNREAD
 	if older "$NEW" "$OLD"; then word=$ALLOW; fi
@@ -159,8 +162,9 @@ refuse_an_interrupted_session() {
 		echo "tapectl: $why. Going on without an answer, because root made $word" >&2
 		return 0
 	fi
-	# "No archive yet" is not told apart from an unmounted state folder, whose
-	# mount point may be as empty and as much the service user's. Root knows.
+	# An archive not made yet is an empty list, where the state folder is there
+	# and the service user's. One that is missing may be on a disk that is not
+	# mounted. Root knows.
 	refuse "$why. Put that right, then install again. If no session is open and only another version can put it right: sudo touch $word, then install again. If the setup of this host stopped before it made the archive, finish it first: tapectl setup --system. If $OLD cannot finish it, and no archive was ever made here (a state folder that is only not mounted looks the same), make $word as above"
 }
 

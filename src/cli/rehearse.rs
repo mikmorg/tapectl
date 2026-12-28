@@ -68,7 +68,7 @@ pub struct RehearseArgs {
 /// `setup-service` takes this as one of its subcommands and hands
 /// [`ServiceCommand::action`] to
 /// [`crate::setup::system::service::rehearse`].
-#[derive(Subcommand, Debug, Clone)]
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum ServiceCommand {
     /// Check that the suite, the programs it needs and its folder can be used
     Check {

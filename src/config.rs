@@ -276,6 +276,16 @@ pub enum LayoutRefusal {
         system_config: PathBuf,
         state: PathBuf,
     },
+    /// `--home` named one folder and the `[paths] state` of the file
+    /// `--config` named placed the archive in another: two archives were
+    /// named by one command (the plan's section 15).
+    HomeAndConfigDisagree {
+        home: PathBuf,
+        config_file: PathBuf,
+        state: PathBuf,
+        /// `TAPECTL_HOME` named the home, not `--home`.
+        by_env: bool,
+    },
     /// Root, on a host with a system config, with no home named (ADR-0012
     /// items 62 and 213). `state` is the folder the config places, when it
     /// could be read.
@@ -388,6 +398,33 @@ impl std::fmt::Display for LayoutRefusal {
                 crate::unit::shell_word(&system_config.display().to_string()),
                 crate::unit::shell_word(&own_home.display().to_string())
             ),
+            LayoutRefusal::HomeAndConfigDisagree {
+                home,
+                config_file,
+                state,
+                by_env,
+            } => {
+                // A set TAPECTL_HOME outranks --config, so leaving --home out
+                // is not enough there.
+                let (by, without) = if *by_env {
+                    ("TAPECTL_HOME", "env -u TAPECTL_HOME ")
+                } else {
+                    ("--home", "")
+                };
+                write!(
+                    f,
+                    "this command names two archives: {by} names {}, and `[paths] state` in {}, \
+                     the file --config names, is {}. Give one of them: `{without}tapectl \
+                     --config {} <command>` works on the one in {}, `tapectl --home {} \
+                     <command>` on the other.",
+                    home.display(),
+                    config_file.display(),
+                    state.display(),
+                    crate::unit::shell_word(&config_file.display().to_string()),
+                    state.display(),
+                    crate::unit::shell_word(&home.display().to_string())
+                )
+            }
             LayoutRefusal::RootBesideSystemConfig {
                 system_config,
                 state,
@@ -6367,6 +6404,42 @@ mod tests {
         let cfg = Config::from_text("", &in_default_home).unwrap();
         assert_eq!(cfg.staging.directory, home_default);
         assert_eq!(Config::default().staging.directory, home_default);
+    }
+
+    /// `--home DIR --config FILE` (the plan's section 15): a staging folder
+    /// the file does not name is DIR's, not the file's folder's. A written
+    /// one wins, and everywhere else the archive's own default is what the
+    /// loader gave.
+    #[test]
+    fn the_staging_default_is_the_named_home_s_under_home_and_config() {
+        let tmp = TempDir::new().unwrap();
+        let etc = tmp.path().join("etc");
+        let home = tmp.path().join("home");
+        let mut named = TapectlPaths::new(home.clone());
+        named.config_file = etc.join("config.toml");
+
+        for body in ["", "[paths]\nlogs = \"/var/log/tapectl\"\n"] {
+            let cfg = load_at_etc(&tmp, body).unwrap();
+            assert_eq!(cfg.staging.directory, etc.join("staging").to_str().unwrap());
+            let cfg = cfg.settle_on(&named);
+            assert_eq!(
+                cfg.staging.directory,
+                home.join("staging").to_str().unwrap()
+            );
+        }
+        let cfg = load_at_etc(&tmp, "[staging]\ndirectory = \"/srv/staging\"\n").unwrap();
+        assert_eq!(
+            cfg.settle_on(&named).staging.directory,
+            "/srv/staging",
+            "a key that is written wins"
+        );
+        let cfg = load_at_etc(&tmp, "[paths]\nstate = \"/var/lib/tapectl\"\n").unwrap();
+        let layout = cfg.paths.clone().unwrap();
+        let split = TapectlPaths::with_layout(etc.join("config.toml"), &layout);
+        assert_eq!(
+            cfg.settle_on(&split).staging.directory,
+            "/var/lib/tapectl/staging"
+        );
     }
 
     /// R3 risk 4: the directory work acts on the state folder, its children

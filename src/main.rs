@@ -79,6 +79,9 @@ fn main() {
     // exactly one place a bad `TAPECTL_HOME` or an
     // unset `HOME` is explained. Peeking just falls back to the defaults.
     let resolved = startup::resolve(cli.home.as_deref(), cli.config.as_deref()).ok();
+    // 2.6.0: `setup-service` is given `--config` on every call and settles
+    // its archive itself; what it says on stderr is its answer's alone.
+    let is_setup_service = matches!(cli.command, Commands::SetupService { .. });
     let logging = resolved
         .as_ref()
         .map(|r| startup::peek_logging_config(&r.paths))
@@ -98,6 +101,7 @@ fn main() {
     if let Some(home) = resolved
         .as_ref()
         .and_then(|r| r.ambiguous_config_home.as_ref())
+        .filter(|_| !is_setup_service)
     {
         eprintln!("{}", startup::ambiguous_config_notice(home));
     }
@@ -298,7 +302,7 @@ fn run(
     // systemd or container shell that lacks one must keep working — it
     // reads nothing and writes nothing but the script.
     if let Commands::Completions { shell } = cli.command {
-        let mut cmd = <cli::Cli as clap::CommandFactory>::command();
+        let mut cmd = cli::completions_command();
         // ADR-0012 item 220: `clap_complete` `expect`s its own writes, so
         // given stdout itself `completions zsh | head -3` panicked (exit 101)
         // once `head` had gone. Generated into memory, written once through
@@ -307,6 +311,31 @@ fn run(
         clap_complete::generate(shell, &mut cmd, "tapectl", &mut script);
         tapectl::output::stdout_bytes(&script);
         return Ok(());
+    }
+
+    // 2.6.0: the two halves of `setup --system` work on this host's one
+    // system archive and settle for themselves where it is and who may ask,
+    // so they come before the resolution below, which an older install's
+    // broken pointer stops, and before anything opens or makes an archive.
+    match &cli.command {
+        Commands::Setup(args) if args.system => {
+            let named = startup::named_source(
+                cli.home.as_deref(),
+                cli.config.as_deref(),
+                std::env::var_os("TAPECTL_HOME").as_deref(),
+            );
+            return cli::setup::run_system(args, &named, cli.globals());
+        }
+        Commands::SetupService { action } => {
+            exit_if_nonzero(cli::setup::run_service(
+                action,
+                cli.home.as_deref(),
+                cli.config.as_deref(),
+                cli.globals(),
+            )?);
+            return Ok(());
+        }
+        _ => {}
     }
 
     // ADR-0012 item 213 (OQ10): root on a host with a home pointer is
@@ -405,7 +434,8 @@ fn run(
         let cfg = if paths.config_file.exists() {
             Some(
                 Config::load_tolerating_backend_ambiguity(&paths.config_file)
-                    .context("failed to load config")?,
+                    .context("failed to load config")?
+                    .settle_on(&paths),
             )
         } else {
             None
@@ -748,6 +778,7 @@ fn run(
         Commands::Init { .. }
         | Commands::Setup(_)
         | Commands::Rehearse(_)
+        | Commands::SetupService { .. }
         | Commands::Completions { .. }
         | Commands::Host { .. }
         | Commands::Drive { .. }

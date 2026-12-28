@@ -252,9 +252,6 @@ impl World {
             let (Call::Service { args } | Call::ServiceTerminal { args }) = call else {
                 continue;
             };
-            if args[0] == "setup-service" {
-                continue;
-            }
             let line = std::iter::once("tapectl".to_string()).chain(args.iter().cloned());
             if let Err(e) = crate::cli::Cli::try_parse_from(line) {
                 panic!("`{}`: {e}", display_line(args));
