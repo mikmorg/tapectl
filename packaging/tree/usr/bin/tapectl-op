@@ -84,12 +84,13 @@ esac
 # the operator's own words.
 set -- "$TAPECTL" --config "$CONFIG" "$@"
 
-# refuse WORDS...: a value in the host's file that cannot be used. Nothing is
-# run, at any priority: the operator set a priority and this is not it.
-refuse() {
-  echo "tapectl-op: $DEFAULTS: $*. Nothing was run. Correct the file (tapectl setup --system writes it), then run this again" >&2
-  exit 78
-}
+# refuse WORDS...: a value in the host's file that cannot be used, with the
+# reason. It reaches no command line. The command still runs, at normal
+# priority and with a notice (below): the priority helps the drive's feed and is
+# never a reason to fail a write. refuse only notes the reason, so its caller
+# must return, or read no further, after it.
+why=''
+refuse() { why=$*; }
 
 # value_of NAME: the value of the last NAME=... line of the host's file, in
 # $value; status 1 when no line sets it. The file is READ, never sourced: a
@@ -127,34 +128,34 @@ value_of() {
 
 # io_words WORD...: the words of TAPECTL_TAPE_IONICE, in the shapes ionice(1)
 # accepts: -c CLASS and -n LEVEL only. Sets IO_C and IO_N to the checked
-# '-cN' and '-nM' (IO_N empty for class 3), or refuses.
+# '-cN' and '-nM' (IO_N empty for class 3), or refuses and leaves both empty.
 io_words() {
   io_class='' io_prio=''
   while [ $# -gt 0 ]; do
     case "$1" in
       -c)
-        [ $# -ge 2 ] || refuse "TAPECTL_TAPE_IONICE: -c needs a class, in '$TAPE_IONICE'"
+        [ $# -ge 2 ] || { refuse "TAPECTL_TAPE_IONICE: -c needs a class, in '$TAPE_IONICE'"; return; }
         io_class=$2
         shift 2
         ;;
       -c[0-9]) io_class=${1#-c}; shift ;;
       -n)
-        [ $# -ge 2 ] || refuse "TAPECTL_TAPE_IONICE: -n needs a level, in '$TAPE_IONICE'"
+        [ $# -ge 2 ] || { refuse "TAPECTL_TAPE_IONICE: -n needs a level, in '$TAPE_IONICE'"; return; }
         io_prio=$2
         shift 2
         ;;
       -n[0-9]) io_prio=${1#-n}; shift ;;
-      *) refuse "TAPECTL_TAPE_IONICE takes only -c CLASS and -n LEVEL (e.g. '-c2 -n0'), got '$1' in '$TAPE_IONICE'" ;;
+      *) refuse "TAPECTL_TAPE_IONICE takes only -c CLASS and -n LEVEL (e.g. '-c2 -n0'), got '$1' in '$TAPE_IONICE'"; return ;;
     esac
   done
   case "$io_class" in
     1 | 2 | 3) ;;
-    *) refuse "TAPECTL_TAPE_IONICE needs -c 1 (realtime), 2 (best-effort) or 3 (idle), got '${io_class:-none}' in '$TAPE_IONICE'" ;;
+    *) refuse "TAPECTL_TAPE_IONICE needs -c 1 (realtime), 2 (best-effort) or 3 (idle), got '${io_class:-none}' in '$TAPE_IONICE'"; return ;;
   esac
   case "$io_prio" in
-    '') [ "$io_class" = 3 ] || refuse "TAPECTL_TAPE_IONICE class $io_class needs -n LEVEL (0-7), in '$TAPE_IONICE'" ;;
-    [0-7]) [ "$io_class" != 3 ] || refuse "TAPECTL_TAPE_IONICE: class 3 (idle) takes no -n level, in '$TAPE_IONICE'" ;;
-    *) refuse "TAPECTL_TAPE_IONICE -n must be 0-7, got '$io_prio' in '$TAPE_IONICE'" ;;
+    '') [ "$io_class" = 3 ] || { refuse "TAPECTL_TAPE_IONICE class $io_class needs -n LEVEL (0-7), in '$TAPE_IONICE'"; return; } ;;
+    [0-7]) [ "$io_class" != 3 ] || { refuse "TAPECTL_TAPE_IONICE: class 3 (idle) takes no -n level, in '$TAPE_IONICE'"; return; } ;;
+    *) refuse "TAPECTL_TAPE_IONICE -n must be 0-7, got '$io_prio' in '$TAPE_IONICE'"; return ;;
   esac
   IO_C="-c$io_class"
   IO_N=${io_prio:+-n$io_prio}
@@ -171,18 +172,25 @@ if [ "$tape" = 1 ]; then
   TAPE_NICE=-10
   TAPE_IONICE='-c2 -n0'
   if [ -e "$DEFAULTS" ]; then
-    { [ -f "$DEFAULTS" ] && [ -r "$DEFAULTS" ]; } || refuse "is not a file $(id -un) can read (it is meant to be a plain file, root's, mode 0644), so the tape priority this host chose is not known"
-    if value_of TAPECTL_TAPE_NICE; then TAPE_NICE=$value; fi
-    if value_of TAPECTL_TAPE_IONICE; then TAPE_IONICE=$value; fi
+    if [ -f "$DEFAULTS" ] && [ -r "$DEFAULTS" ]; then
+      if value_of TAPECTL_TAPE_NICE; then TAPE_NICE=$value; fi
+      if value_of TAPECTL_TAPE_IONICE; then TAPE_IONICE=$value; fi
+    else
+      refuse "is not a file $(id -un) can read (it is meant to be a plain file, root's, mode 0644), so the tape priority this host chose is not known"
+    fi
   fi
   case "$TAPE_NICE" in
     '' | [0-9] | 1[0-9] | -[0-9] | -1[0-9] | -20) ;;
     *) refuse "TAPECTL_TAPE_NICE must be an integer from -20 to 19, or empty to turn the raise off; got '$TAPE_NICE'" ;;
   esac
-  if [ -n "$TAPE_NICE" ] && [ -n "$TAPE_IONICE" ]; then
+  if [ -z "$why" ] && [ -n "$TAPE_NICE" ] && [ -n "$TAPE_IONICE" ]; then
     # Split into words here and nowhere else (set -f above: never globbed).
     # shellcheck disable=SC2086
     io_words $TAPE_IONICE
+  fi
+  if [ -n "$why" ]; then
+    TAPE_NICE='' # not raised: neither value is used, and no password is asked
+    echo "tapectl-op: this tape command runs at NORMAL priority: $DEFAULTS: $why. Correct the file (tapectl setup --system writes it)" >&2
   fi
 fi
 

@@ -20,7 +20,8 @@
 //! - the two priority values come from the host's file (a missing file is the
 //!   defaults), read as text; a value that breaks a rule of
 //!   `scripts/lib/install-values.sh` is refused by name and reaches no
-//!   command line;
+//!   command line, and the command runs at normal priority with a notice
+//!   (the guarantees ledger's G6);
 //! - the fallback notice when root's sudo is refused, and that the password
 //!   is asked nowhere it was not asked before.
 //!
@@ -462,7 +463,10 @@ fn the_scan_the_table_and_the_notice_are_the_old_wrappers() {
         }
     }
     let notice = |text: &str| -> String {
-        let mut lines = text.lines().filter(|l| l.contains("NORMAL priority"));
+        // The raise refused; a bad value of the host's file has its own notice.
+        let mut lines = text
+            .lines()
+            .filter(|l| l.contains("NORMAL priority: raising it"));
         let line = lines.next().expect("the notice").to_string();
         assert!(lines.next().is_none(), "one notice");
         line
@@ -627,9 +631,11 @@ fn the_priority_is_the_hosts_and_a_missing_file_is_the_defaults() {
 }
 
 /// A value the rules of `scripts/lib/install-values.sh` refuse is refused
-/// here, for a tape command: the file, the variable and the value are named,
-/// the exit is 78 (sysexits' "configuration error"), and NOTHING is run, at
-/// any priority and as anybody. The reasons are the installer's own
+/// here, for a tape command: the file, the variable and the value are named in
+/// one line, the value reaches no command line, and the command runs as the
+/// service user at normal priority (the guarantees ledger's G6: the priority
+/// is never a reason to fail a write). Nothing is run as root, not even the
+/// probe. The reasons are the installer's own
 /// (`the_tape_priority_shapes_are_refused_by_reason`), then the words a
 /// sourced file would have run.
 #[test]
@@ -740,8 +746,9 @@ fn a_bad_value_is_refused_by_name_and_reaches_no_command_line() {
         for w in [&["volume", "write", "L1"][..], &["drive", "poll"]] {
             let r = rig.run(w);
             let at = format!("{nice:?} {ionice:?} {w:?}: {r:?}");
-            assert_eq!(r.code, 78, "{at}");
-            assert!(r.calls.is_empty(), "nothing is run: {at}");
+            assert_eq!(r.code, 0, "{at}");
+            assert_eq!(r.sudo(), plain(w), "the plain form alone: {at}");
+            assert_eq!(r.tools(), ["sudo"], "nothing as root: {at}");
             assert!(r.stderr.contains(variable), "names the variable: {at}");
             assert!(r.stderr.contains(why), "{why}: {at}");
             assert!(
@@ -752,7 +759,12 @@ fn a_bad_value_is_refused_by_name_and_reaches_no_command_line() {
                 r.stderr.contains(rig.defaults().to_str().unwrap()),
                 "names the file: {at}"
             );
-            assert!(r.stderr.contains("Nothing was run"), "{at}");
+            assert!(
+                r.stderr
+                    .starts_with("tapectl-op: this tape command runs at NORMAL priority: "),
+                "{at}"
+            );
+            assert_eq!(r.stderr.lines().count(), 1, "one notice: {at}");
             assert_eq!(r.stdout, "", "{at}");
         }
         assert!(
@@ -768,17 +780,45 @@ fn a_bad_value_is_refused_by_name_and_reaches_no_command_line() {
     }
 }
 
+/// A value of another variable that a shell would run (the ledger's G6: a
+/// backup folder named with `$(...)`) is text too: it is never run, and the
+/// good priority values beside it still raise.
+#[test]
+fn a_command_in_another_value_of_the_file_is_never_run() {
+    let rig = Rig::new(Root::Open);
+    let w = ["volume", "write", "L1"];
+    for bad in [
+        "$(touch INJECTED)",
+        "`touch INJECTED`",
+        "/b; touch INJECTED",
+    ] {
+        rig.host_values(&format!(
+            "TAPECTL_BACKUP_DIR={bad}\nTAPECTL_TAPE_NICE=-5\nTAPECTL_TAPE_IONICE=-c2 -n0\n"
+        ));
+        let r = rig.run(&w);
+        assert_eq!(
+            r.sudo(),
+            raised(&["nice", "-n", "-5", "ionice", "-c2", "-n0"], &w),
+            "{bad}"
+        );
+        assert_eq!(r.stderr, "", "{bad}");
+        assert!(!rig.dir.path().join("INJECTED").exists(), "{bad} was run");
+    }
+}
+
 /// A host's file that is there and cannot be read is not "no file": the
-/// priority the host chose is not known, so a tape command is refused by the
-/// file's name, and nothing is run. A directory in its place is the case no
-/// account can read, root included.
+/// priority the host chose is not known, so a tape command is not raised to
+/// the defaults; it runs at normal priority, and the notice names the file. A
+/// directory in its place is the case no account can read, root included.
 #[test]
 fn a_file_that_cannot_be_read_is_not_a_missing_file() {
     let rig = Rig::new(Root::Open);
     std::fs::create_dir(rig.defaults()).unwrap();
-    let r = rig.run(&["volume", "verify", "L1"]);
-    assert_eq!(r.code, 78, "{r:?}");
-    assert!(r.calls.is_empty(), "{r:?}");
+    let w = ["volume", "verify", "L1"];
+    let r = rig.run(&w);
+    assert_eq!(r.code, 0, "{r:?}");
+    assert_eq!(r.sudo(), plain(&w), "{r:?}");
+    assert!(r.stderr.contains("NORMAL priority"), "{r:?}");
     assert!(
         r.stderr.contains(rig.defaults().to_str().unwrap()) && r.stderr.contains("can read"),
         "{r:?}"
@@ -924,7 +964,7 @@ fn every_shell_reads_it_alike() {
     // Positive control: the cases really differ, so "alike" is not "all empty".
     assert!(seen
         .iter()
-        .any(|(code, calls, _)| *code == 78 && calls.is_empty()));
+        .any(|(_, calls, said)| calls.len() == 1 && said.contains("TAPECTL_TAPE_IONICE")));
     assert!(seen.iter().any(|(_, calls, _)| calls.len() == 8));
     assert!(seen
         .iter()
