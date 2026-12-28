@@ -57,7 +57,7 @@ use self::answers::{
 };
 use self::host::{Host, HostError};
 use self::places::{SystemPlaces, SERVICE_USER};
-use self::state::{ArchiveState, ConfigState, NotTheDocument};
+use self::state::{ArchiveState, CatalogState, ConfigState, NotTheDocument};
 use self::transcript::Transcript;
 use self::values::{refuse_secret, ValueError};
 use super::{Ask, Facts, Mode};
@@ -199,8 +199,14 @@ pub struct Cx<'a> {
     /// The operator's account and process: the login, the groups, where the
     /// drives are listed.
     pub facts: &'a Facts,
-    /// The archive, as the service user's side last reported it.
+    /// The archive, as the service user's side last reported it. **It says
+    /// nothing while [`Cx::service_side`] is not ready**: it is then empty
+    /// because no one could be asked, not because the host has no archive.
     pub state: ArchiveState,
+    /// Whether the service user's side could be asked for [`Cx::state`]. Only
+    /// step 1 ever runs with one that is not [`ServiceSide::Ready`] (in a dry
+    /// run, the others' [`Step::state`] is called too).
+    pub service_side: ServiceSide,
     /// The record of this run.
     pub transcript: Transcript,
     /// The version of this program, `X.Y.Z`.
@@ -284,11 +290,86 @@ impl Cx<'_> {
 
     /// Ask the service user's side for the archive's state again, into
     /// [`Cx::state`]. A config that does not load is
-    /// [`SetupError::ConfigDoesNotLoad`].
+    /// [`SetupError::ConfigDoesNotLoad`]; a service user's side that still
+    /// cannot be asked is [`SetupError::ServiceSideNotReady`].
+    ///
+    /// When this is the first time it could be asked, an archive it reports
+    /// is one the answers were settled without: they were not held to what
+    /// the host has (#502), so the run stops there
+    /// ([`SetupError::ArchiveFoundLate`]) and the next one starts with it.
     pub fn read_state(&mut self) -> Result<(), SetupError> {
-        self.state = read_state(self.host)?;
+        let side = service_side(self.host)?;
+        if side != ServiceSide::Ready {
+            return Err(SetupError::ServiceSideNotReady { side });
+        }
+        let state = read_state(self.host)?;
+        let late = self.service_side != ServiceSide::Ready
+            && (state.config != ConfigState::Absent || state.catalog != CatalogState::Absent);
+        self.state = state;
+        self.service_side = side;
+        if late {
+            return Err(SetupError::ArchiveFoundLate {
+                config: self.places.config_file(),
+            });
+        }
         Ok(())
     }
+}
+
+// ── The service user's side ──────────────────────────────────────────────
+
+/// Whether the service user's side can be asked anything, and if not, why.
+/// Everything but [`ServiceSide::Ready`] is step 1's to put right or to name
+/// (plan 5.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceSide {
+    /// It can: `setup-service` answers.
+    Ready,
+    /// The service user's account is not there.
+    NoAccount,
+    /// The program the service user runs is not there.
+    NoProgram,
+    /// The config's folder, `/etc/tapectl`, is not there, or is no folder.
+    NoConfigFolder,
+    /// The config's folder is another account's (root's, on a host an older
+    /// install made it): `setup-service` runs only for its owner
+    /// ([`service::require_config_owner`]).
+    ConfigFolderNotOwned {
+        /// Its owner's uid.
+        owner: u32,
+    },
+}
+
+impl std::fmt::Display for ServiceSide {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ServiceSide::Ready => f.write_str("the service user's side answers"),
+            ServiceSide::NoAccount => {
+                write!(f, "the account {SERVICE_USER} is not there")
+            }
+            ServiceSide::NoProgram => f.write_str("the package's tapectl is not there"),
+            ServiceSide::NoConfigFolder => f.write_str("the config's folder is not there"),
+            ServiceSide::ConfigFolderNotOwned { owner } => write!(
+                f,
+                "the config's folder belongs to uid {owner}, not to {SERVICE_USER}"
+            ),
+        }
+    }
+}
+
+/// Ask `host`, with no sudo, whether the service user's side can answer.
+pub fn service_side(host: &dyn Host) -> Result<ServiceSide, HostError> {
+    let Some(account) = host.user(SERVICE_USER) else {
+        return Ok(ServiceSide::NoAccount);
+    };
+    if host.stat(&host.places().program())?.is_none() {
+        return Ok(ServiceSide::NoProgram);
+    }
+    Ok(match host.stat(&host.places().config_dir())? {
+        Some(dir) if dir.is_dir() && dir.uid == account.uid => ServiceSide::Ready,
+        Some(dir) if dir.is_dir() => ServiceSide::ConfigFolderNotOwned { owner: dir.uid },
+        _ => ServiceSide::NoConfigFolder,
+    })
 }
 
 // ── The driver ───────────────────────────────────────────────────────────
@@ -359,6 +440,27 @@ pub enum SetupError {
         line: String,
         /// Its exit status.
         status: i32,
+    },
+
+    /// The service user's side cannot be asked, and only step 1 may run
+    /// then: any other would take a host whose archive no one could look at
+    /// for one with none.
+    #[error("setup cannot ask the service user what is done already: {side}")]
+    ServiceSideNotReady {
+        /// Why not.
+        side: ServiceSide,
+    },
+
+    /// Step 1 made the service user's side answer, and it reports an archive
+    /// the answers were settled without.
+    #[error(
+        "this host has an archive already (its config is {}), which could not be read when this \
+         run began. Run the same command again: it now starts from what the archive has",
+        config.display()
+    )]
+    ArchiveFoundLate {
+        /// The config file.
+        config: PathBuf,
     },
 
     /// What it printed is not the document.
@@ -432,9 +534,15 @@ pub struct Invocation<'a> {
 /// 6. Hand `setup.log` the transcript, whether the run went well or not.
 ///
 /// A dry run does 1, 3, 4 and 5 and writes no log. `host` and this share
-/// `transcript`. On a host where the package's account or program is not
-/// there, nobody can be asked for the state or the log: the run goes on with
-/// an empty state to the step that names what is missing.
+/// `transcript`.
+///
+/// On a host where the service user's side is not ready ([`ServiceSide`]: the
+/// package is not installed, or an older install left `/etc/tapectl` root's)
+/// nobody can be asked for the state or the log. The run says so and goes on
+/// with an empty state to step 1, which names or corrects it (and refuses
+/// when a folder it would correct holds an archive's config, plan 5.2). No
+/// step after it runs until the state was read, and the log then gets its
+/// first line with the rest.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     flags: &SystemFlags,
@@ -473,11 +581,13 @@ fn run_these(
     input: &mut dyn BufRead,
 ) -> Result<(), SetupError> {
     refuse_who_and_where(invocation.home_source, places, facts, mode)?;
+    let first = first_line(flags, invocation);
+    let mut has_first_line = true;
     if mode != Mode::DryRun {
-        hand_to_the_log(host, transcript, &first_line(flags, invocation))?;
+        has_first_line = hand_to_the_log(host, transcript, &first)?;
     }
     let result = settle(flags, invocation, places, facts, host, transcript, steps).and_then(
-        |(answers, state)| {
+        |(answers, state, service_side)| {
             let through = answers.through.as_ref().map(|name| name.to_string());
             let mut cx = Cx {
                 mode,
@@ -487,6 +597,7 @@ fn run_these(
                 places: places.clone(),
                 facts,
                 state,
+                service_side,
                 transcript: transcript.clone(),
                 version: invocation.version.to_string(),
             };
@@ -498,7 +609,10 @@ fn run_these(
         transcript.note(&format!("stopped: {e}"));
     }
     if mode != Mode::DryRun {
-        let text = transcript.text();
+        let mut text = transcript.text();
+        if !has_first_line {
+            text.insert_str(0, &first);
+        }
         if let (Err(e), true) = (hand_to_the_log(host, transcript, &text), result.is_ok()) {
             transcript.say(&format!("warning: setup.log was not written: {e}"));
         }
@@ -545,22 +659,17 @@ fn first_line(flags: &SystemFlags, invocation: Invocation) -> String {
     )
 }
 
-/// Whether the service user's side can be asked anything: the account and
-/// the program are there.
-fn service_side_is_there(host: &dyn Host) -> Result<bool, HostError> {
-    Ok(host.user(SERVICE_USER).is_some() && host.stat(&host.places().program())?.is_some())
-}
-
-/// Append `text` to `setup.log`, through the service user. A log that could
-/// not be written is said, and stops nothing; sudo that cannot be run stops
+/// Append `text` to `setup.log`, through the service user. `false`: there is
+/// no one to hand it to yet ([`ServiceSide`]). A log that could not be
+/// written is said, and stops nothing; sudo that cannot be run stops
 /// the run, since nothing after it would work either.
 fn hand_to_the_log(
     host: &mut dyn Host,
     transcript: &Transcript,
     text: &str,
-) -> Result<(), HostError> {
-    if !service_side_is_there(host)? {
-        return Ok(());
+) -> Result<bool, HostError> {
+    if service_side(host)? != ServiceSide::Ready {
+        return Ok(false);
     }
     // The arguments are as they were typed: no secret goes on.
     let text = crate::crypto::keys::without_secret_keys(text);
@@ -572,14 +681,11 @@ fn hand_to_the_log(
             out.status
         ));
     }
-    Ok(())
+    Ok(true)
 }
 
-/// The archive's state, from the service user's side.
+/// The archive's state, from a service user's side that is ready.
 fn read_state(host: &mut dyn Host) -> Result<ArchiveState, SetupError> {
-    if !service_side_is_there(host)? {
-        return Ok(ArchiveState::default());
-    }
     let out = host.service(&STATE_ARGS)?;
     if !out.success() {
         return Err(SetupError::NoState {
@@ -607,7 +713,7 @@ fn settle(
     host: &mut dyn Host,
     transcript: &Transcript,
     steps: &[Box<dyn Step>],
-) -> Result<(Resolved, ArchiveState), SetupError> {
+) -> Result<(Resolved, ArchiveState, ServiceSide), SetupError> {
     if let Some(name) = &flags.through {
         refuse_secret("--through", name).map_err(AnswersError::from)?;
         if !steps.iter().any(|step| step.name() == name) {
@@ -639,7 +745,16 @@ fn settle(
             Some((file, answers))
         }
     };
-    let state = read_state(host)?;
+    let side = service_side(host)?;
+    let state = if side == ServiceSide::Ready {
+        read_state(host)?
+    } else {
+        transcript.say(&format!(
+            "note: {side}, so what this host has already is not known yet; the first step sees to \
+             that"
+        ));
+        ArchiveState::default()
+    };
     let answers = Resolved::resolve(
         flags,
         file.as_ref().map(|(path, answers)| (path, answers)),
@@ -653,7 +768,7 @@ fn settle(
              by `init`, before it makes anything"
         ));
     }
-    Ok((answers, state))
+    Ok((answers, state, side))
 }
 
 /// Run `steps` in order, and stop after the one named `through`.
@@ -683,7 +798,12 @@ pub fn drive(
         };
         cx.say(&format!("step {number} of {of}: {}", step.name()));
         match step.state(cx).map_err(stopped)? {
-            StepState::Done(note) => cx.say(&format!("  already done: {note}")),
+            StepState::Done(note) => {
+                cx.say(&format!("  already done: {note}"));
+                if cx.mode != Mode::DryRun && cx.service_side != ServiceSide::Ready {
+                    cx.read_state().map_err(|e| stopped(StepError::from(e)))?;
+                }
+            }
             StepState::Todo(lines) if cx.mode == Mode::DryRun => {
                 for line in lines {
                     cx.say(&format!("  would: {line}"));
@@ -782,6 +902,7 @@ mod tests {
                 shell: "/usr/sbin/nologin".into(),
             });
             host.with_stat("/usr/bin/tapectl", FileStat::file(0, 0, 0o755));
+            host.with_stat("/etc/tapectl", FileStat::dir(990, 989, 0o2750));
             for state in states {
                 host.script_service(&STATE_ARGS, Output::ok(state.to_json()));
             }
@@ -1232,6 +1353,131 @@ mod tests {
             Err(SetupError::Step { number: 1, .. })
         ));
         assert_eq!(world.host.calls(), [], "nobody could be asked");
+    }
+
+    /// Step 1's correction, on a host whose `/etc/tapectl` is not the service
+    /// user's: `chown`, which makes it so.
+    const CHOWN: [&str; 3] = ["chown", "tapectl:tapectl-ops", "/etc/tapectl"];
+
+    /// A host whose `/etc/tapectl` is `folder`, until [`CHOWN`] is run.
+    fn with_config_folder(states: &[ArchiveState], folder: Option<FileStat>) -> World {
+        let mut world = World::new(states);
+        world.host.remove(Path::new("/etc/tapectl"));
+        if let Some(folder) = folder {
+            world.host.with_stat("/etc/tapectl", folder);
+        }
+        world.host.script_root(&CHOWN, Output::ok(""));
+        world
+            .host
+            .root_makes(&CHOWN, "/etc/tapectl", FileStat::dir(990, 989, 0o2750));
+        world
+    }
+
+    /// home2: `first-run.sh` made `/etc/tapectl` as root, and the service
+    /// user's program answers only its owner.
+    #[test]
+    fn a_config_folder_that_is_roots_or_missing_reaches_the_step_that_corrects_it() {
+        for (folder, side) in [
+            (
+                Some(FileStat::dir(0, 0, 0o755)),
+                ServiceSide::ConfigFolderNotOwned { owner: 0 },
+            ),
+            (None, ServiceSide::NoConfigFolder),
+            (
+                Some(FileStat::file(990, 989, 0o640)),
+                ServiceSide::NoConfigFolder,
+            ),
+        ] {
+            let mut world = with_config_folder(&[nothing()], folder);
+            let steps = [
+                world.step("host", never, move |cx| {
+                    assert_eq!(cx.service_side, side);
+                    assert_eq!(cx.state, ArchiveState::default());
+                    cx.root_ok(&CHOWN, "")?;
+                    Ok(())
+                }),
+                world.step("two", never, |cx| {
+                    assert_eq!(cx.service_side, ServiceSide::Ready);
+                    Ok(())
+                }),
+            ];
+            world.run(&steps).unwrap();
+            assert_eq!(
+                world.step_calls(),
+                ["state host", "run host", "state two", "run two"]
+            );
+            // Nothing was asked of the service user before it could answer,
+            // and the log still has the run's first line, first.
+            assert!(matches!(&world.host.calls()[0], Call::Root { .. }));
+            let logged = world.logged();
+            assert_eq!(logged.len(), 1);
+            assert!(
+                logged[0].starts_with("=== ")
+                    && logged[0].lines().next().unwrap().contains("setup --system"),
+                "{logged:?}"
+            );
+            assert!(logged[0].contains(&side.to_string()), "{logged:?}");
+        }
+        // A dry run shows every step.
+        let mut world = with_config_folder(&[], None);
+        world.mode = Mode::DryRun;
+        let steps = [
+            world.step("host", never, |_| panic!("a dry run")),
+            world.step("two", never, |_| panic!("a dry run")),
+        ];
+        world.run(&steps).unwrap();
+        assert_eq!(world.host.calls(), []);
+    }
+
+    /// An empty state is step 1's alone: no later step may take "could not
+    /// be asked" for "there is no archive".
+    #[test]
+    fn no_step_after_the_first_runs_while_the_state_is_not_known() {
+        for done in [true, false] {
+            let mut world = with_config_folder(&[], Some(FileStat::dir(0, 0, 0o755)));
+            let is_done: fn(&ArchiveState) -> bool = if done { |_| true } else { never };
+            let steps = [
+                world.step("host", is_done, |cx| {
+                    cx.say("  left as it is");
+                    Ok(())
+                }),
+                world.step("two", never, |_| panic!("the state is not known")),
+            ];
+            let err = world.run(&steps).unwrap_err();
+            let SetupError::Step {
+                number: 1,
+                source: StepError::State(source),
+                ..
+            } = err
+            else {
+                panic!("{err:?}");
+            };
+            assert!(matches!(
+                *source,
+                SetupError::ServiceSideNotReady {
+                    side: ServiceSide::ConfigFolderNotOwned { owner: 0 }
+                }
+            ));
+            assert!(!world.step_calls().contains(&"state two".to_string()));
+        }
+    }
+
+    /// The answers were settled with nothing known of the host, so an archive
+    /// that turns up once the folder is corrected stops the run (#502).
+    #[test]
+    fn an_archive_found_only_after_step_one_stops_the_run() {
+        let mut world = with_config_folder(&[configured()], Some(FileStat::dir(0, 0, 0o755)));
+        let steps = [
+            world.step("host", never, |cx| cx.root_ok(&CHOWN, "").map(|_| ())),
+            world.step("two", never, |_| panic!("the answers know no archive")),
+        ];
+        let err = world.run(&steps).unwrap_err();
+        assert!(err.to_string().contains("same command again"), "{err}");
+        assert!(matches!(
+            err,
+            SetupError::Step { number: 1, source: StepError::State(source), .. }
+                if matches!(*source, SetupError::ArchiveFoundLate { .. })
+        ));
     }
 
     #[test]

@@ -19,6 +19,13 @@
 //! >
 //! > Was: 5, home2-prep 8
 //!
+//! It is the one step that may run while [`super::Cx::service_side`] is not
+//! ready (no package, or an `/etc/tapectl` that is root's or missing). The
+//! archive's state is then empty because no one could be asked: whether the
+//! folder holds an archive's config, which it may not correct, is looked for
+//! on the host ([`super::super::host::Host::stat`], and
+//! [`super::super::host::Host::root_look`] where this account may not see).
+//!
 //! Not built yet: a run stops here.
 
 use super::{Cx, Step, StepError, StepState};

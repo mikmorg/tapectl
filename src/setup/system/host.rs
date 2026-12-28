@@ -952,6 +952,7 @@ pub struct FakeHost {
     calls: Vec<Call>,
     root_answers: Answers<Output>,
     root_look_answers: Answers<Output>,
+    root_effects: BTreeMap<Vec<String>, Vec<(PathBuf, FileStat)>>,
     service_answers: Answers<Output>,
     look_answers: Answers<Output>,
     input_answers: Answers<Output>,
@@ -977,6 +978,7 @@ impl FakeHost {
             calls: Vec::new(),
             root_answers: Answers::new(),
             root_look_answers: Answers::new(),
+            root_effects: BTreeMap::new(),
             service_answers: Answers::new(),
             look_answers: Answers::new(),
             input_answers: Answers::new(),
@@ -1016,6 +1018,15 @@ impl FakeHost {
             .entry(words(argv))
             .or_default()
             .push_back(output);
+    }
+
+    /// Once `root(argv, _)` has run and exited 0, `path` is as `stat`
+    /// describes it: what a `chown`, a `mkdir` or an `install -d` leaves.
+    pub fn root_makes(&mut self, argv: &[&str], path: impl Into<PathBuf>, stat: FileStat) {
+        self.root_effects
+            .entry(words(argv))
+            .or_default()
+            .push((path.into(), stat));
     }
 
     /// Answer `root_look(argv, _)` with `output`, in the order scripted; the
@@ -1186,7 +1197,13 @@ impl Host for FakeHost {
             why: why.to_string(),
         })?;
         match next_answer(&mut self.root_answers, &words(argv)) {
-            Some(output) => Ok(output),
+            Some(output) => {
+                if output.success() {
+                    let made = self.root_effects.get(&words(argv));
+                    self.stats.extend(made.into_iter().flatten().cloned());
+                }
+                Ok(output)
+            }
             None => panic!(
                 "FakeHost: a root command the test did not script: `{}` (script it with \
                  script_root)",
