@@ -36,7 +36,7 @@ tapectl setup [OPTIONS]
     An age1pq1… literal, or a path to a .pub file, as for `init --escrow-public-key`. Left out, setup asks whether to mint one; under --yes it mints one only with --mint-escrow, and refuses otherwise.
 - `--mint-escrow` — Mint a new escrow identity; under --yes, setup mints one only with this
   
-    The escrow identity is permanent: no command replaces it (ADR-0005), so an unattended run never mints one unasked (ADR-0012 item 320, as `first-run.sh --auto --mint-escrow`, item 188). Minted as `init` does: its secret is printed once on stderr (terminal or not), to copy onto paper, and stored nowhere. Interactively it answers the question.
+    The escrow identity is permanent: no command replaces it (ADR-0005), so an unattended run never mints one unasked (ADR-0012 items 188 and 320). Minted as `init` does: its secret is printed once on stderr (terminal or not), to copy onto paper, and stored nowhere. Interactively it answers the question.
 - `--location <NAME>` — A place cartridges are kept; give it twice (default: home, offsite)
 - `--collection-root <DIR>` — The folder whose subfolders are the units, e.g. /media/photos
   
