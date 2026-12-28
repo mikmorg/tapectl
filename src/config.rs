@@ -2042,7 +2042,7 @@ impl Config {
     /// and 12). The state folder is `[paths] state`, or the config's own
     /// folder: `--home DIR --config FILE` is the one case where that is not
     /// the home, and `init` writes the key there as everywhere.
-    fn place_default_staging(&mut self, content: &str, path: &Path) {
+    pub(crate) fn place_default_staging(&mut self, content: &str, path: &Path) {
         let written = content
             .parse::<toml::Table>()
             .ok()
