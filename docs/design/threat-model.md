@@ -236,9 +236,9 @@ poll's timer is stopped and started again by `systemctl` through sudo.
 **What the operators' sudo rule allows.** Step 1 of the setup asks, and after a yes writes one line,
 `%tapectl-ops ALL=(tapectl) NOPASSWD: /usr/bin/tapectl`. It gives a member of that group
 **everything tapectl can do as the service user, with no password**: read every unit's file
-names, export the private keys, restore any tenant's data, erase a cartridge. The rule names one program, but that program runs a collection's
-`snapshot_command` from the config, which a member can set through it, so a member can in
-effect run any command as the service user. It gives nothing as root. So membership of `tapectl-ops` is
+names, export the private keys, restore any tenant's data, erase a cartridge. The rule names one program, but that program starts the tar
+its config names, and a member can name any file there (`config set tar.binary FILE`), so a
+member can in effect run any program as the service user. It gives nothing as root. So membership of `tapectl-ops` is
 trust in the whole archive: tenant isolation is a property of the tapes, not of this host.
 Without the group the same commands need the person's own sudo and its password. `setup
 --system` itself needs that full sudo; the rule is not enough for it.

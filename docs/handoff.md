@@ -690,8 +690,8 @@ step 5 excepted) for the run record.
   again before any production contact.
 - **The rehearsal and the writes run on the production host.** Run them only while no
   production tapectl process runs, and keep the rehearsal on EW7VWMVKF6. `tapectl rehearse`
-  stops the drive-poll timer for its length and refuses a cartridge the production catalog
-  knows; nothing else keeps a production command off the drive while it runs: the rehearsal's
+  stops the drive-poll timer for its length and refuses a cartridge the production archive
+  has used; nothing else keeps a production command off the drive while it runs: the rehearsal's
   tape lock (`/run/tapectl/tape.lock`) is taken by the rehearsal only, and the program's drive
   lock lives in each archive's state folder, the rehearsal's throwaway homes having their own.
   Check `tapectl-op drive status` (it names a holder's pid) before a write, and stop the

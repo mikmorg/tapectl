@@ -15,8 +15,8 @@ Layout 2 (item 242). Where texts disagree, that set, the ADRs and the verdicts r
 on closed renovation tickets take precedence. A migration number in a row below is 1.x's:
 2.0.0 has one baseline schema, `src/db/migrations/001_baseline.sql`, in place of the 41
 migrations (item 258(b); `volume-format-v3.md` Appendix A). This file is the complete
-list of known divergences as of 2026-12-28 (ADR-0012 through item 372, and Layout
-Version 3); it is maintenance-light by design, and a full v5 rewrite is deliberately
+list of known divergences as of 2026-11-24 (ADR-0012 through item 309, and Layout
+Version 3), with the rows that 2.6.0's install adds (item 372); it is maintenance-light by design, and a full v5 rewrite is deliberately
 deferred.
 
 Status meanings: **Rejected** — the design's mechanism will never be built.

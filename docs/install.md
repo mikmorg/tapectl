@@ -1029,7 +1029,8 @@ operators may do that without a password. On yes it installs
 
 It gives the group one program, as one user. That is all of the archive: a member
 can run any tapectl command as the service user without a password, a restore, a
-key export and an erase included. It gives nothing as root. Its reason: the verify that follows
+key export and an erase included. In effect it is any program as that user, since tapectl
+starts the tar its config names and a member can change that. It gives nothing as root. Its reason: the verify that follows
 a days-long write must not wait at a password prompt nobody is there to answer.
 The package itself installs no sudoers line; on no, every `tapectl-op` command
 asks for your password as your host's sudo rules have it.

@@ -177,14 +177,11 @@ TAPECTL_PERF_TESTS=1 cargo test --test performance --release -- \
     --ignored --nocapture --test-threads=1
 ```
 
-**The upgrade by package has its own mhvtl harness**, `scripts/upgrade-mhvtl.sh`: the previous
-release's package installed and set up, then the candidate's package and the finish of
-`tapectl setup --system`. It needs a committed HEAD and two cartridges of the drive's
-generation; its header says what it installs on this host and what it does not cover.
-**2.6.0 has no predecessor to upgrade from** (item 372: it does not take over a host the shell
-installer set up; as 2.0.0, item 244, and 2.2.0, item 337, had none), so the harness is not
-part of 2.6.0's chain and runs again from 2.6.1 on, from the `v2.6.0` tag. The install itself
-is proven on mhvtl with `contrib/hosts/vm-desk1-mhvtl.toml` (`docs/development.md`).
+**The upgrade by package has its own mhvtl harness**, `scripts/upgrade-mhvtl.sh` (its header
+says what it needs and does not cover): the previous release's package set up, then the
+candidate's, finished by `tapectl setup --system`. **2.6.0 has no predecessor to upgrade from**
+(item 372), as 2.0.0 and 2.2.0 had none (items 244, 337), so it runs again from 2.6.1 on, from
+the `v2.6.0` tag. How the install itself is proven on mhvtl: `docs/development.md`.
 
 ```bash
 TAPECTL_MHVTL=1 bash scripts/upgrade-mhvtl.sh \
@@ -226,9 +223,9 @@ said `ok`, and a gate run turns an on-media skip into a failure (#471).
 - **Store trait** (`src/store.rs`): built (ADR-0006) — `capacity`/`execute`/`confirm`/`read_file`, streaming so RAM tracks block size not slice size. `TapeStore` and `MemStore` share one chain-walk implementation, so MemStore-based tests exercise the real confirm path. `WarehouseStore`/`ExportStore` stay ADR-0006 peers but are unbuilt and untracked: #72 (closed) rescoped warehouse copies to a documented rclone/aws-cli procedure over sealed volumes (`docs/design-errata.md`), #73 (closed) is the warehouse-location model, and no issue tracks an `ExportStore` — `export` does not go through the trait
 - **Cross-volume index** (`src/volume/index.rs`, `policy::coverage::index_versions_for_ranges`): `index/units.tsv` and `index/paths.tsv` built in the home work dir, streamed into each envelope by `build()` after `catalogs/`; RESTORE.sh's `--where`/`--find` read it; `catalog rebuild` reads the operator map as a to-do list and never imports it (`volume-format-v3.md` §1.5)
 - **Location** (`src/location.rs`): the one mover of volumes and cartridges between locations (`move_volume`, `move_cartridge`), in the library since item 345; `cli::location` re-exports it
-- **Setup** (`src/setup.rs`, the single-user mode; `src/setup/system/`, `setup --system`): an operator's process that reaches the machine only through `host::Host` (sudo; `FakeHost` in tests) and the archive only by running tapectl as the service user, the hidden `setup-service` included; one file a step in `steps/`, the finish of an upgrade in `upgrade.rs`. A test never runs sudo
-- **Rehearsal** (`src/rehearse.rs`): `tapectl rehearse`, the lifecycle suite's `first-year` on a cartridge named by its serial, and the record that this build passed
-- **Package** (`packaging/`): `build.sh` makes the `.deb` and the tarball from one tree; the units, wrappers and maintainer scripts live there (`packaging/README.md`), never in a user's checkout
+- **Setup** (`src/setup.rs`, single-user; `src/setup/system/`, `setup --system`): reaches the machine only through `host::Host` (sudo; `FakeHost` in tests, which never run sudo) and the archive only by running tapectl as the service user (the hidden `setup-service` too); one file a step in `steps/`, an upgrade's finish in `upgrade.rs`
+- **Rehearsal** (`src/rehearse.rs`): `tapectl rehearse`, the lifecycle suite on a cartridge named by its serial, and the record that this build passed
+- **Package** (`packaging/`, its `README.md`): the `.deb` and the tarball, the units, the wrappers and the maintainer scripts
 - **Collection** (`src/collection/`): `[[collections]]` config → `collection sync|status|plan|run`; folder-per-unit registration, alphabetical next-fit batch selector, stage-once/write-N-copies/release
 
 **Design principles:**
@@ -263,11 +260,9 @@ said `ok`, and a gate run turns an on-media skip into a failure (#471).
 
 ## Configuration
 
-- One folder by default, `~/.tapectl`. On a host with a service user the config is
-  `/etc/tapectl/config.toml`, whose `[paths]` puts the state in `/var/lib/tapectl`, the logs in
-  `/var/log/tapectl` and the work folder in `/var/cache/tapectl`; `/etc/default/tapectl` holds
-  what the timers and `tapectl-op` read. `src/startup.rs` alone builds `TapectlPaths`: never
-  join a name onto the home elsewhere
+- One folder by default, `~/.tapectl`; on a host with a service user `/etc/tapectl/config.toml`
+  and its `[paths]` (`docs/configuration.md`), with `/etc/default/tapectl` for the timers and
+  `tapectl-op`. Only `src/startup.rs` builds `TapectlPaths`: never join a name onto the home
 - Config: `~/.tapectl/config.toml` (`[tar] binary`, backends, defaults incl. exclusions and copy policy, archive sets, staging, collections, host check); locations are catalog rows from `location add`, not config — a `[locations]` table is refused
 - Database: `~/.tapectl/tapectl.db`
 - Session logs: `~/.tapectl/logs/<UTC>-<command>-<pid>.log`, one per long operation
