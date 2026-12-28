@@ -29,8 +29,9 @@
 //! (the ledger's G3, #502).
 
 use super::super::answers::{defaults_value, Answer, Source};
+use super::super::host::display_line;
 use super::super::host_files::{defaults_with, unit_dropin, PollPriority};
-use super::super::places::Unit;
+use super::super::places::{Unit, SERVICE_GROUP, SERVICE_USER};
 use super::super::service::DirProbe;
 use super::super::state::ConfigFacts;
 use super::super::values::{CheckedPath, TapePriority};
@@ -39,6 +40,7 @@ use super::places::probe;
 use super::{Cx, Step, StepError, StepState};
 use crate::config::{DefaultsConfig, HostCheckConfig, StagingConfig, TarConfig};
 use crate::setup::Mode;
+use std::path::Path;
 
 #[cfg(test)]
 pub(super) mod testing;
@@ -156,8 +158,6 @@ struct Plan {
     reload: bool,
     /// The rehearsal's folder, when it is to be made for the service user.
     work: Option<String>,
-    /// It is there already: a run stopped before it was the service user's.
-    work_is_there: bool,
     /// What the person is told, once.
     notes: Vec<String>,
 }
@@ -195,16 +195,13 @@ impl Plan {
             lines.push(cx.host.root_line(&DAEMON_RELOAD));
         }
         if let Some(work) = &self.work {
-            if !self.work_is_there {
-                lines.push(cx.host.root_line(&["mkdir", "-m", "0700", work]));
-            }
-            lines.push(cx.host.root_line(&["chown", WORK_OWNER, work]));
+            lines.push(cx.host.root_line(&make_work_line(work)));
         }
         lines
     }
 }
 
-/// Who owns the rehearsal's folder.
+/// Whose the rehearsal's folder has to be, as `chown` takes it.
 const WORK_OWNER: &str = "tapectl:tapectl";
 
 const DAEMON_RELOAD: [&str; 2] = ["systemctl", "daemon-reload"];
@@ -222,6 +219,12 @@ fn make_dir(dir: &str) -> [&str; 9] {
     [
         "install", "-d", "-m", "0755", "-o", "root", "-g", "root", dir,
     ]
+}
+
+/// Makes the rehearsal's folder, the service user's and closed to others.
+fn make_work_line(work: &str) -> [&str; 9] {
+    let (user, group) = (SERVICE_USER, SERVICE_GROUP);
+    ["install", "-d", "-m", "0700", "-o", user, "-g", group, work]
 }
 
 /// A list as TOML writes it: what `config set` reads as one value.
@@ -444,12 +447,12 @@ fn dropin_change(cx: &mut Cx, defaults: &str, plan: &mut Plan) -> Result<(), Ste
     Ok(())
 }
 
-/// The rehearsal's folder (plan section 8), made here only where the service
-/// user could not make it: `tapectl rehearse` makes it otherwise, as in the
-/// default place, whose parent is that user's. Root makes the one folder and
-/// none above it, and one that is there is never given to another owner, but
-/// for an empty one of root's, closed to all others: that is what a run
-/// stopped between the two commands leaves.
+/// The rehearsal's folder (plan sections 8 and 16), made here only where the
+/// service user could not make it: `tapectl rehearse` makes it otherwise, as
+/// in the default place, whose parent is that user's. Root makes the one
+/// folder and none above it, in one command, so that no stop of setup leaves
+/// it half made. One that is there is never given to another owner: whose it
+/// is cannot be told, and the person is told how to give it.
 fn rehearse_work_change(cx: &mut Cx, plan: &mut Plan) -> Result<(), StepError> {
     let work = &cx.answers.rehearse_work;
     if cx.service_side != ServiceSide::Ready || work.source == Source::Default {
@@ -458,16 +461,13 @@ fn rehearse_work_change(cx: &mut Cx, plan: &mut Plan) -> Result<(), StepError> {
     let work = work.value.clone();
     let first_missing = match probe(cx, work.as_str())? {
         DirProbe::Missing { first_missing } => first_missing,
-        DirProbe::ReadOnly(facts) if facts.uid == 0 && facts.mode & 0o1777 == 0o700 => {
-            let dir = work.as_str();
-            let argv = ["find", dir, "-maxdepth", "0", "-empty"];
-            let out = cx
-                .host
-                .root_look(&argv, "whether a stopped run left this folder")?;
-            if out.success() && out.stdout.trim_end() == dir {
-                plan.work = Some(work.to_string());
-                plan.work_is_there = true;
-            }
+        DirProbe::ReadOnly(_) => {
+            plan.notes.push(format!(
+                "the rehearsal's folder {work} was there already, and {SERVICE_USER} cannot \
+                 write in it. It is left as it is. If it is for rehearsals, give it to \
+                 {SERVICE_USER} with `sudo {}`; if not, name another with --rehearse-work",
+                display_line(&["chown", WORK_OWNER, work.as_str()].map(String::from))
+            ));
             return Ok(());
         }
         _ => return Ok(()),
@@ -483,6 +483,22 @@ fn rehearse_work_change(cx: &mut Cx, plan: &mut Plan) -> Result<(), StepError> {
     }
     if !matches!(probe(cx, &parent.to_string_lossy())?, DirProbe::Writable(_)) {
         plan.work = Some(work.to_string());
+    }
+    Ok(())
+}
+
+/// Make the rehearsal's folder, if it is still the one thing missing: the
+/// person may have taken long to answer, and `install -d` would make the
+/// folders above it too, and take one that is there.
+fn make_work(cx: &mut Cx, work: &str) -> Result<(), StepError> {
+    match probe(cx, work)? {
+        DirProbe::Missing { first_missing } if first_missing == Path::new(work) => {
+            cx.root_ok(&make_work_line(work), "the rehearsal's folder")?;
+        }
+        _ => cx.say(&format!(
+            "  note: the rehearsal's folder {work} was not made: what is there changed since it \
+             was looked at. Run `tapectl setup --system` again."
+        )),
     }
     Ok(())
 }
@@ -626,11 +642,7 @@ impl Step for HostValues {
             cx.root_ok(&DAEMON_RELOAD, "systemd reads the drop-in")?;
         }
         if let Some(work) = &plan.work {
-            // Without -p: this one folder, where the one above it still is.
-            if !plan.work_is_there {
-                cx.root_ok(&["mkdir", "-m", "0700", work], "the rehearsal's folder")?;
-            }
-            cx.root_ok(&["chown", WORK_OWNER, work], "it is the service user's")?;
+            make_work(cx, work)?;
         }
         cx.say("  The values are set.");
         for note in &plan.notes {
