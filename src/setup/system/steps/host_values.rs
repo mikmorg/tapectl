@@ -91,7 +91,8 @@ pub enum HostValuesRefusal {
         asked: String,
     },
 
-    /// `post_warning_bytes` was given and more than one drive is configured.
+    /// `post_warning_bytes` was given, and which drive it is for is not told
+    /// by the drives there are and `--device`.
     #[error(
         "--post-warning-bytes is one drive's own measure, and this host has {}: say which with \
          --device PATH, one of {}",
@@ -275,16 +276,21 @@ fn config_changes(cx: &Cx, has: &ConfigFacts) -> Vec<Change> {
     changes
 }
 
-/// The drive a `post_warning_bytes` is for: the one `--device` names, or the
-/// only one.
+/// The drive a `post_warning_bytes` is for: the one `--device` names, or
+/// without it the only one. Never another than the one named: the value is
+/// that drive's own measure. In a dry run step 4 has not added it yet.
 fn the_drive<'a>(
     cx: &Cx,
     drives: &'a [DriveFacts],
 ) -> Result<Option<&'a DriveFacts>, HostValuesRefusal> {
     if let Some(device) = &cx.answers.device {
-        if let Some(drive) = drives.iter().find(|d| d.device == device.value.as_str()) {
-            return Ok(Some(drive));
+        let named = drives.iter().find(|d| d.device == device.value.as_str());
+        if named.is_some() || drives.is_empty() || cx.mode == Mode::DryRun {
+            return Ok(named);
         }
+        return Err(HostValuesRefusal::WhichDrive {
+            devices: drives.iter().map(|d| d.device.clone()).collect(),
+        });
     }
     match drives {
         [] => Ok(None),
@@ -311,7 +317,7 @@ fn drive_change(cx: &Cx, has: &ConfigFacts, plan: &mut Plan) -> Result<(), StepE
     };
     let Some(drive) = the_drive(cx, &has.drives).map_err(StepError::refused)? else {
         plan.notes.push(format!(
-            "post_warning_bytes = {} waits for a drive: none is configured",
+            "post_warning_bytes = {} waits for its drive, which is not configured yet",
             asked.value
         ));
         return Ok(());

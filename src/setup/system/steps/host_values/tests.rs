@@ -399,7 +399,17 @@ fn with_two_drives_the_value_goes_to_the_one_named() {
     assert!(
         matches!(err.refusal(), Some(HostValuesRefusal::WhichDrive { devices }) if devices.len() == 2)
     );
+    // A drive that is not there is never taken for one that is.
+    world.config().drives.pop();
     world.flags.device = Some("/dev/tape/by-id/b-nst".into());
+    let err = world.state_of(&HostValues).unwrap_err();
+    assert!(
+        matches!(err.refusal(), Some(HostValuesRefusal::WhichDrive { devices }) if devices.len() == 1)
+    );
+    world
+        .config()
+        .drives
+        .push(drive("b", "/dev/tape/by-id/b-nst", None));
     world.mode = Mode::DryRun;
     assert_eq!(
         world.todo(&HostValues),
