@@ -7,7 +7,9 @@
 //!
 //! The rules this file holds:
 //!
-//! - **Flags over file over defaults**, key by key ([`Resolved::resolve`]),
+//! - **Flags over file over what the host already has over defaults**, key
+//!   by key ([`Resolved::resolve`]; the guarantees ledger's G3, #502: a later
+//!   run that names no backup folder keeps the host's, never the default),
 //!   and every value through its type in [`super::values`] before the first
 //!   step makes anything.
 //! - **An unknown key is refused by name** ([`AnswersError::UnknownKey`];
@@ -30,10 +32,11 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::places::SystemPlaces;
+use super::state::ArchiveState;
 use super::values::{
-    backup_outside_state, ArgumentPath, BackupKeep, CheckedPath, CollectionName, Description,
-    EscrowKey, Generation, LocationName, Login, Size, StagingJobs, TapePriority, TenantName,
-    ValueError, VerifyIntervalDays, Word,
+    backup_outside_state, refuse_secret, ArgumentPath, BackupKeep, CheckedPath, CollectionName,
+    Description, EscrowKey, Generation, LocationName, Login, Size, StagingJobs, TapePriority,
+    TenantName, ValueError, VerifyIntervalDays, Word,
 };
 
 /// `--tape-nice`'s default (ADR-0012 item 58).
@@ -97,7 +100,7 @@ const NOT_FILE_KEYS: [(&str, &str); 4] = [
 ];
 
 /// Every key an answers file may hold at its top level.
-const KEYS: [&str; 25] = [
+const KEYS: [&str; 26] = [
     "operator-login",
     "state",
     "logs",
@@ -120,6 +123,7 @@ const KEYS: [&str; 25] = [
     "escrow-public-key",
     "backup-dir",
     "no-timers",
+    "requires-mount",
     "location",
     "tenant",
     "collection",
@@ -339,6 +343,12 @@ pub struct Answers {
     pub backup_dir: Option<String>,
     /// `true` as `--no-timers`.
     pub no_timers: Option<bool>,
+    /// The mount points this host's folders need: setup makes no folder
+    /// while one of them is not mounted, so an unmounted volume never gets a
+    /// second archive on the disk under it (the guarantees ledger's G1). The
+    /// one key that is no flag's name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires_mount: Vec<String>,
     /// As `--location`, each with its description.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub location: Vec<LocationAnswer>,
@@ -366,8 +376,8 @@ pub enum AnswersError {
     /// inside a `[[collection]]` table.
     #[error(
         "the answers file {} has an unknown key `{key}`: every key is the name of a flag of \
-         `tapectl setup --system` (`tapectl setup --help` lists them), so it would answer \
-         nothing. Correct it or take it out",
+         `tapectl setup --system` (`tapectl setup --help` lists them) or `requires-mount`, so \
+         it would answer nothing. Correct it or take it out",
         file.display()
     )]
     UnknownKey { file: PathBuf, key: String },
@@ -409,6 +419,25 @@ pub enum AnswersError {
         file.display()
     )]
     EscrowKeyNotAPath { file: PathBuf },
+
+    /// The escrow public key, or the file that holds it, is no key tapectl
+    /// can encrypt to: malformed, X25519, or the file is not there.
+    #[error("{origin} is not a post-quantum escrow public key: {why}. Nothing was made")]
+    EscrowKeyInvalid {
+        /// The flag or the file's key that gave it.
+        origin: String,
+        /// The key reader's own words; they never hold a secret.
+        why: String,
+    },
+
+    /// The file text holds a secret key. Neither it nor the line is shown.
+    #[error(
+        "the answers file {} holds an age secret key, which belongs in no answers file (it may \
+         be in git, and setup prints and logs its answers); it is not shown. Take it out, and \
+         treat that key as seen",
+        file.display()
+    )]
+    SecretInFile { file: PathBuf },
 
     /// A value one of [`super::values`]' types refused.
     #[error(transparent)]
@@ -460,7 +489,9 @@ pub enum AnswersError {
 
 impl Answers {
     /// Read the answers in `text`, which is `file`'s (named in every
-    /// refusal). In this order: text that is not TOML is
+    /// refusal). In this order: text that holds a secret key anywhere, a
+    /// comment included, is [`AnswersError::SecretInFile`], before a refusal
+    /// that quotes the text could repeat it; text that is not TOML is
     /// [`AnswersError::Syntax`]; a consent key is
     /// [`AnswersError::ConsentInFile`]; a flag that is about one run is
     /// [`AnswersError::NotAFileKey`]; any other key that is no flag's name,
@@ -468,6 +499,11 @@ impl Answers {
     /// value of the wrong kind is [`AnswersError::Invalid`]. The values
     /// themselves are checked later, by [`Resolved::resolve`].
     pub fn from_text(text: &str, file: &Path) -> Result<Answers, AnswersError> {
+        if refuse_secret("", text).is_err() {
+            return Err(AnswersError::SecretInFile {
+                file: file.to_path_buf(),
+            });
+        }
         let table: toml::Table =
             text.parse()
                 .map_err(|e: toml::de::Error| AnswersError::Syntax {
@@ -606,7 +642,8 @@ pub enum AnswersChoice {
 
 /// One value of `/etc/default/tapectl`, read from that file's text: what
 /// follows `KEY=` on the last line that sets `key`, or `None` when no line
-/// does or the value is empty. The file is the units' `EnvironmentFile=`:
+/// does. A value that is there and empty is `Some("")`: `TAPECTL_TAPE_NICE=`
+/// says the raise is off, which is not the same as saying nothing. The file is the units' `EnvironmentFile=`:
 /// one `KEY=value` a line, nothing quoted (every value written there passed
 /// [`super::values`]), `#` lines comments.
 pub fn defaults_value(defaults_file: &str, key: &str) -> Option<String> {
@@ -615,13 +652,12 @@ pub fn defaults_value(defaults_file: &str, key: &str) -> Option<String> {
         .filter_map(|line| line.trim_start().strip_prefix(key)?.strip_prefix('='))
         .next_back()
         .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
 }
 
 /// The answers file's path that `/etc/default/tapectl` records
 /// (`TAPECTL_SETUP_ANSWERS=`), read from that file's text.
 pub fn recorded_answers(defaults_file: &str) -> Option<String> {
-    defaults_value(defaults_file, RECORDED_ANSWERS_KEY)
+    defaults_value(defaults_file, RECORDED_ANSWERS_KEY).filter(|value| !value.is_empty())
 }
 
 /// The recorded-answers rule (plan 5.4; ADR-0012 item 187): given the path
@@ -663,7 +699,10 @@ pub enum Source {
     Flag,
     /// The answers file.
     File,
-    /// Neither: the built-in default.
+    /// What the host already has: `config.toml`, the catalog or
+    /// `/etc/default/tapectl` ([`OnHost`]).
+    Host,
+    /// None of them: the built-in default.
     Default,
 }
 
@@ -677,12 +716,72 @@ pub struct Answer<T> {
 }
 
 impl<T> Answer<T> {
-    /// Whether someone chose this value (a flag or the file), as against
-    /// its being the default. A step that finds another value already on
-    /// the host keeps the host's against a default, and names the difference
-    /// against a chosen one (#502).
+    /// Whether someone chose this value for this run (a flag or the file),
+    /// as against its being the host's own or the default. A step names the
+    /// difference between a chosen value and the one in [`Resolved::on_host`]
+    /// and asks before it changes it (#502; under `--yes` it is refused
+    /// unless the source is [`Source::Flag`]).
     pub fn chosen(&self) -> bool {
-        self.source != Source::Default
+        matches!(self.source, Source::Flag | Source::File)
+    }
+}
+
+/// What the host already has for the values a later run must not move by
+/// saying nothing (the guarantees ledger's G3; #502): from the archive's
+/// state and `/etc/default/tapectl` ([`OnHost::read`]). `None`: the host has
+/// none yet. The texts are as they were found; [`Resolved::resolve`] checks
+/// the ones it takes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OnHost {
+    /// `[paths] state` of the system config.
+    pub state: Option<String>,
+    /// `[paths] logs`.
+    pub logs: Option<String>,
+    /// `[staging] directory`, of a config that has a `[paths]` table.
+    pub staging: Option<String>,
+    /// The operator tenant's name, from the catalog.
+    pub operator: Option<String>,
+    /// `TAPECTL_BACKUP_DIR`.
+    pub backup_dir: Option<String>,
+    /// `TAPECTL_BACKUP_KEEP`.
+    pub backup_keep: Option<String>,
+    /// `TAPECTL_TAPE_NICE`; `Some("")` is the raise turned off.
+    pub tape_nice: Option<String>,
+    /// `TAPECTL_TAPE_IONICE`.
+    pub tape_ionice: Option<String>,
+    /// `TAPECTL_OPERATOR_SUDO`: `yes` or `no`; anything else is no answer.
+    pub operator_sudo: Option<bool>,
+    /// `TAPECTL_REHEARSE_WORK`.
+    pub rehearse_work: Option<String>,
+}
+
+impl OnHost {
+    /// Read what the host has from `archive` (what the service user's side
+    /// reported) and `defaults_file` (the text of `/etc/default/tapectl`,
+    /// `None` when there is none).
+    pub fn read(archive: &ArchiveState, defaults_file: Option<&str>) -> OnHost {
+        let value = |key: &str| defaults_file.and_then(|text| defaults_value(text, key));
+        let set = |key: &str| value(key).filter(|v| !v.is_empty());
+        let text = |path: &PathBuf| path.to_string_lossy().into_owned();
+        let paths = archive.paths.as_ref();
+        OnHost {
+            state: paths.and_then(|p| p.state.as_ref()).map(text),
+            logs: paths.and_then(|p| p.logs.as_ref()).map(text),
+            staging: paths
+                .and(archive.config.facts())
+                .map(|config| config.staging_dir.clone()),
+            operator: archive.archive.as_ref().and_then(|a| a.operator.clone()),
+            backup_dir: set("TAPECTL_BACKUP_DIR"),
+            backup_keep: set("TAPECTL_BACKUP_KEEP"),
+            tape_nice: value("TAPECTL_TAPE_NICE"),
+            tape_ionice: value("TAPECTL_TAPE_IONICE"),
+            operator_sudo: match value("TAPECTL_OPERATOR_SUDO").as_deref() {
+                Some("yes") => Some(true),
+                Some("no") => Some(false),
+                _ => None,
+            },
+            rehearse_work: set("TAPECTL_REHEARSE_WORK"),
+        }
     }
 }
 
@@ -712,8 +811,8 @@ pub struct CollectionSpec {
     pub unit_depth: u32,
 }
 
-/// The answers a run goes on with: flags over file over defaults, every
-/// value checked ([`Resolved::resolve`]).
+/// The answers a run goes on with: flags over file over what the host has
+/// over defaults, every value checked ([`Resolved::resolve`]).
 ///
 /// A field that is an [`Answer`] always has a value (it has a default). A
 /// field that is an `Option<Answer<_>>` has none when no one gave one: the
@@ -723,6 +822,11 @@ pub struct Resolved {
     /// The answers file this run read, to record in `/etc/default/tapectl`.
     /// `None`: no file this run, and what the host recorded stays.
     pub answers_file: Option<CheckedPath>,
+    /// What the host had when this run began, for the step that names a
+    /// value it would change.
+    pub on_host: OnHost,
+    /// The mount points that must be mounted before a folder is made.
+    pub requires_mounts: Vec<CheckedPath>,
     /// The login to put in `tapectl-ops`; default: the account running setup.
     pub operator_login: Answer<Login>,
     /// The operator tenant's name; default: the operator's login.
@@ -798,14 +902,27 @@ fn origin(key: &str, source: Source, file: Option<&Path>) -> String {
         (Source::Flag, _) => format!("--{key}"),
         (Source::File, Some(file)) => format!("`{key}` in {}", file.display()),
         (Source::File, None) => format!("`{key}`"),
+        (Source::Host, _) => format!("{key} as this host has it (pass --{key})"),
         (Source::Default, _) => format!("--{key} (its default)"),
     }
 }
 
-/// Flags over file over default.
+/// Flags over file over default, for a value the host keeps nowhere this
+/// run reads it from.
 fn pick<T>(flag: Option<T>, file: Option<T>, default: Option<T>) -> Option<(T, Source)> {
+    pick_over_host(flag, file, None, default)
+}
+
+/// Flags over file over what the host has over default.
+fn pick_over_host<T>(
+    flag: Option<T>,
+    file: Option<T>,
+    host: Option<T>,
+    default: Option<T>,
+) -> Option<(T, Source)> {
     flag.map(|v| (v, Source::Flag))
         .or(file.map(|v| (v, Source::File)))
+        .or(host.map(|v| (v, Source::Host)))
         .or(default.map(|v| (v, Source::Default)))
 }
 
@@ -858,11 +975,12 @@ fn refuse_twice<'a>(
 }
 
 impl Resolved {
-    /// Resolve the flags over the file over the defaults, and check every
-    /// value, before any step runs.
+    /// Resolve the flags over the file over what the host has over the
+    /// defaults, and check every value, before any step runs.
     ///
     /// `file` is the answers file this run reads and what it held, when
-    /// there is one ([`recorded_answers_rule`] says which). `places` gives
+    /// there is one ([`recorded_answers_rule`] says which). `on_host` is what
+    /// the host already has ([`OnHost::read`]). `places` gives
     /// the default folders. `user` is the login of the account running
     /// setup (`$USER`, as [`crate::setup::Facts::user`] has it), the default
     /// of `--operator-login`.
@@ -878,6 +996,7 @@ impl Resolved {
     pub fn resolve(
         flags: &SystemFlags,
         file: Option<(&CheckedPath, &Answers)>,
+        on_host: &OnHost,
         places: &SystemPlaces,
         user: &str,
     ) -> Result<Resolved, AnswersError> {
@@ -900,26 +1019,29 @@ impl Resolved {
             |flag, v| Login::new(flag, &v),
         )?);
         let operator = always(key("operator").checked(
-            pick(
+            pick_over_host(
                 flags.operator.clone(),
                 answers.operator.clone(),
+                on_host.operator.clone(),
                 Some(operator_login.value.as_str().to_string()),
             ),
             |flag, v| TenantName::new(flag, &v),
         )?);
 
         let state = always(key("state").checked(
-            pick(
+            pick_over_host(
                 flags.state.clone(),
                 answers.state.clone(),
+                on_host.state.clone(),
                 place(places.default_state_dir()),
             ),
             path,
         )?);
         let logs = always(key("logs").checked(
-            pick(
+            pick_over_host(
                 flags.logs.clone(),
                 answers.logs.clone(),
+                on_host.logs.clone(),
                 place(places.default_logs_dir()),
             ),
             path,
@@ -928,17 +1050,19 @@ impl Resolved {
             .value
             .child(&origin("staging", Source::Default, file_path), "staging")?;
         let staging = always(key("staging").checked(
-            pick(
+            pick_over_host(
                 flags.staging.clone(),
                 answers.staging.clone(),
+                on_host.staging.clone(),
                 Some(staging_default.to_string()),
             ),
             path,
         )?);
         let backup_dir = always(key("backup-dir").checked(
-            pick(
+            pick_over_host(
                 flags.backup_dir.clone(),
                 answers.backup_dir.clone(),
+                on_host.backup_dir.clone(),
                 place(places.default_backup_dir()),
             ),
             path,
@@ -957,16 +1081,22 @@ impl Resolved {
             path,
         )?);
         let rehearse_work = always(key("rehearse-work").checked(
-            pick(
+            pick_over_host(
                 flags.rehearse_work.clone(),
                 answers.rehearse_work.clone(),
+                on_host.rehearse_work.clone(),
                 place(places.rehearsal_work_dir()),
             ),
             path,
         )?);
 
-        let operator_sudo = pick(flags.operator_sudo, answers.operator_sudo, None)
-            .map(|(value, source)| Answer { value, source });
+        let operator_sudo = pick_over_host(
+            flags.operator_sudo,
+            answers.operator_sudo,
+            on_host.operator_sudo,
+            None,
+        )
+        .map(|(value, source)| Answer { value, source });
         let adopt_keys_from = key("adopt-keys-from").checked(
             pick(
                 flags.adopt_keys_from.clone(),
@@ -976,15 +1106,23 @@ impl Resolved {
             |flag, v| ArgumentPath::new(flag, &v),
         )?;
 
-        let (nice, nice_source) = pick(
+        let (nice, nice_source) = pick_over_host(
             flags.tape_nice.clone(),
             answers.tape_nice.as_ref().map(NumberOrText::text),
+            on_host.tape_nice.clone(),
             Some(DEFAULT_TAPE_NICE.to_string()),
         )
         .expect("it has a default");
-        let (ionice, ionice_source) = pick(
+        // A host whose raise is off keeps no ionice arguments, which is no
+        // answer to what they are once it is turned on.
+        let ionice_on_host = on_host
+            .tape_ionice
+            .clone()
+            .filter(|v| !v.is_empty() || on_host.tape_nice.as_deref() != Some(""));
+        let (ionice, ionice_source) = pick_over_host(
             flags.tape_ionice.clone(),
             answers.tape_ionice.clone(),
+            ionice_on_host,
             Some(DEFAULT_TAPE_IONICE.to_string()),
         )
         .expect("it has a default");
@@ -1026,10 +1164,21 @@ impl Resolved {
             ),
             VerifyIntervalDays::new,
         )?;
+        let keep_on_host = on_host
+            .backup_keep
+            .as_deref()
+            .map(|text| {
+                text.parse::<i64>().map_err(|_| ValueError::BackupKeep {
+                    flag: origin("backup-keep", Source::Host, file_path),
+                    value: text.to_string(),
+                })
+            })
+            .transpose()?;
         let backup_keep = always(key("backup-keep").checked(
-            pick(
+            pick_over_host(
                 flags.backup_keep,
                 answers.backup_keep,
+                keep_on_host,
                 Some(DEFAULT_BACKUP_KEEP),
             ),
             BackupKeep::new,
@@ -1212,6 +1361,7 @@ impl Resolved {
                 source: Source::Flag,
             }
         } else if let Some(name) = &flags.collection {
+            refuse_secret("--collection", name)?;
             return Err(AnswersError::CollectionWithoutRoot { name: name.clone() });
         } else {
             let value = answers
@@ -1254,8 +1404,16 @@ impl Resolved {
             &origin("collection", collections.source, file_path),
         )?;
 
+        let requires_mounts = answers
+            .requires_mount
+            .iter()
+            .map(|dir| CheckedPath::new(&origin("requires-mount", Source::File, file_path), dir))
+            .collect::<Result<Vec<_>, ValueError>>()?;
+
         Ok(Resolved {
             answers_file: file.map(|(path, _)| path.clone()),
+            on_host: on_host.clone(),
+            requires_mounts,
             operator_login,
             operator,
             state,
@@ -1286,10 +1444,56 @@ impl Resolved {
             collections,
         })
     }
+
+    /// Parse the escrow public key this run would adopt, before the first
+    /// step (the guarantees ledger's G14; the user mode does the same): a
+    /// typed-out key, or the file it names, read as the calling account. An
+    /// X25519 or malformed key, a file that holds a secret, and a file that
+    /// is not there are [`AnswersError::EscrowKeyInvalid`].
+    ///
+    /// A file this account may not read is not refused
+    /// ([`EscrowKeyCheck::LeftToInit`]): on a fresh host the operator is not
+    /// yet in the group that reads `/etc/tapectl`, and `init`, which runs as
+    /// the service user, parses the key again before it makes anything.
+    pub fn check_escrow_key(&self) -> Result<EscrowKeyCheck, AnswersError> {
+        let Some(key) = &self.escrow_public_key else {
+            return Ok(EscrowKeyCheck::NoKey);
+        };
+        if let EscrowKey::File(path) = &key.value {
+            if let Err(e) = std::fs::File::open(path.as_path()) {
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    return Ok(EscrowKeyCheck::LeftToInit(path.clone()));
+                }
+            }
+        }
+        match crate::crypto::keys::read_or_parse_public_key(key.value.as_str()) {
+            Ok(_) => Ok(EscrowKeyCheck::Good),
+            Err(e) => Err(AnswersError::EscrowKeyInvalid {
+                origin: origin(
+                    "escrow-public-key",
+                    key.source,
+                    self.answers_file.as_ref().map(CheckedPath::as_path),
+                ),
+                why: e.to_string(),
+            }),
+        }
+    }
+}
+
+/// What [`Resolved::check_escrow_key`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EscrowKeyCheck {
+    /// No key to adopt was given.
+    NoKey,
+    /// The key parses, as a key tapectl can encrypt to.
+    Good,
+    /// This account may not read the file: `init` judges it.
+    LeftToInit(ArgumentPath),
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::state::{CatalogFacts, PathsFacts};
     use super::*;
 
     fn file() -> PathBuf {
@@ -1304,6 +1508,187 @@ mod tests {
         CheckedPath::new("test", path).unwrap()
     }
 
+    /// `/etc/default/tapectl` as a set-up host has it.
+    fn a_set_up_host() -> OnHost {
+        let mut archive = ArchiveState {
+            paths: Some(PathsFacts {
+                state: Some("/srv/meta/tapectl".into()),
+                logs: Some("/srv/meta/logs".into()),
+            }),
+            ..ArchiveState::default()
+        };
+        archive.archive = Some(CatalogFacts {
+            operator: Some("archivist".into()),
+            ..CatalogFacts::default()
+        });
+        OnHost::read(
+            &archive,
+            Some(
+                "TAPECTL_BACKUP_DIR=/srv/backup\nTAPECTL_BACKUP_KEEP=30\nTAPECTL_TAPE_NICE=\n\
+                 TAPECTL_TAPE_IONICE=\nTAPECTL_OPERATOR_SUDO=no\n\
+                 TAPECTL_REHEARSE_WORK=/srv/rehearsal\n",
+            ),
+        )
+    }
+
+    /// The guarantees ledger's G3 (#502): a later run that names nothing
+    /// keeps what the host has; a file wins over it, and a flag over both.
+    #[test]
+    fn what_the_host_has_wins_over_a_default_and_loses_to_an_answer() {
+        let host = a_set_up_host();
+        let places = SystemPlaces::host();
+        let resolve = |flags: &SystemFlags, text: &str| {
+            let path = checked("/etc/tapectl/host.toml");
+            let answers = parse(text).unwrap();
+            Resolved::resolve(flags, Some((&path, &answers)), &host, &places, "mikmorg")
+        };
+        let r = resolve(&SystemFlags::default(), "").unwrap();
+        for (answer, value) in [
+            (&r.state, "/srv/meta/tapectl"),
+            (&r.logs, "/srv/meta/logs"),
+            (&r.backup_dir, "/srv/backup"),
+            (&r.rehearse_work, "/srv/rehearsal"),
+        ] {
+            assert_eq!(answer.value.as_str(), value);
+            assert_eq!(answer.source, Source::Host);
+            assert!(!answer.chosen());
+        }
+        // The staging default follows the host's state folder.
+        assert_eq!(r.staging.value.as_str(), "/srv/meta/tapectl/staging");
+        assert_eq!(r.staging.source, Source::Default);
+        assert_eq!(r.operator.value.as_str(), "archivist");
+        assert_eq!(r.backup_keep.value.get(), 30);
+        // The raise the host turned off stays off.
+        assert_eq!(r.tape_priority.value, TapePriority::OFF);
+        assert_eq!(r.tape_priority.source, Source::Host);
+        let sudo = r.operator_sudo.clone().unwrap();
+        assert_eq!((sudo.value, sudo.source), (false, Source::Host));
+        assert_eq!(r.on_host, host);
+
+        let r = resolve(&SystemFlags::default(), "backup-dir = \"/srv/other\"\n").unwrap();
+        assert_eq!(r.backup_dir.value.as_str(), "/srv/other");
+        assert_eq!(r.backup_dir.source, Source::File);
+        assert_eq!(r.on_host.backup_dir.as_deref(), Some("/srv/backup"));
+        let flags = SystemFlags {
+            backup_dir: Some("/srv/flag".into()),
+            tape_nice: Some("-5".into()),
+            ..SystemFlags::default()
+        };
+        let r = resolve(&flags, "backup-dir = \"/srv/other\"\n").unwrap();
+        assert_eq!(r.backup_dir.source, Source::Flag);
+        // Turned on again, the raise takes ionice's default, not the empty
+        // text the host kept while it was off.
+        assert_eq!(r.tape_priority.value.ionice_text(), "-c2 -n0");
+
+        // The host's state folder is the one a backup may not be inside.
+        let flags = SystemFlags {
+            backup_dir: Some("/srv/meta/tapectl/backups".into()),
+            ..SystemFlags::default()
+        };
+        assert!(matches!(
+            resolve(&flags, ""),
+            Err(AnswersError::Value(ValueError::BackupInsideState { .. }))
+        ));
+    }
+
+    #[test]
+    fn a_value_on_the_host_is_checked_like_any_other() {
+        for text in [
+            "TAPECTL_BACKUP_DIR=relative\n",
+            "TAPECTL_BACKUP_KEEP=many\n",
+        ] {
+            let host = OnHost::read(&ArchiveState::default(), Some(text));
+            let err = Resolved::resolve(
+                &SystemFlags::default(),
+                None,
+                &host,
+                &SystemPlaces::host(),
+                "mikmorg",
+            )
+            .unwrap_err();
+            let AnswersError::Value(value) = err else {
+                panic!("{text}: {err:?}")
+            };
+            assert!(value.flag().contains("as this host has it"), "{value}");
+        }
+    }
+
+    #[test]
+    fn a_secret_key_in_the_file_is_refused_and_no_line_of_it_is_shown() {
+        const SECRET: &str = "AGE-SECRET-KEY-PQ-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ";
+        for text in [
+            format!("escrow-public-key = \"{SECRET}\"\n"),
+            format!("escrow-public-key = {SECRET}\n"),
+            format!("{SECRET} = 1\n"),
+            format!("# {SECRET}\nstate = 7\n"),
+        ] {
+            let err = parse(&text).unwrap_err();
+            assert_eq!(err, AnswersError::SecretInFile { file: file() });
+            assert!(!format!("{err} {err:?}").contains("PQ-1Q"));
+        }
+        // The same on the command line, in a flag no path type reads first.
+        let flags = SystemFlags {
+            collection: Some(SECRET.into()),
+            ..SystemFlags::default()
+        };
+        assert!(matches!(
+            resolve(&flags, ""),
+            Err(AnswersError::Value(ValueError::SecretKey { .. }))
+        ));
+    }
+
+    /// The guarantees ledger's G14.
+    #[test]
+    fn an_escrow_key_no_tape_could_use_is_refused_before_the_first_step() {
+        let check = |value: String| {
+            let flags = SystemFlags {
+                escrow_public_key: Some(value),
+                ..SystemFlags::default()
+            };
+            resolve(&flags, "").unwrap().check_escrow_key()
+        };
+        let refused = |value: String| match check(value) {
+            Err(AnswersError::EscrowKeyInvalid { origin, .. }) => {
+                assert_eq!(origin, "--escrow-public-key")
+            }
+            other => panic!("{other:?}"),
+        };
+        let good = crate::crypto::keys::generate_keypair().public_key;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = |name: &str, text: &str| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        assert_eq!(check(good.clone()).unwrap(), EscrowKeyCheck::Good);
+        assert_eq!(
+            check(file("good.pub", &format!("{good}\n"))).unwrap(),
+            EscrowKeyCheck::Good
+        );
+        // X25519, a key cut short, a file that is not there, one with no key.
+        let x25519 = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p";
+        refused(x25519.into());
+        refused(file("x25519.pub", x25519));
+        refused(good[..good.len() - 4].to_string());
+        refused(tmp.path().join("absent").to_string_lossy().into_owned());
+        refused(file("empty.pub", ""));
+        // No key to adopt, nothing to check.
+        let none = resolve(&SystemFlags::default(), "").unwrap();
+        assert_eq!(none.check_escrow_key().unwrap(), EscrowKeyCheck::NoKey);
+        // A file this account may not read is `init`'s to judge.
+        if nix::unistd::geteuid().is_root() {
+            eprintln!("SKIPPED: root reads every file, so no file is unreadable");
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let closed = file("closed.pub", &good);
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(matches!(
+            check(closed).unwrap(),
+            EscrowKeyCheck::LeftToInit(_)
+        ));
+    }
+
     /// Resolve `flags` over the answers in `text` (none when empty) on a
     /// real host's places, as the login `mikmorg`.
     fn resolve(flags: &SystemFlags, text: &str) -> Result<Resolved, AnswersError> {
@@ -1312,6 +1697,7 @@ mod tests {
         Resolved::resolve(
             flags,
             answers.as_ref().map(|a| (&path, a)),
+            &OnHost::default(),
             &SystemPlaces::host(),
             "mikmorg",
         )
@@ -1342,6 +1728,7 @@ mod tests {
             escrow_public_key: Some("/etc/tapectl/escrow.pub".into()),
             backup_dir: Some("/srv/backup".into()),
             no_timers: Some(false),
+            requires_mount: vec!["/srv/state".into()],
             location: vec![LocationAnswer {
                 name: "rack".into(),
                 description: Some("the shelf".into()),
@@ -1652,7 +2039,14 @@ unit-depth = 2
     #[test]
     fn the_default_places_follow_the_root_prefix_and_staging_follows_the_state() {
         let places = SystemPlaces::under("/tmp/stand-in");
-        let r = Resolved::resolve(&SystemFlags::default(), None, &places, "mikmorg").unwrap();
+        let r = Resolved::resolve(
+            &SystemFlags::default(),
+            None,
+            &OnHost::default(),
+            &places,
+            "mikmorg",
+        )
+        .unwrap();
         assert_eq!(r.state.value.as_str(), "/tmp/stand-in/var/lib/tapectl");
         assert_eq!(r.logs.value.as_str(), "/tmp/stand-in/var/log/tapectl");
         let flags = SystemFlags {
@@ -1736,7 +2130,7 @@ name = "file-rack"
         assert_eq!(r.state.source, Source::File);
         assert_eq!(r.staging.value.as_str(), "/srv/file-state/staging");
         assert_eq!(r.staging_jobs.unwrap().value.get(), 2);
-        assert_eq!(r.operator_sudo.unwrap().value, false);
+        assert!(!r.operator_sudo.unwrap().value);
         assert_eq!(r.tape_priority.source, Source::File);
         assert_eq!(r.contender_processes.unwrap().value.len(), 2);
         assert_eq!(r.locations.source, Source::File);
@@ -1822,8 +2216,14 @@ name = "file-rack"
             );
         }
         // A default that cannot stand is named as the default.
-        let err = Resolved::resolve(&SystemFlags::default(), None, &SystemPlaces::host(), "")
-            .unwrap_err();
+        let err = Resolved::resolve(
+            &SystemFlags::default(),
+            None,
+            &OnHost::default(),
+            &SystemPlaces::host(),
+            "",
+        )
+        .unwrap_err();
         assert_eq!(
             err,
             AnswersError::Value(ValueError::Empty {
@@ -2269,6 +2669,7 @@ name = "file-rack"
         let resolved = Resolved::resolve(
             &SystemFlags::default(),
             Some((&recorded, &answers)),
+            &OnHost::default(),
             &SystemPlaces::host(),
             "mikmorg",
         )
@@ -2350,6 +2751,12 @@ name = "file-rack"
                 ("home2-rack", Some("the shelf beside the LTO-6 in home2")),
                 ("offsite", Some("copy 2, away from home2")),
             ]
+        );
+        // Its folders are on three filesystems of their own.
+        let mounts: Vec<&str> = r.requires_mounts.iter().map(CheckedPath::as_str).collect();
+        assert_eq!(
+            mounts,
+            ["/srv/archive_meta", "/srv/acache", "/srv/local_backup"]
         );
         let tenants: Vec<&str> = r.tenants.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(tenants, ["parents", "family"]);

@@ -20,10 +20,14 @@
 //! | [`values`] | operator | the checks on every value that reaches a unit, a file or a sudo line |
 //! | [`transcript`] | operator | what a run printed and ran, for `setup.log` |
 //! | [`host`] | operator | the one way to the machine: sudo, and the fake |
-//! | [`answers`] | operator | the flags, the answers file, and what the two come to |
+//! | [`answers`] | operator | the flags, the answers file, and what they and the host come to |
+//! | [`state`] | service user (the document: both) | what the archive is, as one document |
+//! | [`service`] | service user | the hidden command's actions |
 
 pub mod answers;
 pub mod host;
 pub mod places;
+pub mod service;
+pub mod state;
 pub mod transcript;
 pub mod values;

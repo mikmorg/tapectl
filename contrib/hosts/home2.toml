@@ -46,6 +46,11 @@ operator = "mikmorg"
 state = "/srv/archive_meta/tapectl"
 logs = "/srv/archive_meta/tapectl-logs"
 
+# Setup makes no folder while one of these is not mounted: each is a filesystem
+# of its own, and its bare mount point is an empty folder on /. (The one key
+# here that is no flag's name.)
+requires-mount = ["/srv/archive_meta", "/srv/acache", "/srv/local_backup"]
+
 # Staging holds one tape's encrypted slices: /srv/acache, an unencrypted md
 # RAID0 of 5.5 TB. Staging holds no plaintext (slices are encrypted in memory,
 # #370), so the disk's own encryption added nothing tapectl relies on
@@ -96,6 +101,15 @@ contender-process = ["cargo", "rustc", "docker", "Runner.Worker", "java"]
 # host's CPUs and array, and a busy host starves the drive's feed (#426,
 # #432). tapectl-op and the drive-poll unit raise a tape command as root and
 # drop to the service user (item 58). tape-nice = "" never raises.
+#
+# What they do not reach here (measured 2026-10-20, issue #488;
+# docs/research/2026-10-20-write-shaping.md 5.7): nice ranks tapectl only among
+# tasks in its own cgroup, and vm-desk1's vCPU threads are in another; ionice
+# changes nothing under mq-deadline on this kernel; libvirt's cpu_shares and
+# blkiotune write a cgroup that holds none of those threads. The lever that
+# does work is CPU affinity: virsh vcpupin and emulatorpin for vm-desk1, and
+# taskset for tapectl. Whether to pin, and which cores, is this host's owner's
+# decision; setup never does it.
 tape-nice = -10
 tape-ionice = "-c2 -n0"
 
