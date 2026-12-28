@@ -3342,8 +3342,21 @@ mod tests {
     /// Plan 3.3: a `[paths] state` folder that is missing is "is its
     /// filesystem mounted?", on every rung, and is never created. The paths
     /// are the layout as written, which is what `setup` needs to make it.
+    ///
+    /// `--home` with `--config` names the state folder too here: another
+    /// folder would be a second archive, refused before this is asked
+    /// (`home_and_a_config_that_agrees_are_one_archive`).
     #[test]
     fn a_state_folder_that_is_not_there_is_a_fault_and_is_never_created() {
+        let agreeing = |dir: &Path, state: &Path| {
+            let mut rungs = rungs(dir);
+            for rung in &mut rungs {
+                if rung.home_flag.is_some() && rung.config_flag.is_some() {
+                    rung.home_flag = Some(state.to_str().unwrap().to_string());
+                }
+            }
+            rungs
+        };
         let mut seen = 0;
         for not_a_folder in [false, true] {
             let tmp = tempfile::tempdir().unwrap();
@@ -3354,7 +3367,7 @@ mod tests {
                 std::fs::write(&state, "a file").unwrap();
             }
             let logs = dir.join("log");
-            for rung in rungs(dir) {
+            for rung in agreeing(dir, &state) {
                 let what = format!("{}, not a folder: {not_a_folder}", rung.name);
                 std::fs::create_dir_all(rung.config_file.parent().unwrap()).unwrap();
                 std::fs::write(&rung.config_file, paths_table(Some(&state), Some(&logs))).unwrap();
@@ -3393,7 +3406,7 @@ mod tests {
                 // there. A logs folder that is missing is no fault: it is
                 // the program's to make.
                 std::fs::create_dir_all(&state).unwrap();
-                for rung in rungs(dir) {
+                for rung in agreeing(dir, &state) {
                     let r = rung.resolve().unwrap();
                     assert_eq!(r.layout_fault, None, "{}, mounted", rung.name);
                     assert_eq!(r.paths.home, state, "{}, mounted", rung.name);
