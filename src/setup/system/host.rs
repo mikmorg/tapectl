@@ -199,6 +199,14 @@ pub enum HostError {
         /// Its exit status.
         status: i32,
     },
+
+    /// [`Host::root_look`] was given a command that is not known to change
+    /// nothing ([`only_looks`]): nothing was run.
+    #[error("`{line}` is not one of the commands that may look at the host as root before a yes")]
+    NotALook {
+        /// The command line.
+        line: String,
+    },
 }
 
 /// The machine, as a step may use it. See the module's three promises.
@@ -213,7 +221,20 @@ pub trait Host {
     /// Run `argv` as root: `sudo [-n] ARGV`. The line is printed first
     /// (`+ sudo ...`). `why` is the reason in a few words, for the record.
     /// Returns the exit status and stdout; stderr is the terminal's.
+    ///
+    /// **Never from [`Step::state`](super::Step::state)**: a dry run only
+    /// prints the line, so its answer there says nothing about the host.
+    /// What only root can see is asked with [`Host::root_look`].
     fn root(&mut self, argv: &[&str], why: &str) -> Result<Output, HostError>;
+
+    /// Look at the host as root: `sudo [-n] ARGV`, for what the calling
+    /// account may not see (a sudoers file is root's, 0440; a source tree
+    /// may be closed to the operator). The line is printed first, and it is
+    /// run **in a dry run too** and before any yes, so `argv` is held to
+    /// [`only_looks`]: anything else is [`HostError::NotALook`], with nothing
+    /// run. Returns the exit status and stdout, which reach the record only
+    /// when the step says them.
+    fn root_look(&mut self, argv: &[&str], why: &str) -> Result<Output, HostError>;
 
     /// Put a file in place as root: `content` goes to a private temporary
     /// file, then `sudo [-n] install -m MODE -o OWNER -g GROUP TMP DEST`.
@@ -384,6 +405,36 @@ pub fn only_reads(args: &[&str]) -> bool {
     )
 }
 
+/// What makes `find` change something or run something, or write a file.
+/// `find` takes an action's whole name only, so a prefix is safe to refuse.
+const FIND_ACTIONS: [&str; 5] = ["-delete", "-exec", "-ok", "-fprint", "-fls"];
+
+/// Whether `argv`, run as root, changes nothing, so that a dry run and a
+/// step's state may run it ([`Host::root_look`]): `cat`, `stat`, `ls` and
+/// `getfacl`, and `find` with none of its actions that delete, run or write.
+/// The program is named without a folder: sudo finds it on its own path.
+pub fn only_looks(argv: &[&str]) -> bool {
+    match argv {
+        ["cat" | "stat" | "ls" | "getfacl", ..] => true,
+        ["find", rest @ ..] => !rest
+            .iter()
+            .any(|word| FIND_ACTIONS.iter().any(|action| word.starts_with(action))),
+        _ => false,
+    }
+}
+
+/// `argv` as the root line it would be, or [`HostError::NotALook`].
+fn look_argv(non_interactive: bool, argv: &[&str]) -> Result<Vec<String>, HostError> {
+    let line = root_argv(non_interactive, argv);
+    if only_looks(argv) {
+        Ok(line)
+    } else {
+        Err(HostError::NotALook {
+            line: display_line(&line),
+        })
+    }
+}
+
 /// One word as a person would type it in a shell: as it is when it holds
 /// only letters, digits and `_ @ % + = : , . / -`, else in single quotes.
 /// For showing a line; nothing is ever run from this text.
@@ -472,7 +523,8 @@ impl SudoHost {
     /// [`Host::root_install`], [`Host::service_input`],
     /// [`Host::service_terminal`], and every [`Host::service`] call that is
     /// not known to change nothing ([`only_reads`]) print their line and run
-    /// nothing, and answer as a silent success.
+    /// nothing, and answer as a silent success. [`Host::look`] and
+    /// [`Host::root_look`] run as always.
     pub fn dry_run(mut self) -> SudoHost {
         self.dry_run = true;
         self
@@ -593,6 +645,15 @@ impl Host for SudoHost {
         if self.held_back(&argv) {
             return Ok(Output::default());
         }
+        let out = self.run(&argv, None);
+        if !why.is_empty() {
+            self.transcript.note(&format!("  ({why})"));
+        }
+        out
+    }
+
+    fn root_look(&mut self, argv: &[&str], why: &str) -> Result<Output, HostError> {
+        let argv = look_argv(self.non_interactive, argv)?;
         let out = self.run(&argv, None);
         if !why.is_empty() {
             self.transcript.note(&format!("  ({why})"));
@@ -757,6 +818,13 @@ pub enum Call {
         /// The reason the step gave.
         why: String,
     },
+    /// [`Host::root_look`].
+    RootLook {
+        /// The command, without `sudo`.
+        argv: Vec<String>,
+        /// The reason the step gave.
+        why: String,
+    },
     /// [`Host::root_install`].
     RootInstall {
         /// The file's whole text.
@@ -826,13 +894,13 @@ fn words(args: &[&str]) -> Vec<String> {
 
 /// The host of a test: it runs nothing.
 ///
-/// - Every [`Host::root`], [`Host::root_install`], [`Host::service`],
-///   [`Host::service_input`] and [`Host::service_terminal`] call is recorded,
-///   in order ([`FakeHost::calls`], and as command lines,
+/// - Every [`Host::root`], [`Host::root_look`], [`Host::root_install`],
+///   [`Host::service`], [`Host::service_input`] and
+///   [`Host::service_terminal`] call is recorded, in order ([`FakeHost::calls`], and as command lines,
 ///   [`FakeHost::lines`]), so a test can hold a step to its exact lines.
-/// - `root` and `service` answer from a table the test scripted, keyed by
-///   the argument list ([`FakeHost::script_root`],
-///   [`FakeHost::script_service`]). **A call that was not scripted panics,
+/// - `root`, `root_look` and `service` answer from a table the test
+///   scripted, keyed by the argument list ([`FakeHost::script_root`],
+///   [`FakeHost::script_root_look`], [`FakeHost::script_service`]). **A call that was not scripted panics,
 ///   naming the call**: a test fails loudly on a command it did not expect.
 /// - `look` answers the same way from [`FakeHost::script_look`], and is
 ///   recorded too.
@@ -850,6 +918,7 @@ pub struct FakeHost {
     transcript: Transcript,
     calls: Vec<Call>,
     root_answers: Answers<Output>,
+    root_look_answers: Answers<Output>,
     service_answers: Answers<Output>,
     look_answers: Answers<Output>,
     input_answers: Answers<Output>,
@@ -873,6 +942,7 @@ impl FakeHost {
             transcript: Transcript::new(),
             calls: Vec::new(),
             root_answers: Answers::new(),
+            root_look_answers: Answers::new(),
             service_answers: Answers::new(),
             look_answers: Answers::new(),
             input_answers: Answers::new(),
@@ -908,6 +978,15 @@ impl FakeHost {
     /// are given in the order scripted; the last one repeats.
     pub fn script_root(&mut self, argv: &[&str], output: Output) {
         self.root_answers
+            .entry(words(argv))
+            .or_default()
+            .push_back(output);
+    }
+
+    /// Answer `root_look(argv, _)` with `output`, in the order scripted; the
+    /// last one repeats.
+    pub fn script_root_look(&mut self, argv: &[&str], output: Output) {
+        self.root_look_answers
             .entry(words(argv))
             .or_default()
             .push_back(output);
@@ -1012,7 +1091,7 @@ impl FakeHost {
             words.iter().map(String::as_str).collect()
         }
         match call {
-            Call::Root { argv, .. } => self.root_line(&strs(argv)),
+            Call::Root { argv, .. } | Call::RootLook { argv, .. } => self.root_line(&strs(argv)),
             Call::RootInstall {
                 dest,
                 mode,
@@ -1063,6 +1142,22 @@ impl Host for FakeHost {
             None => panic!(
                 "FakeHost: a root command the test did not script: `{}` (script it with \
                  script_root)",
+                self.root_line(argv)
+            ),
+        }
+    }
+
+    fn root_look(&mut self, argv: &[&str], why: &str) -> Result<Output, HostError> {
+        look_argv(self.non_interactive, argv)?;
+        self.record(Call::RootLook {
+            argv: words(argv),
+            why: why.to_string(),
+        })?;
+        match next_answer(&mut self.root_look_answers, &words(argv)) {
+            Some(output) => Ok(output),
+            None => panic!(
+                "FakeHost: a look as root the test did not script: `{}` (script it with \
+                 script_root_look)",
                 self.root_line(argv)
             ),
         }
@@ -1827,5 +1922,105 @@ mod tests {
                 "service.rs:1: let out = Command::new(\"id\").output();",
             ]
         );
+    }
+
+    #[test]
+    fn only_a_command_that_changes_nothing_may_look_as_root() {
+        for looks in [
+            &["cat", "/etc/sudoers.d/tapectl-operator"][..],
+            &["stat", "-c", "%U", "/srv"],
+            &["ls", "-la", "/srv"],
+            &["getfacl", "-p", "/srv"],
+            &[
+                "find",
+                "/srv/photos",
+                "-mindepth",
+                "2",
+                "-maxdepth",
+                "2",
+                "-type",
+                "d",
+                "-print0",
+            ],
+        ] {
+            assert!(only_looks(looks), "{looks:?}");
+        }
+        for changes in [
+            &["find", "/srv", "-delete"][..],
+            &["find", "/srv", "-exec", "rm", "{}", "+"],
+            &["find", "/srv", "-execdir", "rm", "{}", ";"],
+            &["find", "/srv", "-ok", "rm", "{}", ";"],
+            &["find", "/srv", "-okdir", "rm", "{}", ";"],
+            &["find", "/srv", "-fprint", "/etc/x"],
+            &["find", "/srv", "-fprintf", "/etc/x", "%p"],
+            &["find", "/srv", "-fls", "/etc/x"],
+            &["rm", "/etc/tapectl/home"],
+            &["sh", "-c", "cat /x"],
+            &["/tmp/cat", "/x"],
+            &[],
+        ] {
+            assert!(!only_looks(changes), "{changes:?}");
+        }
+        let mut host = fake();
+        assert!(matches!(
+            host.root_look(&["rm", "/x"], ""),
+            Err(HostError::NotALook { line }) if line == "sudo rm /x"
+        ));
+        assert_eq!(host.calls(), []);
+        // The real one refuses before it starts anything.
+        let transcript = Transcript::new();
+        let mut host = SudoHost::new(host_places(), true, OsString::new(), transcript.clone());
+        assert!(matches!(
+            host.root_look(&["/nonexistent/program"], ""),
+            Err(HostError::NotALook { .. })
+        ));
+        assert!(transcript.lines().is_empty());
+    }
+
+    /// A step's state may look as root, in a dry run too: what it gets is the
+    /// command's own answer, never the silent success of a line not run.
+    #[test]
+    fn a_look_as_root_is_recorded_answered_and_stopped_by_a_needed_password() {
+        let mut host = fake();
+        let argv = ["cat", "/etc/sudoers.d/tapectl-operator"];
+        host.script_root_look(&argv, Output::exited(1, ""));
+        assert_eq!(
+            host.root_look(&argv, "an older rule").unwrap(),
+            Output::exited(1, "")
+        );
+        assert_eq!(
+            host.calls(),
+            [Call::RootLook {
+                argv: words(&argv),
+                why: "an older rule".into()
+            }]
+        );
+        assert_eq!(host.lines(), ["sudo cat /etc/sudoers.d/tapectl-operator"]);
+        host.set_password_needed(true);
+        assert!(matches!(
+            host.root_look(&argv, ""),
+            Err(HostError::SudoNeedsPassword { .. })
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "did not script: `sudo cat /etc/x`")]
+    fn an_unscripted_look_as_root_fails_the_test_and_prints_the_call() {
+        let _ = fake().root_look(&["cat", "/etc/x"], "");
+    }
+
+    /// Held in the source, since no test runs sudo: `root_look` never asks
+    /// whether this is a dry run.
+    #[test]
+    fn a_dry_run_does_not_hold_back_a_look_as_root() {
+        let own = include_str!("host.rs");
+        let real = own.split("impl Host for SudoHost").nth(1).unwrap();
+        let body = |name: &str| {
+            let from = real.split(&format!("fn {name}(")).nth(1).unwrap();
+            from.split("\n    fn ").next().unwrap().to_string()
+        };
+        assert!(body("root").contains("held_back"), "positive control");
+        assert!(!body("root_look").contains("held_back"));
+        assert!(!body("root_look").contains("dry_run"));
     }
 }

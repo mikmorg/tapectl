@@ -170,7 +170,8 @@ pub trait Step {
 
     /// Whether it is done, or what it would do. **It changes nothing**: it is
     /// called in a dry run too. It may look at the host ([`Host::look`],
-    /// [`Host::stat`], ...) and ask the service user's side to probe
+    /// [`Host::stat`], ..., and [`Host::root_look`] for what only root can
+    /// see; never [`Host::root`]) and ask the service user's side to probe
     /// (`setup-service probe-dir`), which is why it is handed `cx` to use
     /// and not only to read.
     fn state(&self, cx: &mut Cx) -> Result<StepState, StepError>;
