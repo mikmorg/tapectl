@@ -3465,15 +3465,17 @@ mod tests {
 
         // The one write that fails is the last sheet's.
         fs::create_dir(out.join(".COVER.txt.partial")).unwrap();
-        let err = generate_with_program(&conn, &home_in(&tmp), &out, fake_program().path())
-            .unwrap_err();
+        let err =
+            generate_with_program(&conn, &home_in(&tmp), &out, fake_program().path()).unwrap_err();
         assert!(err.to_string().contains("COVER.txt"), "{err}");
         assert!(out.join("escrow-kit.html").exists(), "positive control");
         assert!(!out.join("COVER.txt").exists());
 
         fs::remove_dir(out.join(".COVER.txt.partial")).unwrap();
         generate_with_program(&conn, &home_in(&tmp), &out, fake_program().path()).unwrap();
-        assert!(files_in(&out).iter().all(|name| !name.ends_with(".partial")));
+        assert!(files_in(&out)
+            .iter()
+            .all(|name| !name.ends_with(".partial")));
         assert!(out.join("COVER.txt").exists());
     }
 
