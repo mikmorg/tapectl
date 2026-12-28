@@ -61,8 +61,6 @@ const LOOK: usize = 3;
 const REHEARSAL: usize = 4;
 const KIT: usize = 5;
 const BACKUP: usize = 6;
-const TIMERS: usize = 7;
-const WAY_BACK: usize = 8;
 
 /// Why the finish stopped.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

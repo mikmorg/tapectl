@@ -344,7 +344,10 @@ mod tests {
     #[test]
     fn a_host_with_no_drive_and_an_account_outside_the_group_are_told_it_is_owed() {
         let mut b = Bench::new().typing("y\n");
-        b.state.config = ConfigState::Loaded(Box::default());
+        let ConfigState::Loaded(config) = &mut b.state.config else {
+            panic!("the bench has a config")
+        };
+        config.drives.clear();
         b.run(&Rehearsal).unwrap();
         assert!(b.said().contains("no drive is configured"));
         let mut b = Bench::new().typing("y\n");
