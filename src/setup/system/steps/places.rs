@@ -959,6 +959,12 @@ struct Folder {
 }
 
 impl Folder {
+    /// Whether `dir`, which is `real`, is in this folder: by either path,
+    /// since what is behind a link may be closed to this account.
+    fn holds(&self, dir: &CheckedPath, real: &Path) -> bool {
+        dir.is_inside(&self.dir) || real.starts_with(&self.real)
+    }
+
     /// The folders above it that are there, by their real paths.
     fn ways(&self) -> Vec<PathBuf> {
         let mut ways = above(&self.real);
@@ -1084,7 +1090,7 @@ fn look_at_folders(
             real_path(cx, *role, dir, &seen, named)?
         };
         // The state folder is the first of them.
-        let inside = folders.first().is_some_and(|f| real.starts_with(&f.real));
+        let inside = folders.first().is_some_and(|state| state.holds(dir, &real));
         folders.push(Folder {
             role: *role,
             dir: dir.clone(),
@@ -1441,7 +1447,7 @@ fn look(cx: &mut Cx, had: &Had) -> Result<Plan, Stop> {
     let ways = closed_ways(cx, &folders, view)?;
     open_the_way(&folders, &ways, &user, &mut plan);
     let opened = plan.actions.len();
-    finish_the_folders(&halves, &mut plan);
+    finish_the_folders(&halves, &mounts, &mut plan);
     make_the_folders(&makes, &mounts, &mut plan);
     let recheck: Vec<(Role, CheckedPath)> = folders
         .iter()
@@ -1737,7 +1743,7 @@ fn logs_are_within(folders: &[Folder]) -> Option<&Folder> {
     let logs = &folders[Role::Logs as usize];
     folders
         .iter()
-        .find(|f| f.role != Role::Logs && logs.real.starts_with(&f.real))
+        .find(|f| f.role != Role::Logs && f.holds(&logs.dir, &logs.real))
 }
 
 /// Every folder that has to be opened, from `/` down.
@@ -1817,10 +1823,11 @@ fn open_the_way(folders: &[Folder], ways: &[Way], user: &Account, plan: &mut Pla
                 question: format!("Let them all pass through {name}?"),
                 default: false,
                 declined: format!(
-                    "{name} is as it was, and {SERVICE_USER} cannot get through it. Take the \
-                     entries out that should not count (`getfacl {name}` lists them, `sudo \
-                     setfacl -x` removes one), or `sudo {line}` if all may pass, and run setup \
-                     again; or name folders elsewhere"
+                    "{name} is as it was, and {SERVICE_USER} cannot get through it. If all may \
+                     pass: `sudo {line}`. If not, first take out each entry that should not \
+                     count, with -n so that the mask stays (`sudo setfacl -n -x u:ID {name}`, or \
+                     g:ID; for the folder's own group `sudo setfacl -n -m g::--- {name}`). Then \
+                     run setup again; or name folders elsewhere"
                 ),
             });
         }
@@ -1854,12 +1861,18 @@ fn open_the_way(folders: &[Folder], ways: &[Way], user: &Account, plan: &mut Pla
 }
 
 /// What [`make_the_folders`] had left to do on each of `halves`.
-fn finish_the_folders(halves: &[(&Folder, HalfMade)], plan: &mut Plan) {
+fn finish_the_folders(halves: &[(&Folder, HalfMade)], mounts: &[Mount], plan: &mut Plan) {
     for (folder, half) in halves {
+        let mount = mount_of(mounts, &folder.real);
         plan.words.push(format!(
-            "The {} {} is there, empty, as a stopped run of setup leaves one: it becomes \
-             {SERVICE_USER}:{}, mode {:04o}.",
-            folder.role, folder.dir, folder.want.group, folder.want.mode
+            "The {} {} is there, empty, on {} ({}), as a stopped run of setup leaves one: it \
+             becomes {SERVICE_USER}:{}, mode {:04o}.",
+            folder.role,
+            folder.dir,
+            mount.target.display(),
+            mount.source,
+            folder.want.group,
+            folder.want.mode
         ));
         give_the_folder(folder.dir.as_str(), folder.want, *half, plan);
     }
@@ -3194,7 +3207,13 @@ mod tests {
             world.mode = mode;
             world.input = input;
             let left = world.declined();
-            assert!(left.contains("`sudo setfacl -m u:tapectl:x,m::x /srv/acache`"));
+            for way_out in [
+                "`sudo setfacl -m u:tapectl:x,m::x /srv/acache`",
+                "`sudo setfacl -n -x u:ID /srv/acache`",
+                "`sudo setfacl -n -m g::--- /srv/acache`",
+            ] {
+                assert!(left.contains(way_out), "{left}");
+            }
             assert!(world.says("lets these pass too: uid 1001, gid 0."));
         }
         let mut world = home2_with(&held, "");
@@ -3306,7 +3325,7 @@ mod tests {
             ]
         );
         assert!(!world.says("setfacl"));
-        assert!(world.says("as a stopped run of setup leaves one"));
+        assert!(world.says("empty, on / (/dev/vda1), as a stopped run of setup leaves one"));
         // With something in it, it is someone's.
         assert!(matches!(
             stopped(false).refused(),
@@ -3402,6 +3421,52 @@ mod tests {
                 if value == "/backup/tapectl (that is /data/tapectl/bk/tapectl)"
         ));
         assert_eq!(world.changes(), Vec::<String>::new());
+    }
+
+    /// The operator sees where the state folder is and not what is in it.
+    #[test]
+    fn logs_in_a_state_folder_behind_a_link_are_still_inside_it() {
+        let mut world = World::new(ONE_DISK);
+        let folders = [
+            "/srv/t",
+            "/srv/t/logs",
+            "/srv/t/staging",
+            "/var/backups/tapectl",
+        ];
+        world.state = configured(Some(folders[0]), Some(folders[1]), folders[2]);
+        for dir in folders {
+            world.probes(dir, &[private()]);
+        }
+        world.host.with_file(
+            "/etc/default/tapectl",
+            "TAPECTL_BACKUP_DIR=/var/backups/tapectl\n",
+        );
+        for unit in UNITS {
+            let priority = (unit == "tapectl-drive-poll").then_some(PollPriority {
+                nice: Some(-10),
+                ionice: Some((2, Some(0))),
+            });
+            let file = format!("/etc/systemd/system/{unit}.service.d/10-paths.conf");
+            world.host.with_file(file, unit_dropin(&folders, priority));
+        }
+        let mut link = FileStat::dir(0, 0, 0o755);
+        link.symlink = true;
+        world.host.with_stat("/srv", link);
+        world
+            .host
+            .with_stat("/srv/t", FileStat::dir(990, 990, 0o700));
+        world.host.close_dir("/srv/t");
+        world
+            .host
+            .script_look(&["readlink", "-e", "/srv/t"], Output::ok("/data/t\n"));
+        for dir in &folders[1..3] {
+            world
+                .host
+                .script_look(&["readlink", "-e", dir], Output::exited(1, ""));
+        }
+        world.run().unwrap();
+        assert!(world.says("already done: the state folder /srv/t, the logs folder /srv/t/logs"));
+        assert!(!world.says("setfacl"));
     }
 
     #[test]
