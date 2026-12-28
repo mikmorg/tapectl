@@ -30,7 +30,8 @@
 # terminal, is held by the tests of src/setup/system/steps/keys.rs.
 #
 # The rehearsal takes the tape lock (/run/tapectl/tape.lock), as the service user.
-# This script only checks that it is free before the install, and never holds it.
+# This script holds it from before the build until the install has taken the
+# developer's /run/tapectl away; the new one is the service user's.
 #
 # Usage:
 #   TAPECTL_MHVTL=1 scripts/package-mhvtl.sh --device /dev/tape/by-id/scsi-XYZZY_A1-nst
@@ -113,6 +114,16 @@ if [ -n "$TEARDOWN" ]; then
     exit 0
 fi
 
+# The mhvtl acceptances hold their own drive's lock, tape.lock.<st node>, and not
+# the global one, in the same folder.
+no_drive_lock_held() {
+    local f
+    for f in "$TAPE_LOCK".*; do
+        [ -e "$f" ] || continue
+        flock -n "$f" true || { echo "another process holds $f: an acceptance is using that drive" >&2; return 1; }
+    done
+}
+
 # ---------- preconditions: fail closed before anything opens a device ----------
 if [ "$DRY" = 1 ]; then
     echo "package-mhvtl: the plan. Nothing is run, and <NAMES> are found out by a real run."
@@ -132,7 +143,10 @@ else
     fi
     [ -z "$(git -C "$REPO" status --porcelain)" ] || die "$REPO has uncommitted changes: the package and its upgrade are HEAD as committed, so commit first"
     tape_lock_mkdir "$TAPE_LOCK"
-    tape_lock_free "$TAPE_LOCK" || die "another process holds $TAPE_LOCK: a gate or a rehearsal is using a drive; wait for it"
+    [ "$TAPE_LOCK" = "$TAPE_LOCK_DIR_DEFAULT/tape.lock" ] || die "TAPECTL_TAPE_LOCK names $TAPE_LOCK: this scenario takes $TAPE_LOCK_DIR_DEFAULT away, so it holds the lock in there and no other. Unset it"
+    # Held through the build: step_install lets it go.
+    tape_lock_take 9 "$TAPE_LOCK" "a gate or a rehearsal is using a drive; wait for it"
+    no_drive_lock_held || die "wait for that run to end (above)"
     DISCOVERY="$("$REPO/scripts/mhvtl-device.sh" --tape "$DEVICE" --ensure-media)" || die "device discovery failed (above)"
     eval "$DISCOVERY"
     RUN="$WORKSPACE/run-$(date +%Y%m%d-%H%M%S)"
@@ -187,10 +201,15 @@ step_build() {
 }
 # The package gives the folder /run/tapectl to the service user, but not a lock
 # file that is in it already. One of the developer's own harnesses left there
-# would refuse the rehearsal, which runs as the service user. The lock is free
-# (looked at above), and the teardown makes the folder again.
+# would refuse the rehearsal, which runs as the service user. So the folder goes,
+# while this script holds the tape lock and once no drive's own lock is held (the
+# build can take long, so that is looked at again here). The lock is let go only
+# then, by name: a child of the build may still have the descriptor. The teardown
+# makes the folder again.
 step_install() {
-    run sudo rm -rf /run/tapectl || return 1
+    [ "$DRY" = 1 ] || no_drive_lock_held || return 1
+    run sudo rm -rf "$TAPE_LOCK_DIR_DEFAULT" || return 1
+    [ "$DRY" = 1 ] || { flock -u 9 && exec 9>&-; } || return 1
     run_to "$RUN/install.out" sudo apt-get install -y "$DEB" || return 1
     says "$RUN/install.out" "next: tapectl setup --system" || return 1
     truth "tapectl $VERSION is installed" installed_is "$VERSION" || return 1

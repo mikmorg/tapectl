@@ -311,6 +311,80 @@ fn the_way_backs_lines_are_read_as_they_were_printed() {
     }
 }
 
+/// `step_install` over a lock folder of the test's own, with this shell holding
+/// the tape lock as the script does by then. Nothing is run: `run` notes its
+/// command, and whether the tape lock was held at that moment. Gives the exit
+/// status, the notes, and whether the lock is free at the end.
+fn install_step(before: &str) -> (Output, String) {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("run-tapectl");
+    std::fs::create_dir(&dir).unwrap();
+    let body = r#"
+        eval "$(sed -n '/^no_drive_lock_held() {/,/^}/p' scripts/package-mhvtl.sh)"
+        die() { echo "$*" >&2; exit 7; }
+        . scripts/lib/tape-lock.sh
+        TAPE_LOCK_DIR_DEFAULT="$1" TAPE_LOCK="$1/tape.lock"
+        DRY=0 RUN=/nowhere DEB=/nowhere/t.deb VERSION=9.8.7
+        lock() { if flock -n "$TAPE_LOCK" true; then echo free; else echo held; fi; }
+        run() { echo "$* [$(lock)]"; }
+        run_to() { shift; echo "$*"; }
+        says() { :; }
+        truth() { :; }
+        chmod 0700 "$1"
+        tape_lock_take 9 "$TAPE_LOCK"
+        eval "$2"
+        rc=0; step_install || rc=$?
+        echo "after [$(lock)]"
+        exit "$rc"
+    "#;
+    let folder = dir.display().to_string();
+    let out = with_function(PACKAGE, "step_install", body, &[&folder, before]);
+    let notes = text(&out.stdout).replace(&folder, "LOCKS");
+    (out, notes)
+}
+
+/// The folder goes while the tape lock is held, and the lock is let go before
+/// the package comes, even when a child of the build still has the descriptor.
+#[test]
+fn the_lock_folder_goes_while_the_tape_lock_is_held() {
+    // An acceptance's lock file that nobody holds is no reason to stop.
+    for before in ["", ": >\"$TAPE_LOCK.nst9\"", "sleep 3 >/dev/null 2>&1 &"] {
+        let (out, notes) = install_step(before);
+        assert!(out.status.success(), "{before}: {}", text(&out.stderr));
+        assert_eq!(
+            notes,
+            "sudo rm -rf LOCKS [held]\nsudo apt-get install -y /nowhere/t.deb\nafter [free]\n",
+            "{before}"
+        );
+    }
+}
+
+/// An acceptance on another mhvtl drive holds that drive's lock alone. One that
+/// began during the build keeps its folder, and nothing is installed.
+#[test]
+fn a_drives_own_lock_taken_during_the_build_stops_the_install() {
+    let (out, notes) = install_step("exec 8>\"$TAPE_LOCK.nst9\"; flock -n 8");
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert_eq!(notes, "after [held]\n");
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("tape.lock.nst9: an acceptance is using that drive"),
+        "{err}"
+    );
+}
+
+/// The lock is taken before the changer is asked to load anything, and so before
+/// the build, whose end is long after.
+#[test]
+fn the_tape_lock_is_taken_before_the_changer_moves_and_before_the_build() {
+    let script = std::fs::read_to_string(repo().join(PACKAGE)).unwrap();
+    let at = |what: &str| script.find(what).unwrap_or_else(|| panic!("no {what}"));
+    let take = at("\n    tape_lock_take 9 \"$TAPE_LOCK\"");
+    assert!(at("\n    [ \"$TAPE_LOCK\" = \"$TAPE_LOCK_DIR_DEFAULT/tape.lock\" ] || die") < take);
+    assert!(take < at("/scripts/mhvtl-device.sh\" --tape"));
+    assert!(take < at("check build step_build"));
+}
+
 /// The dev VM's answers, moved into a run's folder: no place outside it is left,
 /// and the drive is the one named.
 #[test]
