@@ -184,7 +184,10 @@ fn which(cx: &mut Cx) -> Result<Which, StepError> {
             None => (configured.len() == 1).then(|| &configured[0]),
         };
         return Ok(match mine {
-            Some(drive) => Which::Configured(drive.clone()),
+            Some(drive) => {
+                known_as(cx, &drive.device)?;
+                Which::Configured(drive.clone())
+            }
             None => Which::Others(configured.into_iter().map(|d| d.name).collect()),
         });
     }
@@ -194,8 +197,10 @@ fn which(cx: &mut Cx) -> Result<Which, StepError> {
             .into_iter()
             .find(|d| d.node.as_deref() == Some(device.as_path()));
         if let Some(link) = link {
+            let device = node_of(&link)?;
+            known_as(cx, device.as_str())?;
             return Ok(Which::Add {
-                device: node_of(&link)?,
+                device,
                 named: true,
             });
         }
@@ -216,6 +221,15 @@ fn which(cx: &mut Cx) -> Result<Which, StepError> {
         },
         _ => Which::Choose(drives),
     })
+}
+
+/// The drive this run named goes by `device`, its name in the config, from
+/// here on: step 6 looks it up there.
+fn known_as(cx: &mut Cx, device: &str) -> Result<(), StepError> {
+    if let Some(named) = &mut cx.answers.device {
+        named.value = CheckedPath::new("the drive's node in config.toml", device)?;
+    }
+    Ok(())
 }
 
 fn node_of(drive: &FoundDrive) -> Result<CheckedPath, StepError> {
@@ -670,7 +684,7 @@ impl Step for Drive {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::answers::{OnHost, Resolved, SystemFlags};
+    use super::super::super::answers::{OnHost, Resolved, Source, SystemFlags};
     use super::super::super::host::{Account, Call, FakeHost, FileStat, Host, Output};
     use super::super::super::places::SystemPlaces;
     use super::super::super::state::{ArchiveState, ConfigFacts, ConfigState};
@@ -1123,6 +1137,19 @@ mod tests {
         world.flags.device = Some(world.tmp.path().join("node-a").to_str().unwrap().into());
         world.run().unwrap();
         assert_eq!(world.changes(), [world.add_line("")]);
+        // And to the steps after this one, once config has it too.
+        let link = world.by_id("scsi-HU-nst");
+        let known = |world: &mut World| {
+            world.with(|cx| {
+                Drive.state(cx).unwrap();
+                cx.answers.device.clone().unwrap()
+            })
+        };
+        assert_eq!(known(&mut world).value.as_str(), link);
+        world.has(&[("lto6", &link, None)]);
+        let device = known(&mut world);
+        assert_eq!(device.value.as_str(), link);
+        assert_eq!(device.source, Source::Flag);
     }
 
     #[test]
