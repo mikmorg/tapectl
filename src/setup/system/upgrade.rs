@@ -15,14 +15,14 @@
 //! Everything that could refuse (a value, the backup folder) is asked
 //! before the first change, and every root line is shown before one yes.
 //!
-//! The mark goes last but one, and never on a failure: a run that stops
-//! leaves the jobs off, and `status` says so. A rehearsal nobody ran does not
+//! The mark goes last, and never on a failure: a run that stops leaves the
+//! jobs off, and `status` says so. A rehearsal nobody ran does not
 //! keep it there (the ledger's G15): the record says "no rehearsal", and
 //! `status` says it is owed.
 //!
-//! The way back is printed at the end, and also where this release's config
-//! rules or its change of the catalog's schema stop the run: there it is one
-//! of the two things to do.
+//! The way back is printed before the mark goes, since no later run prints it,
+//! and also where this release's config rules or its change of the catalog's
+//! schema stop the run: there it is one of the two things to do.
 //!
 //! **A run that finishes an upgrade ends there.** The thirteen steps are the
 //! next run's; the last line says so.
@@ -58,8 +58,8 @@ pub const PARTS: [&str; 9] = [
     "upgrade-rehearsal",
     "upgrade-kit",
     "upgrade-backup",
-    "upgrade-timers",
     "upgrade-way-back",
+    "upgrade-timers",
 ];
 
 /// The service user's command that writes its stdin as the record
@@ -839,8 +839,8 @@ impl Finish<'_> {
             Self::rehearsal,
             Self::kit,
             Self::backup,
-            Self::start_timers,
             Self::way_back,
+            Self::start_timers,
         ];
         for (part, run) in parts.into_iter().enumerate() {
             crate::signal::check(|| {
@@ -1047,7 +1047,7 @@ impl Finish<'_> {
         self.systemd && (!self.files.dropins.is_empty() || !written)
     }
 
-    /// Root's lines of part 8.
+    /// Root's lines of part 9.
     fn last_lines(&self, cx: &Cx) -> Vec<String> {
         let mut lines = vec![cx.host.root_line(&strs(&remove_mark(cx)))];
         if !self.timers.is_empty() {
@@ -1326,7 +1326,7 @@ impl Finish<'_> {
         Ok(())
     }
 
-    /// Part 8: the mark goes, and the jobs run again.
+    /// Part 9: the mark goes, and the jobs run again.
     fn start_timers(&mut self, cx: &mut Cx) -> Result<(), StepError> {
         if cx.mode == Mode::DryRun {
             let lines = self.last_lines(cx);
@@ -1335,10 +1335,6 @@ impl Finish<'_> {
         }
         // Recorded first: with the mark gone nothing would come back here.
         // It is not in `done`, so a removal that failed is tried again.
-        if let Some(passed) = &cx.state.rehearsal {
-            // One that passed since an earlier run said there was none.
-            self.record.rehearsal = Some(rehearsed(passed));
-        }
         self.record.finished = Some(chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string());
         self.save(cx)?;
         cx.root_ok(&strs(&remove_mark(cx)), "the upgrade is finished")?;
@@ -1348,12 +1344,17 @@ impl Finish<'_> {
             cx.root_ok(&strs(&self.start()), "the scheduled jobs")?;
             cx.say(&format!("  running again: {}", self.timers.join(", ")));
         }
+        cx.say(&format!(
+            "The upgrade to {} is finished. The setup's own steps were not run: `{}` checks them.",
+            cx.version,
+            setup_again(cx)
+        ));
         Ok(())
     }
 
-    /// Part 9: how to go back.
+    /// Part 8: how to go back. Before the mark goes: with it gone no later
+    /// run comes back here.
     fn way_back(&mut self, cx: &mut Cx) -> Result<(), StepError> {
-        let again = setup_again(cx);
         if cx.mode == Mode::DryRun {
             would(cx, &["print the way back for this host".to_string()]);
             return Ok(());
@@ -1365,17 +1366,16 @@ impl Finish<'_> {
             }
             None => cx.say("  none to print: the version to go back to is not known"),
         }
+        if let Some(passed) = &cx.state.rehearsal {
+            // One that passed since an earlier run said there was none.
+            self.record.rehearsal = Some(rehearsed(passed));
+        }
         if self.record.rehearsal.as_deref() == Some("no rehearsal") {
             cx.say(
                 "This build has NO green rehearsal on this host. `tapectl-op status` names the \
                  command: run it before the next production tape.",
             );
         }
-        cx.say(&format!(
-            "The upgrade to {} is finished. The setup's own steps were not run: `{again}` checks \
-             them.",
-            cx.version
-        ));
         Ok(())
     }
 }
@@ -1678,6 +1678,7 @@ mod tests {
             // The accounts and the places are the bench's; its answers are not.
             let mut host = Bench::new().host;
             Upgrade::script(&mut host, sums, state);
+            host.script_root(&START, Output::ok(""));
             host
         }
 
@@ -1719,7 +1720,6 @@ mod tests {
             }
             host.script_root(&RELOAD, Output::ok(""));
             host.script_root(&RM, Output::ok(""));
-            host.script_root(&START, Output::ok(""));
             for sum in sums {
                 script_sums(host, sum);
             }
@@ -2003,6 +2003,36 @@ mod tests {
             Some("passed at 2026-12-28T02:00:00Z on TEST01L6")
         );
         assert!(!up.bench.said().contains("NO green rehearsal"));
+    }
+
+    /// With the mark gone no later run prints the way back, so it is printed
+    /// before that, and what fails after it does not take it away.
+    #[test]
+    fn the_way_back_is_printed_though_the_timers_do_not_start() {
+        let mut up = Upgrade::new();
+        let mut host = Bench::new().host;
+        Upgrade::script(&mut host, &[SHA], &opened());
+        host.script_root(&START, Output::exited(1, ""));
+        host.set_transcript(up.bench.transcript.clone());
+        up.bench.host = host;
+        assert!(matches!(
+            up.finish().unwrap_err(),
+            SetupError::Step {
+                number: 9,
+                source: StepError::CommandFailed { status: 1, .. },
+                ..
+            }
+        ));
+        assert!(up.removed_the_mark());
+        let said = up.bench.said();
+        for part in [
+            "    sudo apt install ./tapectl_2.4.0_amd64.deb\n",
+            "    tapectl-op db import /var/lib/tapectl/tapectl.db.before-schema-38\n",
+            "NO green rehearsal",
+        ] {
+            assert!(said.contains(part), "{part} in {said}");
+        }
+        assert!(!said.contains("is finished. The setup's own"), "{said}");
     }
 
     #[test]
