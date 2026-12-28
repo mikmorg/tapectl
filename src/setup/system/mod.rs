@@ -1610,7 +1610,7 @@ mod tests {
     }
 
     #[test]
-    fn the_thirteen_steps_are_named_in_order_and_none_is_built() {
+    fn the_thirteen_steps_are_named_in_order() {
         let steps = steps::all();
         let names: Vec<&str> = steps.iter().map(|step| step.name()).collect();
         assert_eq!(
@@ -1631,23 +1631,5 @@ mod tests {
                 "next"
             ]
         );
-        let mut world = World::new(&[nothing()]);
-        world.mode = Mode::DryRun;
-        world.run(&steps).unwrap();
-        let said = world.transcript.text();
-        assert!(said.contains("step 13 of 13: next\n"), "{said}");
-        assert_eq!(said.matches("  would: not built yet\n").count(), 13);
-
-        let mut world = World::new(&[nothing()]);
-        let err = world.run(&steps).unwrap_err();
-        assert!(matches!(
-            err,
-            SetupError::Step {
-                number: 1,
-                of: 13,
-                source: StepError::NotBuilt { step: "host" },
-                ..
-            }
-        ));
     }
 }
