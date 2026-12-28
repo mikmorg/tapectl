@@ -25,7 +25,7 @@ use super::{rehearsal, Cx, Step, StepError, StepState};
 use crate::setup::label_prefix;
 use crate::setup::system::answers::recorded_answers;
 use crate::setup::system::host::display_line;
-use crate::setup::system::places::OPS_GROUP;
+use crate::setup::system::places::{OPS_GROUP, SERVICE_USER};
 use crate::setup::system::ServiceSide;
 
 /// `tapectl setup --system` as it has to be typed on this host: a host that
@@ -57,6 +57,13 @@ fn op(args: &[&str]) -> String {
         })
         .collect();
     format!("    tapectl-op {}", words.join(" "))
+}
+
+/// Whether the archive is known to have no escrow key (`--no-escrow`). It has
+/// no Heir Kit either: `key escrow-kit` refuses there.
+fn no_escrow_key(cx: &Cx) -> bool {
+    let archive = cx.state.archive.as_ref();
+    archive.is_some_and(|archive| !archive.escrow_key)
 }
 
 /// The commands of the first two copies.
@@ -161,6 +168,9 @@ fn first_tape(cx: &Cx) -> Result<Vec<String>, StepError> {
          larger than one cartridge goes on to the next, and `status` names each."
             .to_string(),
     );
+    if no_escrow_key(cx) {
+        return Ok(lines);
+    }
     lines.push("Then the Heir Kit again, so that it lists the new tapes:".to_string());
     lines.push(op(&[
         "key",
@@ -258,17 +268,16 @@ fn owed(cx: &mut Cx) -> Result<Vec<String>, StepError> {
                 .to_string(),
         });
     }
-    if let Some(archive) = &cx.state.archive {
-        if !archive.escrow_key {
-            lines.push(
-                "this archive has no escrow key: an heir can open nothing. Every tape written \
-                 before there is one stays closed to it"
-                    .to_string(),
-            );
-        }
-    }
-    // The state knows the default folder only.
-    if cx.state.heir_kit.is_none() && cx.answers.kit_out.value.as_path() == cx.places.heir_kit_dir()
+    if no_escrow_key(cx) {
+        lines.push(format!(
+            "this archive has no escrow key: an heir can open nothing. Every tape written before \
+             there is one stays closed to it. `tapectl-op key generate --escrow` makes one, \
+             `tapectl-op key import --escrow FILE.pub` takes one you have. Then `{again}` makes \
+             the Heir Kit"
+        ));
+    } else if cx.state.heir_kit.is_none()
+        // The state knows the default folder only.
+        && cx.answers.kit_out.value.as_path() == cx.places.heir_kit_dir()
     {
         lines.push(format!("there is no Heir Kit: `{again}` makes it"));
     }
@@ -288,20 +297,35 @@ fn owed(cx: &mut Cx) -> Result<Vec<String>, StepError> {
 
 /// The copy of the private keys, which nothing scheduled makes.
 fn keys_off_this_machine(cx: &Cx) -> Vec<String> {
-    vec![
+    const FOLDER: &str = "/media/usb/tapectl";
+    let mut lines = vec![
         "Copy the private keys off this machine, to a medium you keep as safe as the escrow \
-         paper: neither the daily backup nor the Heir Kit has them. Again after each new key:"
+         paper: neither the daily backup nor the Heir Kit has them. Again after each new key."
             .to_string(),
-        op(&["db", "backup", "/media/usb/tapectl.db", "--include-keys"]),
         format!(
-            "    sudo cp {} /media/usb/",
+            "The service user writes them. Use an ext4 or xfs medium, mounted with `sudo mount` \
+             at a folder every account can enter (here /media/usb), and give {SERVICE_USER} a \
+             folder on it:"
+        ),
+        format!("    sudo install -d -m 0700 -o {SERVICE_USER} -g {SERVICE_USER} {FOLDER}"),
+        op(&[
+            "db",
+            "backup",
+            &format!("{FOLDER}/tapectl.db"),
+            "--include-keys",
+        ]),
+        format!(
+            "    sudo cp {} {FOLDER}/",
             cx.places.config_file().display()
         ),
-        format!(
+    ];
+    if !no_escrow_key(cx) {
+        lines.push(format!(
             "And keep a copy of the Heir Kit off it: {}",
             cx.answers.kit_out.value
-        ),
-    ]
+        ));
+    }
+    lines
 }
 
 /// Step 13, `next`.
@@ -440,11 +464,16 @@ mod tests {
                 "tapectl collection run photos --label L6-0001 --init --full-confirm --move-to home",
                 "tapectl volume write L6-0002 --init --full-confirm --move-to offsite",
                 "tapectl key escrow-kit /var/cache/tapectl/heir-kit --age-dir /usr/lib/tapectl",
-                "tapectl db backup /media/usb/tapectl.db --include-keys",
+                "tapectl db backup /media/usb/tapectl/tapectl.db --include-keys",
                 "tapectl status",
             ]
         );
         let said = bench.said();
+        // The service user writes the keys, so the folder is its own.
+        let folder = "    sudo install -d -m 0700 -o tapectl -g tapectl /media/usb/tapectl\n";
+        let backup = said.find("tapectl-op db backup").unwrap();
+        assert!(said.find(folder).unwrap() < backup, "{said}");
+        assert!(said.contains("    sudo cp /etc/tapectl/config.toml /media/usb/tapectl/\n"));
         assert!(said.contains(&format!("load a blank cartridge in {DEVICE}")));
         assert!(said.contains("tapectl-op collection run"), "{said}");
         assert!(!said.contains("Still owed"), "{said}");
@@ -504,20 +533,39 @@ mod tests {
         );
         bench.facts.groups = vec!["op".into()];
         bench.state.escrow_not_confirmed = true;
-        bench.state.archive.as_mut().unwrap().escrow_key = false;
         commands(&mut bench);
         let said = bench.said();
         for part in [
             "Log out and in again first",
             "Still owed:",
             "escrow secret is not confirmed",
-            "has no escrow key",
             "no green rehearsal",
             "there is no Heir Kit",
             "`sudo systemctl enable --now tapectl-backup.timer`",
         ] {
             assert!(said.contains(part), "{part} in {said}");
         }
+    }
+
+    /// `key escrow-kit` refuses there, and setup makes no kit.
+    #[test]
+    fn an_archive_with_no_escrow_key_is_told_of_the_key_and_of_no_kit() {
+        let mut bench = bench();
+        bench.state.heir_kit = None;
+        bench.state.archive.as_mut().unwrap().escrow_key = false;
+        let commands = commands(&mut bench);
+        assert!(
+            commands.contains(&"tapectl key generate --escrow".to_string()),
+            "{commands:?}"
+        );
+        assert!(
+            !commands.iter().any(|c| c.contains("escrow-kit")),
+            "{commands:?}"
+        );
+        let said = bench.said();
+        assert!(said.contains("has no escrow key"), "{said}");
+        assert!(!said.contains("there is no Heir Kit"), "{said}");
+        assert!(!said.contains("copy of the Heir Kit"), "{said}");
     }
 
     #[test]
