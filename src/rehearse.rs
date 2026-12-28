@@ -40,8 +40,9 @@ use crate::config::{Config, TapectlPaths};
 use crate::crypto::heir_age::{find_on_path, sha256_of_file};
 use crate::error::TapectlError;
 use crate::setup::system::answers::defaults_value;
-use crate::setup::system::host::{Host, HostError};
+use crate::setup::system::host::{display_line, Host, HostError};
 use crate::setup::system::places::{SystemPlaces, Unit};
+use crate::setup::system::service::{probe_dir, DirProbe};
 use crate::setup::system::state::{open_leaving_no_trace, rehearsal_record_file, RehearsalRecord};
 use crate::setup::system::transcript::Transcript;
 use crate::setup::system::values::{CheckedPath, ValueError, Word};
@@ -88,6 +89,9 @@ const TOOLS: [(&str, &str); 16] = [
     ("sha256sum", "coreutils"),
     ("awk", "mawk or gawk"),
 ];
+
+/// What is said of a work folder whose own folder is missing.
+const NO_PARENT: &str = "the folder it would be made in is not there; is its filesystem mounted?";
 
 /// A program the rehearsal needs and did not find.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -373,6 +377,19 @@ pub enum RehearseError {
         dir: PathBuf,
         /// What is wrong with it.
         why: String,
+    },
+
+    /// The work folder is not there, and this account may not make it.
+    #[error(
+        "the work folder {} is not there, and this account may not make it: `{line}` makes it. \
+         Nothing was erased",
+        dir.display()
+    )]
+    WorkFolderNotMade {
+        /// The folder.
+        dir: PathBuf,
+        /// The command that makes it, this account's own.
+        line: String,
     },
 
     /// A folder named for removal is not one a rehearsal made and left.
@@ -701,6 +718,26 @@ pub struct OldRun {
     pub bytes: u64,
 }
 
+/// The command that makes `dir` for this account, as a person types it.
+fn make_folder_line(dir: &Path) -> String {
+    use nix::unistd::{getegid, geteuid, Group, User};
+    let (uid, gid) = (geteuid(), getegid());
+    let user = User::from_uid(uid).ok().flatten();
+    let group = Group::from_gid(gid).ok().flatten();
+    display_line(&[
+        "sudo".to_string(),
+        "install".to_string(),
+        "-d".to_string(),
+        "-m".to_string(),
+        "0700".to_string(),
+        "-o".to_string(),
+        user.map_or_else(|| uid.to_string(), |user| user.name),
+        "-g".to_string(),
+        group.map_or_else(|| gid.to_string(), |group| group.name),
+        dir.display().to_string(),
+    ])
+}
+
 impl Side {
     /// The side of this process, for the archive at `paths`. A config that
     /// is not there names no tar.
@@ -803,6 +840,47 @@ impl Side {
         })
     }
 
+    /// That [`RunFolder::make`] can make a run's folder in `work`, or `work`
+    /// itself in the folder it belongs in. Nothing is made here: as
+    /// [`Side::check`], this comes before the timer is stopped.
+    pub fn check_work(&self, work: &Path) -> Result<(), RehearseError> {
+        let refuse = |why: String| {
+            Err(RehearseError::WorkFolder {
+                dir: work.to_path_buf(),
+                why,
+            })
+        };
+        let probe = |dir: &Path| {
+            probe_dir(dir).map_err(|e| RehearseError::WorkFolder {
+                dir: work.to_path_buf(),
+                why: e.to_string(),
+            })
+        };
+        match probe(work)? {
+            DirProbe::Writable(_) => Ok(()),
+            // No command that would make it this account's: it may be a
+            // folder others use.
+            DirProbe::ReadOnly(_) => refuse("this account may not write in it".to_string()),
+            DirProbe::NotAFolder { what } => refuse(format!("{} is not a folder", what.display())),
+            DirProbe::NotTraversable { ancestor } => refuse(format!(
+                "this account may not look into {}",
+                ancestor.display()
+            )),
+            DirProbe::Missing { first_missing } if first_missing == work => {
+                match work.parent().map(probe).transpose()? {
+                    Some(DirProbe::Writable(_)) => Ok(()),
+                    _ => Err(RehearseError::WorkFolderNotMade {
+                        dir: work.to_path_buf(),
+                        line: make_folder_line(work),
+                    }),
+                }
+            }
+            // No command here: under a mount point it would make the folder
+            // on the wrong disk.
+            DirProbe::Missing { .. } => refuse(NO_PARENT.to_string()),
+        }
+    }
+
     /// The suite would make a missing lock folder with sudo, which the
     /// service user has not got: it is refused here instead.
     fn check_lock_folder(&self) -> Result<(), RehearseError> {
@@ -868,7 +946,8 @@ impl Side {
 
     /// `run`: **erase the cartridge `serial`** in `device` and run the suite
     /// on it. The refusals come first, in this order, and none of them moves
-    /// the tape: the suite and its programs ([`Side::check`]); another
+    /// the tape: the suite and its programs ([`Side::check`]); the work folder
+    /// ([`Side::check_work`]); another
     /// command has the drive; the chip cannot be read; its serial is not
     /// `serial`; the catalog knows it, or cannot be read.
     ///
@@ -884,6 +963,7 @@ impl Side {
         suite: Option<&Path>,
     ) -> Result<Outcome, RehearseError> {
         let checked = self.check(suite)?;
+        self.check_work(work)?;
         // Before the lock, which would make the folder of a catalog that is
         // not there (an unmounted disk's mount point).
         if let Err(e) = std::fs::metadata(&self.db_file) {
@@ -1249,11 +1329,7 @@ impl RunFolder {
                 refuse(
                     work,
                     match e.kind() {
-                        std::io::ErrorKind::NotFound => {
-                            "the folder it would be made in is not there; is its filesystem \
-                             mounted?"
-                                .to_string()
-                        }
+                        std::io::ErrorKind::NotFound => NO_PARENT.to_string(),
                         _ => e.to_string(),
                     },
                 )
@@ -1361,8 +1437,12 @@ fn bytes_below(dir: &Path) -> u64 {
 /// half sends, as the service user's half takes them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceAction {
-    /// [`Side::check`]. Prints nothing; exits 0 when all is there.
-    Check { suite: Option<PathBuf> },
+    /// [`Side::check`] and [`Side::check_work`]. Prints nothing; exits 0 when
+    /// all is there.
+    Check {
+        work: PathBuf,
+        suite: Option<PathBuf>,
+    },
     /// [`Side::look`]. Prints a [`Chip`] as JSON.
     Look { device: String },
     /// [`Side::run`]. **Erases the cartridge.** Its exit status is the
@@ -1385,8 +1465,8 @@ pub fn service_args(action: &ServiceAction) -> Vec<String> {
     let mut push = |words: &[&str]| args.extend(words.iter().map(|w| w.to_string()));
     let text = |path: &Path| path.to_string_lossy().into_owned();
     match action {
-        ServiceAction::Check { suite } => {
-            push(&["check"]);
+        ServiceAction::Check { work, suite } => {
+            push(&["check", "--work", &text(work)]);
             if let Some(suite) = suite {
                 push(&["--suite", &text(suite)]);
             }
@@ -1428,7 +1508,10 @@ pub fn serve(
             .map_err(|e| RehearseError::Stopped(e.into()))
     };
     match action {
-        ServiceAction::Check { suite } => side.check(suite.as_deref()).map(|_| 0),
+        ServiceAction::Check { work, suite } => {
+            side.check(suite.as_deref())?;
+            side.check_work(work).map(|()| 0)
+        }
         ServiceAction::Look { device } => {
             let chip = side.look(device)?;
             answer(serde_json::to_string(&chip).expect("plain data is JSON"))
@@ -1579,8 +1662,9 @@ impl Request {
         self.suite.as_ref().map(|s| s.as_path().to_path_buf())
     }
 
-    fn check(&self) -> ServiceAction {
+    fn check(&self, work: &Path) -> ServiceAction {
         ServiceAction::Check {
+            work: work.to_path_buf(),
             suite: self.suite(),
         }
     }
@@ -1912,7 +1996,7 @@ pub fn operate(
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             host.service_line(&args)
         };
-        let mut lines = vec![service(&request.check())];
+        let mut lines = vec![service(&request.check(work))];
         lines.extend(runs.then(|| host.root_line(&stop)));
         lines.push(service(&request.look()));
         lines.push(service(&request.run(serial, work)));
@@ -1928,7 +2012,7 @@ pub fn operate(
         answers,
         transcript,
     };
-    ThroughHost(host).ok(&request.check())?;
+    ThroughHost(host).ok(&request.check(work))?;
     refuse_a_running_poll(host)?;
     if !runs {
         let status = name_and_run(&mut ThroughHost(host), request, work, &mut person)?;
@@ -2042,6 +2126,9 @@ pub fn alone(
         .as_ref()
         .map_or(default_work, CheckedPath::as_path);
     side.check(request.suite().as_deref())?;
+    if request.work.is_some() {
+        side.check_work(work)?;
+    }
     if request.mode == Mode::DryRun {
         let serial = request
             .serial
@@ -2067,6 +2154,7 @@ pub fn alone(
                 dir: parent.to_path_buf(),
                 why: e.to_string(),
             })?;
+        side.check_work(work)?;
     }
     let mut person = Person {
         answers,

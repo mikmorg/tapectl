@@ -70,8 +70,11 @@ pub struct RehearseArgs {
 /// [`crate::setup::system::service::rehearse`].
 #[derive(Subcommand, Debug, Clone)]
 pub enum ServiceCommand {
-    /// Check that the suite and the programs it needs are here
+    /// Check that the suite, the programs it needs and its folder can be used
     Check {
+        /// The folder for the throwaway homes
+        #[arg(long, value_name = "DIR")]
+        work: PathBuf,
         /// The suite's folder
         #[arg(long, value_name = "DIR")]
         suite: Option<PathBuf>,
@@ -118,7 +121,7 @@ impl ServiceCommand {
     /// The action the command line names.
     pub fn action(self) -> ServiceAction {
         match self {
-            ServiceCommand::Check { suite } => ServiceAction::Check { suite },
+            ServiceCommand::Check { work, suite } => ServiceAction::Check { work, suite },
             ServiceCommand::Look { device } => ServiceAction::Look { device },
             ServiceCommand::Run {
                 device,

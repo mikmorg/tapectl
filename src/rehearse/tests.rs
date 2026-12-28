@@ -577,6 +577,66 @@ fn a_work_folder_is_made_only_beside_what_is_there() {
     ));
 }
 
+/// home2's own case: the folder is named in `/etc/default/tapectl`, is not
+/// there, and belongs in a folder of root's. The check says so, before the
+/// timer is stopped and a serial is typed, with the command that makes it.
+#[test]
+fn a_work_folder_that_cannot_be_used_is_refused_by_the_check() {
+    if nix::unistd::geteuid().is_root() {
+        eprintln!("skipped: root may write anywhere");
+        return;
+    }
+    let world = World::new();
+    let roots = world.at("roots");
+    std::fs::create_dir(&roots).unwrap();
+    std::fs::create_dir(roots.join("shared")).unwrap();
+    for dir in [roots.join("shared"), roots.clone()] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let check = |work: PathBuf| {
+        let action = ServiceAction::Check { work, suite: None };
+        serve(&world.side, &action, &mut Vec::new())
+    };
+    let why = |work: PathBuf| match check(work).unwrap_err() {
+        RehearseError::WorkFolder { why, .. } => why,
+        other => panic!("{other:?}"),
+    };
+
+    let work = roots.join("rehearsal");
+    match check(work.clone()).unwrap_err() {
+        RehearseError::WorkFolderNotMade { dir, line } => {
+            assert_eq!(dir, work);
+            assert!(line.starts_with("sudo install -d -m 0700 -o "), "{line}");
+            assert!(line.ends_with(&format!(" {}", work.display())), "{line}");
+        }
+        other => panic!("{other:?}"),
+    }
+    // One that is there may be others': no command would take it from them.
+    assert!(why(roots.join("shared")).contains("may not write"));
+    assert!(why(world.at("unmounted/rehearsal")).contains("mounted?"));
+    assert!(why(world.at("chip")).contains("not a folder"));
+
+    // One to make, and one that is there; nothing is made by the check.
+    assert_eq!(check(world.at("cache")).unwrap(), 0);
+    assert_eq!(check(world.at("work")).unwrap(), 0);
+    assert!(!world.at("cache").exists());
+
+    // `run` asks it too, before the drive: the chip here would refuse.
+    world.chip(2, "Device not ready\n");
+    assert!(matches!(
+        world.side.run(DEVICE, SERIAL, &work, None),
+        Err(RehearseError::WorkFolderNotMade { .. })
+    ));
+    // In a home of one's own it comes before the question.
+    let mut named = request(Mode::Ask, None);
+    named.work = Some(CheckedPath::new("--work", work.to_str().unwrap()).unwrap());
+    let mut none = Lines(VecDeque::new());
+    assert!(matches!(
+        alone(&world.side, &named, &work, &mut none, &Transcript::new()),
+        Err(RehearseError::WorkFolderNotMade { .. })
+    ));
+}
+
 #[test]
 fn only_a_finished_rehearsals_own_folder_is_tidied() {
     let world = World::new();
@@ -711,7 +771,10 @@ impl Machine {
             host.script_look(&["systemctl", "is-active", POLL], says(state));
         }
         host.script_service(
-            &strs(&args(ServiceAction::Check { suite: None })),
+            &strs(&args(ServiceAction::Check {
+                work: WORK.into(),
+                suite: None,
+            })),
             Output::exited(self.check, ""),
         );
         host.script_service(&strs(&look_args()), Output::ok(self.chip.clone()));
@@ -774,7 +837,7 @@ const SVC: &str = "sudo -u tapectl -H /usr/bin/tapectl --config /etc/tapectl/con
 fn stopped_and_started(middle: &[String]) -> Vec<String> {
     let mut lines = vec![
         format!("systemctl is-active {TIMER}"),
-        format!("{SVC} check"),
+        format!("{SVC} check --work {WORK}"),
         format!("systemctl is-active {POLL}"),
         format!("sudo systemctl stop {TIMER}"),
         format!("systemctl is-active {POLL}"),
@@ -824,7 +887,7 @@ fn a_timer_that_was_not_running_is_neither_stopped_nor_started() {
             host.lines(),
             [
                 format!("systemctl is-active {TIMER}"),
-                format!("{SVC} check"),
+                format!("{SVC} check --work {WORK}"),
                 format!("systemctl is-active {POLL}"),
                 look_line(),
                 run_line(),
@@ -885,7 +948,7 @@ fn a_poll_that_is_running_is_waited_for_and_its_timer_left_alone() {
         host.lines(),
         [
             format!("systemctl is-active {TIMER}"),
-            format!("{SVC} check"),
+            format!("{SVC} check --work {WORK}"),
             format!("systemctl is-active {POLL}"),
         ]
     );
@@ -993,7 +1056,7 @@ fn a_dry_run_prints_the_lines_in_order_and_runs_none() {
     assert_eq!(
         shown,
         [
-            format!("    {SVC} check"),
+            format!("    {SVC} check --work {WORK}"),
             format!("    sudo systemctl stop {TIMER}"),
             format!("    {}", look_line()),
             format!("    {}", run_line().replace(SERIAL, "SERIAL-AS-TYPED")),
@@ -1129,8 +1192,12 @@ fn both_halves_speak_one_command_line() {
         suite,
     };
     for action in [
-        ServiceAction::Check { suite: None },
         ServiceAction::Check {
+            work: WORK.into(),
+            suite: None,
+        },
+        ServiceAction::Check {
+            work: WORK.into(),
             suite: suite.clone(),
         },
         ServiceAction::Look {
