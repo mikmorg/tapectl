@@ -452,6 +452,38 @@ fn a_sync_that_never_ran_is_not_one_with_warnings() {
     );
 }
 
+/// `collection add` writes the table and then shows what a sync would do: a
+/// failure there leaves the collection configured, so the refusal claims
+/// nothing of the file. The next run goes on, by the test after this one.
+#[test]
+fn a_collection_add_that_failed_is_not_said_to_have_written_nothing() {
+    let mut world = fresh_but(|world| {
+        let args = [
+            "collection",
+            "add",
+            "photos",
+            ROOT,
+            "--tenant",
+            "family",
+            "--unit-depth",
+            "1",
+        ];
+        world.host.script_service(&args, Output::exited(2, ""));
+    });
+    let err = world.run(&Tenants).unwrap_err();
+    assert!(
+        matches!(
+            err.refusal(),
+            Some(TenantsRefusal::CollectionRefused { collection }) if collection == "photos"
+        ),
+        "{err}"
+    );
+    let text = err.to_string();
+    assert!(!text.contains("nothing"), "{text}");
+    assert!(text.contains("what config.toml then has"), "{text}");
+    assert_eq!(world.changes(), ALL[..7]);
+}
+
 /// A run that stopped after `collection add` and before the sync.
 #[test]
 fn a_collection_no_unit_of_is_registered_is_synced_by_the_next_run() {
