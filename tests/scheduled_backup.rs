@@ -59,6 +59,15 @@ exit 0"#,
             recording(&calls)
         ),
     );
+    // The last argument is the URL; record what follows the base.
+    sh_stub(
+        &bin,
+        "curl",
+        &format!(
+            "for a; do url=$a; done\necho \"${{url#http://hc.invalid/x}}\" >> '{}'",
+            dir.path().join("pings").display()
+        ),
+    );
     if make_dir {
         std::fs::create_dir_all(&backups).unwrap();
         for name in existing {
@@ -294,4 +303,25 @@ fn the_keep_count_is_the_hosts_and_a_bad_one_writes_nothing() {
         "{}",
         r.output
     );
+}
+
+/// The ping is optional: with a URL set, each way the run can end has its own
+/// (a busy catalog has none, so it is no failure), and with none set nothing is
+/// pinged.
+#[test]
+fn a_set_url_is_pinged_with_how_the_run_ended_and_no_url_pings_nothing() {
+    let pings = |backup_rc, fsck_rc, extra: &[(&str, &str)]| -> Vec<String> {
+        let (_, dir) = run_with(backup_rc, fsck_rc, None, &[], true, extra);
+        std::fs::read_to_string(dir.path().join("pings"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+    let url = [("TAPECTL_HEALTHCHECK_URL", "http://hc.invalid/x")];
+    assert_eq!(pings(0, 0, &url), ["/start", ""], "a copy written");
+    assert_eq!(pings(2, 0, &url), ["/start", "/fail"], "no copy");
+    assert_eq!(pings(0, 2, &url), ["/start", "/fail"], "a failed fsck");
+    assert_eq!(pings(75, 0, &url), ["/start"], "a busy catalog");
+    assert!(pings(0, 0, &[]).is_empty(), "no URL");
 }
