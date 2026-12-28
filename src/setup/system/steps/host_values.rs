@@ -156,6 +156,8 @@ struct Plan {
     reload: bool,
     /// The rehearsal's folder, when it is to be made for the service user.
     work: Option<String>,
+    /// It is there already: a run stopped before it was the service user's.
+    work_is_there: bool,
     /// What the person is told, once.
     notes: Vec<String>,
 }
@@ -193,7 +195,9 @@ impl Plan {
             lines.push(cx.host.root_line(&DAEMON_RELOAD));
         }
         if let Some(work) = &self.work {
-            lines.push(cx.host.root_line(&["mkdir", "-m", "0700", work]));
+            if !self.work_is_there {
+                lines.push(cx.host.root_line(&["mkdir", "-m", "0700", work]));
+            }
             lines.push(cx.host.root_line(&["chown", WORK_OWNER, work]));
         }
         lines
@@ -443,15 +447,30 @@ fn dropin_change(cx: &mut Cx, defaults: &str, plan: &mut Plan) -> Result<(), Ste
 /// The rehearsal's folder (plan section 8), made here only where the service
 /// user could not make it: `tapectl rehearse` makes it otherwise, as in the
 /// default place, whose parent is that user's. Root makes the one folder and
-/// none above it, and one that is there is never given to another owner.
+/// none above it, and one that is there is never given to another owner, but
+/// for an empty one of root's, closed to all others: that is what a run
+/// stopped between the two commands leaves.
 fn rehearse_work_change(cx: &mut Cx, plan: &mut Plan) -> Result<(), StepError> {
     let work = &cx.answers.rehearse_work;
     if cx.service_side != ServiceSide::Ready || work.source == Source::Default {
         return Ok(());
     }
     let work = work.value.clone();
-    let DirProbe::Missing { first_missing } = probe(cx, work.as_str())? else {
-        return Ok(());
+    let first_missing = match probe(cx, work.as_str())? {
+        DirProbe::Missing { first_missing } => first_missing,
+        DirProbe::ReadOnly(facts) if facts.uid == 0 && facts.mode & 0o1777 == 0o700 => {
+            let dir = work.as_str();
+            let argv = ["find", dir, "-maxdepth", "0", "-empty"];
+            let out = cx
+                .host
+                .root_look(&argv, "whether a stopped run left this folder")?;
+            if out.success() && out.stdout.trim_end() == dir {
+                plan.work = Some(work.to_string());
+                plan.work_is_there = true;
+            }
+            return Ok(());
+        }
+        _ => return Ok(()),
     };
     let parent = work.as_path().parent().unwrap_or(work.as_path());
     if first_missing != work.as_path() {
@@ -608,7 +627,9 @@ impl Step for HostValues {
         }
         if let Some(work) = &plan.work {
             // Without -p: this one folder, where the one above it still is.
-            cx.root_ok(&["mkdir", "-m", "0700", work], "the rehearsal's folder")?;
+            if !plan.work_is_there {
+                cx.root_ok(&["mkdir", "-m", "0700", work], "the rehearsal's folder")?;
+            }
             cx.root_ok(&["chown", WORK_OWNER, work], "it is the service user's")?;
         }
         cx.say("  The values are set.");

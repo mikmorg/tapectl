@@ -524,6 +524,30 @@ fn the_rehearsals_folder_is_made_once_where_the_service_user_could_not() {
     probes(&mut world, above, DirProbe::Writable(facts(990, 0o700)));
     assert_eq!(world.done(&HostValues), "the values are as asked");
 
+    // A run stopped between the two commands: root's, closed and empty.
+    let find = ["find", WORK, "-maxdepth", "0", "-empty"];
+    for (mode, inside, lines) in [
+        (0o700, format!("{WORK}\n"), vec![made[1]]),
+        (0o2700, format!("{WORK}\n"), vec![made[1]]),
+        (0o700, String::new(), vec![]),
+        (0o755, format!("{WORK}\n"), vec![]),
+    ] {
+        let mut world = host();
+        world
+            .host
+            .forget_service(&["setup-service", "probe-dir", WORK]);
+        probes(&mut world, WORK, DirProbe::ReadOnly(facts(0, mode)));
+        world.host.script_root_look(&find, Output::ok(inside));
+        if lines.is_empty() {
+            assert_eq!(world.done(&HostValues), "the values are as asked");
+            continue;
+        }
+        let before = world.changes().len();
+        world.input = "y\n".into();
+        world.run(&HostValues).unwrap();
+        assert_eq!(world.changes()[before..], lines);
+    }
+
     // Never a folder above it: that one may be another filesystem's.
     let mut world = host();
     world
