@@ -378,30 +378,14 @@ impl Step for Next {
 }
 
 /// Each `tapectl` and `tapectl-op` command `text` prints is one the program
-/// accepts; the commands, as they were checked. The two this build's command
-/// line may not have yet (`setup --system`, `rehearse`) are passed over until
-/// it has them.
+/// accepts; the commands, as they were checked.
 #[cfg(test)]
 pub(in crate::setup::system) fn printed_commands_parse(text: &str) -> Vec<String> {
     use crate::cli::remedy_commands::{assert_parses, named_commands};
-    use clap::CommandFactory;
-    let cli = crate::cli::Cli::command();
-    let has_rehearse = cli.find_subcommand("rehearse").is_some();
-    let has_system = cli.find_subcommand("setup").is_some_and(|setup| {
-        setup
-            .get_arguments()
-            .any(|a| a.get_long() == Some("system"))
-    });
     let named = named_commands(&text.replace("tapectl-op ", "tapectl "), &[]);
     for command in &named {
         // `status` puts a remark after two spaces; it is joined by now.
-        let command = command.split(" (").next().unwrap();
-        if (command.starts_with("tapectl rehearse") && !has_rehearse)
-            || (command.starts_with("tapectl setup --system") && !has_system)
-        {
-            continue;
-        }
-        assert_parses(command);
+        assert_parses(command.split(" (").next().unwrap());
     }
     named
 }
