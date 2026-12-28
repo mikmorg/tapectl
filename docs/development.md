@@ -10,7 +10,7 @@ for and what it needs, and links there rather than copying the command lines.
 ```bash
 cargo check --all-targets       # fast compile verification
 cargo build                     # debug binary at target/debug/tapectl
-cargo test                      # about 5,700 tests; needs GNU tar 1.35 on PATH, no tape hardware
+cargo test                      # about 6,800 tests; needs GNU tar 1.35 on PATH, no tape hardware
 cargo clippy --all-targets      # must stay warning-clean
 cargo fmt --check
 scripts/check-docs.py           # `tapectl …` examples: subcommands and long flags must exist
@@ -137,14 +137,15 @@ program is in `packaging/`:
   `usr/bin/tapectl-op`, `usr/lib/tmpfiles.d/tapectl.conf` and
   `usr/share/doc/tapectl/build-gnu-tar.sh`. The units are generic: fixed paths,
   `--config /etc/tapectl/config.toml`, `EnvironmentFile=-/etc/default/tapectl`, and no
-  host's values. `tests/scheduled_backup.rs`, `scheduled_audit.rs`,
-  `scheduled_drive_poll.rs` and the wrapper's tests read them from there.
+  host's values. `tests/packaging_units.rs` and `packaging_wrapper.rs` hold them.
 - `packaging/debian/` holds the control file and the maintainer scripts (`preinst`,
   `postinst`, `prerm`, `postrm`): POSIX sh, clean under `shellcheck`, and held to Ubuntu
   26.04's uutils. They never ask a question, never touch a tape and never delete a key, a
   catalog or a backup. Each takes a root prefix from `TAPECTL_PKG_ROOT` and its tools from
   `PATH`, so `tests/packaging_scripts.rs` runs them against a temporary root with stub
-  tools. The tarball's `install.sh` and `uninstall.sh` call the same scripts.
+  tools.
+- `packaging/tarball/` holds `install.sh` and `uninstall.sh`, the same install without
+  dpkg: they copy the tree and call the same four scripts in dpkg's order.
 - `packaging/build.sh` lays out one tree and makes both files from it, so they cannot
   drift:
 
@@ -158,10 +159,10 @@ program is in `packaging/`:
   `--age-dir DIR` and checked the same way). It writes `tapectl_X.Y.Z_amd64.deb`
   (`dpkg-deb`, compressed with xz, because Debian 10's dpkg cannot unpack zstd) and
   `tapectl-X.Y.Z-x86_64-linux.tar.gz`, and prints each file's sha256.
+  It builds no program: the one it is given must say that version, and
+  `docs/releases/X.Y.Z.md` must exist. It needs `dpkg-deb`, `tar`, `gzip` and `xz`.
   `SOURCE_DATE_EPOCH` gives every file's time. `tests/packaging_tree.rs` builds one with a
   stub program and holds the file list, owners, modes and control fields.
-
-<!-- 2.6.0-check: this section against packaging/ as built: the folder names, build.sh's flags, and the tests' file names -->
 
 The guided setup is `src/setup/system/` and the rehearsal `src/rehearse.rs`; every step
 of the setup is unit-tested against a recording fake of the host, so no test needs root.
@@ -185,17 +186,16 @@ to package, from the `v2.6.0` tag.
 
 ## Releases are never replaced
 
-From 2.6.0 a release has three assets, all from the one release build (ADR-0012 item
+From 2.6.0 a release page has six files, all from the one release build (ADR-0012 item
 230): the static program `tapectl-X.Y.Z-x86_64-linux-musl` with its `SHA256SUMS`, the
-package `tapectl_X.Y.Z_amd64.deb` and the tarball `tapectl-X.Y.Z-x86_64-linux.tar.gz`.
+package `tapectl_X.Y.Z_amd64.deb`, the tarball `tapectl-X.Y.Z-x86_64-linux.tar.gz`, and a
+`.sha256` for each of those two.
 **`SHA256SUMS` stays the one line it is**, the bare
 program's: the Heir Kit's paper says `sha256sum -c SHA256SUMS`, and a list that named
-files an heir did not download would fail that check. Each new asset has its own
+files an heir did not download would fail that check. The package and the tarball each have their own
 `<asset>.sha256`, checked the same way (`sha256sum -c <asset>.sha256`). `release.yml`
 proves the static program first, then runs `packaging/build.sh` with that same file, and
 sends every file up in one upload.
-
-<!-- 2.6.0-check: the count of files on the release page (the plan's 4.1 says five; three assets, SHA256SUMS and one .sha256 for each of the package and the tarball make six) -->
 
 A release's binary and `SHA256SUMS` are the only check an heir has on a downloaded
 tapectl, so `release.yml` uploads without `--clobber` and fails when the release

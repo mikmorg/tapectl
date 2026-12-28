@@ -69,8 +69,7 @@ Logical Block Protection (1.8.0, 2026-10-29). Before them, from the full real-dr
 validation of 2026-09-10 on, it was proven end to end on the same drive: writes,
 verification, every restore path including the heir's script off the tape, and catalog
 rebuild from tape. The on-tape format is pinned by byte-level tests, and a change to it
-is a decision recorded in the [ADRs](docs/adr/). The last full test run passed about
-4,600 tests. What each release changed is in [docs/releases/](docs/releases/).
+is a decision recorded in the [ADRs](docs/adr/). What each release changed is in [docs/releases/](docs/releases/).
 
 ## Why tapectl
 
@@ -256,7 +255,7 @@ envelopes' backup copies, the envelopes' index and the short seal are part of th
 
 ```bash
 cargo check --all-targets
-cargo test                      # about 4,600 tests; needs GNU tar 1.35 on PATH, no tape hardware
+cargo test                      # about 6,800 tests; needs GNU tar 1.35 on PATH, no tape hardware
 cargo clippy --all-targets      # must stay warning-clean
 cargo fmt --check
 scripts/check-docs.py           # `tapectl …` examples: subcommands and long flags must exist

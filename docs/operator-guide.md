@@ -332,7 +332,7 @@ TAPECTL_HOME=/mnt/usb/archive tapectl audit
 
 `tapectl status` and `tapectl config check` print the home in use on a `home:`
 line, with the rule that chose it (`named by --home`, `named by TAPECTL_HOME`,
-`this account's ~/.tapectl`, the home pointer `/etc/tapectl/home`, …), so a
+`this account's ~/.tapectl`, `named by the system config /etc/tapectl/config.toml`, …), so a
 command about to work on the wrong archive shows it.
 
 `--config` points at a config *file*. On its own it **also** relocates the
@@ -371,8 +371,9 @@ next:
 From the top:
 
 - **The home**, and why it is the one: `named by --home`, `named by
-  TAPECTL_HOME`, `named by the home pointer /etc/tapectl/home`, `this account's
-  ~/.tapectl`, or the default. Every command works on the home this line
+  TAPECTL_HOME`, `this account's ~/.tapectl`, `named by the system config
+  /etc/tapectl/config.toml`, or the default (through `tapectl-op`: `placed by [paths] in
+  /etc/tapectl/config.toml`). Every command works on the home this line
   names; `config check` names it the same way.
 - **What is running and how the last sessions ended**, from the session logs:
   the live session's phase, progress, rate and ETA, and each recent session's
@@ -908,16 +909,14 @@ unless `--home` or `TAPECTL_HOME` names the home, since it would otherwise open 
 nobody chose; run it as `tapectl-op <command>`. (`host check`, `--version`,
 `--help` and `completions` run as root regardless.)
 
-<!-- 2.6.0-check: this transcript is a 2.5.0 host's, found through the home pointer; take it again on a host with a system config (the `home:` line's words, and the logs under [paths] logs) -->
-
 ```text
-home: /srv/archive_meta/tapectl/home (named by the home pointer /etc/tapectl/home)
-session logs: /srv/archive_meta/tapectl/home/logs
+home: /var/lib/tapectl (named by the system config /etc/tapectl/config.toml)
+session logs: /var/log/tapectl
 running: volume write L6-0002 (pid 81234), started 2026-10-06 03:12 UTC
   phase:    write
   progress: write 512.0 GiB of 1.20 TiB (41.7%), 145.2 MiB/s, ETA 1h 21m, elapsed 1h 00m — file 19 of 43 (at 2026-10-06 04:12 UTC)
   last log line at 2026-10-06 04:12 UTC
-  log:      /srv/archive_meta/tapectl/home/logs/20261006T031240Z-volume-write-L6-0002-81234.log
+  log:      /var/log/tapectl/20261006T031240Z-volume-write-L6-0002-81234.log
 recent:
   2026-10-05 19:02 UTC  stage create keepsake/1998-wedding  — ok
       check            2.1 s

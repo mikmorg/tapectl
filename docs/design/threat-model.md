@@ -178,7 +178,8 @@ changes exactly one thing, the Control Data Protection page, and never saves
 it, so a power cycle always clears it. tapectl never sends a WRITE ATTRIBUTE,
 a MODE SELECT of any page but 0Ah/F0h, a LOAD/UNLOAD, a LOG SELECT, or any raw
 CDB over SG but that READ POSITION, TEST UNIT READY and LOG SENSE, and never runs `mt` itself (the operator's tool;
-the lifecycle suite and the acceptance scripts use it, the binary does not).
+the lifecycle suite and the acceptance scripts use it, and so does `tapectl rehearse`, which
+starts that suite; see below).
 
 READ POSITION is sent raw because st cannot ask it on the production drive.
 st's `MTIOCPOS` sends the vendor-specific form (service action 01h) unless
@@ -201,10 +202,47 @@ scratch directory, with standard input null and no device; and `tar --version` a
 `age --version` over `drill record` (#548, D18), whose first lines the drill's row keeps,
 with standard input null and no device; and, from 2.2.0, `age --version` and
 `age-keygen --version` over `setup`'s tool check, found on PATH, with standard input null
-and no device, ADR-0012 item 336) — and the exact LOG SENSE argument list, the
+and no device, ADR-0012 item 336; and, from 2.6.0, the programs of the guided setup and of
+the rehearsal, below) — and the exact LOG SENSE argument list, the
 `sg_logs` decode's, the two page argument lists and the READ POSITION argument list: a new
 SG tool, a new program, a LOG SELECT, a saving or other-page flag on the page tools, or any
 other CDB or flag on `sg_raw` fails it.
+
+**What the guided setup starts (2.6.0; ADR-0012 item 372).** `tapectl setup --system` is run
+by an operator who has sudo, and refuses root. `src/setup/system/host.rs` is its one way to
+the machine; `tests/sg_boundary.rs` pins that one spawn, and a test in `host.rs` that no
+other file of the setup starts a program. Every argument is passed as it is, never through a
+shell. Three kinds of line go through it:
+
+- **As root, `sudo <program> …`.** To change something: `install`, `mkdir`, `chown`, `chmod`,
+  `rm`, `usermod`, `setfacl`, `visudo`, `runuser` (to the service user) and `systemctl`. The lines are shown whole and asked
+  about first. To look, and only that: `cat`, `stat`, `ls`, `getfacl`, and `find` without any
+  action that deletes, runs or writes.
+- **As the service user, `sudo -u tapectl … tapectl …`:** everything that opens the catalog,
+  the keys or the config, so none of it runs as root. A command that prints a secret is given
+  the terminal itself, and the setup's record of the run does not hold it.
+- **As the operator:** `findmnt`, `id`, `systemctl is-active` and the like, which change
+  nothing.
+
+None of them moves the medium or speaks SCSI.
+
+**What the rehearsal starts.** `tapectl rehearse` (`src/rehearse.rs`) starts `sg_read_attr`,
+to read the cartridge's serial from its chip, and `bash` on the lifecycle suite, which
+**erases** the one cartridge whose serial was typed. The suite moves the tape through `mt`,
+`dd` and the tapectl it is handed, while the process that started it holds the drive's lock.
+It is given an empty environment but for named variables, throwaway homes, and nothing that
+could name the archive. On a host with a service user it runs as that user, and the drive
+poll's timer is stopped and started again by `systemctl` through sudo.
+
+**What the operators' sudo rule allows.** Step 1 of the setup asks, and after a yes writes one line,
+`%tapectl-ops ALL=(tapectl) NOPASSWD: /usr/bin/tapectl`. It gives a member of that group
+**everything tapectl can do as the service user, with no password**: read every unit's file
+names, export the private keys, restore any tenant's data, erase a cartridge. The rule names one program, but that program starts the tar
+its config names, and a member can name any file there (`config set tar.binary FILE`), so a
+member can in effect run any program as the service user. It gives nothing as root. So membership of `tapectl-ops` is
+trust in the whole archive: tenant isolation is a property of the tapes, not of this host.
+Without the group the same commands need the person's own sudo and its password. `setup
+--system` itself needs that full sudo; the rule is not enough for it.
 
 **The page's life (item 164).** `TapeDevice::open`/`open_read` arm the page
 right after st's exclusive open succeeds — so another process can never be

@@ -394,6 +394,10 @@ after each `key rotate` or `tenant add`:
 tapectl db backup /media/usb/tapectl.db --include-keys
 ```
 
+On a host with a service user the copy is written as that user, so it needs a folder of
+its own on the medium ([install.md §12](install.md#12-after-an-install--the-five-minute-check)
+has the lines).
+
 The daily backup timer does not make it: it leaves the keys out.
 
 ### Where each part lives, and goes back
@@ -433,9 +437,10 @@ From 2.6.0 the program keeps its own way back from an upgrade. When a new releas
 changes the catalog's schema, its first open of the catalog first writes a whole copy
 beside it, `<home>/tapectl.db.before-schema-<n>`, where `<n>` is the schema version
 the catalog had. It is the same copy `db backup` makes, and the program says on
-stderr and in the session log that it made it. If the copy cannot be written, the
-command stops before it changes anything. A copy of that name that is already there
-is kept.
+stderr and in the session log that it made it (`the catalog's schema goes from 2 to 3: it
+was copied first, to … (checked)`). If the copy cannot be written, the
+command stops before it changes anything. A copy of that name that is less than an
+hour old is kept, and its age is said; an older or damaged one is taken again.
 
 It is the way back from that upgrade, and only that: it is on the catalog's own
 disk, so it is no backup against losing the disk, and it holds no key. To go back,
@@ -453,8 +458,6 @@ Whatever the catalog recorded after the copy is lost with the import, as with an
 older backup ([runbook D](#d-restore-the-catalog-from-a-db-backup-copy)). Remove the
 copy once the new release has proved itself. Each release's notes say whether it
 changes the schema.
-
-<!-- 2.6.0-check: the copy's name (`<n>` is the schema version the catalog had), the line the program prints when it makes it, and that the older release's `db import` takes it over a catalog the newer one migrated -->
 
 ---
 
@@ -625,7 +628,7 @@ still to do, and only you can do it:
   4. store copies in at least TWO independent failure domains
 ```
 
-The directory is the command's one argument (`--out DIR` was 1.8's spelling). It is created if absent, mode 0700. Running the command again into the
+The directory is the command's one argument (`--out DIR` was 1.8's spelling). It is created if absent, mode 0700. On a host with a service user the command is `tapectl-op key escrow-kit /var/cache/tapectl/heir-kit --age-dir /usr/lib/tapectl` ([install.md §7](install.md#7-the-timers-and-the-operator-wrapper), "After a session"). Running the command again into the
 same directory is the routine refresh: it writes the kit's files over the old ones.
 
 | File | What it is |
@@ -635,7 +638,7 @@ same directory is the routine refresh: it writes the kit's files over the old on
 | `catalog.db.age` | The **whole** `tapectl.db`, encrypted to the escrow recipient: units, versions, which volume is on which cartridge, and which location it is in. It holds no private keys |
 | `RESTORE.sh` | From 2.1.0: the heir's restore script, the same bytes this tapectl writes as File 2 of every tape (mode 0755). The sheet prints its size and sha256 (check it with `sha256sum`). It reads every Layout 3 tape written by this release or an earlier one, so when a tape's own RESTORE.sh does not read that tape, run the kit's in its place, with the same options |
 | `tapectl-<version>` | A copy of the tapectl program that made the kit (mode 0755), for Linux on the machine type the cover sheet names. The sheet prints its size and sha256 (check it with `sha256sum`). It is the heir's tool for reading around a damaged slice (`restore unit --key escrow.key`), so that does not depend on the repository surviving. A kit made before 1.5.0 has none. The kit copies whichever binary runs `key escrow-kit`, so run the installed production build. Regenerating a kit after an upgrade removes the older `tapectl-<oldversion>` and says so; it removes only the names a kit writes (`tapectl-X.Y.Z`, `tapectl-X.Y.Z-x86_64-linux-musl`), never the program running nor a `--static-binary`, and names any other file it finds (an own `tapectl-notes` stays). Run on its own folder, the kit's `tapectl-<version>` is used where it lies, not copied onto itself |
-| `age`, `age-keygen`, `age-LICENSE` | From 2.2.0: the pinned static age v1.3.2 (linux-amd64) and its licence (BSD 3-Clause). The tapes are sealed to post-quantum keys, which only age 1.3 or later reads, and the age many distributions install (1.2.1 on Ubuntu 26.04 and Debian 13) cannot. The sheet prints each program's size and sha256. The kit takes them from `--age-dir DIR` (the unpacked release tarball's `age` directory) or as `command -v` finds them on PATH, and refuses, before it writes anything, any build whose sha256 is not the pinned one. `--without-age` makes the kit without them: the sheet then says it holds no age and names the release tarball by URL and sha256, and an earlier kit's three age files in the folder are removed |
+| `age`, `age-keygen`, `age-LICENSE` | From 2.2.0: the pinned static age v1.3.2 (linux-amd64) and its licence (BSD 3-Clause). The tapes are sealed to post-quantum keys, which only age 1.3 or later reads, and the age many distributions install (1.2.1 on Ubuntu 26.04 and Debian 13) cannot. The sheet prints each program's size and sha256. The kit takes them from `--age-dir DIR` (the unpacked age release's `age` directory; on a host installed from the package, `/usr/lib/tapectl`, which `tapectl-op` does not have on PATH) or as `command -v` finds them on PATH, and refuses, before it writes anything, any build whose sha256 is not the pinned one. `--without-age` makes the kit without them: the sheet then says it holds no age and names the release tarball by URL and sha256, and an earlier kit's three age files in the folder are removed |
 | `tapectl-<version>-x86_64-linux-musl` | From 1.9.1, only with `--static-binary FILE`: the release's static build of the same version (mode 0755). It needs no library from the machine, so it runs on any Linux on x86_64 machines whose CPU has AVX, where the copy above runs only where its C library does. The release builds up to 2.2.0 die on a CPU without AVX, at the first command that opens a catalog (ADR-0012 item 339): prove one with `--home "$(mktemp -d)" init --operator probe --no-escrow` on the machine at hand before you rely on it. The kit refuses a file that is not a static x86_64 program, whose `--version` is not the running tapectl's, or that does not open a catalog on this machine. A later regeneration without `--static-binary` (the routine one) keeps the one already in the folder when it passes the same check, and removes it, saying why, when it does not. The sheet names it first, with its size and sha256 |
 
 **The static binary (1.9.1).** Each release from 1.9.1 carries a static build of
@@ -1607,11 +1610,15 @@ go back into `keys/` (runbooks C and D).
 
    With `tapectl setup --system`, pass `--adopt-keys-from /srv/adopt-keys` (or set
    `adopt-keys-from` in the answers file): step 5 adopts `<operator>.key`, and
-   step 8 adopts `<tenant>.key` for each tenant it adds. Every key file is checked
-   before the first tenant is added, so a missing file or a typo stops the step
-   before it creates anything and never quietly becomes a new key.
+   step 8 adopts `<tenant>.key` for each tenant it adds. Every tenant's key file is
+   checked before the first tenant is added, so a missing file or a typo stops the
+   step before it creates anything and never quietly becomes a new key.
 
-   <!-- 2.6.0-check: that step 5 adopts the operator's key from --adopt-keys-from (the plan names the folder for the tenants of step 8), and what each step prints for a missing file -->
+   The operator's file is looked for under the operator's name, which is your login
+   unless `--operator` gives another. A file that is not there is refused by name:
+   `there is no /srv/adopt-keys/mike.key to adopt as the operator's key, so nothing
+   was made`, and `--adopt-keys-from: there is no /srv/adopt-keys/work.key for the
+   tenant work, so no tenant was added`.
 
 4. **What you get.** The file is stored byte for byte as
    `<home>/keys/<tenant>-primary.age.key`, mode 0600, with its public half

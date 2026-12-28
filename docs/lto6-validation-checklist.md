@@ -80,7 +80,7 @@ cartridge is FUJIFILM LTO-6, medium serial `EW7VWMVKF6`; it is never a productio
 This replaces the hand-run round-trip of earlier versions. It erases the named cartridge.
 
 ```bash
-TAPECTL_BIN=/usr/local/bin/tapectl scripts/lifecycle-suite.sh --scenario first-year \
+TAPECTL_BIN=/usr/bin/tapectl scripts/lifecycle-suite.sh --scenario first-year \
     --device /dev/tape/by-id/scsi-HUJ808A5L4-nst --erase short --single-cartridge \
     --i-will-lose-the-cartridge EW7VWMVKF6
 ```
