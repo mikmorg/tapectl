@@ -1204,7 +1204,25 @@ mod tests {
         assert_eq!(host.ask().unwrap(), ["L"]);
         assert_eq!(names(&host), before);
 
-        // The same files as a crash and a copy leave them, without the index.
+        // What a crash leaves: all three files, and no process on them, so
+        // `sessions` is the first to open the catalog and the last to close
+        // it, which is when SQLite would fold the log in and remove it.
+        let crashed = Installed::new();
+        for name in ["tapectl.db", "tapectl.db-wal", "tapectl.db-shm"] {
+            std::fs::copy(host.state.join(name), crashed.state.join(name)).unwrap();
+        }
+        let kept = |host: &Installed| {
+            ["tapectl.db", "tapectl.db-wal"]
+                .map(|name| std::fs::read(host.state.join(name)).unwrap())
+        };
+        let (bytes, all) = (kept(&crashed), names(&crashed));
+        for _ in 0..2 {
+            assert_eq!(crashed.ask().unwrap(), ["L"]);
+            assert_eq!(kept(&crashed), bytes);
+            assert_eq!(names(&crashed), all);
+        }
+
+        // The same, without the index.
         let copy = Installed::new();
         for name in ["tapectl.db", "tapectl.db-wal"] {
             std::fs::copy(host.state.join(name), copy.state.join(name)).unwrap();
@@ -1256,6 +1274,25 @@ mod tests {
             "{unmounted:?}"
         );
         assert!(!host.state.exists());
+    }
+
+    /// A catalog another command holds is "ask again later" to the preinst,
+    /// by its own exit code.
+    #[test]
+    fn a_busy_catalog_keeps_its_exit_code() {
+        let busy = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            Some("database is locked".to_string()),
+        );
+        let code = |source: TapectlError| {
+            let error = anyhow::Error::from(ServiceError::Catalog {
+                file: PathBuf::from("/s/tapectl.db"),
+                source,
+            });
+            crate::error::ErrorContract::Ordinary.exit_code(&error)
+        };
+        assert_eq!(code(busy.into()), crate::error::EXIT_CATALOG_BUSY);
+        assert_eq!(code(TapectlError::Other("no".into())), 2);
     }
 
     #[test]
