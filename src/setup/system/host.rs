@@ -1990,6 +1990,20 @@ mod tests {
             host.same_filesystem(&dir, &tmp.path().join("not/made/yet")),
             Some(true)
         );
+        // Under a folder that stands in for `/`, that folder's accounts.
+        assert_eq!((host.user("root"), host.group("root")), (None, None));
+        let etc = tmp.path().join("etc");
+        std::fs::create_dir(&etc).unwrap();
+        let root = "root:x:7:8:the root:/r:/bin/sh\n";
+        std::fs::write(etc.join("passwd"), format!("rooted:x:1:1::/:/x\n{root}")).unwrap();
+        std::fs::write(etc.join("group"), "root:x:8:a,b\nnone:x:9:\n").unwrap();
+        let found = host.user("root").unwrap();
+        assert_eq!((found.uid, found.gid, found.home), (7, 8, "/r".into()));
+        assert_eq!(host.group("root").unwrap().members, ["a", "b"]);
+        assert!(host.group("none").unwrap().members.is_empty());
+        // On a host, the system's.
+        let host = SudoHost::new(host_places(), false, OsString::new(), Transcript::new());
+        assert_eq!(host.user("root").unwrap().uid, 0);
         assert_eq!(host.user("no-such-account-tapectl-test"), None);
         assert_eq!(host.group("no-such-group-tapectl-test"), None);
         if let Ok(Some(me)) = nix::unistd::User::from_uid(nix::unistd::geteuid()) {

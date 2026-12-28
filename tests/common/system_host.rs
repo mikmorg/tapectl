@@ -37,7 +37,7 @@ use tapectl::setup::system::transcript::Transcript;
 use tapectl::setup::system::values::Login;
 
 #[path = "stub.rs"]
-mod stub;
+pub mod stub;
 
 pub const SERVICE: u32 = 990;
 pub const OPS: u32 = 989;
@@ -715,7 +715,8 @@ impl SimHost {
                 kind => panic!("setfacl entry {kind}"),
             }
         }
-        if !mask_given && !(keep && entries.mask.is_some()) {
+        let kept = keep && entries.mask.is_some();
+        if !(mask_given || kept) {
             let named = entries.users.values().chain(entries.groups.values());
             entries.mask = Some(named.fold(group, |all, bits| all | bits));
         }
@@ -1196,7 +1197,7 @@ impl Host for SimHost {
     ) -> Result<(), HostError> {
         let line = self.install_line(dest, mode, owner, group);
         self.transcript.say(&format!("+ {line}"));
-        self.change(&[line.clone()])?;
+        self.change(std::slice::from_ref(&line))?;
         let name = self.within(&dest.to_string_lossy());
         if !name.parent().unwrap().is_dir() {
             return Err(HostError::InstallFailed { line, status: 1 });

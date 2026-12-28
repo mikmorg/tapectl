@@ -29,8 +29,7 @@ use tempfile::TempDir;
 #[allow(dead_code)]
 mod system_host;
 
-#[path = "common/stub.rs"]
-mod stub;
+use system_host::stub;
 
 /// `sudo` and every program it, or setup, runs: told apart by its own name.
 const PROGRAMS: &str = r#"#!/bin/sh
