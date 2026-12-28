@@ -28,17 +28,22 @@
 //! The order of the work is the order a stopped run can go on from: the
 //! folders come before the config that names them, since a folder the config
 //! names and that is gone is never made again (the guarantees ledger's G1).
+//!
+//! Beyond that row, the operators get the same right to pass on the way to
+//! the logs, which they read (plan 3.2; `first-run.sh`'s step 7 gave it), and
+//! a right to pass is written so that an ACL's mask lets no one else in
+//! unasked ([`Acl::opening`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use super::super::answers::{Answer, Source, DEFAULT_TAPE_IONICE};
-use super::super::host::{Account, HostError};
+use super::super::host::{Account, HostError, Output};
 use super::super::host_files::{defaults_with, unit_dropin, PollPriority};
 use super::super::places::{Unit, OPS_GROUP, SERVICE_GROUP, SERVICE_USER};
 use super::super::service::DirProbe;
 use super::super::state::{CatalogState, NotTheDocument};
-use super::super::values::{backup_outside_state, CheckedPath, TapePriority};
+use super::super::values::{backup_outside_state, CheckedPath, TapePriority, ValueError};
 use super::super::{ServiceSide, SetupError};
 use super::host::present;
 use super::{Cx, Step, StepError, StepState};
@@ -208,10 +213,11 @@ pub enum PlaceRefusal {
         dir: PathBuf,
     },
 
-    /// A link is on the way to a folder the service user cannot reach.
+    /// A link is on the way to a folder, where the service user or the
+    /// operator cannot follow it.
     #[error(
-        "{SERVICE_USER} cannot reach the {role} {}, and {} on the way is a link: name the folder \
-         by its own path with {} (`sudo readlink -f {}` gives it)",
+        "the {role} {} is reached through the link {}, and what is behind it is closed: name the \
+         folder by its own path with {} (`sudo readlink -f {}` gives it)",
         dir.display(), link.display(), role.flag(), dir.display()
     )]
     ThroughALink {
@@ -256,10 +262,10 @@ pub enum PlaceRefusal {
         "this host's archive is, or may be, in {}, and {} was given as the state folder. Setup \
          does not move an archive. To leave it there, give no other state folder (`--state {}`). \
          To move it, by hand: stop the three tapectl timers; `sudo mv -T {} {}` (the new place \
-         has to be absent or an empty folder); in {}, put the new place for the old one in {}; \
+         has to be absent or an empty folder); {}in {}, put the new place for the old one in {}; \
          then run setup again",
         had.display(), asked.display(), had.display(), had.display(), asked.display(),
-        config.display(), keys.join(", ")
+        make_again(had, *packaged), config.display(), keys.join(", ")
     )]
     ArchiveWouldMove {
         /// The archive's state folder.
@@ -270,6 +276,9 @@ pub enum PlaceRefusal {
         config: PathBuf,
         /// The keys of the config that name the folder, or one inside it.
         keys: Vec<&'static str>,
+        /// Whether the package made `had`: step 1 looks for that folder,
+        /// which is the service user's home too, wherever the archive is.
+        packaged: bool,
     },
 
     /// The archive is in the config's own folder, which is the operators' to
@@ -360,6 +369,17 @@ pub enum PlaceRefusal {
 fn list(paths: &[PathBuf]) -> String {
     let names: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
     names.join(", ")
+}
+
+fn make_again(had: &Path, packaged: bool) -> String {
+    if !packaged {
+        return String::new();
+    }
+    format!(
+        "make the package's own folder again, empty (`sudo install -d -m 0700 -o {SERVICE_USER} -g \
+         {SERVICE_GROUP} {}`); ",
+        had.display()
+    )
 }
 
 fn it(paths: &[PathBuf]) -> &'static str {
@@ -679,22 +699,26 @@ const S_IFMT: u32 = 0o170000;
 const S_IFDIR: u32 = 0o040000;
 const S_IFLNK: u32 = 0o120000;
 
-/// What root sees: each path that is there, and which folders the service
-/// user cannot pass through. Two looks, whatever the number of folders.
+/// What root sees: each path that is there, who may pass each folder on the
+/// way, and which of these the service user cannot pass through. Two looks,
+/// whatever the number of folders.
+#[derive(Default)]
 struct RootView {
     entries: BTreeMap<PathBuf, Entry>,
+    acls: BTreeMap<PathBuf, Acl>,
     closed: BTreeSet<PathBuf>,
 }
 
-fn root_view(cx: &mut Cx, dirs: &[&CheckedPath], user: &Account) -> Result<RootView, StepError> {
-    let ways: BTreeSet<PathBuf> = dirs.iter().flat_map(|dir| above(dir.as_path())).collect();
-    let mut paths = ways.clone();
-    paths.extend(dirs.iter().map(|dir| dir.as_path().to_path_buf()));
+/// `stat` of `paths` as root: the ones that are there.
+fn root_entries(
+    cx: &mut Cx,
+    paths: &BTreeSet<PathBuf>,
+    why: &str,
+) -> Result<BTreeMap<PathBuf, Entry>, StepError> {
     let names: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
     let mut argv = vec!["stat", "-c", "%f %u %g %n"];
     argv.extend(names.iter().map(String::as_str));
-    let why = format!("what {SERVICE_USER} cannot reach");
-    let out = cx.host.root_look(&argv, &why)?;
+    let out = cx.host.root_look(&argv, why)?;
     let entries: BTreeMap<PathBuf, Entry> = out
         .stdout
         .lines()
@@ -721,28 +745,58 @@ fn root_view(cx: &mut Cx, dirs: &[&CheckedPath], user: &Account) -> Result<RootV
         });
     }
 
-    let folders: Vec<&PathBuf> = entries
-        .iter()
-        .filter(|(path, e)| e.kind == S_IFDIR && ways.contains(*path))
-        .map(|(path, _)| path)
-        .collect();
+    Ok(entries)
+}
+
+/// The ACL of each of `folders`, which are there. `getfacl` needs no more
+/// than the way to a folder, so root is asked only for what this account
+/// cannot reach.
+fn acls_of(
+    cx: &mut Cx,
+    folders: &[PathBuf],
+    as_root: bool,
+) -> Result<BTreeMap<PathBuf, Acl>, StepError> {
+    if folders.is_empty() {
+        return Ok(BTreeMap::new());
+    }
     let names: Vec<String> = folders.iter().map(|p| p.display().to_string()).collect();
     let mut argv = vec!["getfacl", "-p", "-n"];
     argv.extend(names.iter().map(String::as_str));
+    let read = |out: &Output| {
+        let blocks: Vec<Acl> = out
+            .stdout
+            .split("\n\n")
+            .filter(|block| !block.trim().is_empty())
+            .map(Acl::parse)
+            .collect();
+        (out.success() && blocks.len() == folders.len())
+            .then(|| folders.iter().cloned().zip(blocks).collect())
+    };
+    if !as_root {
+        if let Some(acls) = cx.host.look(&argv).ok().as_ref().and_then(read) {
+            return Ok(acls);
+        }
+    }
     let out = cx
         .host
-        .root_look(&argv, &format!("who may pass where {SERVICE_USER} cannot"))?;
-    let blocks: Vec<&str> = out
-        .stdout
-        .split("\n\n")
-        .filter(|block| !block.trim().is_empty())
+        .root_look(&argv, "who may pass on the way to the archive's folders")?;
+    read(&out).ok_or_else(|| StepError::CommandFailed {
+        line: cx.host.root_line(&argv),
+        status: out.status,
+    })
+}
+
+fn root_view(cx: &mut Cx, dirs: &[&CheckedPath], user: &Account) -> Result<RootView, StepError> {
+    let ways: BTreeSet<PathBuf> = dirs.iter().flat_map(|dir| above(dir.as_path())).collect();
+    let mut paths = ways.clone();
+    paths.extend(dirs.iter().map(|dir| dir.as_path().to_path_buf()));
+    let entries = root_entries(cx, &paths, &format!("what {SERVICE_USER} cannot reach"))?;
+    let folders: Vec<PathBuf> = entries
+        .iter()
+        .filter(|(path, e)| e.kind == S_IFDIR && ways.contains(*path))
+        .map(|(path, _)| path.clone())
         .collect();
-    if !out.success() || blocks.len() != folders.len() {
-        return Err(StepError::CommandFailed {
-            line: cx.host.root_line(&argv),
-            status: out.status,
-        });
-    }
+    let acls = acls_of(cx, &folders, true)?;
     let groups = cx.host.look(&["id", "-G", SERVICE_USER])?;
     let groups: BTreeSet<u32> = groups
         .stdout
@@ -750,65 +804,146 @@ fn root_view(cx: &mut Cx, dirs: &[&CheckedPath], user: &Account) -> Result<RootV
         .filter_map(|gid| gid.parse().ok())
         .chain([user.gid])
         .collect();
-    let closed = folders
-        .into_iter()
-        .zip(blocks)
-        .filter(|(_, block)| !may_enter(block, user.uid, &groups))
+    let closed = acls
+        .iter()
+        .filter(|(_, acl)| !acl.lets_through(Some(user.uid), &groups))
         .map(|(path, _)| path.clone())
         .collect();
-    Ok(RootView { entries, closed })
+    Ok(RootView {
+        entries,
+        acls,
+        closed,
+    })
 }
 
-/// Whether the account may pass through a folder whose `getfacl -n` is
-/// `acl`, by the order acl(5) judges in: the owner, the named user, the
-/// groups, everyone else.
-fn may_enter(acl: &str, uid: u32, groups: &BTreeSet<u32>) -> bool {
-    let mut owner = None;
-    let mut group = None;
-    let mut mask = true;
-    let mut own = false;
-    let mut other = false;
-    let mut named_user = None;
-    let mut group_entries = Vec::new();
-    for line in acl.lines() {
-        if let Some(id) = line.strip_prefix("# owner: ") {
-            owner = id.trim().parse::<u32>().ok();
-        } else if let Some(id) = line.strip_prefix("# group: ") {
-            group = id.trim().parse::<u32>().ok();
-        }
-        let entry = line.split(['\t', '#']).next().unwrap_or_default().trim();
-        let mut parts = entry.split(':');
-        let (Some(kind), Some(who), Some(bits), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            continue; // a comment, or a `default:` entry
-        };
-        let enter = bits.ends_with('x');
-        match (kind, who) {
-            ("user", "") => own = enter,
-            ("user", id) if id.parse() == Ok(uid) => named_user = Some(enter),
-            ("group", "") => group_entries.push((group, enter)),
-            ("group", id) => group_entries.push((id.parse().ok(), enter)),
-            ("mask", _) => mask = enter,
-            ("other", _) => other = enter,
-            _ => {}
-        }
-    }
-    if owner == Some(uid) {
-        return own;
-    }
-    if let Some(enter) = named_user {
-        return enter && mask;
-    }
-    let mine: Vec<bool> = group_entries
+/// A folder's `getfacl -n`. Rights are `rwx` as a mode's digit; `default:`
+/// entries are left out.
+#[derive(Debug, Clone, Default)]
+struct Acl {
+    owner: Option<u32>,
+    group: Option<u32>,
+    owner_may: u8,
+    group_may: u8,
+    users: BTreeMap<u32, u8>,
+    groups: BTreeMap<u32, u8>,
+    mask: Option<u8>,
+    other_may: u8,
+}
+
+const PASS: u8 = 1;
+
+/// `setfacl`'s spelling of `rights`: `x`, `rx`.
+fn letters(rights: u8) -> String {
+    [(4, 'r'), (2, 'w'), (PASS, 'x')]
         .into_iter()
-        .filter(|(id, _)| id.is_some_and(|id| groups.contains(&id)))
-        .map(|(_, enter)| enter)
-        .collect();
-    if mine.is_empty() {
-        other
-    } else {
-        mask && mine.contains(&true)
+        .filter(|(bit, _)| rights & bit != 0)
+        .map(|(_, letter)| letter)
+        .collect()
+}
+
+impl Acl {
+    fn parse(text: &str) -> Acl {
+        let mut acl = Acl::default();
+        for line in text.lines() {
+            if let Some(id) = line.strip_prefix("# owner: ") {
+                acl.owner = id.trim().parse().ok();
+            } else if let Some(id) = line.strip_prefix("# group: ") {
+                acl.group = id.trim().parse().ok();
+            }
+            let entry = line.split(['\t', '#']).next().unwrap_or_default().trim();
+            let parts: Vec<&str> = entry.split(':').collect();
+            let [kind, who, may] = parts[..] else {
+                continue; // a comment, or a `default:` entry
+            };
+            let may = [('r', 4), ('w', 2), ('x', PASS)]
+                .into_iter()
+                .filter(|(letter, _)| may.contains(*letter))
+                .map(|(_, bit)| bit)
+                .sum();
+            match (kind, who, who.parse()) {
+                ("user", "", _) => acl.owner_may = may,
+                ("group", "", _) => acl.group_may = may,
+                ("mask", ..) => acl.mask = Some(may),
+                ("other", ..) => acl.other_may = may,
+                ("user", _, Ok(id)) => drop(acl.users.insert(id, may)),
+                ("group", _, Ok(id)) => drop(acl.groups.insert(id, may)),
+                _ => {}
+            }
+        }
+        acl
+    }
+
+    /// Whether an account may pass through, by the order acl(5) judges in:
+    /// the owner, the named user, the groups, everyone else. `uid` is `None`
+    /// for a member of `groups` who is no one in particular.
+    fn lets_through(&self, uid: Option<u32>, groups: &BTreeSet<u32>) -> bool {
+        let mask = self.mask.unwrap_or(7);
+        if uid.is_some() && self.owner == uid {
+            return self.owner_may & PASS != 0;
+        }
+        if let Some(may) = uid.and_then(|uid| self.users.get(&uid)) {
+            return may & mask & PASS != 0;
+        }
+        let own = self.group.map(|gid| (gid, self.group_may));
+        let named = self.groups.iter().map(|(gid, may)| (*gid, *may));
+        let mut mine = own
+            .into_iter()
+            .chain(named)
+            .filter(|(gid, _)| groups.contains(gid))
+            .map(|(_, may)| may)
+            .peekable();
+        if mine.peek().is_none() {
+            return self.other_may & PASS != 0;
+        }
+        mine.any(|may| may & mask & PASS != 0)
+    }
+
+    /// The `setfacl` words that let the service user, the operators' group
+    /// or both pass, and no one else more than they may now. Left to itself
+    /// `setfacl` widens the mask to all that any entry names, and a folder
+    /// closed by a `chmod` has entries its mask holds back.
+    fn opening(&self, dir: &str, user: Option<u32>, ops: Option<u32>) -> Vec<String> {
+        let mut entries = Vec::new();
+        if let Some(uid) = user {
+            let may = self.users.get(&uid).unwrap_or(&0) | PASS;
+            entries.push(format!("u:{SERVICE_USER}:{}", letters(may)));
+        }
+        if let Some(gid) = ops {
+            let may = self.groups.get(&gid).unwrap_or(&0) | PASS;
+            entries.push(format!("g:{OPS_GROUP}:{}", letters(may)));
+        }
+        let mut argv = vec!["setfacl".to_string()];
+        match self.mask {
+            // Made from the group's own rights and these: no one gains.
+            None => {}
+            Some(mask) if mask & PASS != 0 => argv.push("-n".to_string()),
+            Some(mask) => entries.push(format!("m::{}", letters(mask | PASS))),
+        }
+        argv.extend(["-m".to_string(), entries.join(","), dir.to_string()]);
+        argv
+    }
+
+    /// Who else passes once [`Acl::opening`] has run: those whose own entry
+    /// lets them and whom the mask holds back.
+    fn others_let_in(&self, user: u32, ops: Option<u32>) -> Vec<String> {
+        if self.mask.is_none_or(|mask| mask & PASS != 0) {
+            return Vec::new();
+        }
+        let passes = |may: u8| may & PASS != 0;
+        let users = self
+            .users
+            .iter()
+            .filter(|(uid, may)| passes(**may) && **uid != user)
+            .map(|(uid, _)| format!("uid {uid}"));
+        let own = self.group.filter(|_| passes(self.group_may));
+        let named = self
+            .groups
+            .iter()
+            .filter(|(gid, may)| passes(**may) && Some(**gid) != ops)
+            .map(|(gid, _)| *gid);
+        users
+            .chain(own.into_iter().chain(named).map(|gid| format!("gid {gid}")))
+            .collect()
     }
 }
 
@@ -817,13 +952,87 @@ fn may_enter(acl: &str, uid: u32, groups: &BTreeSet<u32>) -> bool {
 struct Folder {
     role: Role,
     dir: CheckedPath,
+    /// `dir` with every link followed: what is judged, never what is written.
+    real: PathBuf,
     want: Want,
     seen: Seen,
 }
 
+impl Folder {
+    /// The folders above it that are there, by their real paths.
+    fn ways(&self) -> Vec<PathBuf> {
+        let mut ways = above(&self.real);
+        if let Seen::Missing { first } = &self.seen {
+            let gone = above(self.dir.as_path());
+            let gone = gone.iter().filter(|p| p.starts_with(first)).count();
+            ways.truncate(ways.len() - gone);
+        }
+        ways
+    }
+}
+
+/// `dir` with every link on the way followed; what is not there yet stays as
+/// it is written. A link this account cannot follow is refused, but for a
+/// folder the host names already: that one is taken as it is written, since
+/// naming an archive's folder in other words would be to move it.
+fn real_path(
+    cx: &mut Cx,
+    role: Role,
+    dir: &CheckedPath,
+    seen: &Seen,
+    named: bool,
+) -> Result<PathBuf, Stop> {
+    let dir = dir.as_path();
+    // What is not there is no link.
+    let parts: BTreeSet<PathBuf> = above(dir)
+        .into_iter()
+        .chain([dir.to_path_buf()])
+        .filter(|part| !matches!(seen, Seen::Missing { first } if part.starts_with(first)))
+        .collect();
+    let stats: Vec<_> = parts.iter().map(|part| cx.host.stat(part)).collect();
+    let hidden = stats.iter().any(Result::is_err);
+    let linked = stats
+        .iter()
+        .any(|stat| matches!(stat, Ok(Some(stat)) if stat.symlink));
+    if !hidden && !linked {
+        return Ok(dir.to_path_buf());
+    }
+    if linked {
+        let there = match seen {
+            Seen::Missing { first } => first.parent().unwrap_or(first),
+            _ => dir,
+        };
+        let name = there.display().to_string();
+        let out = cx.host.look(&["readlink", "-e", &name])?;
+        let real = out.stdout.trim_end_matches('\n');
+        if out.success() && real.starts_with('/') {
+            let rest = dir.strip_prefix(there).unwrap_or(Path::new(""));
+            // Joining nothing would leave a slash at the end.
+            return Ok(Path::new(real).join(rest).components().collect());
+        }
+    }
+    if named {
+        return Ok(dir.to_path_buf());
+    }
+    let entries = root_entries(cx, &parts, "whether a link is on the way to a folder")?;
+    match entries.into_iter().find(|(_, e)| e.kind == S_IFLNK) {
+        Some((link, _)) => Err(Stop::Refused(PlaceRefusal::ThroughALink {
+            role,
+            dir: dir.to_path_buf(),
+            link,
+        })),
+        None => Ok(dir.to_path_buf()),
+    }
+}
+
 /// Look at the four folders: as the service user, and as root where that one
-/// is stopped. Gives them, and the ancestors that stop it.
-fn look_at_folders(cx: &mut Cx, user: &Account) -> Result<(Vec<Folder>, BTreeSet<PathBuf>), Stop> {
+/// is stopped. Gives them, and what root saw: `closed` is then the ancestors
+/// that stop it.
+fn look_at_folders(
+    cx: &mut Cx,
+    had: &Had,
+    user: &Account,
+) -> Result<(Vec<Folder>, RootView), Stop> {
     let asked: Vec<(Role, CheckedPath)> = Role::ALL
         .into_iter()
         .map(|role| (role, answer(cx, role).value.clone()))
@@ -844,7 +1053,7 @@ fn look_at_folders(cx: &mut Cx, user: &Account) -> Result<(Vec<Folder>, BTreeSet
         Some(root_view(cx, &stopped, user)?)
     };
     let mut closed = BTreeSet::new();
-    let mut folders = Vec::new();
+    let mut folders: Vec<Folder> = Vec::new();
     for ((role, dir), probe) in asked.iter().zip(&probes) {
         let there = |facts: &super::super::service::DirFacts, writable| Seen::There {
             uid: facts.uid,
@@ -867,10 +1076,19 @@ fn look_at_folders(cx: &mut Cx, user: &Account) -> Result<(Vec<Folder>, BTreeSet
             }
             (DirProbe::NotTraversable { .. }, None) => unreachable!("root looked"),
         };
-        let inside = dir.is_inside(&cx.answers.state.value);
+        let real = if matches!(probe, DirProbe::NotTraversable { .. }) {
+            // Root found no link on the way.
+            dir.as_path().to_path_buf()
+        } else {
+            let named = had.get(*role) == Some(dir.as_str());
+            real_path(cx, *role, dir, &seen, named)?
+        };
+        // The state folder is the first of them.
+        let inside = folders.first().is_some_and(|f| real.starts_with(&f.real));
         folders.push(Folder {
             role: *role,
             dir: dir.clone(),
+            real,
             want: if *role == Role::Logs && !inside {
                 SHARED
             } else {
@@ -879,7 +1097,9 @@ fn look_at_folders(cx: &mut Cx, user: &Account) -> Result<(Vec<Folder>, BTreeSet
             seen,
         });
     }
-    Ok((folders, closed))
+    let mut view = view.unwrap_or_default();
+    view.closed = closed;
+    Ok((folders, view))
 }
 
 fn seen_by_root(
@@ -919,6 +1139,8 @@ fn seen_by_root(
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Make {
     dir: String,
+    /// `dir` with every link followed.
+    real: PathBuf,
     /// `None`: a folder on the way, root's, 0755.
     role: Option<Role>,
     want: Want,
@@ -962,16 +1184,24 @@ fn plan_missing(
             missing: missing.clone(),
         });
     }
+    // What is missing is no link: only the part above it may hold one.
+    let real = |path: &Path| {
+        let below = dir.components().count() - path.components().count();
+        let real = folder.real.ancestors().nth(below);
+        real.unwrap_or(path).to_path_buf()
+    };
     let mut makes: Vec<Make> = on_the_way
         .iter()
         .map(|path| Make {
             dir: path.display().to_string(),
+            real: real(path),
             role: None,
             want: PRIVATE,
         })
         .collect();
     makes.push(Make {
         dir: folder.dir.to_string(),
+        real: folder.real.clone(),
         role: Some(folder.role),
         want: folder.want,
     });
@@ -1019,6 +1249,47 @@ fn check_there(cx: &Cx, folder: &Folder, user: &Account) -> Result<(), PlaceRefu
     Ok(())
 }
 
+/// What a run stopped between the commands that make a folder left of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HalfMade {
+    /// Root's still.
+    NotGiven,
+    /// The logs folder, the service user's, without its mode.
+    NotShared,
+}
+
+/// Whether `folder` is as [`make_the_folders`] leaves one when it is stopped,
+/// and empty. Never for one the host names: the folders come before what
+/// names them, and an empty one may be where its filesystem belongs.
+fn half_made(
+    cx: &mut Cx,
+    folder: &Folder,
+    user: &Account,
+    named: bool,
+) -> Result<Option<HalfMade>, StepError> {
+    let Seen::There { uid, gid, mode, .. } = &folder.seen else {
+        return Ok(None);
+    };
+    // A setgid bit is from the folder above.
+    if named || mode & 0o1777 != 0o700 {
+        return Ok(None);
+    }
+    let ops = cx.host.group(OPS_GROUP).map(|g| g.gid);
+    let half = if *uid == 0 {
+        HalfMade::NotGiven
+    } else if folder.want == SHARED && *uid == user.uid && Some(*gid) == ops {
+        HalfMade::NotShared
+    } else {
+        return Ok(None);
+    };
+    let dir = folder.dir.as_str();
+    let argv = ["find", dir, "-maxdepth", "0", "-empty"];
+    let out = cx
+        .host
+        .root_look(&argv, "whether a stopped run left this folder")?;
+    Ok((out.success() && out.stdout.trim_end() == dir).then_some(half))
+}
+
 // ── The plan ─────────────────────────────────────────────────────────────
 
 /// One thing the step does.
@@ -1045,6 +1316,10 @@ impl Action {
             argv: argv.iter().map(|w| w.to_string()).collect(),
             why,
         }
+    }
+
+    fn is(&self, program: &str) -> bool {
+        matches!(self, Action::Root { argv, .. } if argv[0] == program)
     }
 
     fn line(&self, cx: &Cx) -> Option<String> {
@@ -1114,6 +1389,11 @@ struct Plan {
     questions: Vec<Question>,
     words: Vec<String>,
     actions: Vec<Action>,
+    /// What this step leaves as it is, said when nothing is left to do too.
+    notes: Vec<String>,
+    /// Whether all there is to do is the operators' way to the logs: a no to
+    /// that stops nothing.
+    only_the_operators_way: bool,
 }
 
 /// Look at the whole of it, and refuse what has to be refused. It changes
@@ -1130,27 +1410,38 @@ fn look(cx: &mut Cx, had: &Had) -> Result<Plan, Stop> {
     check_changes(cx, had, &mut plan)?;
     let mounts = mounts(cx)?;
     check_required_mounts(cx, &mounts)?;
-    let (folders, closed) = look_at_folders(cx, &user)?;
+    let (folders, mut view) = look_at_folders(cx, had, &user)?;
+    check_backup_is_outside(&folders)?;
 
     let mut makes: Vec<Make> = Vec::new();
+    let mut halves: Vec<(&Folder, HalfMade)> = Vec::new();
     for folder in &folders {
+        let named = had.get(folder.role) == Some(folder.dir.as_str());
         if let Seen::Missing { first } = &folder.seen {
-            let named = had.get(folder.role) == Some(folder.dir.as_str());
             let named_by = named.then(|| match folder.role {
                 Role::Backup => cx.places.defaults_file(),
                 _ => cx.places.config_file(),
             });
             let more = plan_missing(folder, first, named_by, cx, &makes)?;
             makes.extend(more);
+        } else if let Some(half) = half_made(cx, folder, &user, named)? {
+            halves.push((folder, half));
         } else {
             check_there(cx, folder, &user)?;
         }
     }
+    // One that becomes the service user's lets it through then, and gets no
+    // entry: that would show in its mode.
+    view.closed
+        .retain(|dir| halves.iter().all(|(half, _)| half.dir.as_path() != dir));
     check_what_the_state_folder_holds(cx, had, &folders[0], &mut plan)?;
-    warn_about_the_backup(cx, had, &mounts, &mut plan)?;
+    warn_about_the_backup(cx, had, &folders, &mounts, &mut plan)?;
 
     join_the_operators(cx, &user, &mut plan);
-    open_the_way(cx, &folders, &closed, &mut plan);
+    let ways = closed_ways(cx, &folders, view)?;
+    open_the_way(&folders, &ways, &user, &mut plan);
+    let opened = plan.actions.len();
+    finish_the_folders(&halves, &mut plan);
     make_the_folders(&makes, &mounts, &mut plan);
     let recheck: Vec<(Role, CheckedPath)> = folders
         .iter()
@@ -1170,7 +1461,25 @@ fn look(cx: &mut Cx, had: &Had) -> Result<Plan, Stop> {
     }
     write_the_config(cx, had, &mut plan);
     write_the_host_files(cx, &mut plan)?;
+    plan.only_the_operators_way = plan.actions.len() == opened
+        && ways.iter().all(|way| !way.user)
+        && plan.actions.iter().all(|a| a.is("setfacl"));
     Ok(plan)
+}
+
+/// [`check_backup`], for a folder a link leads to.
+fn check_backup_is_outside(folders: &[Folder]) -> Result<(), StepError> {
+    let state = &folders[Role::State as usize];
+    let backup = &folders[Role::Backup as usize];
+    if backup.real.starts_with(&state.real) {
+        return Err(ValueError::BackupInsideState {
+            flag: Role::Backup.flag().to_string(),
+            value: format!("{} (that is {})", backup.dir, backup.real.display()),
+            state: state.dir.to_string(),
+        }
+        .into());
+    }
+    Ok(())
 }
 
 fn check_apart(cx: &Cx) -> Result<(), PlaceRefusal> {
@@ -1235,6 +1544,7 @@ fn check_changes(cx: &mut Cx, had: &Had, plan: &mut Plan) -> Result<(), Stop> {
                 keys.push("`directory` under `[staging]`");
             }
             return Err(Stop::Refused(PlaceRefusal::ArchiveWouldMove {
+                packaged: Path::new(&had_dir) == cx.places.default_state_dir(),
                 had: had_dir.into(),
                 asked: asked.value.as_path().to_path_buf(),
                 config: cx.places.config_file(),
@@ -1360,6 +1670,7 @@ fn check_what_the_state_folder_holds(
 fn warn_about_the_backup(
     cx: &mut Cx,
     had: &Had,
+    folders: &[Folder],
     mounts: &[Mount],
     plan: &mut Plan,
 ) -> Result<(), StepError> {
@@ -1368,8 +1679,8 @@ fn warn_about_the_backup(
     if had.get(Role::Backup) == Some(backup.as_str()) {
         return Ok(());
     }
-    let a = mount_of(mounts, state.as_path());
-    let b = mount_of(mounts, backup.as_path());
+    let a = mount_of(mounts, &folders[Role::State as usize].real);
+    let b = mount_of(mounts, &folders[Role::Backup as usize].real);
     let shared = if a.device == b.device {
         "filesystem".to_string()
     } else {
@@ -1411,40 +1722,174 @@ fn join_the_operators(cx: &Cx, user: &Account, plan: &mut Plan) {
     ));
 }
 
-fn open_the_way(cx: &Cx, folders: &[Folder], closed: &BTreeSet<PathBuf>, plan: &mut Plan) {
-    for dir in closed {
-        let name = dir.display().to_string();
-        plan.words.push(format!(
-            "{name} does not let {SERVICE_USER} through: it gets the right to pass, there alone, \
-             and none to list it."
-        ));
-        plan.actions.push(Action::root(
-            &["setfacl", "-m", &format!("u:{SERVICE_USER}:x"), &name],
-            "the service user passes through to its folders",
-        ));
-    }
-    // What stops the service user stops the operators too, and they get
-    // nothing here that no one asked for.
+/// A folder on the way that stops the service user, or the operators on
+/// their way to the logs.
+#[derive(Debug)]
+struct Way {
+    dir: PathBuf,
+    acl: Acl,
+    user: bool,
+    ops: Option<u32>,
+}
+
+/// The folder of the four, the service user's alone, that the logs are in.
+fn logs_are_within(folders: &[Folder]) -> Option<&Folder> {
     let logs = &folders[Role::Logs as usize];
-    if logs.want == PRIVATE {
+    folders
+        .iter()
+        .find(|f| f.role != Role::Logs && logs.real.starts_with(&f.real))
+}
+
+/// Every folder that has to be opened, from `/` down.
+fn closed_ways(cx: &mut Cx, folders: &[Folder], view: RootView) -> Result<Vec<Way>, StepError> {
+    let mut acls = view.acls;
+    let mut ways: BTreeMap<PathBuf, Way> = BTreeMap::new();
+    for dir in view.closed {
+        let acl = acls.get(&dir).cloned().unwrap_or_default();
+        let way = Way {
+            dir: dir.clone(),
+            acl,
+            user: true,
+            ops: None,
+        };
+        ways.insert(dir, way);
+    }
+    // Inside a folder of the service user's alone the logs are its alone.
+    let ops = cx.host.group(OPS_GROUP).map(|g| g.gid);
+    let (Some(ops), None) = (ops, logs_are_within(folders)) else {
+        return Ok(ways.into_values().collect());
+    };
+    let to_the_logs = folders[Role::Logs as usize].ways();
+    let unknown: Vec<PathBuf> = to_the_logs
+        .iter()
+        .filter(|dir| !acls.contains_key(*dir))
+        // Open to everyone; or gone since, which the folder's own look tells.
+        .filter(|dir| match cx.host.stat(dir) {
+            Ok(Some(stat)) => stat.mode & 0o001 == 0,
+            Ok(None) => false,
+            Err(_) => true,
+        })
+        .cloned()
+        .collect();
+    acls.extend(acls_of(cx, &unknown, false)?);
+    for dir in to_the_logs {
+        let Some(acl) = acls.remove(&dir) else {
+            continue;
+        };
+        if acl.lets_through(None, &BTreeSet::from([ops])) {
+            continue;
+        }
+        let way = ways.entry(dir.clone()).or_insert(Way {
+            dir,
+            acl,
+            user: false,
+            ops: None,
+        });
+        way.ops = Some(ops);
+    }
+    Ok(ways.into_values().collect())
+}
+
+fn open_the_way(folders: &[Folder], ways: &[Way], user: &Account, plan: &mut Plan) {
+    let logs = &folders[Role::Logs as usize].dir;
+    for way in ways {
+        let name = way.dir.display().to_string();
+        let uid = way.user.then_some(user.uid);
+        let argv = way.acl.opening(&name, uid, way.ops);
+        let others = way.acl.others_let_in(user.uid, way.ops);
+        if !others.is_empty() {
+            let line = argv.join(" ");
+            let others = others.join(", ");
+            if !way.user {
+                plan.notes.push(format!(
+                    "members of {OPS_GROUP} may not get through {name} to the logs in {logs}, and \
+                     what lets them lets others in too that a mask holds back now ({others}), so \
+                     setup leaves it: `sudo {line}`, if that is right"
+                ));
+                continue;
+            }
+            plan.questions.push(Question {
+                words: vec![format!(
+                    "{name} does not let {SERVICE_USER} through. Its ACL has entries that its \
+                     mask holds back, and what lets {SERVICE_USER} pass lets these pass too: \
+                     {others}."
+                )],
+                question: format!("Let them all pass through {name}?"),
+                default: false,
+                declined: format!(
+                    "{name} is as it was, and {SERVICE_USER} cannot get through it. Take the \
+                     entries out that should not count (`getfacl {name}` lists them, `sudo \
+                     setfacl -x` removes one), or `sudo {line}` if all may pass, and run setup \
+                     again; or name folders elsewhere"
+                ),
+            });
+        }
+        let who = match (way.user, way.ops.is_some()) {
+            (true, false) => SERVICE_USER.to_string(),
+            (true, true) => format!("{SERVICE_USER} or members of {OPS_GROUP}"),
+            _ => format!("members of {OPS_GROUP}"),
+        };
+        let mut words = format!(
+            "{name} does not let {who} through: they get the right to pass, there alone, and none \
+             to list it."
+        );
+        if way.ops.is_some() {
+            words.push_str(&format!(
+                " The operators read the logs in {logs}; if they should not pass there, name \
+                 another folder with --logs."
+            ));
+        }
+        plan.words.push(words);
+        plan.actions.push(Action::Root {
+            argv,
+            why: "the way to the archive's folders",
+        });
+    }
+    if let Some(within) = logs_are_within(folders) {
         plan.words.push(format!(
-            "The logs folder {} is inside the state folder, so the operators cannot read the logs.",
-            cx.answers.logs.value
+            "The logs folder {logs} is inside the {}, so the operators cannot read the logs.",
+            within.role
         ));
     }
-    for dir in closed.iter().filter(|c| logs.dir.as_path().starts_with(c)) {
-        let dir = dir.display();
+}
+
+/// What [`make_the_folders`] had left to do on each of `halves`.
+fn finish_the_folders(halves: &[(&Folder, HalfMade)], plan: &mut Plan) {
+    for (folder, half) in halves {
         plan.words.push(format!(
-            "Members of {OPS_GROUP} may not get through {dir} to the logs either: `sudo setfacl \
-             -m g:{OPS_GROUP}:x {dir}` lets them, if you want that. Setup does not do it."
+            "The {} {} is there, empty, as a stopped run of setup leaves one: it becomes \
+             {SERVICE_USER}:{}, mode {:04o}.",
+            folder.role, folder.dir, folder.want.group, folder.want.mode
+        ));
+        give_the_folder(folder.dir.as_str(), folder.want, *half, plan);
+    }
+}
+
+/// The owner and the mode of a folder `mkdir` made, from where it stands.
+fn give_the_folder(dir: &str, want: Want, from: HalfMade, plan: &mut Plan) {
+    if from == HalfMade::NotGiven {
+        plan.actions.push(Action::root(
+            &["chown", &format!("{SERVICE_USER}:{}", want.group), dir],
+            "it is the service user's",
+        ));
+    }
+    if want == SHARED {
+        plan.actions.push(Action::root(
+            &["chmod", "2750", dir],
+            "and the operators read in it",
         ));
     }
 }
 
 fn make_the_folders(makes: &[Make], mounts: &[Mount], plan: &mut Plan) {
     for make in makes {
-        let Make { dir, role, want } = make;
-        let mount = mount_of(mounts, Path::new(dir));
+        let Make {
+            dir,
+            real,
+            role,
+            want,
+        } = make;
+        let mount = mount_of(mounts, real);
         let on = format!("on {} ({})", mount.target.display(), mount.source);
         let Some(role) = role else {
             plan.words
@@ -1465,16 +1910,7 @@ fn make_the_folders(makes: &[Make], mounts: &[Mount], plan: &mut Plan) {
             &["mkdir", "-m", "0700", dir],
             "one of the archive's folders",
         ));
-        plan.actions.push(Action::root(
-            &["chown", &format!("{SERVICE_USER}:{}", want.group), dir],
-            "it is the service user's",
-        ));
-        if *want == SHARED {
-            plan.actions.push(Action::root(
-                &["chmod", "2750", dir],
-                "and the operators read in it",
-            ));
-        }
+        give_the_folder(dir, *want, HalfMade::NotGiven, plan);
     }
 }
 
@@ -1677,7 +2113,8 @@ impl Step for Places {
                 .into_iter()
                 .map(|role| format!("the {role} {}", answer(cx, role).value))
                 .collect();
-            return Ok(StepState::Done(named.join(", ")));
+            let note = std::iter::once(named.join(", ")).chain(plan.notes);
+            return Ok(StepState::Done(note.collect::<Vec<_>>().join("; ")));
         }
         let mut lines = the_places(cx);
         for question in plan.questions {
@@ -1685,6 +2122,7 @@ impl Step for Places {
             lines.push(format!("ask: {}", question.question));
         }
         lines.extend(plan.words);
+        lines.extend(plan.notes);
         lines.extend(plan.actions.iter().filter_map(|a| a.line(cx)));
         Ok(StepState::Todo(lines))
     }
@@ -1707,11 +2145,18 @@ impl Step for Places {
         for line in &plan.words {
             cx.say(&format!("  {line}"));
         }
+        for note in &plan.notes {
+            cx.say(&format!("  note: {note}."));
+        }
         let lines: Vec<String> = plan.actions.iter().filter_map(|a| a.line(cx)).collect();
         if lines.is_empty() {
             return Ok(());
         }
         if !cx.consent(&lines, "Do all this?")? {
+            if plan.only_the_operators_way {
+                cx.say("  Not done: the operators cannot read the logs. Nothing else needs it.");
+                return Ok(());
+            }
             return Err(StepError::Declined {
                 what: "nothing was made and nothing was written, and no later step can go on \
                        without these folders"
@@ -1725,7 +2170,7 @@ impl Step for Places {
 #[cfg(test)]
 mod tests {
     use super::super::super::answers::{Answers, OnHost, Resolved, SystemFlags};
-    use super::super::super::host::{Call, FakeHost, FileStat, GroupEntry, Host, Output};
+    use super::super::super::host::{Call, FakeHost, FileStat, GroupEntry, Host};
     use super::super::super::places::SystemPlaces;
     use super::super::super::service::DirFacts;
     use super::super::super::state::{ArchiveState, ConfigFacts, ConfigState, PathsFacts};
@@ -2290,6 +2735,12 @@ mod tests {
 
     /// The host of `contrib/hosts/home2.toml` before anything was made.
     fn home2() -> World {
+        home2_with(&acl("/srv/acache", "--x", ""), "")
+    }
+
+    /// The same, with `acache_acl` for the ACL of `/srv/acache`, and `there` for
+    /// what root sees besides the ways.
+    fn home2_with(acache_acl: &str, there: &str) -> World {
         let mut world = World::new(HOME2);
         world.file = Some(include_str!("../../../../contrib/hosts/home2.toml").to_string());
         let closed = |ancestor: &str| DirProbe::NotTraversable {
@@ -2309,12 +2760,12 @@ mod tests {
         world.may_make("/srv/archive_meta/tapectl-logs", "tapectl-ops");
         world.may_make("/srv/acache/tapectl/staging", "tapectl");
         world.root(&["mkdir", "-m", "0755", "/srv/acache/tapectl"]);
-        for dir in ["/srv/archive_meta", "/srv/acache"] {
-            world.root(&["setfacl", "-m", "u:tapectl:x", dir]);
-        }
-        world.root_sees(
-            "41ed 0 0 /\n41ed 0 0 /srv\n41c8 0 0 /srv/acache\n41e8 0 0 /srv/archive_meta\n",
-        );
+        world.root(&["setfacl", "-m", "u:tapectl:x", "/srv/acache"]);
+        let both = "u:tapectl:x,g:tapectl-ops:x";
+        world.root(&["setfacl", "-m", both, "/srv/archive_meta"]);
+        world.root_sees(&format!(
+            "41ed 0 0 /\n41ed 0 0 /srv\n41c8 0 0 /srv/acache\n41e8 0 0 /srv/archive_meta\n{there}"
+        ));
         world.host.script_root_look(
             &[
                 "getfacl",
@@ -2329,7 +2780,7 @@ mod tests {
                 "{}{}{}{}",
                 acl("/", "r-x", "").replace("other::---", "other::r-x"),
                 acl("/srv", "r-x", "").replace("other::---", "other::r-x"),
-                acl("/srv/acache", "--x", ""),
+                acache_acl,
                 acl("/srv/archive_meta", "r-x", ""),
             )),
         );
@@ -2399,7 +2850,7 @@ mod tests {
                        --staging /srv/acache/tapectl/staging";
         let mut lines: Vec<String> = [
             "sudo setfacl -m u:tapectl:x /srv/acache",
-            "sudo setfacl -m u:tapectl:x /srv/archive_meta",
+            "sudo setfacl -m u:tapectl:x,g:tapectl-ops:x /srv/archive_meta",
             "sudo mkdir -m 0700 /srv/archive_meta/tapectl",
             "sudo chown tapectl:tapectl /srv/archive_meta/tapectl",
             "sudo mkdir -m 0700 /srv/archive_meta/tapectl-logs",
@@ -2424,9 +2875,11 @@ mod tests {
         assert!(world.says("0700, on /srv/archive_meta (/dev/mapper/meta)."));
         assert!(world.says("root's, mode 0755, on /srv/acache (/dev/md5)."));
         assert!(!world.says("Keep the copies"));
-        // The operators' way to the logs is named, and left to the person.
-        assert!(world.says("`sudo setfacl -m g:tapectl-ops:x /srv/archive_meta`"));
-        assert!(!world.says("g:tapectl-ops:x /srv/acache"));
+        // The operators' way is to the logs alone, and it is said why.
+        assert!(
+            world.says("/srv/archive_meta does not let tapectl or members of tapectl-ops through")
+        );
+        assert!(world.says("read the logs in /srv/archive_meta/tapectl-logs"));
         // The answers file is recorded.
         assert!(world
             .text("/etc/default/tapectl")
@@ -2570,7 +3023,7 @@ mod tests {
     #[test]
     fn who_may_pass_is_judged_as_the_kernel_does() {
         let groups = BTreeSet::from([990, 989]);
-        let may = |text: &str| may_enter(text, 990, &groups);
+        let may = |text: &str| Acl::parse(text).lets_through(Some(990), &groups);
         let head = "# file: /x\n# owner: 0\n# group: 0\nuser::rwx\n";
         for (rest, passes) in [
             ("group::r-x\nother::---\n", false),
@@ -2601,6 +3054,382 @@ mod tests {
         assert!(!may(
             "# owner: 0\n# group: 990\nuser::--x\ngroup::---\nother::--x\n"
         ));
+    }
+
+    /// A finished host whose `/var/log` is closed to everyone but root and
+    /// the service user, as `getfacl` says it: `more` is the ACL's other lines.
+    fn closed_logs(more: &str) -> World {
+        let mut world = World::finished();
+        world.host.with_stat("/var/log", FileStat::dir(0, 0, 0o750));
+        world.host.script_look(
+            &["getfacl", "-p", "-n", "/var/log"],
+            Output::ok(acl("/var/log", "r-x", &format!("user:990:--x\n{more}"))),
+        );
+        world.root(&["setfacl", "-n", "-m", "g:tapectl-ops:x", "/var/log"]);
+        world
+    }
+
+    #[test]
+    fn the_operators_get_through_to_the_logs_where_only_they_are_stopped() {
+        const LINE: &str = "setfacl -n -m g:tapectl-ops:x /var/log";
+        for (mode, sudo) in [(Mode::Ask, "sudo"), (Mode::Yes, "sudo -n")] {
+            let mut world = closed_logs("mask::r-x\n");
+            world.mode = mode;
+            world.input = "\n";
+            world.run().unwrap();
+            assert_eq!(world.changes(), [format!("{sudo} {LINE}")]);
+            assert!(world.says("/var/log does not let members of tapectl-ops through"));
+        }
+        let mut world = closed_logs("mask::r-x\n");
+        world.mode = Mode::DryRun;
+        world.run().unwrap();
+        assert!(world.says(&format!("would: sudo {LINE}\n")));
+        // A no stops nothing else.
+        let mut world = closed_logs("mask::r-x\n");
+        world.input = "n\n";
+        world.run().unwrap();
+        assert_eq!(world.changes(), Vec::<String>::new());
+        assert!(world.says("Not done: the operators cannot read the logs"));
+        // With the entry it is done.
+        let mut world = closed_logs("group:989:--x\nmask::r-x\n");
+        world.run().unwrap();
+        assert!(world.says("already done: the state folder"));
+        // What a mask holds back is not let loose for this: it is said.
+        let mut world = closed_logs("user:1001:rwx\nmask::---\n");
+        world.mode = Mode::Yes;
+        world.run().unwrap();
+        assert_eq!(world.changes(), Vec::<String>::new());
+        assert!(world.says("already done: the state folder"));
+        assert!(world.says("(uid 1001, gid 0), so setup leaves it"));
+        assert!(world.says("`sudo setfacl -m g:tapectl-ops:x,m::x /var/log`"));
+        // The operator cannot reach it: root looks.
+        let mut world = closed_logs("");
+        let look = ["getfacl", "-p", "-n", "/var/log"];
+        world.host = {
+            let mut fresh = World::finished().host;
+            fresh.set_transcript(world.said.clone());
+            fresh.with_stat("/var/log", FileStat::dir(0, 0, 0o750));
+            fresh.script_look(&look, Output::exited(1, ""));
+            fresh.script_root_look(
+                &look,
+                Output::ok(acl("/var/log", "r-x", "group:989:--x\nmask::r-x\n")),
+            );
+            fresh
+        };
+        assert!(matches!(world.state(), StepState::Done(_)));
+    }
+
+    /// An entry on one of the four would show in its mode, and the next run
+    /// would refuse it.
+    #[test]
+    fn logs_in_a_private_folder_open_nothing() {
+        let mut world = World::stock();
+        world.flags.logs = Some("/var/backups/tapectl/logs".into());
+        world.probes(
+            "/var/backups/tapectl/logs",
+            &[
+                missing("/var/backups/tapectl/logs"),
+                missing("/var/backups/tapectl/logs"),
+                shared(),
+            ],
+        );
+        world.may_make("/var/backups/tapectl/logs", "tapectl-ops");
+        world.now_there("/var/backups/tapectl");
+        world
+            .host
+            .with_stat("/var/backups/tapectl", FileStat::dir(990, 990, 0o700));
+        world.writes_config(
+            "/var/lib/tapectl",
+            "/var/backups/tapectl/logs",
+            "/var/lib/tapectl/staging",
+        );
+        world.run().unwrap();
+        assert!(!world.changes().iter().any(|l| l.contains("setfacl")));
+        assert!(world.says("is inside the backup folder, so the operators cannot read"));
+    }
+
+    #[test]
+    fn the_right_to_pass_gives_no_one_else_more() {
+        let head = "# owner: 0\n# group: 0\nuser::rwx\n";
+        for (rest, line, others) in [
+            // No ACL: the mask is made of the group's rights and this one.
+            (
+                "group::r-x\nother::---\n",
+                "-m u:tapectl:x,g:tapectl-ops:x",
+                "",
+            ),
+            (
+                "user:7:rwx\ngroup::r-x\nmask::--x\nother::---\n",
+                "-n -m u:tapectl:x,g:tapectl-ops:x",
+                "",
+            ),
+            // Closed by a chmod: its entries stay held back but for this.
+            (
+                "user:7:rwx\nuser:8:rw-\ngroup::rwx\ngroup:2:r-x\nmask::r--\nother::---\n",
+                "-m u:tapectl:x,g:tapectl-ops:x,m::rx",
+                "uid 7, gid 0, gid 2",
+            ),
+            // Its own entries are no one else's, and keep what they have.
+            (
+                "user:990:r-x\ngroup::---\ngroup:989:r--\nmask::---\nother::---\n",
+                "-m u:tapectl:rx,g:tapectl-ops:rx,m::x",
+                "",
+            ),
+        ] {
+            let acl = Acl::parse(&format!("{head}{rest}"));
+            assert_eq!(
+                acl.opening("/x", Some(990), Some(989)).join(" "),
+                format!("setfacl {line} /x")
+            );
+            assert_eq!(acl.others_let_in(990, Some(989)).join(", "), others);
+        }
+    }
+
+    #[test]
+    fn who_a_mask_holds_back_is_let_in_only_after_a_typed_yes() {
+        let held = acl("/srv/acache", "--x", "user:1001:rwx\nmask::---\n");
+        let line = ["setfacl", "-m", "u:tapectl:x,m::x", "/srv/acache"];
+        for (mode, input) in [(Mode::Ask, "\n"), (Mode::Yes, "")] {
+            let mut world = home2_with(&held, "");
+            world.mode = mode;
+            world.input = input;
+            let left = world.declined();
+            assert!(left.contains("`sudo setfacl -m u:tapectl:x,m::x /srv/acache`"));
+            assert!(world.says("lets these pass too: uid 1001, gid 0."));
+        }
+        let mut world = home2_with(&held, "");
+        world.root(&line);
+        world.input = "y\n\n";
+        world.run().unwrap();
+        assert_eq!(world.changes()[0], format!("sudo {}", line.join(" ")));
+    }
+
+    #[test]
+    fn home2s_state_folder_with_an_open_mode_is_refused_with_the_way_out() {
+        // The service user's home there was moved with the mode it had.
+        let there = "41ed 990 990 /srv/archive_meta/tapectl\n";
+        let mut world = home2_with(&acl("/srv/acache", "--x", ""), there);
+        let refusal = world.refused();
+        assert!(matches!(
+            &refusal,
+            PlaceRefusal::AnotherOwnerOrMode { role: Role::State, found, .. }
+                if found == "uid 990, gid 990, mode 0755"
+        ));
+        assert!(refusal
+            .to_string()
+            .contains("`sudo chmod 0700 /srv/archive_meta/tapectl`"));
+        // The file's own words name it first.
+        assert!(include_str!("../../../../contrib/hosts/home2.toml")
+            .contains("sudo chmod 0700 /srv/archive_meta/tapectl"));
+    }
+
+    // ── A run that was stopped between a folder's commands ───────────────
+
+    /// A stock host asked for its state in `/data/tapectl`.
+    fn state_in_data() -> World {
+        let mut world = World::stock();
+        world.flags.state = Some("/data/tapectl".into());
+        world.may_make("/data/tapectl", "tapectl");
+        world.may_make("/data/tapectl/staging", "tapectl");
+        world.writes_config("/data/tapectl", "/var/log/tapectl", "/data/tapectl/staging");
+        world
+    }
+
+    fn is_empty(world: &mut World, dir: &str, empty: bool) {
+        world.host.script_root_look(
+            &["find", dir, "-maxdepth", "0", "-empty"],
+            Output::ok(if empty {
+                format!("{dir}\n")
+            } else {
+                String::new()
+            }),
+        );
+    }
+
+    fn roots(mode: u32) -> DirProbe {
+        DirProbe::ReadOnly(DirFacts {
+            uid: 0,
+            ..facts(0, mode)
+        })
+    }
+
+    #[test]
+    fn a_folder_left_after_its_mkdir_is_finished_and_not_opened() {
+        let stopped = |empty| {
+            let mut world = state_in_data();
+            // Root's still: it stops the service user on the way to staging.
+            let closed = DirProbe::NotTraversable {
+                ancestor: "/data/tapectl".into(),
+            };
+            for (dir, probe) in [
+                ("/data/tapectl", roots(0o2700)),
+                ("/data/tapectl/staging", closed),
+            ] {
+                world.probes(dir, &[probe.clone(), probe, private()]);
+            }
+            world.host.script_root_look(
+                &[
+                    "stat",
+                    "-c",
+                    "%f %u %g %n",
+                    "/",
+                    "/data",
+                    "/data/tapectl",
+                    "/data/tapectl/staging",
+                ],
+                Output::exited(1, "41ed 0 0 /\n41ed 0 0 /data\n41c0 0 0 /data/tapectl\n"),
+            );
+            let open = |dir| acl(dir, "r-x", "").replace("other::---", "other::r-x");
+            world.host.script_root_look(
+                &["getfacl", "-p", "-n", "/", "/data", "/data/tapectl"],
+                Output::ok(format!(
+                    "{}{}{}",
+                    open("/"),
+                    open("/data"),
+                    acl("/data/tapectl", "---", "")
+                )),
+            );
+            world
+                .host
+                .script_look(&["id", "-G", "tapectl"], Output::ok("990 989\n"));
+            is_empty(&mut world, "/data/tapectl", empty);
+            world
+        };
+        let mut world = stopped(true);
+        world.run().unwrap();
+        assert_eq!(
+            world.changes()[..3],
+            [
+                "sudo chown tapectl:tapectl /data/tapectl",
+                "sudo mkdir -m 0700 /data/tapectl/staging",
+                "sudo chown tapectl:tapectl /data/tapectl/staging",
+            ]
+        );
+        assert!(!world.says("setfacl"));
+        assert!(world.says("as a stopped run of setup leaves one"));
+        // With something in it, it is someone's.
+        assert!(matches!(
+            stopped(false).refused(),
+            PlaceRefusal::AnotherOwnerOrMode {
+                role: Role::State,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_logs_folder_left_half_made_is_finished() {
+        const LOGS: &str = "/data/logs";
+        for (probe, lines) in [
+            (
+                roots(0o700),
+                vec![
+                    "sudo chown tapectl:tapectl-ops /data/logs",
+                    "sudo chmod 2750 /data/logs",
+                ],
+            ),
+            (
+                DirProbe::Writable(facts(989, 0o700)),
+                vec!["sudo chmod 2750 /data/logs"],
+            ),
+        ] {
+            let mut world = World::stock();
+            world.flags.logs = Some(LOGS.into());
+            world.probes(LOGS, &[probe.clone(), probe, shared()]);
+            world.may_make(LOGS, "tapectl-ops");
+            is_empty(&mut world, LOGS, true);
+            world.writes_config("/var/lib/tapectl", LOGS, "/var/lib/tapectl/staging");
+            world.run().unwrap();
+            assert_eq!(world.changes()[..lines.len()], lines);
+            assert_eq!(world.changes()[lines.len()..][..2], stock_lines()[..2]);
+        }
+        // One the host names may be a bare mount point: not looked at twice.
+        let mut world = World::finished();
+        world.probes("/var/backups/tapectl", &[roots(0o700)]);
+        world.probe_once("/var/backups/tapectl");
+        assert!(matches!(
+            world.refused(),
+            PlaceRefusal::AnotherOwnerOrMode {
+                role: Role::Backup,
+                ..
+            }
+        ));
+    }
+
+    // ── A folder a link leads to ─────────────────────────────────────────
+
+    /// A stock host of two disks asked for its backups in `/backup/tapectl`,
+    /// where `/backup` is a link to `to`.
+    fn linked_backup(to: &str) -> World {
+        let mut world = World::stock();
+        world.host = {
+            let mut two = World::new("/ /dev/vda1 254:1\n/data /dev/sdb1 8:17\n");
+            two.said = world.said.clone();
+            two.host.set_transcript(world.said.clone());
+            two.probes("/data/tapectl", &[private()]);
+            two.probes("/var/log/tapectl", &[shared()]);
+            two.is_made("/data/tapectl/staging", "tapectl", false);
+            two.is_made("/backup/tapectl", "tapectl", false);
+            two.writes_config("/data/tapectl", "/var/log/tapectl", "/data/tapectl/staging");
+            let mut link = FileStat::dir(0, 0, 0o755);
+            link.symlink = true;
+            two.host.with_stat("/backup", link);
+            two.host.script_look(
+                &["readlink", "-e", "/backup"],
+                Output::ok(format!("{to}\n")),
+            );
+            two.host
+        };
+        world.flags.state = Some("/data/tapectl".into());
+        world.flags.backup_dir = Some("/backup/tapectl".into());
+        world
+    }
+
+    #[test]
+    fn a_folder_behind_a_link_is_judged_by_where_it_is() {
+        let mut world = linked_backup("/data/bk");
+        world.run().unwrap();
+        assert!(world.says("on the same filesystem as the state folder"));
+        assert!(world.says(
+            "New: the backup folder /backup/tapectl, tapectl:tapectl, mode 0700, on /data \
+             (/dev/sdb1)."
+        ));
+        // Inside the state folder, by the link's way.
+        let mut world = linked_backup("/data/tapectl/bk");
+        assert!(matches!(
+            world.run(),
+            Err(StepError::Value(ValueError::BackupInsideState { value, .. }))
+                if value == "/backup/tapectl (that is /data/tapectl/bk/tapectl)"
+        ));
+        assert_eq!(world.changes(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_link_the_operator_cannot_follow_is_refused_and_no_link_is_fine() {
+        for (kind, refused) in [("a1ff", true), ("41c0", false)] {
+            let mut world = World::stock();
+            world.flags.backup_dir = Some("/shut/b/tapectl".into());
+            world.is_made("/shut/b/tapectl", "tapectl", false);
+            world.host.close_dir("/shut");
+            world.host.script_root_look(
+                &["stat", "-c", "%f %u %g %n", "/", "/shut", "/shut/b"],
+                Output::ok(format!("41ed 0 0 /\n41c0 0 0 /shut\n{kind} 0 0 /shut/b\n")),
+            );
+            if refused {
+                assert!(matches!(
+                    world.refused(),
+                    PlaceRefusal::ThroughALink { role: Role::Backup, link, .. }
+                        if link == Path::new("/shut/b")
+                ));
+            } else {
+                world.run().unwrap();
+            }
+        }
+        // One the host names already is taken as it is written.
+        let mut world = World::finished();
+        world.host.close_dir("/var/backups");
+        world.run().unwrap();
+        assert!(world.says("already done"));
     }
 
     // ── A folder the host names, or would change ─────────────────────────
@@ -2784,7 +3613,23 @@ mod tests {
             let said = refusal.to_string();
             assert!(said.contains("`sudo mv -T /var/lib/tapectl /data/tapectl`"));
             assert!(said.contains("`state` under `[paths]`, `directory` under `[staging]`;"));
+            // Step 1 looks for the package's folder wherever the archive is
+            // (`the_packages_state_folder_is_needed_wherever_the_archive_is`).
+            let again = "`sudo install -d -m 0700 -o tapectl -g tapectl /var/lib/tapectl`";
+            assert!(said.find(again) > said.find("mv -T"), "{said}");
         }
+        // Another folder than the package's is only moved.
+        let mut world = World::stock();
+        world.state = configured(
+            Some("/srv/t"),
+            Some("/var/log/tapectl"),
+            "/var/lib/tapectl/staging",
+        );
+        world.state.catalog = CatalogState::Current { schema: 3 };
+        world.flags.state = Some("/data/tapectl".into());
+        let said = world.refused().to_string();
+        assert!(said.contains("`sudo mv -T /srv/t /data/tapectl`"));
+        assert!(!said.contains("install -d"), "{said}");
         // Control: with no archive there it is a change like another.
         let mut world = World::finished();
         world.flags.state = Some("/data/tapectl".into());

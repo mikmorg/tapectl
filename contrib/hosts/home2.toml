@@ -43,6 +43,12 @@ operator = "mikmorg"
 # LUKS), not /var: the only private keys and the catalog stay on the encrypted
 # disk. Session logs are beside it, outside it: the state folder is the service
 # user's alone and the operators' group reads the logs.
+#
+# The state folder is the service user's home of the older installs too, moved
+# there with the mode it had (home2-prep.sh, part 3), which may be 0755. Step 3
+# wants tapectl:tapectl 0700 and refuses another mode, so before the setup:
+#   sudo stat -c '%U:%G %a' /srv/archive_meta/tapectl
+#   sudo chmod 0700 /srv/archive_meta/tapectl      (when it is not 700)
 state = "/srv/archive_meta/tapectl"
 logs = "/srv/archive_meta/tapectl-logs"
 
