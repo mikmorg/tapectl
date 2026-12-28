@@ -2532,13 +2532,26 @@ impl Config {
 
     /// Write config to file.
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let content =
             toml::to_string_pretty(self).map_err(|e| TapectlError::Config(e.to_string()))?;
-        std::fs::write(path, content)?;
-        Ok(())
+        // 2.6.0 T1.4: a folder that cannot be made or written is named. A
+        // file already there is written in place, so it keeps its own owner,
+        // group and mode, and what is wrong with it is its own error.
+        let folder = folder_of(path);
+        let refused = |e: std::io::Error| LayoutRefusal::ConfigFolderNotWritable {
+            config_file: path.to_path_buf(),
+            folder: folder.clone(),
+            why: e.to_string(),
+        };
+        std::fs::create_dir_all(&folder).map_err(refused)?;
+        let new = !path.exists();
+        std::fs::write(path, content).map_err(|e| {
+            if new && !path.exists() {
+                TapectlError::from(refused(e))
+            } else {
+                TapectlError::from(e)
+            }
+        })
     }
 }
 
@@ -5700,6 +5713,42 @@ mod tests {
     // ---- 2.6.0: `[paths]`, the two layouts, and the staging default ----
     //
     // ADR-0012 item 372; `docs/design/v2.6-install-plan.md` 3.1 and T1.1.
+
+    /// T1.4 for [`Config::save`]: a config that is there keeps its mode, and
+    /// a folder that cannot take a new one is the typed refusal naming it.
+    #[test]
+    fn save_keeps_the_mode_and_names_a_folder_it_cannot_write() {
+        let tmp = TempDir::new().unwrap();
+        let folder = tmp.path().join("etc");
+        let file = folder.join("config.toml");
+        // It makes the folder when it can.
+        Config::default().save(&file).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        Config::default().save(&file).unwrap();
+        assert_eq!(mode_of(&file), 0o640);
+
+        // A file where the folder should be refuses every account.
+        let under_a_file = file.join("sub/config.toml");
+        let mut cases = vec![under_a_file];
+        if !nix::unistd::geteuid().is_root() {
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+            cases.push(folder.join("other.toml"));
+        }
+        for path in cases {
+            match Config::default().save(&path) {
+                Err(TapectlError::Layout(LayoutRefusal::ConfigFolderNotWritable {
+                    config_file,
+                    folder,
+                    ..
+                })) => {
+                    assert_eq!(config_file, path);
+                    assert_eq!(folder, path.parent().unwrap());
+                }
+                other => panic!("{}: {other:?}", path.display()),
+            }
+        }
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
 
     /// Load `body` as the config at `<tmp>/etc/config.toml`.
     fn load_at_etc(tmp: &TempDir, body: &str) -> Result<Config> {
