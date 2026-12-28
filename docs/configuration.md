@@ -90,6 +90,7 @@ unknown field `slize_size`, expected one of `slice_size`, `compression`, `compre
   - unknown key: defaults.slize_size
   - ~/.tapectl/config.toml: defaults.compression: invalid compression "zip": accepted values are none, gzip, xz, zstd
 home: ~/.tapectl (this account's ~/.tapectl)
+layout: one folder (mode 0700)
 tar: tar (GNU tar) 1.35 at '/usr/bin/tar' (meets the writer's floor, GNU tar 1.35 with ACL support)
 staging: '~/.tapectl/staging' exists and is writable
 [defaults].slize_size is not a recognised setting — the config will not load while it is present; check the spelling, or remove it.
@@ -1186,7 +1187,8 @@ Everything after the first line is advice (the `note:` lines are new in 1.9.0). 
 never changes the exit code, and
 `config check` never edits your files or touches a tape. `--json` gives the same
 report as one object, with fields such as `valid`, `problems`, `home`,
-`home_source`, `notes`, `tar`, `staging`, `staging_space`, `tape_devices` (each
+`home_source`, `layout` (from 2.6.0: `kind`, `single` or `split`; each folder's `path` and
+`mode`; and `problem`, why the archive could not be found, else `null`), `notes`, `tar`, `staging`, `staging_space`, `tape_devices` (each
 row names its drive as `drive`), `shadowing_dotfiles`, `unreadable_dotfiles` (one row per unit dotfile that cannot be
 read, with `unit`, `dotfile_path` and `reason`; `[]` when none), `unknown_keys`,
 `decorative_keys` (keys that do nothing, such as `dirty_on_metadata_change = true`),

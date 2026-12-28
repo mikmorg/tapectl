@@ -11,7 +11,7 @@
 //! confirmed write was invisible until the CTO ran a sudo script, and an
 //! agent misread it as having ended early.
 //!
-//! The sessions come from `<home>/logs/` alone, which `[ops] group` makes
+//! The sessions come from the logs folder alone, which `[ops] group` makes
 //! readable to one group (`config::OpsConfig`), so a member of that group
 //! sees a live session's phase and progress and the last sessions'
 //! outcomes. The catalog stays closed to that group: for an account that
@@ -264,10 +264,21 @@ const TAIL_BYTES: u64 = 16 * 1024;
 /// never pruned (ADR-0012 2026-10-07 item 13). So once the finished list is
 /// full, a log is read in full only when its tail has no end line.
 pub fn read_sessions(logs_dir: &Path, last: usize) -> Result<Vec<SessionStatus>> {
-    let entries = std::fs::read_dir(logs_dir).map_err(|e| unreadable(logs_dir, &e))?;
+    read_sessions_of(logs_dir, last, None)
+}
+
+/// [`read_sessions`]; `config_file` is a split layout's config, for the
+/// message of logs this account cannot read.
+fn read_sessions_of(
+    logs_dir: &Path,
+    last: usize,
+    config_file: Option<&Path>,
+) -> Result<Vec<SessionStatus>> {
+    let unreadable = |e: &std::io::Error| unreadable(logs_dir, e, config_file);
+    let entries = std::fs::read_dir(logs_dir).map_err(|e| unreadable(&e))?;
     let mut names: Vec<String> = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|e| unreadable(logs_dir, &e))?;
+        let entry = entry.map_err(|e| unreadable(&e))?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.ends_with(".log") {
             names.push(name);
@@ -349,7 +360,16 @@ impl SessionStatus {
     }
 }
 
-fn unreadable(dir: &Path, e: &std::io::Error) -> TapectlError {
+fn unreadable(dir: &Path, e: &std::io::Error, config_file: Option<&Path>) -> TapectlError {
+    if let Some(config_file) = config_file {
+        return TapectlError::Other(format!(
+            "cannot read the session logs in {}: {e}. They belong to the user tapectl runs \
+             as; another account reads them as a member of the group named by `[ops] group` \
+             in {} (docs/operator-guide.md, \"Watching from another account\").",
+            dir.display(),
+            config_file.display()
+        ));
+    }
     TapectlError::Other(format!(
         "cannot read the session logs in {}: {e}. They belong to the user tapectl runs \
          as; another account reads them as a member of the group named by `[ops] group` \
@@ -1168,7 +1188,11 @@ pub fn run(startup: &Startup, last: usize, json_output: bool) -> Result<i32> {
     // failure to read it is said as before.
     let sessions = match std::fs::symlink_metadata(logs_dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        _ => read_sessions(logs_dir, last)?,
+        _ => {
+            let paths = &startup.paths;
+            let config_file = paths.is_split().then_some(paths.config_file.as_path());
+            read_sessions_of(logs_dir, last, config_file)?
+        }
     };
     let overview = overview(startup);
     if json_output {
@@ -1903,6 +1927,66 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("[ops] group"), "{err}");
+        assert!(err.contains("that home's config.toml"), "{err}");
+    }
+
+    /// R3 risk 5, a split layout: an account that can read the config and
+    /// not the state folder is shown the sessions in the logs folder that
+    /// `[paths]` names, and sent to the service user for the rest; one that
+    /// cannot read the logs is told which config names their group.
+    #[test]
+    fn a_split_layout_s_logs_are_found_by_its_config() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, logs) = (tmp.path().join("state"), tmp.path().join("log"));
+        for d in [&state, &logs] {
+            std::fs::create_dir(d).unwrap();
+        }
+        let config = tmp.path().join("config.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[paths]\nstate = {:?}\nlogs = {:?}\n",
+                state.to_str().unwrap(),
+                logs.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        std::fs::write(state.join("tapectl.db"), "").unwrap();
+        std::fs::write(
+            logs.join("20261001T031240Z-volume-write-L6-0001-4242.log"),
+            RUNNING,
+        )
+        .unwrap();
+        let startup =
+            crate::startup::resolve_from(None, config.to_str(), None, None, None).unwrap();
+        let mode = |dir: &Path, mode| {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        mode(&state, 0o000);
+        let root = std::fs::read_dir(&state).is_ok();
+        let seen = overview(&startup);
+        let code = run(&startup, 5, true);
+        mode(&state, 0o700);
+        if root {
+            return; // root reads anything: nothing to prove here
+        }
+        assert!(matches!(seen, Overview::NeedsServiceUser), "{seen:?}");
+        assert_eq!(code.unwrap(), 0);
+        assert_eq!(read_sessions(&startup.paths.logs_dir, 5).unwrap().len(), 1);
+
+        mode(&logs, 0o000);
+        let err = run(&startup, 5, true);
+        mode(&logs, 0o700);
+        let err = err.unwrap_err().to_string();
+        for needed in [
+            logs.to_str().unwrap(),
+            config.to_str().unwrap(),
+            "[ops] group",
+        ] {
+            assert!(err.contains(needed), "{needed}: {err}");
+        }
+        assert!(!err.contains("that home's config.toml"), "{err}");
     }
 
     /// #529: v1 current, v2 minted and never staged, the source equal to v2.

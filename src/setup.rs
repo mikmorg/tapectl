@@ -236,12 +236,24 @@ pub struct MadeHome {
 /// the catalog with its schema. `create_staging` makes the staging
 /// directory too (`init`); setup asks about it in a step of its own first.
 ///
+/// In a split layout (a config with `[paths]`, 2.6.0) the catalog and the
+/// keys folder go in the state folder, which must be there already: a
+/// missing one is `LayoutRefusal::StateMissing`, never made here.
+///
 /// A `config.toml` already in the home is kept as it is, never written over
 /// (issue #538): its staging directory is its own, and is not made here.
 pub fn make_home(paths: &TapectlPaths, create_staging: bool) -> Result<MadeHome> {
     let other = |what: &str, e: std::io::Error| TapectlError::Other(format!("{what}: {e}"));
     let existing = existing_config(paths)?;
-    paths.ensure_dirs()?;
+    // A split layout's logs folder may be the ops group's already (the
+    // package makes it so); its group is kept. A single folder gets it on
+    // the next command, as before 2.6.0.
+    let ops_group = existing
+        .as_ref()
+        .and_then(|c| c.ops.as_ref())
+        .map(|ops| ops.group.as_str())
+        .filter(|_| paths.is_split());
+    paths.ensure_dirs_shared(ops_group)?;
 
     if let Some(config) = existing {
         let conn = crate::db::open(&paths.db_file)?;
@@ -259,7 +271,7 @@ pub fn make_home(paths: &TapectlPaths, create_staging: bool) -> Result<MadeHome>
     // home — a default path that does not exist is what made `config
     // check`'s staging warning fire on every stock machine.
     let mut cfg = Config::default();
-    let staging_dir = paths.home.join("staging");
+    let staging_dir = paths.default_staging_dir();
     if create_staging {
         std::fs::create_dir_all(&staging_dir)
             .map_err(|e| other("failed to create the staging directory", e))?;
@@ -315,6 +327,9 @@ pub fn run(
         other => other,
     };
     refuse_who_and_where(startup, json_output, facts).map_err(respelled)?;
+    // 2.6.0: `[paths] state` names a folder that is not there. Its dry run
+    // is refused too. A config that does not load is step 1's to refuse.
+    startup.paths.require_state_folder()?;
     // Its commands already name this home.
     crate::startup::refuse_a_lost_catalog(startup)?;
     run_steps(startup, args, mode, facts, input).map_err(respelled)
@@ -1136,7 +1151,24 @@ impl Setup<'_> {
     fn home(&mut self) -> Result<()> {
         header(1, "Home: where the catalog, config and keys live");
         let home = self.paths.home.display().to_string();
-        let why = self.startup.source.describe();
+        let why = self.startup.why();
+        // What a split layout holds is named whole; a single folder's names
+        // stand for the home just printed.
+        let split = self.paths.is_split();
+        let made_there = if split {
+            format!(
+                "the catalog {}, {}/",
+                self.paths.db_file.display(),
+                self.paths.keys_shown()
+            )
+        } else {
+            "the catalog tapectl.db, keys/".to_string()
+        };
+        let the_config = if split {
+            format!("the config {}", self.paths.config_file.display())
+        } else {
+            "the config.toml there".to_string()
+        };
         if self.paths.is_initialized() {
             println!("  already done: the home is {home} ({why})");
             println!("  every step already done is skipped");
@@ -1149,9 +1181,7 @@ impl Setup<'_> {
         let kept = existing_config(self.paths)?.is_some();
         if self.dry() {
             if kept {
-                println!(
-                    "  would keep the config.toml there and make the catalog tapectl.db, keys/"
-                );
+                println!("  would keep {the_config} and make {made_there}");
             } else {
                 println!("  would make it: config.toml, the catalog tapectl.db, keys/");
             }
@@ -1165,7 +1195,9 @@ impl Setup<'_> {
         let made = make_home(self.paths, false)?;
         self.conn = Some(made.conn);
         self.changed = true;
-        if made.config_kept {
+        if made.config_kept && split {
+            println!("  made {made_there}; kept {the_config}, as it was");
+        } else if made.config_kept {
             println!(
                 "  made {home}: the catalog tapectl.db, keys/; kept the config.toml that was \
                  there, as it was"
@@ -1187,7 +1219,7 @@ impl Setup<'_> {
         let current = cfg
             .as_ref()
             .map(|c| PathBuf::from(&c.staging.directory))
-            .unwrap_or_else(|| self.paths.home.join("staging"));
+            .unwrap_or_else(|| self.paths.default_staging_dir());
         if self.args.staging.is_none() && cfg.is_some() && current.is_dir() {
             println!(
                 "  already done: staged slices go in {} ({} free)",
@@ -1446,7 +1478,10 @@ impl Setup<'_> {
         header(4, "Keys: the operator's keys and the escrow identity");
         let operator = match self.operator()? {
             Some(name) => {
-                println!("  already done: the operator is \"{name}\", with its keys in keys/");
+                println!(
+                    "  already done: the operator is \"{name}\", with its keys in {}/",
+                    self.paths.keys_shown()
+                );
                 name
             }
             None => {
@@ -1467,7 +1502,8 @@ impl Setup<'_> {
                 if self.dry() {
                     println!(
                         "  would make the operator \"{name}\", with a primary and a backup key pair \
-                         in keys/"
+                         in {}/",
+                        self.paths.keys_shown()
                     );
                     name
                 } else {

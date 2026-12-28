@@ -222,14 +222,18 @@ impl Startup {
     /// names the file that placed it. The system config's own sentence
     /// already does. The rule stays in `--json` (`home_source`).
     pub fn home_line(&self) -> String {
-        let why = match &self.source {
+        format!("home: {} ({})", self.paths.home.display(), self.why())
+    }
+
+    /// The why of [`Self::home_line`].
+    pub fn why(&self) -> String {
+        match &self.source {
             HomeSource::SystemConfig(_) => self.source.describe(),
             _ if self.state_is_placed() => {
                 format!("placed by [paths] in {}", self.paths.config_file.display())
             }
             _ => self.source.describe(),
-        };
-        format!("home: {} ({why})", self.paths.home.display())
+        }
     }
 
     /// Whether this config's `[paths] state` named the home, as against the
@@ -277,8 +281,20 @@ impl Startup {
     /// `config check`, which is how the operator learns what is wrong with
     /// the file, and `setup`, which makes a state folder that is missing:
     /// any other command would act on a guess.
+    ///
+    /// One fault is no guess: a config that is not TOML, not the system
+    /// config, with an archive's catalog or keys beside it. A split layout
+    /// keeps neither there, so this is the single folder of every release
+    /// before 2.6.0, and each command says of the file what it always said
+    /// (`db import` and `status` do not need it).
     pub fn require_layout(&self) -> Result<()> {
         match &self.layout_fault {
+            Some(LayoutRefusal::ConfigNotToml { .. })
+                if !matches!(self.source, HomeSource::SystemConfig(_))
+                    && (self.paths.is_initialized() || holds_keys(&self.paths)) =>
+            {
+                Ok(())
+            }
             Some(fault) => Err(TapectlError::Layout(fault.clone())),
             None => Ok(()),
         }
@@ -786,7 +802,17 @@ pub fn not_initialized_message(startup: &Startup) -> String {
         }
     }
     let remains = archive_remains(&startup.paths);
+    let split = startup.paths.is_split();
+    // This host's own archive, found by the rung or named by the `--config`
+    // the wrapper and the units pass.
+    let system_config = startup
+        .system_config_file
+        .as_ref()
+        .filter(|file| **file == startup.paths.config_file);
+    let config_file = startup.paths.config_file.display();
     let rule = match &startup.source {
+        HomeSource::SystemConfig(p) => format!("the system config {} named it", p.display()),
+        _ if startup.state_is_placed() => format!("`[paths]` in {config_file} placed it"),
         HomeSource::HomeFlag => "--home named it".to_string(),
         HomeSource::TapectlHomeEnv => "TAPECTL_HOME named it".to_string(),
         HomeSource::ConfigFlag => {
@@ -805,7 +831,6 @@ pub fn not_initialized_message(startup: &Startup) -> String {
                 None => String::new(),
             }
         ),
-        HomeSource::SystemConfig(p) => format!("the system config {} named it", p.display()),
         HomeSource::Pointer(p) => format!("the home pointer {} named it", p.display()),
         HomeSource::Default => {
             "nothing named a home (no --home, TAPECTL_HOME or --config, no ~/.tapectl and no \
@@ -818,20 +843,30 @@ pub fn not_initialized_message(startup: &Startup) -> String {
         // user's, reached through `tapectl-op`; any other is reached as
         // this command reached it.
         let tapectl = match &startup.source {
-            HomeSource::Pointer(_) | HomeSource::SystemConfig(_) => "tapectl-op".to_string(),
+            HomeSource::Pointer(_) => "tapectl-op".to_string(),
+            _ if system_config.is_some() => "tapectl-op".to_string(),
             _ => startup.command_word(),
         };
         // `init` refuses while key files are there ([`refuse_a_lost_catalog`]).
+        let holder = if split {
+            "the state folder"
+        } else {
+            "the home"
+        };
         let (aside, key) = if keys {
+            let shown = startup.paths.keys_shown();
+            let that = if split { "folder" } else { "keys/" };
             (
-                "move keys/ out of the home and keep it, ",
-                "the *-escrow.age.pub file of that keys/, or the one on the Heir Kit's sheet",
+                format!("move {shown}/ out of {holder} and keep it, "),
+                format!(
+                    "the *-escrow.age.pub file of that {that}, or the one on the Heir Kit's sheet"
+                ),
             )
         } else {
-            ("", "it is on the Heir Kit's sheet")
+            (String::new(), "it is on the Heir Kit's sheet".to_string())
         };
         return format!(
-            "tapectl is not initialized at {}: there is no catalog {} there, but the home holds \
+            "tapectl is not initialized at {}: there is no catalog {} there, but {holder} holds \
              {remains}, so it is an archive's home whose catalog is missing, not a new one. The \
              home was chosen because {rule}. If that is the right home, put the catalog back. \
              With a `db backup` copy: `{tapectl} db import BACKUP` (the newest one), then \
@@ -856,14 +891,15 @@ pub fn not_initialized_message(startup: &Startup) -> String {
             " TAPECTL_HOME is set, so the archive is meant to be there already: check that it \
              names the directory holding tapectl.db.",
         );
-    } else if let HomeSource::SystemConfig(file) = &startup.source {
+    } else if let Some(file) = system_config {
         // As beside a pointer: an installed host's archive is not made with
         // a plain `init`, which is offered only where nothing says one
         // should exist.
         msg.push_str(&format!(
             " This host has a system config ({}), so its archive is meant to exist already: \
              check `[paths]` in that file and that the state folder's filesystem is mounted, \
-             or run the command as the service user (`tapectl-op <command>`).",
+             or run the command as the service user (`tapectl-op <command>`). A catalog that \
+             is lost comes back from a `db backup` copy: `tapectl-op db import BACKUP`.",
             file.display()
         ));
     } else if let (Some(p), false) = (&startup.pointer_file, startup.source == HomeSource::OwnHome)
@@ -873,6 +909,18 @@ pub fn not_initialized_message(startup: &Startup) -> String {
              check the pointer, or run the command as the service user (`tapectl-op \
              <command>`).",
             p.display()
+        ));
+    } else if split && !startup.tapectl_home_set {
+        // The state folder is there and holds nothing: a new archive's, or
+        // the empty mount point of one that is not mounted. `setup` is not
+        // offered: it is for a folder that holds the whole home.
+        let init = format!("{} init", startup.command_word());
+        msg.push_str(&format!(
+            " If this archive exists already, check `[paths]` in {config_file} and that the \
+             state folder's filesystem is mounted. To start a new one there: `{init}`, which \
+             mints a NEW escrow identity with a new secret shown once, that no tape knows. To \
+             read tapes of an existing archive, give it that archive's escrow public key (it \
+             is on the Heir Kit's sheet): `{init} --operator NAME --escrow-public-key KEY`."
         ));
     } else if startup.pointer_file.is_none() && !startup.tapectl_home_set {
         let tapectl = match &startup.source {
@@ -921,16 +969,29 @@ pub fn refuse_a_lost_catalog(startup: &Startup) -> crate::error::Result<()> {
 /// `config.toml`, or both; `None` in a home that holds neither. A `keys/`
 /// this account may not list counts as one that holds keys. With it, whether
 /// there are keys.
-fn archive_remains(paths: &TapectlPaths) -> Option<(&'static str, bool)> {
-    let keys = match std::fs::read_dir(&paths.keys_dir) {
+///
+/// In a split layout only the keys count: the config is what named the state
+/// folder, so it is there before any archive is.
+fn archive_remains(paths: &TapectlPaths) -> Option<(String, bool)> {
+    let keys = holds_keys(paths);
+    let shown = paths.keys_shown();
+    if paths.is_split() {
+        return keys.then(|| (format!("keys ({shown}/)"), true));
+    }
+    match (keys, paths.config_file.is_file()) {
+        (true, true) => Some((format!("keys ({shown}/) and a config.toml"), true)),
+        (true, false) => Some((format!("keys ({shown}/)"), true)),
+        (false, true) => Some(("a config.toml".to_string(), false)),
+        (false, false) => None,
+    }
+}
+
+/// Whether the keys folder holds anything; one this account may not list
+/// counts as one that does.
+fn holds_keys(paths: &TapectlPaths) -> bool {
+    match std::fs::read_dir(&paths.keys_dir) {
         Ok(mut entries) => entries.next().is_some(),
         Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
-    };
-    match (keys, paths.config_file.is_file()) {
-        (true, true) => Some(("keys (keys/) and a config.toml", true)),
-        (true, false) => Some(("keys (keys/)", true)),
-        (false, true) => Some(("a config.toml", false)),
-        (false, false) => None,
     }
 }
 
@@ -3404,6 +3465,90 @@ mod tests {
             !m.contains("tapectl init") && !m.contains("tapectl setup"),
             "{m}"
         );
+    }
+
+    /// T1.3, a split layout with no catalog. An empty state folder may be a
+    /// new archive's or an unmounted one's, and the message says both; the
+    /// config alone is no sign of a lost archive, since it is what named the
+    /// folder. Keys there are, and the refusal of `init` and the way back
+    /// name them by their whole path. Each command it prints carries the
+    /// config. The single folder's words are held by the tests above.
+    #[test]
+    fn a_split_layout_with_no_catalog_says_what_its_state_folder_holds() {
+        let fx = System::new();
+        let op = fx.op();
+        std::fs::write(fx.config(), fx.split()).unwrap();
+        let config = fx.config().display().to_string();
+        let at = |system: Option<&SystemConfigFile>| {
+            resolve_from_host(None, Some(&config), None, Some(&op), None, system).unwrap()
+        };
+        let r = at(None);
+        let word = r.command_word();
+        assert!(word.contains("--config"), "{word}");
+        let placed = format!("`[paths]` in {config} placed it");
+
+        let m = not_initialized_message(&r);
+        assert!(m.contains(&placed), "{m}");
+        assert!(m.contains("filesystem is mounted"), "{m}");
+        assert!(m.contains(&format!("`{word} init`")), "{m}");
+        assert!(
+            m.contains(&format!(
+                "`{word} init --operator NAME --escrow-public-key KEY`"
+            )),
+            "{m}"
+        );
+        assert!(!m.contains("catalog is missing"), "{m}");
+        assert!(!m.contains("the directory of --config"), "{m}");
+        refuse_a_lost_catalog(&r).unwrap();
+
+        // The host's own archive, reached by the `--config` the wrapper
+        // passes: no `init` offered, as by the rung.
+        let sys = fx.system(&fx.split(), fx.operator());
+        let m = not_initialized_message(&at(Some(&sys)));
+        assert!(m.contains("This host has a system config"), "{m}");
+        assert!(!m.contains(" init`"), "{m}");
+
+        let keys = fx.state().join("keys");
+        std::fs::create_dir(&keys).unwrap();
+        std::fs::write(keys.join("op-primary.age.key"), "x").unwrap();
+        let m = not_initialized_message(&at(Some(&sys)));
+        assert!(m.contains("`tapectl-op db import BACKUP`"), "{m}");
+        let Err(TapectlError::Other(m)) = refuse_a_lost_catalog(&r) else {
+            panic!("keys and no catalog must be refused");
+        };
+        for needed in [
+            "refused, nothing was made",
+            &format!("the state folder holds keys ({}/),", keys.display()),
+            &format!("move {}/ out of the state folder", keys.display()),
+            &format!("`{word} db import BACKUP`"),
+            &placed,
+        ] {
+            assert!(m.contains(needed), "{needed:?} in {m}");
+        }
+        assert!(!m.contains("config.toml,"), "{m}");
+    }
+
+    /// A config that is not TOML beside a catalog or keys is a single
+    /// folder's, since a split layout keeps neither there: commands go on to
+    /// say of the file what they always did. The system config is refused
+    /// all the same, and so is a file with nothing beside it.
+    #[test]
+    fn a_config_that_is_not_toml_beside_an_archive_is_a_single_folder() {
+        for left in ["tapectl.db", "keys/op-primary.age.key"] {
+            let fx = System::new();
+            let op = fx.op();
+            let etc = fx.path("etc");
+            let sys = fx.system("[paths\n", fx.operator());
+            let named =
+                || resolve_from_host(etc.to_str(), None, None, Some(&op), None, None).unwrap();
+            assert!(named().require_layout().is_err(), "nothing beside it");
+            std::fs::create_dir(etc.join("keys")).unwrap();
+            std::fs::write(etc.join(left), "x").unwrap();
+            assert!(named().layout_fault.is_some(), "{left}: still told");
+            named().require_layout().unwrap();
+            let by_rung = resolve_from_host(None, None, None, Some(&op), None, Some(&sys)).unwrap();
+            assert!(by_rung.require_layout().is_err(), "{left}");
+        }
     }
 
     /// A printed next command must reach the same archive. With the home
