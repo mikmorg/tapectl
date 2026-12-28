@@ -34,7 +34,8 @@ use crate::setup::system::values::{ArgumentPath, EscrowKey, TenantName};
 use crate::setup::system::{ServiceSide, SetupError};
 use crate::setup::{
     set_aside_line, EscrowRefusal, Mode, Unconfirmed, ABOUT_THE_ESCROW, ADOPT_QUESTION,
-    CLEAR_THE_SCREEN, MINT_QUESTION, ON_PAPER, ON_PAPER_EARLIER, SHOWN_EARLIER, WHICH_KEY, WRITTEN,
+    CLEAR_THE_SCREEN, MINT_QUESTION, ON_PAPER, ON_PAPER_EARLIER, SECRET_IN_A_FILE, SHOWN_EARLIER,
+    WHICH_KEY, WRITTEN,
 };
 
 /// The step's name, and `--through`'s word for it.
@@ -337,6 +338,22 @@ fn on_paper(cx: &mut Cx, question: &str) -> Result<(), StepError> {
     Ok(())
 }
 
+/// What becomes of the escrow identity: as a flag or the file says, else
+/// asked. With someone there to read it off the screen, none is minted while
+/// its secret would go into a file or a pipe.
+fn settle_escrow(cx: &mut Cx) -> Result<Escrow, StepError> {
+    let escrow = match given(&cx.answers)? {
+        Some(escrow) => escrow,
+        None => ask_escrow(cx)?,
+    };
+    if escrow == Escrow::Mint && cx.mode == Mode::Ask && !cx.host.stderr_is_terminal() {
+        return Err(StepError::refused(EscrowRefusal::NotOnATerminal {
+            setup: SETUP,
+        }));
+    }
+    Ok(escrow)
+}
+
 /// What a flag or the file says becomes of the escrow identity.
 fn given(answers: &Resolved) -> Result<Option<Escrow>, StepError> {
     if answers.no_escrow {
@@ -464,6 +481,9 @@ fn make(cx: &mut Cx, args: &[&str], escrow: &Escrow) -> Result<(), StepError> {
             "  The escrow secret is above, once: copy it onto paper now. --yes does not wait for \
              it, and no command shows it again.",
         );
+        if !cx.host.stderr_is_terminal() {
+            cx.say(&format!("  {SECRET_IN_A_FILE}"));
+        }
     }
     Ok(())
 }
@@ -472,10 +492,7 @@ fn make(cx: &mut Cx, args: &[&str], escrow: &Escrow) -> Result<(), StepError> {
 fn init(cx: &mut Cx) -> Result<(), StepError> {
     let operator = operator_name(cx)?;
     let key = operator_key(cx, &operator)?;
-    let escrow = match given(&cx.answers)? {
-        Some(escrow) => escrow,
-        None => ask_escrow(cx)?,
-    };
+    let escrow = settle_escrow(cx)?;
     let mut args = vec!["init", "--operator", operator.as_str()];
     match &escrow {
         Escrow::Mint => {}
@@ -525,10 +542,7 @@ fn word(text: &str) -> String {
 
 /// Give an archive that has an operator its escrow identity.
 fn escrow_alone(cx: &mut Cx) -> Result<(), StepError> {
-    let escrow = match given(&cx.answers)? {
-        Some(escrow) => escrow,
-        None => ask_escrow(cx)?,
-    };
+    let escrow = settle_escrow(cx)?;
     match &escrow {
         Escrow::Without => Ok(()),
         Escrow::Mint => make(cx, &["key", "generate", "--escrow"], &escrow),
@@ -926,6 +940,45 @@ mod tests {
         world.run().unwrap();
         assert_eq!(world.calls(), [STATE, DRY, INIT, STATE]);
         assert!(world.said().contains("--yes does not wait"));
+    }
+
+    /// `tapectl setup --system 2>&1 | tee setup.txt`: stdin is a terminal, so
+    /// the questions work, and the secret would be in the file.
+    #[test]
+    fn nothing_is_minted_into_a_file_or_a_pipe() {
+        for (state, typed) in [(fresh(), "\ny\n"), (made(false), "y\n")] {
+            for flag in [false, true] {
+                let mut world = World::new(std::slice::from_ref(&state)).typed(typed);
+                world.flags.mint_escrow = flag;
+                world.host.redirect_stderr();
+                assert!(matches!(
+                    world.stop().refusal(),
+                    Some(EscrowRefusal::NotOnATerminal { .. })
+                ));
+                assert_eq!(world.calls(), [STATE], "no mark, and nothing made");
+            }
+        }
+
+        // Where no secret is shown it does not matter.
+        let mut world = World::new(&[fresh(), made(false)]).typed("\n");
+        world.flags.no_escrow = true;
+        world.host.redirect_stderr();
+        let dry = ["init", "--operator", "op", "--no-escrow", "--dry-run"];
+        world.host.script_service(&dry, Output::ok(""));
+        world.run().unwrap();
+
+        // --yes --mint-escrow goes on as it always did, and says where the
+        // secret went. On a terminal it does not say so.
+        for redirected in [true, false] {
+            let mut world = World::new(&[fresh(), made(true)]).mode(Mode::Yes);
+            world.flags.mint_escrow = true;
+            if redirected {
+                world.host.redirect_stderr();
+            }
+            world.run().unwrap();
+            assert_eq!(world.calls(), [STATE, DRY, INIT, STATE]);
+            assert_eq!(world.said().contains(SECRET_IN_A_FILE), redirected);
+        }
     }
 
     #[test]

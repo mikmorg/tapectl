@@ -424,6 +424,7 @@ fn run_steps(
         mode,
         facts,
         ask: Ask { mode, input },
+        stderr_is_terminal: std::io::IsTerminal::is_terminal(&std::io::stderr()),
         conn: None,
         changed: false,
         check_failed: false,
@@ -645,6 +646,12 @@ pub(crate) const SHOWN_EARLIER: &str =
 pub(crate) const CLEAR_THE_SCREEN: &str =
     "Now clear the secret from this terminal and its scrollback (in tmux: tmux clear-history).";
 
+/// What is said when `--yes --mint-escrow`, which nothing stops, printed the
+/// secret into a file or a pipe.
+pub(crate) const SECRET_IN_A_FILE: &str =
+    "The escrow secret went where this run's error output goes, a file or a pipe and not a \
+     terminal. Copy it onto paper from there, then delete every file that holds it.";
+
 /// What is said before the escrow question.
 pub(crate) const ABOUT_THE_ESCROW: &str =
     "the escrow identity is the one key that reads every tape if everything else is \
@@ -678,6 +685,18 @@ pub enum EscrowRefusal {
         .0.state.display(), .0.setup()
     )]
     CannotAsk(Unconfirmed),
+
+    /// It would be printed into a file or a pipe, with someone there to read
+    /// it off a screen. Nothing was minted.
+    #[error(
+        "the escrow secret is shown once, on the error output, and this run's error output goes \
+         to a file or a pipe, where the secret would stay: no escrow identity was made. Run \
+         `{setup}` again with the error output on the terminal (no `2>`, no `2>&1 | tee`)"
+    )]
+    NotOnATerminal {
+        /// The command that sets this archive up.
+        setup: &'static str,
+    },
 }
 
 /// An archive whose escrow secret may be on no paper.
@@ -784,6 +803,8 @@ struct Setup<'a> {
     mode: Mode,
     facts: &'a Facts,
     ask: Ask<'a>,
+    /// Whether stderr, where the escrow secret is printed, is a terminal.
+    stderr_is_terminal: bool,
     conn: Option<Connection>,
     /// `--escrow-public-key`, parsed before step 1 (PQ-3).
     escrow_key: Option<String>,
@@ -1777,6 +1798,7 @@ impl Setup<'_> {
         }
         let paths = self.paths;
         let waits = self.mode == Mode::Ask;
+        let on_terminal = self.stderr_is_terminal;
         let conn = self.conn()?.expect("the home exists");
         match adopt {
             Some(value) => {
@@ -1794,6 +1816,11 @@ impl Setup<'_> {
                 // ends is asked again. Under --yes the flag is the consent,
                 // and nothing waits (the guarantees ledger's G13 a).
                 if waits {
+                    if !on_terminal {
+                        return Err(refused(EscrowRefusal::NotOnATerminal {
+                            setup: "tapectl setup",
+                        }));
+                    }
                     system::service::escrow_mark_set(paths).map_err(refused)?;
                 }
                 let created = match crate::cli::key::create_escrow_recipient(conn, paths, None) {
@@ -1823,6 +1850,8 @@ impl Setup<'_> {
                 );
                 if waits {
                     self.escrow_on_paper(ON_PAPER)?;
+                } else if !on_terminal {
+                    println!("  {SECRET_IN_A_FILE}");
                 }
             }
         }
@@ -2960,6 +2989,7 @@ mod tests {
                     mode: Mode::Ask,
                     input: &mut input,
                 },
+                stderr_is_terminal: true,
                 conn: None,
                 changed: false,
                 check_failed: false,
@@ -3015,6 +3045,7 @@ mod tests {
     struct EscrowHome {
         tmp: tempfile::TempDir,
         startup: Startup,
+        stderr_is_terminal: bool,
         seen: std::cell::RefCell<Vec<bool>>,
     }
 
@@ -3029,6 +3060,7 @@ mod tests {
             EscrowHome {
                 tmp,
                 startup,
+                stderr_is_terminal: true,
                 seen: Default::default(),
             }
         }
@@ -3073,6 +3105,7 @@ mod tests {
                     mode,
                     input: &mut input,
                 },
+                stderr_is_terminal: self.stderr_is_terminal,
                 conn: None,
                 changed: false,
                 check_failed: false,
@@ -3129,6 +3162,27 @@ mod tests {
         home.setup(Mode::Ask, SetupArgs::default(), &["written\n"])
             .unwrap();
         assert!(!home.mark().exists());
+    }
+
+    /// `tapectl setup 2>&1 | tee setup.txt`: the questions work, and the
+    /// secret would be in the file.
+    #[test]
+    fn nothing_is_minted_into_a_file_or_a_pipe() {
+        let mut home = EscrowHome::new();
+        home.stderr_is_terminal = false;
+        for (args, typed) in [(mint(), &[][..]), (SetupArgs::default(), &["y\n"][..])] {
+            let error = home.setup(Mode::Ask, args, typed).unwrap_err();
+            assert!(error.to_string().contains("2>&1 | tee"), "{error}");
+            assert!(!home.mark().exists() && !home.has_escrow());
+        }
+        // The way out, and a run that was told to go on.
+        home.stderr_is_terminal = true;
+        home.setup(Mode::Ask, mint(), &["written\n"]).unwrap();
+        assert!(home.has_escrow());
+        let mut home = EscrowHome::new();
+        home.stderr_is_terminal = false;
+        home.setup(Mode::Yes, mint(), &[]).unwrap();
+        assert!(home.has_escrow());
     }
 
     #[test]
@@ -3223,6 +3277,7 @@ mod tests {
                     mode: Mode::Ask,
                     input: &mut input,
                 },
+                stderr_is_terminal: true,
                 conn: None,
                 changed: false,
                 check_failed: false,

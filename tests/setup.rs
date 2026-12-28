@@ -519,6 +519,11 @@ fn yes_without_mint_escrow_refuses_and_mints_nothing() {
     let (stdout, stderr) = assert_ok(&w.setup(&[]), "setup --yes --mint-escrow");
     assert!(stderr.contains("AGE-SECRET-KEY-"), "{stderr}");
     assert!(stdout.contains("escrow:   age1"), "{stdout}");
+    // This test's stderr is a pipe, which now holds the secret.
+    assert!(
+        stdout.contains("delete every file that holds it"),
+        "{stdout}"
+    );
     assert_eq!(escrow_rows(&w.home()), 1);
     assert_eq!(escrow_key_files(&w.home()).len(), 1);
 }
