@@ -966,10 +966,10 @@ fn the_escrow_line_checks_the_paper_copy_on_stdin() {
     let w = World::new();
     let (stdout, stderr) = assert_ok(&w.setup(&[]), "setup");
     assert!(
-        stdout.contains(
-            "check it with `age-keygen -y | sha256sum`, typing the secret without the spaces, \
-             then Enter and Ctrl-D"
-        ),
+        stdout.contains(&format!(
+            "check it with `{}`, typing the secret without the spaces, then Enter and Ctrl-D",
+            tapectl::crypto::heir_age::paper_check_command()
+        )),
         "{stdout}"
     );
     assert!(

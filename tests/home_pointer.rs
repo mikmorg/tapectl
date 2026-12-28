@@ -471,6 +471,10 @@ fn init_ends_with_the_next_steps() {
         .split("next steps:\n")
         .nth(1)
         .unwrap_or_else(|| panic!("no next steps: {text}"));
+    // Each names the archive just made: without it, it is about another one.
+    let home = format!("tapectl --home {} ", tmp.path().join("h").display());
+    assert_eq!(steps.matches(&home).count(), 7, "{steps}");
+    let steps = &steps.replace(&home, "tapectl ");
     let order = [
         "tapectl tenant add",
         "tapectl drive add",
