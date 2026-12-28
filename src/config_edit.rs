@@ -2197,18 +2197,25 @@ pub fn replace_file(path: &Path, expected: &str, new_text: &str) -> Result<()> {
     // together with an owner this account may not give, both are refused, and
     // a 0640 config of the operators' group would come back closed to them
     // and open to this account's own group. The mode opens it only then.
+    let mut group_kept = true;
     if let Err(e) = std::os::unix::fs::fchown(tmp.as_file(), None, Some(meta.gid())) {
-        tracing::warn!(
-            "{}: its group (gid {}) could not be kept ({e}); the file now has the group a new \
-             file gets in its folder",
-            path.display(),
-            meta.gid()
-        );
+        // A folder with the setgid bit may have given it the group already.
+        group_kept = tmp.as_file().metadata()?.gid() == meta.gid();
+        if !group_kept {
+            tracing::warn!(
+                "{}: its group (gid {}) could not be kept ({e}); the file now has the group a \
+                 new file gets in its folder, and that group is given no more than everyone is",
+                path.display(),
+                meta.gid()
+            );
+        }
     }
     // Best effort, as `secure_path` is: only root may give a file away, and
     // a file already ours keeps its owner either way.
     let _ = std::os::unix::fs::fchown(tmp.as_file(), Some(meta.uid()), None);
-    tmp.as_file().set_permissions(meta.permissions())?;
+    let mode = mode_for_group(meta.mode() & 0o7777, group_kept);
+    tmp.as_file()
+        .set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode))?;
     tmp.as_file().sync_all()?;
     tmp.persist(&target)
         .map_err(|e| TapectlError::Io(e.error))?;
@@ -2216,6 +2223,18 @@ pub fn replace_file(path: &Path, expected: &str, new_text: &str) -> Result<()> {
         let _ = d.sync_all();
     }
     Ok(())
+}
+
+/// The mode of a file that replaces one of `mode`: the same with the old
+/// group kept. With another group in its place, that group gets only what
+/// everyone gets, so a 0640 config comes back 0600, never open to a group
+/// nobody named.
+fn mode_for_group(mode: u32, group_kept: bool) -> u32 {
+    if group_kept {
+        mode
+    } else {
+        mode & (!0o070 | (mode & 0o007) << 3)
+    }
 }
 
 #[cfg(test)]
@@ -2389,6 +2408,22 @@ mod tests {
             assert_ne!(before.ino(), after.ino(), "it is a new file");
             assert_eq!(after.permissions().mode() & 0o7777, mode, "{mode:o}");
             assert_eq!(after.gid(), second.unwrap_or(usual), "{mode:o}");
+        }
+    }
+
+    /// Review S1-10: the old mode is given only with the old group. A file
+    /// that got another group instead opens to it no more than to everyone.
+    #[test]
+    fn a_config_whose_group_could_not_be_kept_does_not_open_to_another() {
+        for (old, kept, not_kept) in [
+            (0o640, 0o640, 0o600),
+            (0o660, 0o660, 0o600),
+            (0o600, 0o600, 0o600),
+            (0o644, 0o644, 0o644),
+            (0o664, 0o664, 0o644),
+        ] {
+            assert_eq!(mode_for_group(old, true), kept, "{old:o}");
+            assert_eq!(mode_for_group(old, false), not_kept, "{old:o}");
         }
     }
 
