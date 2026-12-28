@@ -345,6 +345,18 @@ const SPAWNS: &[(&str, &str)] = &[
     // PATH (ADR-0012 item 336, plan step 10): both must be 1.3 or later. The
     // first line only, stdin closed, no device named.
     ("src/setup.rs", "&path"),
+    // `setup --system`'s one way to the machine (the 2.6.0 plan, 6.1):
+    // `sudo`, or a look (`findmnt`, `systemctl is-active`) as the operator.
+    // Each line is a step's own and shown first; none names a tool that moves
+    // the medium or speaks SCSI.
+    ("src/setup/system/host.rs", "&argv[0]"),
+    // `tapectl rehearse` (the 2.6.0 plan, section 8): sg_read_attr as in
+    // mam.rs, whose exit status it judges, and bash on the rehearsal suite,
+    // which erases the one cartridge named by its serial. The suite moves the
+    // tape through the tapectl it is handed and `mt`, with the drive's lock
+    // held by the process that starts it.
+    ("src/rehearse.rs", "reader"),
+    ("src/rehearse.rs", "shell"),
 ];
 
 #[test]

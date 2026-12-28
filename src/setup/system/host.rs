@@ -340,6 +340,24 @@ pub trait Host {
     /// told: a path this account cannot reach is one.
     fn same_filesystem(&self, a: &Path, b: &Path) -> Option<bool>;
 
+    /// Keep sudo from asking for the password again until what this returns
+    /// drops: `sudo -n -v` once a minute, which runs nothing as root. For a
+    /// command that may outlast sudo's own memory of the password (a rehearsal
+    /// is one) and has a root command to run after it. It cannot give
+    /// back a password sudo has forgotten, nor one sudo is set never to keep.
+    /// A host that runs nothing has nothing to keep.
+    fn keep_sudo(&mut self) -> KeptSudo {
+        KeptSudo::none()
+    }
+
+    /// `argv` as root, to be run from [`crate::signal::before_exit_now`],
+    /// where this host cannot be reached: `sudo -n ARGV`, never a password
+    /// prompt. It says whether the command exited 0. A host that runs nothing
+    /// says it did.
+    fn root_at_exit(&self, _argv: &[&str]) -> Box<dyn FnOnce() -> bool + Send> {
+        Box::new(|| true)
+    }
+
     /// The line [`Host::root`] would print for `argv`, without the `+`.
     fn root_line(&self, argv: &[&str]) -> String {
         display_line(&root_argv(self.non_interactive(), argv))
@@ -376,6 +394,56 @@ pub trait Host {
     fn check_line(&self, check: &[&str]) -> String {
         format!("{} {TEMPORARY_FILE}", self.root_line(check))
     }
+}
+
+/// How often [`Host::keep_sudo`] renews what sudo remembers: well inside the
+/// five minutes that are the shortest default in use.
+const SUDO_RENEWAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The renewal [`Host::keep_sudo`] started; it stops when this drops.
+#[must_use = "the renewal stops when this drops"]
+pub struct KeptSudo {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+}
+
+impl KeptSudo {
+    /// Nothing is renewed.
+    pub fn none() -> KeptSudo {
+        KeptSudo { stop: None }
+    }
+
+    /// Call `renew` every `every` on a thread of its own, until it says it
+    /// could not: a sudo that has forgotten the password is not asked again
+    /// and again (each refusal is a line in the host's log).
+    fn renewing(every: std::time::Duration, renew: impl Fn() -> bool + Send + 'static) -> KeptSudo {
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(every)
+            {
+                if !renew() {
+                    break;
+                }
+            }
+        });
+        KeptSudo { stop: Some(stop) }
+    }
+}
+
+impl Drop for KeptSudo {
+    fn drop(&mut self) {
+        // The thread ends when the channel closes.
+        self.stop.take();
+    }
+}
+
+/// Run `argv` with none of its output shown; whether it exited 0.
+fn runs_quietly(argv: &[String]) -> bool {
+    command_of(argv)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 /// What stands for the temporary file's name in a line shown before the
@@ -859,6 +927,20 @@ impl Host for SudoHost {
             .status()
             .map_err(|source| HostError::Spawn { line, source })?;
         Ok(exit_code(status))
+    }
+
+    fn keep_sudo(&mut self) -> KeptSudo {
+        if self.dry_run {
+            return KeptSudo::none();
+        }
+        let renew = root_argv(true, &["-v"]);
+        KeptSudo::renewing(SUDO_RENEWAL, move || runs_quietly(&renew))
+    }
+
+    fn root_at_exit(&self, argv: &[&str]) -> Box<dyn FnOnce() -> bool + Send> {
+        let argv = root_argv(true, argv);
+        let dry_run = self.dry_run;
+        Box::new(move || dry_run || runs_quietly(&argv))
     }
 
     fn look(&mut self, argv: &[&str]) -> Result<Output, HostError> {
@@ -1481,6 +1563,42 @@ impl Host for FakeHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_renewal_goes_on_until_it_is_dropped() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let times = Arc::new(AtomicUsize::new(0));
+        let counted = times.clone();
+        let kept = KeptSudo::renewing(std::time::Duration::from_millis(5), move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+        let started = std::time::Instant::now();
+        while times.load(Ordering::SeqCst) < 2 {
+            assert!(started.elapsed().as_secs() < 30, "never renewed");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(kept);
+        // One may be under way as it drops; the thread's own handle on the
+        // counter goes when it ends.
+        while Arc::strong_count(&times) > 1 {
+            assert!(started.elapsed().as_secs() < 30, "never stopped");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // One that failed is the last.
+        let refused = times.clone();
+        let _kept = KeptSudo::renewing(std::time::Duration::from_millis(5), move || {
+            refused.fetch_add(100, Ordering::SeqCst);
+            false
+        });
+        while Arc::strong_count(&times) > 1 {
+            assert!(started.elapsed().as_secs() < 30, "never stopped");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(times.load(Ordering::SeqCst) / 100, 1);
+    }
 
     fn host_places() -> SystemPlaces {
         SystemPlaces::host()

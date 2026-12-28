@@ -413,6 +413,24 @@ pub fn escrow_mark_clear(paths: &TapectlPaths) -> Result<bool, ServiceError> {
     }
 }
 
+// ── rehearse ─────────────────────────────────────────────────────────────
+
+/// `rehearse check|look|run|old|tidy`: the service user's half of `tapectl
+/// rehearse` (plan section 8), for the archive at `paths`. `run` ERASES the
+/// cartridge it is given the serial of, after the refusals of
+/// [`crate::rehearse::Side::run`]. An answer goes to `out`; the exit status
+/// is what this returns (the suite's own, for `run`).
+pub fn rehearse(
+    places: &SystemPlaces,
+    paths: &TapectlPaths,
+    action: &crate::rehearse::ServiceAction,
+    out: &mut dyn Write,
+) -> Result<i32, crate::rehearse::RehearseError> {
+    use crate::rehearse::{serve, Side, TapeLock};
+    let side = Side::of_process(paths, places, TapeLock::Host(places.run_dir()))?;
+    serve(&side, action, out)
+}
+
 // ── log ──────────────────────────────────────────────────────────────────
 
 /// `log`: append `text` to `setup.log` ([`SystemPlaces::setup_log`]), ending

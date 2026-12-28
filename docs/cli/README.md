@@ -49,6 +49,7 @@ definitions it parses. For what to *do* with them, start at the
 | &nbsp;&nbsp;[`config remove`](config.md#tapectl-config-remove) | Remove a key, an entry of a list of tables, or values from a list |
 | [`host`](host.md) | This host's fitness to feed a tape drive (the quiet-host check) |
 | &nbsp;&nbsp;[`host check`](host.md#tapectl-host-check) | Is this host quiet enough to write a tape? |
+| [`rehearse`](rehearse.md) | Prove this build on a test cartridge, which it ERASES |
 
 ### Sources
 

@@ -55,6 +55,7 @@ pub mod pipeline;
 pub mod pipeline_trace;
 pub mod policy;
 pub mod progress;
+pub mod rehearse;
 pub mod render;
 pub mod research;
 pub mod setup;
