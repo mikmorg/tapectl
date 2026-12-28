@@ -576,6 +576,40 @@ fn the_folders_above_the_root_get_no_more_than_they_need() {
 }
 
 #[test]
+fn a_folder_everyone_passes_gets_no_entry_that_would_take_its_read_away() {
+    let root = "/a/b/c/root";
+    let mut world = World::made();
+    world.file(&collection("deep", root, ""));
+    kinds(
+        &mut world,
+        &["/a", "/a/b", "/a/b/c", root],
+        "41e8\n41ed\n41e9\n41ed\n",
+    );
+    world.host.script_root_look(
+        &["getfacl", "-cp", "--", "/a", "/a/b", "/a/b/c"],
+        Output::ok(
+            "user::rwx\ngroup::---\nother::---\n\n\
+             user::rwx\ngroup::r-x\nother::r-x\n\n\
+             user::rwx\ngroup::r--\nother::--x\n\n",
+        ),
+    );
+    units(&mut world, root, "1", "");
+    probe(&mut world, root, &[closed_at("/a")]);
+    world.mode = Mode::DryRun;
+    let lines = world.todo(&Tenants);
+    // The service user may be in /a/b/c's group, which may not pass.
+    assert_eq!(
+        lines[1..4],
+        [
+            "sudo setfacl -m u:tapectl:x /a",
+            "sudo setfacl -m u:tapectl:x /a/b/c",
+            "sudo setfacl -R -m u:tapectl:rX /a/b/c/root",
+        ],
+        "{lines:?}"
+    );
+}
+
+#[test]
 fn a_unit_folder_s_name_cannot_change_the_terminal() {
     let mut world = World::made();
     world.file(&collection("odd", "/srv", ""));

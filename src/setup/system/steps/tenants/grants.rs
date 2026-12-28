@@ -104,28 +104,49 @@ fn refuse_unfit(cx: &mut Cx, source: &Source, way: &[String]) -> Result<(), Step
     Ok(())
 }
 
-/// The permissions a `getfacl` block names for the service user: as written,
-/// and as the mask leaves them.
-fn named_entry(block: &str) -> Option<(&str, &str)> {
+/// An ACL entry's permissions as the mask leaves them.
+fn effective(entry: &str) -> &str {
+    let bare = entry.split_whitespace().next().unwrap_or_default();
+    entry
+        .split_once("#effective:")
+        .map_or(bare, |(_, left)| left.trim())
+}
+
+/// What a `getfacl` block gives the service user by name, as written, for
+/// what the mask leaves of it see [`effective`].
+fn named_entry(block: &str) -> Option<&str> {
     let prefix = format!("user:{SERVICE_USER}:");
-    let entry = block.lines().find_map(|line| line.strip_prefix(&prefix))?;
-    let written = entry.split_whitespace().next().unwrap_or_default();
-    let effective = entry.split_once("#effective:").map_or(written, |(_, e)| e);
-    Some((written, effective.trim()))
+    block.lines().find_map(|line| line.strip_prefix(&prefix))
+}
+
+/// Whether a `getfacl` block lets the service user through as it is: by its
+/// own entry, or because it lets everyone through.
+fn lets_through(block: &str) -> bool {
+    match named_entry(block) {
+        Some(entry) => effective(entry).contains('x'),
+        None => {
+            let mut entries = block
+                .lines()
+                .filter(|line| !line.is_empty() && !line.starts_with("mask:"))
+                .filter(|line| !line.starts_with("default:"))
+                .peekable();
+            entries.peek().is_some() && entries.all(|line| effective(line).ends_with('x'))
+        }
+    }
 }
 
 /// The traverse entry on each folder above the root that keeps the service
 /// user out. The service user's own probe names the first one alone: what is
 /// below it cannot be asked about before it is open, so each of those gets the
-/// entry too, unless it names the service user already. An entry that is there
+/// entry too, unless it lets the service user through as it is (an entry of
+/// its own would then take away what everyone has). An entry that is there
 /// keeps what it gives.
 fn traverse(cx: &mut Cx, blocked: &str, way: &[String]) -> Result<Vec<Vec<String>>, StepError> {
     let above = &way[..way.len() - 1];
-    let from = above.iter().position(|part| part == blocked).unwrap_or(0);
-    let closed = &above[from..];
-    if closed.is_empty() {
+    let Some(from) = above.iter().position(|part| part == blocked) else {
         return Ok(Vec::new());
-    }
+    };
+    let closed = &above[from..];
     let mut argv = vec!["getfacl", "-cp", "--"];
     argv.extend(closed.iter().map(String::as_str));
     let acls = cx
@@ -140,13 +161,14 @@ fn traverse(cx: &mut Cx, blocked: &str, way: &[String]) -> Result<Vec<Vec<String
     let mut blocks = acls.stdout.split("\n\n");
     let mut commands = Vec::new();
     for (i, folder) in closed.iter().enumerate() {
-        let entry = blocks.next().and_then(named_entry);
-        if i > 0 && entry.is_some_and(|(_, effective)| effective.contains('x')) {
+        let block = blocks.next().unwrap_or_default();
+        if i > 0 && lets_through(block) {
             continue;
         }
-        let kept: String = entry
-            .map(|(written, _)| written.replace(['-', 'x'], ""))
-            .unwrap_or_default();
+        let kept: String = named_entry(block)
+            .and_then(|entry| entry.split_whitespace().next())
+            .unwrap_or_default()
+            .replace(['-', 'x'], "");
         let grant = format!("u:{SERVICE_USER}:{kept}x");
         commands.push(words(&["setfacl", "-m", &grant, folder]));
     }
