@@ -248,6 +248,9 @@ step_setup_stops() {
     truth "no catalog was made" is_gone "$RUN/state/tapectl.db"
 }
 step_setup() {
+    # The run's folder is not the service user's, and setup takes no folder over:
+    # this is the line its refusal names for a --kit-out that is not there.
+    run sudo install -d -m 2750 -o tapectl -g tapectl-ops "$RUN/kit" || return 1
     in_group_to "$RUN/setup-2.out" "${SETUP[@]}" --yes --escrow-public-key "$RUN/escrow.pub" --rehearse-serial "$T_SERIAL" || return 1
     says "$RUN/setup-2.out" "passed on cartridge $T_SERIAL" || return 1
     truth "the catalog is there" is_there "$RUN/state/tapectl.db" || return 1

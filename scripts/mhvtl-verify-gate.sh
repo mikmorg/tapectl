@@ -1705,20 +1705,34 @@ interrupt_write() { # interrupt_write <label> <sql-ready> <what> [signal=INT]
     start=$SECONDS
     "$BIN" --home "$HOME_DIR" --config "$CFG" volume write "$label" --device "$TAPE_DEV" --yes &
     pid=$!
-    # Wait for the condition, but never past the process exiting or 120s.
-    while kill -0 "$pid" 2>/dev/null; do
-        if [ "$(python3 -c "
-import sqlite3,sys
-c=sqlite3.connect('file:$HOME_DIR/tapectl.db?mode=ro',uri=True)
-print(1 if c.execute(\"\"\"$ready_sql\"\"\").fetchone()[0] else 0)
-" 2>/dev/null)" = "1" ]; then
+    # Wait for the condition, but never past the process exiting or 120s. ONE
+    # python does all the polling: the write lasts about half a second, and a
+    # python started per poll missed that window on a busy host (2.6.0's first
+    # gate run, 2026-12-28).
+    python3 - "$HOME_DIR/tapectl.db" "$pid" "$ready_sql" "$what" <<'PYW'
+import os, sqlite3, sys, time
+db, pid, sql, what = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+def running():
+    # A finished child is a zombie until the shell waits for it.
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+end, con = time.monotonic() + 120, None
+while running():
+    try:
+        if con is None:
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0)
+        if con.execute(sql).fetchone()[0]:
             break
-        fi
-        if [ $(( SECONDS - start )) -ge 120 ]; then
-            echo "interrupt_write: TIMEOUT waiting for: $what"; break
-        fi
-        sleep 0.1
-    done
+    except sqlite3.Error:
+        pass  # busy, or not there yet: ask again
+    if time.monotonic() > end:
+        print(f"interrupt_write: TIMEOUT waiting for: {what}")
+        break
+    time.sleep(0.005)
+PYW
     waited=$(( SECONDS - start ))
     kill -"$sig" "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
