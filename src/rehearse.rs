@@ -1797,6 +1797,24 @@ impl TimerOwed {
     }
 }
 
+/// Starts the timer that is still owed when the operator's half unwinds from a
+/// panic (stdout on a full disk is one), which returns to no one who would.
+struct StartWhenLost {
+    owed: TimerOwed,
+    start: Option<Box<dyn FnOnce() -> bool + Send>>,
+}
+
+impl Drop for StartWhenLost {
+    fn drop(&mut self) {
+        let mut owed = self.owed.lock();
+        if std::mem::take(&mut *owed) {
+            if let Some(start) = self.start.take() {
+                start();
+            }
+        }
+    }
+}
+
 /// What systemd says of `unit`: `active`, `inactive`, ....
 fn is_active(host: &mut dyn Host, unit: &str) -> Result<String, HostError> {
     Ok(host
@@ -1929,18 +1947,23 @@ pub fn operate(
             }
         })
     };
+    let _lost = StartWhenLost {
+        owed: owed.clone(),
+        start: Some(host.root_at_exit(&start)),
+    };
     let _sudo = host.keep_sudo();
     // Owed before it is stopped: a stop that was cut short may have worked.
     *owed.lock() = true;
     let ended = stop_and_run(host, &stop, request, work, &mut person);
     let started = {
         let mut owed = owed.lock();
-        if std::mem::take(&mut *owed) {
-            host.root(&start, "the drive poll goes on")
-        } else {
+        if !*owed {
             // A second signal's hook had it; the process is ending.
             return ended;
         }
+        let started = host.root(&start, "the drive poll goes on");
+        *owed = false;
+        started
     };
     let why = match started {
         Ok(out) if out.success() => None,

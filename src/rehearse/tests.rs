@@ -1009,6 +1009,31 @@ fn a_timer_that_does_not_start_is_the_last_word() {
 }
 
 #[test]
+fn a_panic_with_the_timer_stopped_starts_it() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let started = Arc::new(AtomicUsize::new(0));
+    for (is_owed, times) in [(true, 1), (false, 1)] {
+        let owed = TimerOwed::default();
+        *owed.lock() = is_owed;
+        let count = started.clone();
+        let lost = StartWhenLost {
+            owed: owed.clone(),
+            start: Some(Box::new(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                true
+            })),
+        };
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _lost = lost;
+            let _held = owed.lock();
+            panic!("stdout is on a full disk");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(started.load(Ordering::SeqCst), times);
+    }
+}
+
+#[test]
 fn the_work_folder_is_the_flags_the_defaults_files_or_the_packages() {
     let mut host = ready("inactive");
     assert_eq!(
