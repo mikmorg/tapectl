@@ -784,7 +784,7 @@ fn age_version(line: &str) -> Option<(u64, u64)> {
 /// What is wrong with `program` as `path_var` finds it, against
 /// [`AGE_FLOOR`]: `None` when it is there and new enough. It runs the
 /// program found with `--version`, stdin closed, and reads the first line.
-fn age_problem(program: &str, path_var: &std::ffi::OsStr) -> Option<String> {
+pub(crate) fn age_problem(program: &str, path_var: &std::ffi::OsStr) -> Option<String> {
     let (major, minor) = AGE_FLOOR;
     let Some(path) = crate::policy::depth_check::resolve_on_path(program, path_var) else {
         return Some(format!("{program} is not on PATH"));
