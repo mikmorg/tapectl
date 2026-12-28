@@ -228,6 +228,9 @@ fn run_check(
     home: Option<&crate::startup::Startup>,
     json_output: bool,
 ) -> Result<i32> {
+    // A catalog where a layout at fault only guesses at the archive is not
+    // this archive's to ask, and `conn` is not on it.
+    let has_catalog = paths.db_file.exists() && home.is_none_or(|h| h.require_layout().is_ok());
     let toml_str = std::fs::read_to_string(&paths.config_file)?;
     let mut report = crate::policy::lenient_config::check(&toml_str, &paths.config_file);
     // A best-effort `Config`, present whenever the lenient parse could
@@ -249,7 +252,7 @@ fn run_check(
     let loaded = best_effort.as_ref();
     // Review 15 SC3-2: the catalog's archive sets are held to the slice cap
     // as the file's tables are; `stage create` resolves the row.
-    if let (Some(cfg), true) = (loaded, paths.db_file.exists()) {
+    if let (Some(cfg), true) = (loaded, has_catalog) {
         report
             .slice_cap_problems
             .extend(row_slice_cap_problems(conn, cfg)?);
@@ -262,7 +265,7 @@ fn run_check(
     // archive_set's policy fields (Recast of v4.0 §2.2,
     // docs/design-errata.md, issue #92). Needs only the database, not a
     // loaded Config, so it always runs.
-    let shadowing_hits = if paths.db_file.exists() {
+    let shadowing_hits = if has_catalog {
         crate::policy::shadowing::scan(conn)
     } else {
         Vec::new()
@@ -273,7 +276,7 @@ fn run_check(
     // `stage create` and `unit info` — so `config check`, the command run
     // precisely to find bad configuration, must not be the one place that
     // stays silent about it. Advisory: reported, never an exit-code change.
-    let unreadable_dotfiles = if paths.db_file.exists() {
+    let unreadable_dotfiles = if has_catalog {
         crate::policy::shadowing::scan_unreadable(conn)
     } else {
         Vec::new()
@@ -292,7 +295,7 @@ fn run_check(
     // Decorative-key advisory (issue #62, #92/#50 precedent; populated by
     // issue #347). Reads the `archive_sets` table too.
     let decorative_hits = match loaded {
-        Some(cfg) if paths.db_file.exists() => crate::policy::decorative::scan(cfg, conn),
+        Some(cfg) if has_catalog => crate::policy::decorative::scan(cfg, conn),
         Some(cfg) => crate::policy::decorative::scan(cfg, &rusqlite::Connection::open_in_memory()?),
         None => Vec::new(),
     };
@@ -300,7 +303,7 @@ fn run_check(
     // Advisory scan (issue #97): an archive_sets row whose compression is
     // not one of the algorithms tapectl carries.
     let unsupported_compression_hits = match loaded {
-        Some(_) if paths.db_file.exists() => crate::policy::compression_capability::scan(conn),
+        Some(_) if has_catalog => crate::policy::compression_capability::scan(conn),
         _ => Vec::new(),
     };
 
@@ -369,7 +372,7 @@ fn run_check(
     // exit 0 — a missing drive, a drive without its measured post-warning
     // room, a collection that cannot run.
     let notes = loaded
-        .map(|cfg| check_notes(paths.db_file.exists().then_some(conn), cfg))
+        .map(|cfg| check_notes(has_catalog.then_some(conn), cfg))
         .unwrap_or_default();
 
     // #571 / ADR-0012 item 298: the memory a restore of what this config

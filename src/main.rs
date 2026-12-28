@@ -354,9 +354,12 @@ fn run(
     }
 
     // `config check` is how a file at fault is mended, so it runs on one with
-    // no catalog to open. With a catalog where the file says, it goes the
-    // ordinary way below.
-    if is_config_check(&cli.command) && home.layout_fault.is_some() && !paths.is_initialized() {
+    // no catalog to open. A catalog beside a file that cannot say where the
+    // archive is may be another archive's: it is not opened either.
+    if is_config_check(&cli.command)
+        && home.layout_fault.is_some()
+        && (!paths.is_initialized() || home.require_layout().is_err())
+    {
         let no_catalog = rusqlite::Connection::open_in_memory()?;
         let exit_code = cli::config::check(&no_catalog, &home, cli.json)?;
         exit_if_nonzero(exit_code);

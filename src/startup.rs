@@ -160,6 +160,10 @@ pub struct Startup {
     /// layout as written for a missing state folder), for the two commands
     /// that run anyway. Every other command asks [`Self::require_layout`].
     pub layout_fault: Option<LayoutRefusal>,
+
+    /// Whether `paths` is the archive's own in spite of
+    /// [`Self::layout_fault`] ([`Self::require_layout`]).
+    single_all_the_same: bool,
 }
 
 /// The rule that chose an invocation's home, one per rung of the precedence
@@ -298,20 +302,15 @@ impl Startup {
     /// any other command would act on a guess.
     ///
     /// One fault is no guess: a config that is not TOML, not the system
-    /// config, with an archive's catalog or keys beside it. A split layout
-    /// keeps neither there, so this is the single folder of every release
-    /// before 2.6.0, and each command says of the file what it always said
-    /// (`db import` and `status` do not need it).
+    /// config, with no sign of a `[paths]` in it ([`PathsConfig::may_be_in`]).
+    /// That is the single folder of every release before 2.6.0, and each
+    /// command says of the file what it always said (`db import` and
+    /// `status` do not need it). What stands beside the file is no evidence:
+    /// a catalog there may be the one left when the state was moved out.
     pub fn require_layout(&self) -> Result<()> {
         match &self.layout_fault {
-            Some(LayoutRefusal::ConfigNotToml { .. })
-                if !self.is_system_config()
-                    && (self.paths.is_initialized() || holds_keys(&self.paths)) =>
-            {
-                Ok(())
-            }
-            Some(fault) => Err(TapectlError::Layout(fault.clone())),
-            None => Ok(()),
+            Some(fault) if !self.single_all_the_same => Err(TapectlError::Layout(fault.clone())),
+            _ => Ok(()),
         }
     }
 
@@ -496,6 +495,9 @@ pub fn resolve_from_host(
         // the rung holds for them.
         let system = system_config.is_some_and(|s| config::same_file(&s.path, &single.config_file));
         let placed = place(single, system);
+        let single_all_the_same = !system
+            && matches!(placed.fault, Some(LayoutRefusal::ConfigNotToml { .. }))
+            && !PathsConfig::may_be_in(&placed.paths.config_file);
         // A config that has `[paths]` names its own archive (plan 3.3), so
         // `--config` alone is not ambiguous about it: the wrapper and the
         // units pass it on every command, and the notice is for a config
@@ -511,6 +513,7 @@ pub fn resolve_from_host(
             on_system_config: system,
             layout: placed.layout,
             layout_fault: placed.fault,
+            single_all_the_same,
         };
         // Nor about one that is refused: no home is taken from it.
         if ambiguous && !names_its_own && startup.require_layout().is_ok() {
@@ -3711,22 +3714,40 @@ mod tests {
         assert!(!m.contains("config.toml,"), "{m}");
     }
 
-    /// A config that is not TOML beside a catalog or keys is a single
-    /// folder's, since a split layout keeps neither there: commands go on to
-    /// say of the file what they always did. The system config is refused
-    /// all the same, and so is a file with nothing beside it.
+    /// A config that is not TOML and shows no sign of a `[paths]` is a
+    /// single folder's, whatever is beside it: commands go on to say of the
+    /// file what they always did. One that shows the table is refused with an
+    /// archive beside it too, since that may be the one left behind when the
+    /// state was moved. The system config is refused in every case.
     #[test]
     fn a_config_that_is_not_toml_beside_an_archive_is_a_single_folder() {
-        for left in ["tapectl.db", "keys/op-primary.age.key"] {
+        for left in ["", "tapectl.db", "keys/op-primary.age.key"] {
             let fx = System::new();
             let op = fx.op();
             let etc = fx.path("etc");
-            let sys = fx.system("[paths\n", fx.operator());
             let named =
                 || resolve_from_host(etc.to_str(), None, None, Some(&op), None, None).unwrap();
-            assert!(named().require_layout().is_err(), "nothing beside it");
             std::fs::create_dir(etc.join("keys")).unwrap();
-            std::fs::write(etc.join(left), "x").unwrap();
+            if !left.is_empty() {
+                std::fs::write(etc.join(left), "x").unwrap();
+            }
+            for split in [
+                "[paths\n",
+                "[paths]\nx = [\n",
+                " [ \"paths\" ]\nx = [\n",
+                "x = [\n[[paths]]\n",
+                "paths.state = /q\n",
+                "'paths' = {\n",
+                "x = [\r[paths]\r",
+                "[\0p\0a\0t\0h\0s\0]\0",
+            ] {
+                std::fs::write(fx.config(), split).unwrap();
+                assert!(named().require_layout().is_err(), "{left}: {split:?}");
+            }
+            let sys = fx.system(
+                "# [paths]\n[pathsets]\npaths_x = \"a paths\"\nx = [\n",
+                fx.operator(),
+            );
             assert!(named().layout_fault.is_some(), "{left}: still told");
             named().require_layout().unwrap();
             let by_rung = resolve_from_host(None, None, None, Some(&op), None, Some(&sys)).unwrap();

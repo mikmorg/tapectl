@@ -206,6 +206,32 @@ impl PathsConfig {
         paths.validate(file)?;
         Ok(Some(paths))
     }
+
+    /// Whether the file at `file`, which is not TOML, may hold a `[paths]`
+    /// table all the same: a line that begins with the word, as a header
+    /// (whole or cut short), a dotted key or a key. Then the archive may be
+    /// elsewhere; without one it is beside the file, as before 2.6.0. In
+    /// doubt it may: a file that cannot be read again, or holds NUL bytes
+    /// (UTF-16 text), says nothing either way.
+    pub fn may_be_in(file: &Path) -> bool {
+        let Ok(bytes) = std::fs::read(file) else {
+            return true;
+        };
+        if bytes.contains(&0) {
+            return true;
+        }
+        String::from_utf8_lossy(&bytes)
+            .split(['\n', '\r'])
+            .any(|line| {
+                line.trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, '[' | '"' | '\'' | '\u{feff}')
+                })
+                .strip_prefix("paths")
+                .is_some_and(|rest| {
+                    !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                })
+            })
+    }
 }
 
 /// A refusal about where an archive's files are (2.6.0, ADR-0012 item 372):
