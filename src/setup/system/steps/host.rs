@@ -1322,7 +1322,12 @@ mod tests {
             world.groups.push("tapectl-ops".into());
             world.record(sudo);
             if sudo {
-                world.host.with_file("/etc/sudoers.d/tapectl-ops", RULE);
+                // Root's, 0440: only root reads it.
+                let file = "/etc/sudoers.d/tapectl-ops";
+                world.host.with_stat(file, FileStat::file(0, 0, 0o440));
+                world
+                    .host
+                    .script_root_look(&["cat", file], Output::ok(RULE));
             }
             world
         }
@@ -1467,12 +1472,14 @@ mod tests {
             refusal
         }
 
-        /// Every line but the reading of the archive's state.
+        /// Every line but the reading of the archive's state and of the
+        /// operators' rule.
         fn lines(&self) -> Vec<String> {
             self.host
                 .lines()
                 .into_iter()
                 .filter(|line| !line.ends_with("setup-service state"))
+                .filter(|line| !line.ends_with(" cat /etc/sudoers.d/tapectl-ops"))
                 .collect()
         }
 
@@ -2208,9 +2215,6 @@ mod tests {
         ];
         let mut world = World::finished(true);
         world.host.close_dir("/etc/sudoers.d");
-        world
-            .host
-            .script_root_look(&["cat", "/etc/sudoers.d/tapectl-ops"], Output::ok(RULE));
         world
             .host
             .script_root_look(&look, Output::exited(1, "/\n/etc/sudoers.d/tapectl-ops\n"));
