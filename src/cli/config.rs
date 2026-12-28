@@ -1083,12 +1083,26 @@ fn layout_folders(paths: &TapectlPaths) -> Vec<(&'static str, std::path::PathBuf
         .collect()
 }
 
+/// Whether the config says nothing sure of where its archive is: the paths
+/// at hand are then a guess, and no layout is reported.
+fn layout_is_unknown(startup: &crate::startup::Startup) -> bool {
+    use crate::config::LayoutRefusal::{StateMissing, StateNotAFolder};
+    startup.require_layout().is_err()
+        && !matches!(
+            startup.layout_fault,
+            Some(StateMissing { .. } | StateNotAFolder { .. })
+        )
+}
+
 /// `config check`'s lines on where the archive is (2.6.0): one folder, or
 /// the folders of the config, the state and the logs, each with its mode;
 /// then a state folder that is not there. What is wrong with the file itself
 /// is in the verdict's own list.
 pub(crate) fn layout_lines(startup: &crate::startup::Startup) -> Vec<String> {
     use crate::config::LayoutRefusal;
+    if layout_is_unknown(startup) {
+        return vec!["layout: unknown until the config is mended".to_string()];
+    }
     let mode = |mode: Option<u32>| match mode {
         Some(mode) => format!("mode {mode:04o}"),
         None => "not there, or closed to this account".to_string(),
@@ -1114,13 +1128,21 @@ pub(crate) fn layout_lines(startup: &crate::startup::Startup) -> Vec<String> {
     lines
 }
 
-/// [`layout_lines`] for `--json`: `kind` (`single` or `split`), each folder's
-/// path and mode, and `problem`, why the layout could not be settled.
+/// [`layout_lines`] for `--json`: `kind` (`single`, `split`, or `null` when
+/// it is not known), each folder's path and mode, and `problem`, why the layout could not be settled.
 fn layout_json(startup: &crate::startup::Startup) -> serde_json::Value {
+    let kind = match startup.paths.is_split() {
+        _ if layout_is_unknown(startup) => None,
+        true => Some("split"),
+        false => Some("single"),
+    };
     let mut doc = serde_json::json!({
-        "kind": if startup.paths.is_split() { "split" } else { "single" },
+        "kind": kind,
         "problem": startup.layout_fault.as_ref().map(|f| f.to_string()),
     });
+    if kind.is_none() {
+        return doc;
+    }
     for (what, dir, mode) in layout_folders(&startup.paths) {
         doc[what] = serde_json::json!({
             "path": dir.display().to_string(),

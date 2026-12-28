@@ -236,6 +236,15 @@ impl Startup {
         }
     }
 
+    /// Whether this archive's config is this host's system config: found by
+    /// the rung, or named by the `--config` the wrapper and the units pass.
+    pub fn is_system_config(&self) -> bool {
+        matches!(self.source, HomeSource::SystemConfig(_))
+            || self.system_config_file.as_ref().is_some_and(|system| {
+                config::real_path(system) == config::real_path(&self.paths.config_file)
+            })
+    }
+
     /// Whether this config's `[paths] state` named the home, as against the
     /// rung that chose the config.
     fn state_is_placed(&self) -> bool {
@@ -290,7 +299,7 @@ impl Startup {
     pub fn require_layout(&self) -> Result<()> {
         match &self.layout_fault {
             Some(LayoutRefusal::ConfigNotToml { .. })
-                if !matches!(self.source, HomeSource::SystemConfig(_))
+                if !self.is_system_config()
                     && (self.paths.is_initialized() || holds_keys(&self.paths)) =>
             {
                 Ok(())
@@ -803,12 +812,10 @@ pub fn not_initialized_message(startup: &Startup) -> String {
     }
     let remains = archive_remains(&startup.paths);
     let split = startup.paths.is_split();
-    // This host's own archive, found by the rung or named by the `--config`
-    // the wrapper and the units pass.
     let system_config = startup
         .system_config_file
         .as_ref()
-        .filter(|file| **file == startup.paths.config_file);
+        .filter(|_| startup.is_system_config());
     let config_file = startup.paths.config_file.display();
     let rule = match &startup.source {
         HomeSource::SystemConfig(p) => format!("the system config {} named it", p.display()),
@@ -3548,6 +3555,12 @@ mod tests {
             named().require_layout().unwrap();
             let by_rung = resolve_from_host(None, None, None, Some(&op), None, Some(&sys)).unwrap();
             assert!(by_rung.require_layout().is_err(), "{left}");
+            // As the wrapper names it: --config on the same file.
+            let file = fx.config().display().to_string();
+            let by_flag =
+                resolve_from_host(None, Some(&file), None, Some(&op), None, Some(&sys)).unwrap();
+            assert_eq!(by_flag.source, HomeSource::ConfigFlag);
+            assert!(by_flag.require_layout().is_err(), "{left}");
         }
     }
 

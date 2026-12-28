@@ -257,6 +257,10 @@ fn a_config_that_cannot_place_the_archive_stops_everything_but_config_check() {
         assert_eq!(out.status.code(), Some(2), "{bad:?}");
         let said = String::from_utf8_lossy(&out.stdout).into_owned();
         assert!(said.starts_with("config: INVALID"), "{bad:?}: {said}");
+        assert!(said.contains("\nlayout: unknown"), "{bad:?}: {said}");
+        let layout = &host.json(&["config", "check"])["layout"];
+        assert_eq!(layout["kind"], serde_json::Value::Null, "{layout}");
+        assert!(layout["problem"].is_string(), "{layout}");
         host.nothing_strayed();
     }
 }

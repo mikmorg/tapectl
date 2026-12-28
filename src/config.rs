@@ -96,7 +96,7 @@ pub(crate) fn folder_of(file: &Path) -> PathBuf {
 
 /// `path` with its links followed, or as given where it cannot be: for
 /// asking whether two paths are one folder.
-fn real_path(path: &Path) -> PathBuf {
+pub(crate) fn real_path(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
@@ -3198,18 +3198,23 @@ impl TapectlPaths {
     /// not there or is not a folder. It is never made: an empty mount point
     /// would get a second archive (plan 3.3). `Ok` for a single folder.
     pub fn require_state_folder(&self) -> Result<()> {
-        if !self.split || self.home.is_dir() {
+        if !self.split {
             return Ok(());
         }
         let (config_file, state) = (self.config_file.clone(), self.home.clone());
-        Err(match self.home.symlink_metadata() {
-            // A link to nothing is a folder that is not there, too.
-            Ok(m) if !m.file_type().is_symlink() => {
-                LayoutRefusal::StateNotAFolder { config_file, state }
+        Err(match std::fs::metadata(&self.home) {
+            Ok(m) if m.is_dir() => return Ok(()),
+            Ok(_) => LayoutRefusal::StateNotAFolder { config_file, state }.into(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                LayoutRefusal::StateMissing { config_file, state }.into()
             }
-            _ => LayoutRefusal::StateMissing { config_file, state },
-        }
-        .into())
+            Err(e) => TapectlError::Other(format!(
+                "the state folder {} cannot be reached: {e} (`[paths]` in {} names it). Run \
+                 the command as the account the archive belongs to",
+                state.display(),
+                config_file.display()
+            )),
+        })
     }
 
     /// Whether the session logs are inside the state folder, which a split

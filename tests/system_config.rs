@@ -250,6 +250,45 @@ fn plain_setup_refuses_the_archive_the_system_config_chose() {
     );
 }
 
+/// A system config that cannot be read at all leaves `config check` nothing
+/// to check: the refusal that names the file, not a bare I/O error. And one
+/// that is not TOML, named by `--config` as the wrapper names it, is refused
+/// to `init` too, with no word of moving this host's config aside.
+#[test]
+fn a_system_config_nobody_can_read_is_refused_by_name() {
+    if is_root() {
+        eprintln!("skipped: as root beside a system config tapectl refuses (see the root test)");
+        return;
+    }
+    let host = Host::new();
+    let link = host.config.with_file_name("link.toml");
+    std::os::unix::fs::symlink(host.absent(), &link).unwrap();
+    let closed = host.config.with_file_name("closed.toml");
+    std::fs::write(&closed, "").unwrap();
+    std::fs::set_permissions(&closed, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+    for file in [&link, &closed] {
+        for args in [&["config", "check"][..], &["status"], &["init"]] {
+            let out = host.run(file, args);
+            let said = stderr(&out);
+            assert_eq!(out.status.code(), Some(2), "{args:?}: {said}");
+            let named = format!("the config file {} cannot be read", file.display());
+            assert!(said.contains(&named), "{args:?}: {said}");
+        }
+    }
+
+    std::fs::write(&host.config, "[paths\n").unwrap();
+    let config = host.config.to_str().unwrap();
+    let out = host.run(
+        &host.config,
+        &["--config", config, "init", "--operator", "x"],
+    );
+    let said = stderr(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(said.contains("is not valid TOML"), "{said}");
+    assert!(!said.contains("move it aside"), "{said}");
+    assert!(!host.own_home().exists());
+}
+
 /// The account that owns the state folder and also has a `~/.tapectl` has
 /// two archives: a plain command is refused by name, and each archive is
 /// still reached by naming it. (Every folder here is this test's own, so
