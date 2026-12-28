@@ -68,9 +68,8 @@ const CONSENT_KEYS: [(&str, &str); 3] = [
     ),
     (
         "no-escrow",
-        "with no escrow key an heir can open nothing, and a key registered later opens no tape \
-         written before it, so going without is said on the command line, by the person at it: \
-         pass --no-escrow",
+        "with no escrow key nothing is staged or written until one is registered, so going \
+         without for now is said on the command line, by the person at it: pass --no-escrow",
     ),
     (
         "rehearse-serial",

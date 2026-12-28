@@ -639,8 +639,8 @@ fn init(cx: &mut Cx) -> Result<(), StepError> {
     cx.say(&format!("  the operator is \"{operator}\""));
     if escrow == Escrow::Without {
         cx.say(
-            "  no escrow identity, as --no-escrow asks: if this archive's keys are lost, nothing \
-             reads its tapes",
+            "  no escrow identity, as --no-escrow asks: nothing is staged or written until one is \
+             registered",
         );
     }
     Ok(())
@@ -1121,7 +1121,9 @@ mod tests {
                 STATE.to_string()
             ]
         );
-        assert!(world.said().contains("nothing reads its tapes"));
+        assert!(world
+            .said()
+            .contains("nothing is staged or written until one"));
 
         let mut world = World::new(&[made(false)]).mode(Mode::Yes);
         world.flags.no_escrow = true;

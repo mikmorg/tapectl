@@ -270,8 +270,8 @@ fn owed(cx: &mut Cx) -> Result<Vec<String>, StepError> {
     }
     if no_escrow_key(cx) {
         lines.push(format!(
-            "this archive has no escrow key: an heir can open nothing. Every tape written before \
-             there is one stays closed to it. `tapectl-op key generate --escrow` makes one, \
+            "this archive has no escrow key, and nothing is staged or written until it has one. \
+             `tapectl-op key generate --escrow` makes one, \
              `tapectl-op key import --escrow FILE.pub` takes one you have. Then `{again}` makes \
              the Heir Kit"
         ));
