@@ -1717,7 +1717,8 @@ mod tests {
     fn a_copy_already_there_is_kept_only_while_it_is_fresh_and_good() {
         // `there` makes what stands at the copy's name; the copy it stands
         // in for holds the unit "earlier".
-        let run = |there: &dyn Fn(&Path)| {
+        type There<'a> = &'a dyn Fn(&Path);
+        let run = |there: There| {
             let tmp = tempfile::TempDir::new().unwrap();
             let db = tmp.path().join("tapectl.db");
             let copy = tmp.path().join(COPY);
@@ -1741,7 +1742,7 @@ mod tests {
         assert_eq!(copy, kept);
         assert!(said.contains("30 minutes ago is kept"), "{said}");
 
-        let bad: [(&str, &dyn Fn(&Path)); 6] = [
+        let bad: [(&str, There); 6] = [
             ("older", &|p| backdate(p, 61 * 60)),
             ("from the future", &|p| {
                 std::fs::File::options()
