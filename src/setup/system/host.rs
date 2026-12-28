@@ -596,12 +596,12 @@ pub fn only_reads(args: &[&str]) -> bool {
 const FIND_ACTIONS: [&str; 5] = ["-delete", "-exec", "-ok", "-fprint", "-fls"];
 
 /// Whether `argv`, run as root, changes nothing, so that a dry run and a
-/// step's state may run it ([`Host::root_look`]): `cat`, `stat`, `ls` and
-/// `getfacl`, and `find` with none of its actions that delete, run or write.
+/// step's state may run it ([`Host::root_look`]): `cat`, `stat`, `ls`,
+/// `getfacl` and `readlink`, and `find` with none of its actions that delete, run or write.
 /// The program is named without a folder: sudo finds it on its own path.
 pub fn only_looks(argv: &[&str]) -> bool {
     match argv {
-        ["cat" | "stat" | "ls" | "getfacl", ..] => true,
+        ["cat" | "stat" | "ls" | "getfacl" | "readlink", ..] => true,
         ["find", rest @ ..] => !rest
             .iter()
             .any(|word| FIND_ACTIONS.iter().any(|action| word.starts_with(action))),
@@ -2486,6 +2486,7 @@ mod tests {
             &["stat", "-c", "%U", "/srv"],
             &["ls", "-la", "/srv"],
             &["getfacl", "-p", "/srv"],
+            &["readlink", "-m", "/srv/backup"],
             &[
                 "find",
                 "/srv/photos",
