@@ -415,3 +415,89 @@ fn the_suite_runs_with_the_system_config_switched_off() {
         "TAPECTL_SYSTEM_CONFIG names {p:?}, which exists: the suite could read a real archive"
     );
 }
+
+/// The names in `dir`, sorted.
+fn names(dir: &Path) -> Vec<std::ffi::OsString> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The wrapper and the units name the system config with `--config`, so the
+/// rung's own rule holds there too: a file nobody can read, or a link to
+/// nothing, is refused by name, and nothing is made beside it. The same for
+/// another spelling of the path and for `--home` on the config's folder.
+/// Positive control: the file as it was, by the same words.
+#[test]
+fn a_system_config_named_by_the_flag_and_not_readable_is_refused_too() {
+    if is_root() {
+        eprintln!("skipped: root reads a file of any mode");
+        return;
+    }
+    let host = Host::new();
+    let config = host.config.to_str().unwrap();
+    let etc = host.config.parent().unwrap();
+    let backups = etc.with_file_name("backups");
+    std::fs::create_dir(&backups).unwrap();
+    let made = host.run(
+        &host.config,
+        &[
+            "--config",
+            config,
+            "db",
+            "backup",
+            backups.to_str().unwrap(),
+        ],
+    );
+    assert!(made.status.success(), "{}", stderr(&made));
+    let copy = backups.join(&names(&backups)[0]);
+    let copy = copy.to_str().unwrap();
+    let other_spelling = etc.join("../etc/config.toml");
+    let commands = [
+        &["status"][..],
+        &["unit", "list"],
+        &["init", "--operator", "x", "--no-escrow"],
+        &["db", "import", copy, "--yes"],
+        &["config", "check"],
+    ];
+    let status = host.run(&host.config, &["--config", config, "status"]);
+    assert!(status.status.success(), "{}", stderr(&status));
+
+    let kept = host.config.with_file_name("kept.toml");
+    std::fs::rename(&host.config, &kept).unwrap();
+    for case in ["a link to nothing", "mode 000"] {
+        if case == "mode 000" {
+            std::fs::remove_file(&host.config).unwrap();
+            std::fs::copy(&kept, &host.config).unwrap();
+            std::fs::set_permissions(
+                &host.config,
+                std::os::unix::fs::PermissionsExt::from_mode(0o000),
+            )
+            .unwrap();
+        } else {
+            std::os::unix::fs::symlink(host.absent(), &host.config).unwrap();
+        }
+        let before = (names(etc), names(&host.state));
+        for named in [
+            ["--config", config],
+            ["--config", other_spelling.to_str().unwrap()],
+            ["--home", etc.to_str().unwrap()],
+        ] {
+            for args in commands {
+                let args = [&named[..], args].concat();
+                let out = host.run(&host.config, &args);
+                let said = stderr(&out);
+                assert_eq!(out.status.code(), Some(2), "{case}, {args:?}: {said}");
+                assert!(said.contains("cannot be read"), "{case}, {args:?}: {said}");
+                assert_eq!(
+                    (names(etc), names(&host.state)),
+                    before,
+                    "{case}, {args:?}: nothing is made"
+                );
+            }
+        }
+    }
+}

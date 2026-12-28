@@ -141,6 +141,10 @@ pub struct Startup {
     /// the pointer.
     pub system_config_file: Option<PathBuf>,
 
+    /// Whether this archive's config is this host's system config
+    /// ([`Self::is_system_config`]).
+    on_system_config: bool,
+
     /// The `[paths]` table of this archive's config, as written; `None` for
     /// a config without one (and for one that is not there), which is the
     /// single folder.
@@ -238,11 +242,10 @@ impl Startup {
 
     /// Whether this archive's config is this host's system config: found by
     /// the rung, or named by the `--config` the wrapper and the units pass.
+    /// By its path, so a file that is not there or cannot be read is still
+    /// the host's.
     pub fn is_system_config(&self) -> bool {
-        matches!(self.source, HomeSource::SystemConfig(_))
-            || self.system_config_file.as_ref().is_some_and(|system| {
-                config::real_path(system) == config::real_path(&self.paths.config_file)
-            })
+        self.on_system_config
     }
 
     /// Whether this config's `[paths] state` named the home, as against the
@@ -485,23 +488,32 @@ pub fn resolve_from_host(
     // 2.6.0; its config's `[paths]` then places it. `ambiguous`: `--config`
     // alone chose it.
     let startup = |single: TapectlPaths, ambiguous: bool, source: HomeSource| {
-        let system = matches!(source, HomeSource::SystemConfig(_));
+        // Which file it is, not which rung chose it: the wrapper and the
+        // units name the system config with `--config`, and what holds for
+        // the rung holds for them.
+        let system = system_config.is_some_and(|s| config::same_file(&s.path, &single.config_file));
         let placed = place(single, system);
         // A config that has `[paths]` names its own archive (plan 3.3), so
         // `--config` alone is not ambiguous about it: the wrapper and the
         // units pass it on every command, and the notice is for a config
         // that says nothing of where its archive is.
         let names_its_own = placed.layout.is_some();
-        Startup {
-            ambiguous_config_home: (ambiguous && !names_its_own).then(|| placed.paths.home.clone()),
+        let mut startup = Startup {
+            ambiguous_config_home: None,
             paths: placed.paths,
             source,
             pointer_file: pointer_file.clone(),
             tapectl_home_set,
             system_config_file: system_config_file.clone(),
+            on_system_config: system,
             layout: placed.layout,
             layout_fault: placed.fault,
+        };
+        // Nor about one that is refused: no home is taken from it.
+        if ambiguous && !names_its_own && startup.require_layout().is_ok() {
+            startup.ambiguous_config_home = Some(startup.paths.home.clone());
         }
+        startup
     };
 
     // --home wins outright, and is checked BEFORE the environment: an
@@ -599,11 +611,11 @@ struct Placed {
 /// where `--home` chose the archive and a `logs` key must not move it.
 ///
 /// A config this account may not read is the single folder too, for every
-/// rung but the system config's (`system`): that is an `[ops] group`
-/// member's view of a single-folder service home, whose `config.toml` the
-/// home's mode sweep closes to the group, and such a member reads
-/// `<home>/logs` today. The system config has no such past: one that cannot
-/// be read is a fault, as a pointer that cannot be read is an error.
+/// file but the system config (`system`, whichever rung chose it): that is an
+/// `[ops] group` member's view of a single-folder service home, whose
+/// `config.toml` the home's mode sweep closes to the group, and such a member
+/// reads `<home>/logs` today. The system config has no such past: one that
+/// cannot be read is a fault, as a pointer that cannot be read is an error.
 fn place(single: TapectlPaths, system: bool) -> Placed {
     let unplaced = |paths: TapectlPaths, fault: Option<LayoutRefusal>| Placed {
         paths,
@@ -612,10 +624,10 @@ fn place(single: TapectlPaths, system: bool) -> Placed {
     };
     let layout = match PathsConfig::peek(&single.config_file) {
         Ok(Some(layout)) => layout,
-        // The rung is there because something is at the path. A link to a
-        // file that is not (one on an unmounted filesystem, say) is no
-        // config, and "beside it" would be the guess this never makes.
-        Ok(None) if system && !single.config_file.exists() => {
+        // A link to a file that is not there (one on an unmounted
+        // filesystem, say) is no config, and "beside it" would be the guess
+        // this never makes.
+        Ok(None) if system && single.config_file.is_symlink() && !single.config_file.exists() => {
             let fault = LayoutRefusal::ConfigUnreadable {
                 config_file: single.config_file.clone(),
                 why: "it is a link to a file that is not there".to_string(),

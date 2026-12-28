@@ -100,6 +100,15 @@ pub(crate) fn real_path(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// Whether `a` and `b` are one file. Asked of a file that may not be there,
+/// or may be a link to nothing, where no real path tells: the same name in
+/// the same real folder is the same file too.
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
+    a == b
+        || real_path(a) == real_path(b)
+        || (a.file_name() == b.file_name() && real_path(&folder_of(a)) == real_path(&folder_of(b)))
+}
+
 /// `[paths]`: where the rest of an archive is when it is not all beside its
 /// `config.toml` (2.6.0, ADR-0012 item 372; `docs/design/v2.6-install-plan.md`
 /// 3.1). A config without the table has everything beside it, as every
