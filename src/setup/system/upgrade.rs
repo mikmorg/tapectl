@@ -688,10 +688,13 @@ fn host_files(cx: &mut Cx) -> Result<Files, StepError> {
                 }));
             }
         }
-        if !cx.confirm("Change them? A no keeps what the host has", true)? {
-            values.retain(|(key, _, _)| !replaced.iter().any(|change| change.key == *key));
-            (text, changes) = made(&values);
-        }
+    }
+    if let Some(change) = changes.iter().find(|c| c.key == "TAPECTL_BACKUP_DIR") {
+        say_what_the_backup_folder_costs(cx, change)?;
+    }
+    if !replaced.is_empty() && !cx.confirm("Change them? A no keeps what the host has", true)? {
+        values.retain(|(key, _, _)| !replaced.iter().any(|change| change.key == *key));
+        (text, changes) = made(&values);
     }
 
     let value = |key: &str| defaults_value(&text, key).unwrap_or_default();
@@ -755,6 +758,80 @@ fn host_files(cx: &mut Cx) -> Result<Files, StepError> {
         dropins,
         backup_dir,
     })
+}
+
+/// What step 3 says of a backup folder that is new or changed (#502, the
+/// ledger's G3): the copies in the old one are not pruned any more, and one on
+/// the state folder's disk is lost with it. Asks nothing.
+fn say_what_the_backup_folder_costs(cx: &mut Cx, change: &Change) -> Result<(), StepError> {
+    let new = &change.new;
+    if let Some(old) = change.old.as_deref().filter(|old| !old.is_empty()) {
+        cx.say(&format!(
+            "  The daily copies go to {new} from now on. The old ones stay in {old}, and nothing \
+             deletes the oldest of them any more."
+        ));
+    }
+    let state = state_dir(cx);
+    if let Some(shared) = shared_by(cx, &state, Path::new(new))? {
+        cx.say(&format!(
+            "  warning: the backup folder {new} is on the same {shared} as the state folder {}: \
+             when that is lost, the catalog and its copies are lost together.",
+            state.display()
+        ));
+    }
+    Ok(())
+}
+
+/// "filesystem" or "disk (NAME)", when `a` and `b` are on one. Told from the
+/// whole mount table, as this account may not be able to reach either.
+fn shared_by(cx: &mut Cx, a: &Path, b: &Path) -> Result<Option<String>, StepError> {
+    const FINDMNT: [&str; 5] = ["findmnt", "-n", "-r", "-o", "TARGET,SOURCE,MAJ:MIN"];
+    let table = cx.host.look(&FINDMNT)?;
+    // The deepest mount above a folder, and of several at one place the
+    // last, which hides the others.
+    let mount = |dir: &Path| {
+        let lines = table.stdout.lines();
+        let mounts = lines.filter_map(|line| {
+            let words: Vec<&str> = line.split(' ').collect();
+            let [target, source, device] = words[..] else {
+                return None;
+            };
+            Some((Path::new(target), source, device))
+        });
+        mounts
+            .filter(|(target, _, _)| dir.starts_with(target))
+            .max_by_key(|(target, _, _)| target.components().count())
+    };
+    let (Some((_, source_a, device_a)), Some((_, source_b, device_b))) = (mount(a), mount(b))
+    else {
+        return Err(StepError::CommandFailed {
+            line: FINDMNT.join(" "),
+            status: table.status,
+        });
+    };
+    if device_a == device_b {
+        return Ok(Some("filesystem".to_string()));
+    }
+    let disks = disks_under(cx, source_a)?;
+    let mut others = disks_under(cx, source_b)?.into_iter();
+    let one = others.find(|disk| disks.contains(disk));
+    Ok(one.map(|disk| format!("disk ({disk})")))
+}
+
+/// The disks under a mount's source, by name; none for what is no device.
+fn disks_under(cx: &mut Cx, source: &str) -> Result<Vec<String>, StepError> {
+    // btrfs puts the subvolume in brackets behind the device.
+    let device = source.split('[').next().unwrap_or_default();
+    if !device.starts_with("/dev/") {
+        return Ok(Vec::new());
+    }
+    let argv = ["lsblk", "-s", "-n", "-r", "-o", "NAME,TYPE", device];
+    let out = cx.host.look(&argv)?;
+    let disks = out
+        .stdout
+        .lines()
+        .filter_map(|line| line.strip_suffix(" disk"));
+    Ok(disks.map(str::to_string).collect())
 }
 
 /// What the new program did to the catalog's schema, as far as going back
@@ -1644,6 +1721,31 @@ mod tests {
             &["setup-service", "probe-dir", "/var/backups/tapectl"],
             Output::ok(writable()),
         );
+        script_disks(host);
+    }
+
+    /// The state folder is on `/`, the default backup folder and `/srv` on
+    /// disks of their own, `/data` on another partition of the first disk.
+    fn script_disks(host: &mut FakeHost) {
+        host.script_look(
+            &["findmnt", "-n", "-r", "-o", "TARGET,SOURCE,MAJ:MIN"],
+            Output::ok(
+                "/ /dev/vda1 254:1\n/data /dev/vda2[/sub] 254:2\n/srv /dev/sdb1 8:17\n\
+                 /var/backups /dev/sdc1 8:33\n",
+            ),
+        );
+        for (part, disk) in [
+            ("vda1", "vda"),
+            ("vda2", "vda"),
+            ("sdb1", "sdb"),
+            ("sdc1", "sdc"),
+        ] {
+            let device = format!("/dev/{part}");
+            host.script_look(
+                &["lsblk", "-s", "-n", "-r", "-o", "NAME,TYPE", &device],
+                Output::ok(format!("{part} part\n{disk} disk\n")),
+            );
+        }
     }
 
     fn script_sums(host: &mut FakeHost, carried: &str) {
@@ -2498,6 +2600,66 @@ mod tests {
         assert!(up.finish().unwrap());
         let text = up.bench.host.read(file.as_ref()).unwrap();
         assert!(text.contains("TAPECTL_BACKUP_KEEP=7\n"), "{text}");
+    }
+
+    /// #502 and the ledger's G3: what moving the backups costs is said before
+    /// the question, and under --yes, which asks none.
+    #[test]
+    fn a_moved_backup_folder_says_what_that_costs() {
+        const OLD: &str = "nothing deletes the oldest of them any more";
+        const SHARED: &str = "is on the same";
+        let moved = |to: &str, yes: bool| {
+            let mut up = Upgrade::new();
+            if yes {
+                up.bench = up.bench.yes();
+            } else {
+                up.bench.input = "\nn\nn\n".into();
+            }
+            let host = &mut up.bench.host;
+            host.with_file(
+                "/etc/default/tapectl",
+                "TAPECTL_BACKUP_DIR=/srv/copies\nTAPECTL_BACKUP_KEEP=30\n",
+            );
+            for dir in ["/srv/copies", to] {
+                host.script_service(&["setup-service", "probe-dir", dir], Output::ok(writable()));
+                host.script_service(&["db", "backup", dir], Output::ok(""));
+                host.script_service(
+                    &["setup-service", "keep-schema-copy", "38", dir],
+                    Output::ok(""),
+                );
+            }
+            up.bench.flags.backup_dir = Some(to.into());
+            // Another value changes too, so there is a question each time.
+            up.bench.flags.backup_keep = Some(7);
+            assert_eq!(up.finish().is_ok(), yes, "the second no stops it");
+            up.bench.said()
+        };
+        for yes in [false, true] {
+            let said = moved("/opt/copies", yes);
+            assert!(said.contains(OLD), "{said}");
+            assert!(said.contains("in /srv/copies"), "{said}");
+            assert!(
+                said.contains("on the same filesystem as the state folder /var/lib/tapectl"),
+                "{said}"
+            );
+            let said = moved("/data/copies", yes);
+            assert!(said.contains(OLD), "{said}");
+            assert!(
+                said.contains("on the same disk (vda) as the state"),
+                "{said}"
+            );
+            // Another disk's.
+            let said = moved("/var/backups/tapectl", yes);
+            assert!(said.contains(OLD), "{said}");
+            assert!(!said.contains(SHARED), "{said}");
+            // The host's own.
+            let said = moved("/srv/copies", yes);
+            assert!(
+                said.contains("TAPECTL_BACKUP_KEEP: \"30\" to \"7\""),
+                "{said}"
+            );
+            assert!(!said.contains(OLD) && !said.contains(SHARED), "{said}");
+        }
     }
 
     #[test]
