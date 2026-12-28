@@ -1045,8 +1045,8 @@ fn words(args: &[&str]) -> Vec<String> {
 ///   [`FakeHost::lines`]), so a test can hold a step to its exact lines.
 /// - `root`, `root_look` and `service` answer from a table the test
 ///   scripted, keyed by the argument list ([`FakeHost::script_root`],
-///   [`FakeHost::script_root_look`], [`FakeHost::script_service`]). **A call that was not scripted panics,
-///   naming the call**: a test fails loudly on a command it did not expect.
+///   [`FakeHost::script_root_look`], [`FakeHost::script_service`]). **A call
+///   that was not scripted panics, naming the call**: a test fails loudly on a command it did not expect.
 /// - `look` answers the same way from [`FakeHost::script_look`], and is
 ///   recorded too.
 /// - `service_input` and `service_terminal` exit 0 unless scripted

@@ -703,7 +703,19 @@ mod tests {
         let scratch = tmp.path().join("scratch");
         std::fs::create_dir(&scratch).unwrap();
         let probe = |binary: &str| {
-            let probe = probe_tar(binary, &scratch).unwrap();
+            // A script just written cannot be run while a child another test
+            // forked still holds it open: try again.
+            let probe = std::iter::repeat_with(|| probe_tar(binary, &scratch).unwrap())
+                .take(50)
+                .find(|probe| {
+                    let busy = matches!(probe, TarProbe::CannotRun { why }
+                        if why.contains("Text file busy"));
+                    if busy {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    !busy
+                })
+                .expect("it was busy fifty times");
             assert_eq!(
                 serde_json::from_str::<TarProbe>(&probe.to_json()).unwrap(),
                 probe

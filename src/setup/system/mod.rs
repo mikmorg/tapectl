@@ -174,6 +174,12 @@ pub trait Step {
     /// see; never [`Host::root`]) and ask the service user's side to probe
     /// (`setup-service probe-dir`), which is why it is handed `cx` to use
     /// and not only to read.
+    ///
+    /// In a dry run a step after the first may be asked while
+    /// [`Cx::service_side`] is not ready (step 1, which would put that right,
+    /// was not run). It then neither probes through the service user, whose
+    /// program refuses, nor reads [`Cx::state`] as "there is none": its lines
+    /// say that what is done already is not known until step 1 has run.
     fn state(&self, cx: &mut Cx) -> Result<StepState, StepError>;
 
     /// Do it. Called only when [`Step::state`] said there is something to
@@ -416,11 +422,11 @@ pub enum SetupError {
         steps: Vec<&'static str>,
     },
 
-    /// `/etc/default/tapectl` is not known to be absent and this account cannot read it, so
-    /// what the host was set up with is not known.
+    /// `/etc/default/tapectl` is not known to be absent and this account
+    /// cannot read it, so what the host was set up with is not known.
     #[error(
-        "{} is there, or may be, and this account cannot read it: it says which answers this host was set up \
-         with, so setup does not go on without it. It is root's, mode 0644",
+        "{} is there, or may be, and this account cannot read it: it says which answers this \
+         host was set up with, so setup does not go on without it. It is root's, mode 0644",
         file.display()
     )]
     DefaultsFileUnreadable { file: PathBuf },
@@ -613,8 +619,15 @@ fn run_these(
         if !has_first_line {
             text.insert_str(0, &first);
         }
-        if let (Err(e), true) = (hand_to_the_log(host, transcript, &text), result.is_ok()) {
-            transcript.say(&format!("warning: setup.log was not written: {e}"));
+        match hand_to_the_log(host, transcript, &text) {
+            Ok(true) => {}
+            Ok(false) => transcript.say(&format!(
+                "note: this run is not in {}: the service user, who writes it, cannot be asked yet",
+                places.setup_log().display()
+            )),
+            // A run that stopped says why it did, and that is enough.
+            Err(_) if result.is_err() => {}
+            Err(e) => transcript.say(&format!("warning: setup.log was not written: {e}")),
         }
     }
     result
@@ -1459,6 +1472,13 @@ mod tests {
                 }
             ));
             assert!(!world.step_calls().contains(&"state two".to_string()));
+            // No one could write the log, and that is said.
+            assert!(world.logged().is_empty());
+            let said = world.transcript.text();
+            assert!(
+                said.contains("is not in /var/log/tapectl/setup.log"),
+                "{said}"
+            );
         }
     }
 
