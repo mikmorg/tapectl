@@ -304,6 +304,13 @@ pub trait Host {
     /// rehearsal. Returns the exit status only.
     fn service_terminal(&mut self, args: &[&str]) -> Result<i32, HostError>;
 
+    /// Whether what [`Host::service_terminal`]'s command writes to stderr,
+    /// where the escrow secret is printed, reaches a terminal: `false` when
+    /// this process's stderr was sent to a file or a pipe (`2>&1 | tee`).
+    fn stderr_is_terminal(&self) -> bool {
+        std::io::IsTerminal::is_terminal(&std::io::stderr())
+    }
+
     /// Run `argv` as the calling account, with no sudo, to look at the host:
     /// `findmnt -T DIR`, `lsblk -s`, `systemctl is-enabled UNIT`. Returns
     /// the exit status and stdout; stderr is dropped. **Only for a command
@@ -1079,6 +1086,7 @@ pub struct FakeHost {
     tools: BTreeMap<String, PathBuf>,
     mounts: BTreeMap<PathBuf, u64>,
     closed: Vec<PathBuf>,
+    stderr_redirected: bool,
 }
 
 impl FakeHost {
@@ -1106,7 +1114,13 @@ impl FakeHost {
             tools: BTreeMap::new(),
             mounts: BTreeMap::new(),
             closed: Vec::new(),
+            stderr_redirected: false,
         }
+    }
+
+    /// Behave as a run whose stderr is a file or a pipe, not a terminal.
+    pub fn redirect_stderr(&mut self) {
+        self.stderr_redirected = true;
     }
 
     /// Behave as under `--yes`: the lines carry `sudo -n`.
@@ -1306,6 +1320,10 @@ impl FakeHost {
 impl Host for FakeHost {
     fn non_interactive(&self) -> bool {
         self.non_interactive
+    }
+
+    fn stderr_is_terminal(&self) -> bool {
+        !self.stderr_redirected
     }
 
     fn places(&self) -> &SystemPlaces {
