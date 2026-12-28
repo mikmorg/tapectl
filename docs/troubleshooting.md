@@ -391,8 +391,9 @@ check that it names the directory holding tapectl.db.
 
 tapectl found no catalog in the home it resolved. The message names that home
 and the rule that chose it: `--home`, `TAPECTL_HOME`, the directory of
-`--config`, this account's `~/.tapectl`, the home pointer `/etc/tapectl/home`, or
-the default `~/.tapectl` ([configuration.md](configuration.md#where-the-configuration-lives)).
+`--config`, this account's `~/.tapectl`, the system config `/etc/tapectl/config.toml`
+(its `[paths]` table says where the catalog is), the home pointer `/etc/tapectl/home` of a
+host an older release installed, or the default `~/.tapectl` ([configuration.md](configuration.md#where-the-configuration-lives)).
 Its last sentence says what to do:
 
 - **`… but the home holds keys (keys/) and a config.toml, so it is an archive's home
@@ -424,6 +425,11 @@ Its last sentence says what to do:
   the service user (`tapectl-op <command>`): on a host with a service user the archive
   belongs to it.
 
+- **`If this archive exists already, check [paths] in FILE and that the state folder's
+  filesystem is mounted`**: the config places the catalog in a folder that holds none. On a
+  host with a service user the usual cause is a volume not mounted after a reboot. Mount it
+  and run the command again.
+
 An account that cannot see into the home at all is told so instead
 (`cannot reach the catalog … permission denied. The home belongs to another
 account …`). `tapectl status` shows the home in use and its rule even then.
@@ -431,14 +437,14 @@ account …`). `tapectl status` shows the home in use and its rule even then.
 ### `refusing to run as root`
 
 ```text
-error: refusing to run as root: the home pointer /etc/tapectl/home names this host's tapectl home
-(/srv/archive_meta/tapectl/home), which belongs to the service user, and as root tapectl would open
+error: refusing to run as root: the system config /etc/tapectl/config.toml places this host's archive
+(/var/lib/tapectl), which belongs to the service user, and as root tapectl would open
 /root/.tapectl instead. Run it as the service user: tapectl-op <command>, e.g. `tapectl-op status`. To act on a
 home as root on purpose, name it with --home <dir> or TAPECTL_HOME.
 ```
 
-From 1.9.0, on a host with a home pointer, root is refused unless `--home` or
-`TAPECTL_HOME` names the home: as root the pointer is never read, so the command
+On a host with a system config (or, from an older release, a home pointer), root is refused
+unless `--home` or `TAPECTL_HOME` names the home: as root neither is read, so the command
 would otherwise open an archive nobody chose. Use `tapectl-op`. `host check`,
 `--help`, `--version` and `completions` still run.
 
@@ -4105,9 +4111,7 @@ one is refused and names the file
 ([install.md §4](install.md#4-the-answers-file)). `--dry-run` shows what each
 step would do, its root lines included, and changes nothing.
 
-The log of every run is `/var/log/tapectl/setup.log` (`<logs>/setup.log`).
-
-<!-- 2.6.0-check: the words of each stop below against the built setup; this section describes them and quotes none -->
+The log of every run is `/var/log/tapectl/setup.log`.
 
 **Stops you can meet.**
 
@@ -4116,7 +4120,13 @@ The log of every run is `/var/log/tapectl/setup.log` (`<logs>/setup.log`).
   `/usr/local/lib/tapectl/`, a `/etc/systemd/system/tapectl-*` unit or
   `/etc/tmpfiles.d/tapectl.conf`: the old files would shadow its own. A host
   that the shell installer of 2.5.0 or earlier set up is moved by hand, once
-  ([install.md §10](install.md#a-host-the-old-script-installed)).
+  ([install.md §10](install.md#a-host-the-old-script-installed)). Nothing was installed.
+- **The package will not upgrade.** It refuses while a tapectl job runs or a write is
+  interrupted, and a version older than the one installed. Each refusal says what to do:
+  let the job end; `tapectl-op volume resume <label>` or `volume abort <label>` for an
+  open write; run it again when the catalog was only busy. If it could not say whether a
+  write is open, or if you go back a version on purpose, it names the file to `touch` in
+  `/etc/tapectl` ([install.md §10](install.md#10-upgrading-in-place)).
 - **Before the first step: the setup refuses to run as root.** Run it as an
   operator who has `sudo`. It borrows root for one command at a time, and shows
   each.
@@ -4126,22 +4136,31 @@ The log of every run is `/var/log/tapectl/setup.log` (`<logs>/setup.log`).
   - a folder that is not an absolute path (the units run from `/`, and systemd
     ignores a relative `ReadWritePaths=`, so the nightly backup would fail
     every night);
-  - a folder that holds whitespace, a quote, `%`, `|`, `&` or a backslash;
+  - a folder that holds whitespace, a quote, `%`, `|`, `&`, a backslash or anything
+    else a shell reads, or a `.` or `..` part;
   - a backup folder inside the state folder it backs up;
   - `--tape-nice` that is not an integer from -20 to 19, or a `--tape-ionice`
-    that is not `-c CLASS` with `-n LEVEL`.
+    that is not `-c CLASS` with `-n LEVEL`;
+  - a secret key given where a public one belongs. It is not shown; treat it as seen.
 
   Fix the flag, or the key in the answers file, and run again. A folder that
   already exists under a refused name has to be moved to a clean path first.
 - **Before the first step: an answers file is refused.** A key the setup does
   not know is refused by name, and so are `mint-escrow`, `no-escrow` and
   `rehearse-serial`: consent is given on the command line only.
+- **Step 1: `/etc/tapectl/home` names an archive.** An older install's pointer names a
+  folder that holds one. The setup does not take it over: that host is moved by hand first
+  ([install.md §10](install.md#a-host-the-old-script-installed)).
+- **Step 1 under `--yes`: the sudo question.** `--yes` does not decide who may run tapectl
+  as the service user without a password: pass `--operator-sudo` or `--no-operator-sudo`.
 - **Step 2: the tar is below the writer's floor,** or was built without ACL
   support. The step names `/usr/share/doc/tapectl/build-gnu-tar.sh`, which
   builds GNU tar 1.35 into `/usr/local`; give the setup `--tar
   /usr/local/bin/tar` ([install.md](install.md#the-writers-tar)).
-- **Step 3: a folder's parent is missing. "Is its filesystem mounted?"** The
-  step makes the last component of a folder only, never a missing parent:
+- **Step 3: "Is its filesystem mounted?"** A folder's parent is missing, or a folder
+  this host already uses is gone. The
+  step makes the last component of a new folder only, never a missing parent, and never
+  makes again a folder that the config names:
   making the whole path would put the archive, or its staging, on the
   filesystem below (ADR-0012 item 199). Most often an encrypted volume is not
   yet unlocked after a reboot. Mount it and run again; or, if the folder
@@ -4149,20 +4168,29 @@ The log of every run is `/var/log/tapectl/setup.log` (`<logs>/setup.log`).
   <parent>`) and run again.
 - **Step 3: a folder exists with another owner or mode.** It is refused and
   never changed in silence. Look at what it holds, then correct its owner and
-  mode yourself (the service user's, 0700), or name another folder.
+  mode yourself, with the `chown` and `chmod` lines it prints, or name another folder.
+- **Step 3: the state folder is another one.** The setup never moves an archive. It is
+  refused when the config, or an older archive found there, says the archive is elsewhere;
+  the refusal has the lines for a move by hand.
 - **Step 5: `init` refuses the key to adopt.** tapectl 2.2.0 and later adopt
   only post-quantum keys: an escrow from a kit made before 2.2.0 is X25519 and
   cannot be adopted ([above](#is-an-x25519-recipient)). Nothing was created.
-- **Step 5 under `--yes`: no escrow decision.** With neither
-  `--escrow-public-key` nor `--mint-escrow` the step refuses before anything is
-  made: `--yes` never mints an escrow identity unless told to.
+- **Step 5: there is no key file to adopt.** `--adopt-keys-from DIR` was given and the
+  folder has no `<operator>.key`. Nothing was made: a new key would not open the tapes the
+  old one does. Step 8 says the same of a tenant's `<tenant>.key`
+  ([runbook F](keys-and-recovery.md#f-keeping-existing-keys-on-a-fresh-home)).
+- **Step 5 under `--yes`: no escrow decision.** With none of
+  `--escrow-public-key`, `--mint-escrow` and `--no-escrow` the step refuses before
+  anything is made: `--yes` never decides about the escrow identity.
 - **Step 5: the escrow secret was not confirmed.** A run that ended between
   the secret and the word `written` left a mark, and the next run asks again
-  before it goes on; `tapectl-op status` names it until then
+  before it goes on; `tapectl-op status` names it until then. If the secret was never
+  written down, answer with anything else: after five tries the setup stops and prints the
+  command that sets this archive aside, deleting nothing, so that you can start again
   ([install.md §3](install.md#3-tapectl-setup---system), step 5).
 - **Step 12: the rehearsal refuses the cartridge.** The serial typed is not
-  the chip's, or the production catalog knows the cartridge. Load the test
-  cartridge, one this catalog has never seen. `mtx` and `python3`, which the
+  the chip's, or the production catalog has used the cartridge. Load the test
+  cartridge, one this archive has never used. `mtx` and `python3`, which the
   rehearsal needs, are packages the `.deb` only recommends: `sudo apt install
   mtx python3`.
 - **After the setup: staging asks about space and nobody can answer.** When

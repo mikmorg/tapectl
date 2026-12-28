@@ -233,7 +233,7 @@ It is given an empty environment but for named variables, throwaway homes, and n
 could name the archive. On a host with a service user it runs as that user, and the drive
 poll's timer is stopped and started again by `systemctl` through sudo.
 
-**What the operators' sudo rule allows.** Step 2 of the setup asks, and after a yes writes one line,
+**What the operators' sudo rule allows.** Step 1 of the setup asks, and after a yes writes one line,
 `%tapectl-ops ALL=(tapectl) NOPASSWD: /usr/bin/tapectl`. It gives a member of that group
 **everything tapectl can do as the service user, with no password**: read every unit's file
 names, export the private keys, restore any tenant's data, erase a cartridge. The rule names one program, but that program runs a collection's
