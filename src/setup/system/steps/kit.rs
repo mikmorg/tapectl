@@ -292,9 +292,9 @@ fn kit_in(cx: &mut Cx, dir: &CheckedPath) -> Result<Option<HeirKitFacts>, StepEr
     kit_from_json(&out).map_err(|e| StepError::from(SetupError::from(e)))
 }
 
-/// Whether the kit has its sheet, which `key escrow-kit` writes last: a first
-/// kit that was not finished has none. (One that was to replace an older kit
-/// has the older sheet: [`KitRefusal::NotMade`] says not to print it.)
+/// Whether the kit has its sheet. `key escrow-kit` takes an earlier kit's away
+/// before it changes anything else and puts its own in place last, whole, so
+/// a kit that was not finished has none.
 fn has_sheet(cx: &mut Cx, dir: &CheckedPath) -> Result<bool, StepError> {
     let sheet = dir.child("--kit-out", "COVER.txt")?;
     // `probe-dir` answers for a file too: it is there, and is no folder.
