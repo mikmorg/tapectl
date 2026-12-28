@@ -35,8 +35,9 @@ pub const REHEARSALS_DIR: &str = "rehearsals";
 
 /// The tools looked for on the service user's `PATH`
 /// ([`ArchiveState::tools`]). Whether one that is missing matters is the
-/// tools step's to say.
-pub const SERVICE_TOOLS: [&str; 16] = [
+/// tools step's to say. Every tool `first-run.sh`'s step 2 looked for is here
+/// (ADR-0012 items 341 and 364).
+pub const SERVICE_TOOLS: [&str; 18] = [
     "tar",
     "gzip",
     "xz",
@@ -51,6 +52,8 @@ pub const SERVICE_TOOLS: [&str; 16] = [
     "sg_wr_mode",
     "setfacl",
     "getfacl",
+    "setfattr",
+    "getfattr",
     "lsscsi",
     "python3",
 ];
@@ -1057,5 +1060,17 @@ tenant = "family"
         std::fs::remove_file(&around.upgrade_pending).unwrap();
         std::fs::create_dir(&around.upgrade_pending).unwrap();
         assert_eq!(world.collect().upgrade_pending.as_deref(), Some(""));
+    }
+
+    /// `first-run.sh`'s step 2 list (the install research, R1), which the
+    /// package's `Depends` covers and a tarball host has only this for.
+    #[test]
+    fn every_tool_the_old_installer_checked_is_looked_for() {
+        for tool in "mt sg_read_attr sg_logs sg_raw sg_modes sg_wr_mode setfacl getfacl \
+                     setfattr getfattr gzip xz zstd python3 lsscsi tar"
+            .split_whitespace()
+        {
+            assert!(SERVICE_TOOLS.contains(&tool), "{tool}");
+        }
     }
 }
