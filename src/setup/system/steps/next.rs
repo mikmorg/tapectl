@@ -182,9 +182,18 @@ fn next_of_status(cx: &mut Cx) -> Result<Vec<String>, StepError> {
         value => value.as_u64(),
     };
     // `None`: not said, which is not none.
-    let owed = [&units["pending"], &units["staged"], &units["under_copied"]]
-        .into_iter()
-        .try_fold(0, |sum, value| Some(sum + count(value)?));
+    let owed = [
+        &units["pending"],
+        &units["staged"],
+        &units["under_copied"],
+        // Units whose floor is not known, folders that are no unit yet, and
+        // writes not finished: with one of these "none" would be a guess.
+        &units["policy_unresolvable"],
+        &units["unsynced_folders"],
+        &screen["interrupted"],
+    ]
+    .into_iter()
+    .try_fold(0, |sum, value| Some(sum + count(value)?));
     let (true, Some(owed), Some(next)) = (out.success(), owed, screen["next"].as_array()) else {
         return Ok(vec![format!(
             "What is owed could not be read (`status` exited {}). Ask it again:",
@@ -529,7 +538,14 @@ mod tests {
     fn screen(under_copied: &[&str], pending: u64, next: &[&str]) -> Output {
         Output::ok(
             serde_json::json!({
-                "units": {"pending": pending, "staged": [], "under_copied": under_copied},
+                "units": {
+                    "pending": pending,
+                    "staged": [],
+                    "under_copied": under_copied,
+                    "policy_unresolvable": [],
+                    "unsynced_folders": 0,
+                },
+                "interrupted": [],
                 "next": next,
             })
             .to_string(),
@@ -567,6 +583,24 @@ mod tests {
         let mut b = with_tapes(screen(&[], 1, &["tapectl snapshot create a"]));
         commands(&mut b);
         assert!(!b.said().contains("No tape is owed"));
+    }
+
+    #[test]
+    fn no_tape_is_owed_is_not_said_over_what_status_could_not_count() {
+        for (key, value) in [
+            ("/units/policy_unresolvable", serde_json::json!(["a"])),
+            ("/units/unsynced_folders", serde_json::json!(2)),
+            ("/interrupted", serde_json::json!(["L6-0003"])),
+        ] {
+            let mut doc: serde_json::Value =
+                serde_json::from_str(&screen(&[], 0, &[]).stdout).unwrap();
+            *doc.pointer_mut(key).unwrap() = value;
+            let mut b = with_tapes(Output::ok(doc.to_string()));
+            commands(&mut b);
+            let said = b.said();
+            assert!(!said.contains("No tape is owed"), "{key}: {said}");
+            assert!(!said.contains("could not be read"), "{key}: {said}");
+        }
     }
 
     #[test]

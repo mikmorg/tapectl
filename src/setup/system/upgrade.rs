@@ -816,10 +816,17 @@ impl Finish<'_> {
             let file = cx.places.defaults_file();
             lines.push(cx.host.install_line(&file, 0o644, "root", "root"));
         }
-        if self.systemd && !self.files.dropins.is_empty() {
+        if self.reloads() {
             lines.push(cx.host.root_line(&RELOAD));
         }
         lines
+    }
+
+    /// Whether systemd has to read its units again: a drop-in changes, or an
+    /// earlier run may have written one and stopped before it did.
+    fn reloads(&self) -> bool {
+        let written = self.record.done.iter().any(|d| d == PARTS[HOST_FILES]);
+        self.systemd && (!self.files.dropins.is_empty() || !written)
     }
 
     /// Root's lines of part 8.
@@ -940,18 +947,17 @@ impl Finish<'_> {
 
     /// Part 3: `/etc/default/tapectl` and the drop-ins.
     fn write_host_files(&mut self, cx: &mut Cx) -> Result<(), StepError> {
-        let files = std::mem::take(&mut self.files);
-        self.files.backup_dir.clone_from(&files.backup_dir);
-        if files.defaults.is_none() && files.dropins.is_empty() {
+        if self.files.defaults.is_none() && self.files.dropins.is_empty() {
             cx.say("  this host's files say what they should already");
-            return self.done_unless_dry(HOST_FILES, cx);
         }
         if cx.mode == Mode::DryRun {
-            self.files = files;
             let lines = self.file_lines(cx);
             would(cx, &lines);
             return Ok(());
         }
+        let reloads = self.reloads();
+        let files = std::mem::take(&mut self.files);
+        self.files.backup_dir.clone_from(&files.backup_dir);
         for (file, text, no_folder) in &files.dropins {
             if *no_folder {
                 cx.root_ok(&strs(&make_folder(file)), "the unit's drop-in folder")?;
@@ -962,7 +968,7 @@ impl Finish<'_> {
             let file = cx.places.defaults_file();
             cx.host.root_install(text, &file, 0o644, "root", "root")?;
         }
-        if self.systemd && !files.dropins.is_empty() {
+        if reloads {
             cx.root_ok(&RELOAD, "the units' new drop-ins")?;
         }
         self.done(HOST_FILES, cx)
@@ -1015,14 +1021,23 @@ impl Finish<'_> {
         // One of this version made by another build is made again, unasked.
         if let Some(why) = kit_differs(cx)? {
             cx.say(&format!("  the kit is made again: {why}"));
-            let kit = self.steps.iter().find(|step| step.name() == "kit");
-            kit.expect("run a moment ago").run(cx)?;
-            cx.read_state()?;
+            // By the command and not by the step, which may take a kit of
+            // this version for done.
+            let dir = cx.answers.kit_out.value.to_string();
+            let age_dir = cx.places.lib_dir().display().to_string();
+            let args = ["key", "escrow-kit", &dir, "--age-dir", &age_dir];
+            let status = shown(cx, &args)?;
+            if status != 0 {
+                return Err(StepError::CommandFailed {
+                    line: cx.host.service_line(&args),
+                    status,
+                });
+            }
             if let Some(why) = kit_differs(cx)? {
                 return Err(StepError::refused(UpgradeRefusal::KitNotThisProgram {
-                    dir: cx.answers.kit_out.value.to_string(),
+                    dir,
                     why,
-                    age_dir: cx.places.lib_dir().display().to_string(),
+                    age_dir,
                 }));
             }
         }
@@ -1143,6 +1158,10 @@ fn way_back(cx: &Cx, from: &str, schema_before: Option<i64>, again: &str) -> Vec
 fn kit_differs(cx: &mut Cx) -> Result<Option<String>, StepError> {
     let dir = cx.answers.kit_out.value.as_path().to_path_buf();
     let carried = dir.join(format!("tapectl-{}", cx.version));
+    // Not there is known; out of this account's sight is not.
+    if matches!(cx.host.stat(&carried), Ok(None)) {
+        return Ok(Some(format!("{} is not in it", carried.display())));
+    }
     let (carried, installed) = (
         carried.display().to_string(),
         cx.places.program().display().to_string(),
@@ -1241,6 +1260,14 @@ mod tests {
         "tapectl-drive-poll.timer",
     ];
     const SHA: &str = "aaaa";
+    const CARRIED: &str = "/var/cache/tapectl/heir-kit/tapectl-2.6.0";
+    const REMAKE: [&str; 5] = [
+        "key",
+        "escrow-kit",
+        "/var/cache/tapectl/heir-kit",
+        "--age-dir",
+        "/usr/lib/tapectl",
+    ];
 
     /// One of the thirteen, that only says it ran.
     struct Named {
@@ -1298,11 +1325,7 @@ mod tests {
 
     fn script_sums(host: &mut FakeHost, carried: &str) {
         host.script_look(
-            &[
-                "sha256sum",
-                "/var/cache/tapectl/heir-kit/tapectl-2.6.0",
-                "/usr/bin/tapectl",
-            ],
+            &["sha256sum", CARRIED, "/usr/bin/tapectl"],
             Output::ok(format!("{carried}  a\n{SHA}  b\n")),
         );
     }
@@ -1311,6 +1334,12 @@ mod tests {
         /// A host upgraded from 2.4.0 a moment ago, the timers stopped by
         /// the package, whose every command goes well.
         fn new() -> Upgrade {
+            Upgrade::with_kits(&[SHA])
+        }
+
+        /// [`Upgrade::new`], with the sha256 of the kit's program each time
+        /// it is compared.
+        fn with_kits(sums: &[&str]) -> Upgrade {
             let mut bench = Bench::new().typing("\ny\n");
             bench.state = found(older());
             let host = &mut bench.host;
@@ -1358,7 +1387,11 @@ mod tests {
             host.script_root(&RELOAD, Output::ok(""));
             host.script_root(&RM, Output::ok(""));
             host.script_root(&START, Output::ok(""));
-            script_sums(host, SHA);
+            for sum in sums {
+                script_sums(host, sum);
+            }
+            host.with_stat(CARRIED, FileStat::file(990, 989, 0o755));
+            host.script_service(&REMAKE, Output::ok("kit written\n"));
             host.with_file(
                 "/var/cache/tapectl/heir-kit/COVER.txt",
                 &format!("      sha256  {SHA}\n"),
@@ -1580,6 +1613,26 @@ mod tests {
             .bench
             .said()
             .contains("tapectl-op db import /var/lib/tapectl/tapectl.db.before-schema-38"));
+
+        // Stopped before systemd was told: the files match, and it is told.
+        let mut told = Upgrade::new();
+        for unit in ["audit", "backup", "drive-poll"] {
+            let file = format!("/etc/systemd/system/tapectl-{unit}.service.d/10-paths.conf");
+            let text = up.bench.host.read(file.as_ref()).unwrap();
+            told.bench.host.with_file(&file, &text);
+        }
+        record.done = vec![PARTS[NOTES].into(), PARTS[FIRST_OPEN].into()];
+        told.bench.state.upgrade_record = Some(toml::to_string(&record).unwrap());
+        told.bench.input = "y\n".into();
+        assert!(told.finish().unwrap());
+        let lines = told.lines();
+        assert!(!lines.iter().any(|line| line.contains("10-paths.conf")));
+        let reloads = |line: &&String| line.ends_with("systemctl daemon-reload");
+        assert_eq!(lines.iter().filter(reloads).count(), 1);
+        assert!(told
+            .bench
+            .said()
+            .contains("    sudo systemctl daemon-reload\n"));
 
         // A record of another mark is another upgrade's.
         record.mark = "2.3.0 2.6.0 2025-01-01T00:00:00Z".into();
@@ -1845,6 +1898,27 @@ mod tests {
         assert!(up.finish().unwrap());
         assert_eq!(*up.ran.borrow(), ["rehearsal"], "the kit is this build's");
 
+        let remade = |up: &Upgrade| {
+            let line = format!("{SERVICE} {}", REMAKE.join(" "));
+            up.lines().iter().filter(|l| **l == line).count()
+        };
+        assert_eq!(remade(&up), 0);
+
+        let mut up = Upgrade::with_kits(&["bbbb", SHA]);
+        up.kit_is_there = true;
+        assert!(up.finish().unwrap());
+        assert_eq!(remade(&up), 1);
+        assert!(up.removed_the_mark());
+
+        // Its program is not in it, and is not after it was made again.
+        let mut up = Upgrade::new();
+        up.kit_is_there = true;
+        up.bench.host.remove(CARRIED.as_ref());
+        let (part, refusal) = up.refusal();
+        assert_eq!(part, 6);
+        assert!(matches!(refusal, UpgradeRefusal::KitNotThisProgram { .. }));
+        assert_eq!(remade(&up), 1);
+
         let mut up = Upgrade::new();
         up.kit_is_there = true;
         up.bench.host.with_file(
@@ -1854,7 +1928,7 @@ mod tests {
         let (part, refusal) = up.refusal();
         assert_eq!(part, 6);
         assert!(matches!(refusal, UpgradeRefusal::KitNotThisProgram { .. }));
-        assert_eq!(*up.ran.borrow(), ["rehearsal", "kit"]);
+        assert_eq!(remade(&up), 1);
         assert!(!up.removed_the_mark());
         // Its owner is never changed (G21).
         assert!(!up.lines().iter().any(|line| line.contains("chown")));
