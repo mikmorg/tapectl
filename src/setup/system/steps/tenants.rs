@@ -25,7 +25,7 @@
 
 mod grants;
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use self::grants::{Grants, Source};
 use super::super::answers::TenantSpec;
@@ -342,6 +342,8 @@ struct Needs {
     collections: Vec<NewCollection>,
     /// Configured collections whose root the service user can no longer read.
     closed: Vec<Source>,
+    /// Configured collections whose root is not there now.
+    away: Vec<String>,
     /// What the person is told of the others.
     notes: Vec<String>,
 }
@@ -397,6 +399,18 @@ fn configured<'c>(cx: &'c Cx) -> &'c [CollectionFacts] {
         .map_or(&[], |config| &config.collections)
 }
 
+/// `root` as its parts alone, with no slash at the end: `stat` and `setfacl`
+/// follow a link that is written with one. `None` when it goes up (`..`):
+/// what it names then cannot be told from its text.
+fn plain_root(root: &ArgumentPath) -> Option<ArgumentPath> {
+    let path = root.as_path();
+    if path.components().any(|part| part == Component::ParentDir) {
+        return None;
+    }
+    let plain: PathBuf = path.components().collect();
+    ArgumentPath::new("root", &plain.to_string_lossy()).ok()
+}
+
 fn overlap(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
@@ -410,7 +424,14 @@ fn new_collections(cx: &Cx, tenants: &[NewTenant]) -> Result<Vec<NewCollection>,
     let mut new: Vec<NewCollection> = Vec::new();
     for spec in &cx.answers.collections.value {
         let collection = spec.name.to_string();
-        let root = spec.root.as_path();
+        let Some(plain) = plain_root(&spec.root) else {
+            return refuse(TenantsRefusal::RootNotFit {
+                collection,
+                root: spec.root.to_string(),
+                why: "has `..` in it".to_string(),
+            });
+        };
+        let root = plain.as_path();
         let tenant = spec
             .tenant
             .as_ref()
@@ -483,7 +504,7 @@ fn new_collections(cx: &Cx, tenants: &[NewTenant]) -> Result<Vec<NewCollection>,
         new.push(NewCollection {
             source: Source {
                 collection,
-                root: spec.root.clone(),
+                root: plain.clone(),
                 depth,
                 dotfiles: true,
             },
@@ -511,9 +532,17 @@ fn needs(cx: &mut Cx) -> Result<Needs, StepError> {
                 continue;
             }
         };
+        let Some(root) = plain_root(&root) else {
+            needs.notes.push(format!(
+                "the collection {}: its root {root} has `..` in it, so setup does not look at it",
+                has.name
+            ));
+            continue;
+        };
         match probe_dir(cx, root.as_str())? {
             DirProbe::ReadOnly(facts) | DirProbe::Writable(facts) if facts.readable => {}
             DirProbe::Missing { .. } | DirProbe::NotAFolder { .. } => {
+                needs.away.push(has.name.clone());
                 needs.notes.push(format!(
                     "the collection {}: its folder {root} is not there; is its filesystem \
                      mounted?",
@@ -558,25 +587,37 @@ fn refuse_missing_keys(cx: &mut Cx, tenants: &[NewTenant]) -> Result<(), StepErr
     Ok(())
 }
 
-/// Whether the service user may read `file`, as far as its owner and mode
-/// tell. Asked only of a file tapectl has just failed to take.
+/// Whether the service user may read `file`, as far as its owner, its group
+/// and its mode tell. Asked only of a file tapectl has just failed to take.
 fn seems_readable(cx: &mut Cx, file: &str) -> Result<bool, StepError> {
-    let argv = ["stat", "-L", "-c", "%u %a", "--", file];
+    let argv = ["stat", "-L", "-c", "%u %g %a", "--", file];
     let out = cx.host.root_look(&argv, "whose the key file is")?;
-    let mut words = out.stdout.split_whitespace();
-    let owner: Option<u32> = words.next().and_then(|uid| uid.parse().ok());
-    let mode = words
-        .next()
-        .and_then(|mode| u32::from_str_radix(mode, 8).ok());
-    let (Some(owner), Some(mode)) = (owner, mode) else {
+    let words: Vec<&str> = out.stdout.split_whitespace().collect();
+    let [uid, gid, mode] = words[..] else {
         return Ok(true);
     };
-    let service = cx.host.user(SERVICE_USER).map(|user| user.uid);
-    Ok(if service == Some(owner) {
+    let (Ok(uid), Ok(gid), Ok(mode), Some(service)) = (
+        uid.parse::<u32>(),
+        gid.parse::<u32>(),
+        u32::from_str_radix(mode, 8),
+        cx.host.user(SERVICE_USER),
+    ) else {
+        return Ok(true);
+    };
+    Ok(if uid == service.uid {
         mode & 0o400 != 0
+    } else if gid == service.gid {
+        mode & 0o040 != 0
     } else {
         mode & 0o004 != 0
     })
+}
+
+/// What a command run with `--json` says of its own failure: that is on
+/// stdout, which is captured, and not on the terminal.
+fn json_reason(stdout: &str) -> Option<String> {
+    let document: serde_json::Value = serde_json::from_str(stdout).ok()?;
+    Some(document.get("error")?.as_str()?.to_string())
 }
 
 /// Hold every key file to what `tenant add --adopt-key` takes, all of them
@@ -596,6 +637,11 @@ fn check_keys(cx: &mut Cx, tenants: &[NewTenant]) -> Result<(), StepError> {
         let tenant = new.spec.name.to_string();
         let file = key.to_string();
         if !out.success() {
+            if let Some(reason) = json_reason(&out.stdout) {
+                for line in reason.lines() {
+                    cx.say(&format!("  {line}"));
+                }
+            }
             return Err(StepError::refused(if seems_readable(cx, key.as_str())? {
                 TenantsRefusal::KeyRefused { tenant, file }
             } else {
@@ -638,8 +684,9 @@ fn examine(cx: &mut Cx, needs: &mut Needs) -> Result<Vec<Grants>, StepError> {
 }
 
 /// Say what a sync printed; exit 1 is a warning about a folder, which stops
-/// nothing.
-fn sync(cx: &mut Cx, args: &[&str]) -> Result<(), StepError> {
+/// nothing. A sync goes over every collection, and its error for one that is
+/// `away` (known before this run began) is no reason to stop either.
+fn sync(cx: &mut Cx, args: &[&str], away: &[String]) -> Result<(), StepError> {
     let out = cx.host.service(args)?;
     for line in out.stdout.lines() {
         cx.say(&format!("    {line}"));
@@ -651,6 +698,14 @@ fn sync(cx: &mut Cx, args: &[&str]) -> Result<(), StepError> {
                 "  note: the sync has warnings, above. They stop nothing; each says what to do \
                  about it",
             );
+            Ok(())
+        }
+        _ if !away.is_empty() => {
+            cx.say(&format!(
+                "  note: the sync has errors, above, as it must while the folder of {} is not \
+                 there. Once it is, `tapectl-op collection sync` goes over it again",
+                away.join(", ")
+            ));
             Ok(())
         }
         _ => Err(StepError::refused(TenantsRefusal::SyncFailed {
@@ -715,10 +770,10 @@ fn collections(cx: &mut Cx, needs: &Needs, all: &[Grants]) -> Result<(), StepErr
         ));
     }
     cx.say("  What a sync would register:");
-    sync(cx, &SYNC_DRY)?;
+    sync(cx, &SYNC_DRY, &needs.away)?;
     let question = "Register these units (each folder gets a .tapectl-unit.toml)?";
     if cx.confirm(question, true)? {
-        sync(cx, &SYNC)
+        sync(cx, &SYNC, &needs.away)
     } else {
         cx.say("  No unit was registered: `tapectl-op collection sync` does it.");
         Ok(())

@@ -52,7 +52,7 @@ fn probe(world: &mut World, path: &str, answers: &[DirProbe]) {
     for answer in answers {
         world.host.script_service(
             &["setup-service", "probe-dir", path],
-            Output::ok(&answer.to_json()),
+            Output::ok(answer.to_json()),
         );
     }
 }
@@ -314,6 +314,44 @@ fn a_sync_s_warnings_stop_nothing_and_its_errors_do() {
     }
 }
 
+/// A sync goes over every collection: one whose disk is away makes it exit
+/// 2, and that was a note before this run began.
+#[test]
+fn a_new_collection_is_not_stopped_by_another_s_missing_disk() {
+    let mut world = fresh_but(|world| {
+        for args in [&SYNC_DRY[..], &SYNC[..]] {
+            world
+                .host
+                .script_service(args, Output::exited(2, "a line\n"));
+        }
+    });
+    world.config().collections = vec![CollectionFacts {
+        name: "films".into(),
+        root: "/mnt/films".into(),
+        tenant: "op".into(),
+        unit_depth: 1,
+        no_dotfiles: false,
+    }];
+    let away = DirProbe::Missing {
+        first_missing: "/mnt/films".into(),
+    };
+    probe(&mut world, "/mnt/films", &[away]);
+    world.run(&Tenants).unwrap();
+    assert_eq!(world.changes(), ALL);
+    assert!(world
+        .said()
+        .contains("while the folder of films is not there"));
+}
+
+/// A slash at the end would make `stat` follow a link and not name it.
+#[test]
+fn a_root_with_a_slash_at_the_end_is_the_same_root() {
+    let mut world = fresh();
+    world.file(&PHOTOS.replace("my photos", "my photos/"));
+    world.run(&Tenants).unwrap();
+    assert_eq!(world.changes(), ALL);
+}
+
 // ── the key files ────────────────────────────────────────────────────────
 
 const TWO: &str = "adopt-keys-from = \"/srv/adopt\"\n[[tenant]]\nname = \"family\"\n\
@@ -345,7 +383,7 @@ fn check_args<'a>(name: &'a str, key: &'a str) -> [&'a str; 7] {
 fn takes(world: &mut World, name: &str, key: &str, public: &str) {
     world.host.script_service(
         &check_args(name, key),
-        Output::ok(&format!("{{\"public_key\": \"{public}\"}}")),
+        Output::ok(format!("{{\"public_key\": \"{public}\"}}")),
     );
 }
 
@@ -424,16 +462,22 @@ fn a_private_folder_is_refused_with_the_lines_that_hand_the_key_over() {
 
 #[test]
 fn an_unreadable_key_and_a_wrong_one_are_told_apart() {
-    let stat = ["stat", "-L", "-c", "%u %a", "--", WORK_KEY];
-    for (owner, unreadable) in [("1000 600", true), ("990 600", false)] {
+    let stat = ["stat", "-L", "-c", "%u %g %a", "--", WORK_KEY];
+    for (owner, unreadable) in [
+        ("1000 1000 600", true),
+        ("0 990 600", true),
+        ("0 990 640", false),
+        ("990 990 600", false),
+    ] {
         let mut world = adopting();
         takes(&mut world, "family", FAMILY_KEY, "age1pq1family");
+        world.host.script_service(
+            &check_args("work", WORK_KEY),
+            Output::exited(2, "{\"error\": \"no age key in it\", \"exit_code\": 2}\n"),
+        );
         world
             .host
-            .script_service(&check_args("work", WORK_KEY), Output::exited(2, ""));
-        world
-            .host
-            .script_root_look(&stat, Output::ok(&format!("{owner}\n")));
+            .script_root_look(&stat, Output::ok(format!("{owner}\n")));
         let err = world.run(&Tenants).unwrap_err();
         let right = match err.refusal() {
             Some(TenantsRefusal::KeyUnreadable { tenant, .. }) => unreadable && tenant == "work",
@@ -441,6 +485,8 @@ fn an_unreadable_key_and_a_wrong_one_are_told_apart() {
             _ => false,
         };
         assert!(right, "{err}");
+        // Under --json the reason is on stdout, which no one else shows.
+        assert!(world.said().contains("  no age key in it\n"));
         assert!(!world.commands().iter().any(|c| c.starts_with("tenant add")));
     }
     assert_eq!(SERVICE_UID, 990);
@@ -481,7 +527,10 @@ fn collection(name: &str, root: &str, more: &str) -> String {
 #[test]
 fn what_cannot_be_a_collection_is_refused_before_any_right_is_given() {
     type Is = fn(&TenantsRefusal) -> bool;
-    let cases: [(String, Is); 6] = [
+    let cases: [(String, Is); 7] = [
+        (collection("a", "/srv/..", ""), |r| {
+            matches!(r, TenantsRefusal::RootNotFit { .. })
+        }),
         (collection("a", "/srv/a", "tenant = \"nobody\"\n"), |r| {
             matches!(r, TenantsRefusal::UnknownTenant { .. })
         }),
