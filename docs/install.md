@@ -284,7 +284,11 @@ It also names what an older install left behind, and asks about each by itself:
 - the pointer `/etc/tapectl/home`, which 2.6.0 does not need: it is removed after
   a yes when the folder it names holds no archive. When that folder **does** hold
   one, the step stops: that host is moved first (§10, "A host the old script
-  installed");
+  installed"). When the folder is **not there**, or the pointer cannot be read as
+  the path of a folder, the step says so, and Enter and `--yes` leave the pointer:
+  the folder's filesystem may only be unmounted. Mount it and run again. When you
+  know that the old home is gone, type `y`, or remove the pointer later with
+  `sudo rm /etc/tapectl/home`;
 - an older sudoers rule, `/etc/sudoers.d/tapectl-operator`: removed after a yes.
   Under `--yes` it is removed only when it says nothing but the rule the old
   script wrote.

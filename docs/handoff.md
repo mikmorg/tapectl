@@ -279,9 +279,10 @@ tmux new -s tapectl
 
    - **step 1** first deals with what the older installs left, each by itself. It shows the
      `chown` and `chmod` that give the root-owned `/etc/tapectl` to the service user: Enter.
-     It offers to remove the pointer `/etc/tapectl/home`: Enter. If it says that the pointer
-     names a folder with an archive in it, stop: something was left in the state folder, and 3
-     above moves it aside. Then it asks "Let them?": whether the operators may run tapectl as
+     It says that the folder the pointer `/etc/tapectl/home` names is not there (that home was
+     deleted on 2026-12-26), and offers to remove the pointer: type `y`, Enter is **no** here.
+     If it says instead that the pointer names a folder with an archive in it, stop: something
+     was left in the state folder, and 3 above moves it aside. Then it asks "Let them?": whether the operators may run tapectl as
      the service user without a password. `home2.toml` does not answer that one, and Enter is
      **no**: type `y`, because the verify that follows a days-long write must not wait at a
      password prompt. "Do this, as root?" then adds your login to `tapectl-ops` and installs
@@ -346,7 +347,7 @@ tmux new -s tapectl
    tapectl-op location list                 # home2-rack and offsite
    tapectl-op config get post_warning_bytes # "99008M"
    tapectl status                           # as a member of tapectl-ops, without sudo
-   sudo ls /etc/tapectl/home /etc/sudoers.d/tapectl-operator   # both gone: step 1 removed them
+   sudo ls /etc/tapectl/home /etc/sudoers.d/tapectl-operator   # both gone, after your two `y`s in step 1
    ```
 
 7. **Register keepsake.** The setup made the tenants and not the collection, and a
