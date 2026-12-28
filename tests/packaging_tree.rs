@@ -298,7 +298,7 @@ fn the_control_fields_are_the_plans_and_the_compression_is_xz() {
     assert_eq!(
         field("Depends"),
         "tar, mt-st, sg3-utils, acl, attr, gzip, xz-utils, zstd, lsscsi, sudo | sudo-rs, \
-         systemd, util-linux"
+         systemd, util-linux, passwd"
     );
     assert_eq!(field("Recommends"), "mtx, python3");
     assert_eq!(

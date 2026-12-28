@@ -3,7 +3,7 @@ Version: @VERSION@
 Architecture: amd64
 Maintainer: The tapectl project <tapectl@noreply.invalid>
 Installed-Size: @INSTALLED_SIZE@
-Depends: tar, mt-st, sg3-utils, acl, attr, gzip, xz-utils, zstd, lsscsi, sudo | sudo-rs, systemd, util-linux
+Depends: tar, mt-st, sg3-utils, acl, attr, gzip, xz-utils, zstd, lsscsi, sudo | sudo-rs, systemd, util-linux, passwd
 Recommends: mtx, python3
 Section: admin
 Priority: optional
