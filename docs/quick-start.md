@@ -176,6 +176,8 @@ verify it with: tapectl config check
   escrow:   age1pq1r6mm0yx9…
             FINGERPRINT <64 hexadecimal digits>
             (the SECRET was printed above, once: copy it onto paper now, check it with `age-keygen -y | sha256sum`, typing the secret without the spaces, then Enter and Ctrl-D, and keep it in two places; ADR-0005)
+  Is the escrow secret on paper, and the paper read back against the screen? (type: written): written
+  Now clear the secret from this terminal and its scrollback (in tmux: tmux clear-history).
 
 5. Locations: the places cartridges are kept
   two places, so one copy survives what happens to the other (a fire, a flood, a burglary)
@@ -212,6 +214,7 @@ collection "photos": 2 created; 0 refused · 0 moved, 0 reactivated, 0 missing �
 8. Check: `tapectl config check`
 config: valid
 home: ~/.tapectl (~/.tapectl, the default: nothing named another home)
+layout: one folder (mode 0700)
 tar: tar (GNU tar) 1.35 at '/usr/bin/tar' (meets the writer's floor, GNU tar 1.35 with ACL support)
 staging: '/srv/staging' exists and is writable
 …
@@ -271,20 +274,26 @@ Do not run setup under `script` or `tee`, which would write the secret into a fi
 and clear a `tmux` or `screen` scrollback once the paper is checked
 ([the escrow recipient](keys-and-recovery.md#the-escrow-recipient) says how).
 
-**Setup waits for the paper (2.6.0).** After the box it goes no further until you type
-the word `written`: copy the secret, check the copy, and only then type it. Before it
+**Setup waits for the paper (2.6.0).** After the box it asks "Is the escrow secret on
+paper, and the paper read back against the screen?" and goes no further until you type
+the word `written`: copy the secret, check the copy, and only then type it. It mints no
+secret while its error output goes to a file or a pipe. Under `--yes` nobody is asked and
+nothing waits, so copy the secret at once. Before it
 shows the secret, setup leaves a mark in the home, `escrow-not-confirmed`, and removes
 it when you have typed the word. If the run ended in between (a closed terminal, a
 Ctrl-C), the next `tapectl setup` asks again before it does anything else, and
-`tapectl status` says that the escrow secret is not yet confirmed.
+`tapectl status` says `escrow: no one has said that its secret is on paper: tapectl setup
+asks`.
 
-<!-- 2.6.0-check: the prompt's words and how often it asks, what `setup` and `status` print for a run that ended before the word, and the transcript above (recorded with 2.5.0) taken again with the wait in it -->
-
-If the box scrolled away before you copied it, nothing can show it again. No tape
-has been written yet, so start over: remove the new home (`~/.tapectl`), delete the
-`.tapectl-unit.toml` file setup's sync wrote in each unit folder of your collection
+**If the secret was never written down**, nothing can show it again. No tape has been
+written yet, so start over. Answer the question with anything else: after five tries setup
+stops and prints one command that moves the catalog, the keys and the mark into a folder
+`set-aside-<time>` inside the home. It deletes nothing. Run it, then delete the
+`.tapectl-unit.toml` file that setup's sync wrote in each unit folder of your collection,
+if it got that far
 (each names the old home's tenant, and `collection sync` refuses a unit whose file names
-a tenant the new home does not have), and run `tapectl setup` again.
+a tenant the new home does not have), and run `tapectl setup` again. On a home whose secret
+you already confirmed, move `tapectl.db*` and `keys/` aside the same way.
 
 Then write the Heir Kit, the papers that let someone else find and read your tapes,
 and keep it with the secret. It carries age v1.3.2, which the tapes need: the kit
@@ -362,25 +371,26 @@ give them for your drive.
 year of an archive (writes, restores, a catalog rebuild) on a test cartridge, with the
 exact build you installed, in throwaway homes that never touch your catalog. It erases
 that cartridge: it asks you to type the medium serial, checks it against the cartridge's
-chip, and refuses a cartridge your catalog knows.
+chip, and refuses a cartridge this archive has used.
 
-The suite it runs is not in the bare program. It is in the release's tarball,
-`tapectl-<X.Y.Z>-x86_64-linux.tar.gz`: download it with its `.sha256`, check it
-(`sha256sum -c tapectl-<X.Y.Z>-x86_64-linux.tar.gz.sha256`), unpack it anywhere, and
-name the suite's folder in it with `--suite`. Without a suite `rehearse` says where it
-comes from. Load a cartridge you can spare, one you have never written with this home,
-and run:
+The suite it runs is not in the bare program. It is in the release's tarball: download
+it with its `.sha256`, check it, unpack it anywhere, and name the suite's folder in it
+with `--suite`. The tarball carries the `age` it needs beside the suite. It also needs
+`mtx`, `python3`, `lsscsi` and `sg3-utils`, and says so when one is missing. Load a
+cartridge you can spare, one you have never written with this home, and run:
 
 ```bash
-tapectl rehearse --device /dev/tape/by-id/<drive>-nst --suite /path/to/the/suite
+sha256sum -c tapectl-<X.Y.Z>-x86_64-linux.tar.gz.sha256
+tar -xzf tapectl-<X.Y.Z>-x86_64-linux.tar.gz
+tapectl rehearse --device /dev/tape/by-id/<drive>-nst \
+    --suite "$PWD/tapectl-<X.Y.Z>-x86_64-linux/root/usr/lib/tapectl/rehearsal"
 ```
 
-A green run is recorded in the home, for that build. Until there is one, `tapectl
-status` says that this build has no green rehearsal on this host. In a single-user home
-that line is advice: nothing waits for it. A host with a service user rehearses every
-build before it writes a production tape ([Installing tapectl](install.md)).
-
-<!-- 2.6.0-check: the suite's folder inside the unpacked tarball (what `--suite` is given), and where a single-user home's throwaway homes go without `--work` -->
+The throwaway homes are made in `~/.cache/tapectl/rehearsal`, or under `--work DIR`, and
+removed after a green run. A green run is recorded in the home, for that build. In a
+single-user home the rehearsal is yours to do or not: `tapectl status` does not ask for it.
+A host with a service user rehearses every build before it writes a production tape
+([Installing tapectl](install.md)).
 
 **Optional, with a spare cartridge: the drive's profile.** `scripts/lto-profile.sh` in the tapectl
 repository measures your drive and gives its profile. It erases that cartridge and
