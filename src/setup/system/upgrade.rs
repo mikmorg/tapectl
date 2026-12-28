@@ -7,9 +7,10 @@
 //! The package's `preinst` leaves the mark, one line: the version upgraded
 //! from, the one upgraded to, the time. While it is there no scheduled job
 //! runs. The finish has nine parts ([`PARTS`]), shown and numbered as steps
-//! are; what each did is kept in `<state>/upgrade-<version>` ([`Record`]), so
-//! a run that stopped is gone on with by running setup again. A record counts
-//! only for the mark it was begun under.
+//! are; what each did is kept in `<state>/upgrade-<version>` ([`Record`],
+//! written by the service user: [`RECORD_ARGS`]), so a run that stopped is
+//! gone on with by running setup again. A record counts only for the mark it
+//! was begun under.
 //!
 //! Everything that could refuse (a value, a changed backup folder) is asked
 //! before the first change, and every root line is shown before one yes.
@@ -19,6 +20,10 @@
 //! keep it there (the ledger's G15): the record says "no rehearsal", and
 //! `status` says it is owed.
 //!
+//! The way back is printed at the end, and also where this release's config
+//! rules or its change of the catalog's schema stop the run: there it is one
+//! of the two things to do.
+//!
 //! **A run that finishes an upgrade ends there.** The thirteen steps are the
 //! next run's; the last line says so.
 
@@ -26,18 +31,20 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::answers::{defaults_value, AnswersError, Source};
+use super::answers::{defaults_value, recorded_answers, AnswersError, Source};
 use super::host::{display_line, Host};
 use super::host_files::{defaults_with, unit_dropin, Change, PollPriority};
-use super::places::{SystemPlaces, Unit, SERVICE_GROUP, SERVICE_USER};
-use super::service::DirProbe;
-use super::state::{upgrade_record_file, CatalogState, ConfigState};
-use super::steps::check::{config_check, db_fsck, shown};
+use super::places::{SystemPlaces, Unit};
+use super::service::{kept_schema_copy_file, DirProbe};
+use super::state::{
+    schema_copy_file, upgrade_record_file, ArchiveState, CatalogState, ConfigState,
+};
+use super::steps::check::{config_check, db_fsck, shown, CheckRefusal};
 use super::steps::next::setup_again;
 use super::steps::timers::{survey, TimerState};
 use super::transcript::Transcript;
 use super::values::TapePriority;
-use super::{Cx, ServiceSide, SetupError, Step, StepError, StepState};
+use super::{Cx, ServiceSide, SetupError, Step, StepError, StepState, STATE_ARGS};
 use crate::config::{PathsConfig, TapectlPaths};
 use crate::error::EXIT_CATALOG_BUSY;
 use crate::setup::Mode;
@@ -53,6 +60,21 @@ pub const PARTS: [&str; 9] = [
     "upgrade-backup",
     "upgrade-timers",
     "upgrade-way-back",
+];
+
+/// The service user's command that writes its stdin as the record
+/// ([`super::service::upgrade_record_write`]).
+pub const RECORD_ARGS: [&str; 2] = ["setup-service", "upgrade-record"];
+
+/// The service user's command that puts the catalog's copy from before the
+/// schema change into the backup folder too; the schema and the folder follow
+/// ([`super::service::keep_schema_copy`]).
+pub const KEEP_COPY_ARGS: [&str; 2] = ["setup-service", "keep-schema-copy"];
+
+/// The 2.x releases before this one. A release whose notes are not on the
+/// host is named by this list: the folder alone cannot say what it lacks.
+const RELEASES: [&str; 7] = [
+    "2.0.0", "2.1.0", "2.1.1", "2.2.0", "2.3.0", "2.4.0", "2.5.0",
 ];
 
 const NOTES: usize = 0;
@@ -128,17 +150,16 @@ pub enum UpgradeRefusal {
         copy: String,
     },
 
-    /// This release's notes are not on the host, and no one is asked.
+    /// The notes of a release in between are not on the host, and no one is
+    /// asked.
     #[error(
-        "the notes of {version} are not at {}. Read them on the release page, then run this \
-         without --yes and say so",
-        file.display()
+        "these release notes are not on this host: {}. Read them on the release page, then run \
+         this without --yes and say so",
+        joined(files)
     )]
     NotesMissing {
-        /// The release.
-        version: String,
         /// Where the package has them.
-        file: PathBuf,
+        files: Vec<PathBuf>,
     },
 
     /// The person wants to do what the notes ask first.
@@ -170,6 +191,18 @@ pub enum UpgradeRefusal {
         dir: String,
     },
 
+    /// The new program could not change the catalog's schema.
+    #[error(
+        "this program could not change the catalog from schema {schema} to {latest}, and left it \
+         as it was (why is above). Put that right, or go back as the lines above say"
+    )]
+    NotMigrated {
+        /// The schema the catalog has.
+        schema: i64,
+        /// This program's.
+        latest: i64,
+    },
+
     /// The first open did not leave this release's schema.
     #[error(
         "the catalog does not have this release's schema after its first open ({found}). Run \
@@ -194,6 +227,46 @@ pub enum UpgradeRefusal {
         age_dir: String,
     },
 
+    /// The record of what is done was not written.
+    #[error(
+        "{} was not written (exit status {status}; why is above), so the next run would not know \
+         what this one did",
+        file.display()
+    )]
+    RecordNotWritten {
+        /// The record.
+        file: PathBuf,
+        /// The exit status.
+        status: i32,
+    },
+
+    /// The copy from before the schema change did not get to the backup
+    /// folder.
+    #[error(
+        "the catalog's copy from before the upgrade, {}, was not copied into {dir} (exit status \
+         {status}; why is above). See that the folder is there, is the service user's and has \
+         room",
+        copy.display()
+    )]
+    CopyNotKept {
+        /// The copy beside the catalog.
+        copy: PathBuf,
+        /// The backup folder.
+        dir: String,
+        /// The exit status.
+        status: i32,
+    },
+
+    /// Another command held the catalog, so nothing was backed up.
+    #[error(
+        "no copy of the catalog was written into {dir}: another tapectl command holds the \
+         catalog. Wait for that command to end"
+    )]
+    BackupBusy {
+        /// The backup folder.
+        dir: String,
+    },
+
     /// The catalog's backup failed.
     #[error("the catalog's backup into {dir} failed (exit status {status}; why is above)")]
     BackupFailed {
@@ -202,6 +275,11 @@ pub enum UpgradeRefusal {
         /// The exit status.
         status: i32,
     },
+}
+
+fn joined(files: &[PathBuf]) -> String {
+    let files: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
+    files.join(", ")
 }
 
 /// A release's version, `X.Y.Z`; what a package adds after it is left out.
@@ -242,6 +320,12 @@ impl Mark {
         }
     }
 
+    /// The version to go back to, when there is one to name.
+    fn way_back_to(&self) -> Option<String> {
+        let from = self.from.filter(|_| !self.is_a_way_back())?;
+        Some(spelled(from))
+    }
+
     /// Whether the older version was put back.
     fn is_a_way_back(&self) -> bool {
         matches!((self.from, self.to), (Some(from), Some(to)) if from > to)
@@ -261,10 +345,22 @@ struct Record {
     schema_before: Option<i64>,
     /// "no rehearsal", or when it passed and on what.
     rehearsal: Option<String>,
+    /// Where the copy from before the schema change is a second time: the
+    /// backup folder.
+    kept_copy: Option<String>,
     /// Whether a catalog copy was written.
     backup: Option<String>,
     /// When everything but the mark's removal was done, UTC.
     finished: Option<String>,
+}
+
+impl Record {
+    /// The record `text`, when it was begun under `mark`.
+    fn of(text: Option<&str>, mark: &str) -> Option<Record> {
+        toml::from_str::<Record>(text?)
+            .ok()
+            .filter(|record| record.mark == mark.trim())
+    }
 }
 
 /// Finish the upgrade this host is in the middle of. `true`: there was one,
@@ -273,6 +369,12 @@ pub(super) fn finish(steps: &[Box<dyn Step>], cx: &mut Cx) -> Result<bool, Setup
     // Not ready: the mark is not known, and step 1 comes first. No later
     // step starts a job while the mark is there.
     if cx.service_side != ServiceSide::Ready {
+        if !matches!(cx.host.stat(&cx.places.upgrade_pending()), Ok(None)) {
+            cx.say(
+                "note: whether an upgrade is to be finished here is not known until step 1 has \
+                 run. If one is, that comes before the other steps",
+            );
+        }
         return Ok(false);
     }
     let Some(text) = cx.state.upgrade_pending.clone() else {
@@ -315,16 +417,10 @@ pub(super) fn finish(steps: &[Box<dyn Step>], cx: &mut Cx) -> Result<bool, Setup
         cx.say("The escrow secret first: it is not confirmed as written down.");
         run_step(steps, "keys", cx).map_err(|e| stopped(NOTES, e))?;
     }
-    let record = cx
-        .state
-        .upgrade_record
-        .as_deref()
-        .and_then(|text| toml::from_str::<Record>(text).ok())
-        .filter(|record| record.mark == text.trim())
-        .unwrap_or_else(|| Record {
-            mark: text.trim().to_string(),
-            ..Record::default()
-        });
+    let record = Record::of(cx.state.upgrade_record.as_deref(), &text).unwrap_or_else(|| Record {
+        mark: text.trim().to_string(),
+        ..Record::default()
+    });
     Finish {
         steps,
         mark,
@@ -339,21 +435,21 @@ pub(super) fn finish(steps: &[Box<dyn Step>], cx: &mut Cx) -> Result<bool, Setup
 
 /// Said when a run stops before its first step and an upgrade is not
 /// finished: a config key or an answer this release refuses is what its
-/// notes are about. Looks only.
+/// notes are about, and with a config it refuses the way back is printed.
+/// Changes nothing.
 pub(super) fn name_the_notes(
-    host: &dyn Host,
+    host: &mut dyn Host,
     places: &SystemPlaces,
     transcript: &Transcript,
     running: &str,
     error: &SetupError,
 ) {
-    let of_a_release = match error {
-        SetupError::ConfigDoesNotLoad { .. } => true,
-        SetupError::Answers(AnswersError::RecordedAnswersNotGiven { .. }) => false,
-        SetupError::Answers(_) => true,
-        _ => false,
-    };
-    if !of_a_release || !matches!(host.stat(&places.upgrade_pending()), Ok(Some(_))) {
+    let config_refused = matches!(error, SetupError::ConfigDoesNotLoad { .. });
+    let answer_refused = matches!(error, SetupError::Answers(e)
+        if !matches!(e, AnswersError::RecordedAnswersNotGiven { .. }));
+    if !(config_refused || answer_refused)
+        || !matches!(host.stat(&places.upgrade_pending()), Ok(Some(_)))
+    {
         return;
     }
     transcript.say(&format!(
@@ -361,6 +457,37 @@ pub(super) fn name_the_notes(
          notes, under \"Upgrading\": {}",
         notes_file(places, running).display()
     ));
+    if !config_refused {
+        return;
+    }
+    // The document says what there is to go back to, whatever the config is.
+    let Some(state) = look_again(host) else {
+        return;
+    };
+    let text = state.upgrade_pending.clone().unwrap_or_default();
+    let mark = Mark::read(&text);
+    let Some(from) = mark.way_back_to() else {
+        return;
+    };
+    let dir = state.paths.as_ref().and_then(|paths| paths.state.clone());
+    let dir = dir.unwrap_or_else(|| places.default_state_dir());
+    let record = Record::of(state.upgrade_record.as_deref(), &text).unwrap_or_default();
+    let mut again = vec!["tapectl".to_string(), "setup".into(), "--system".into()];
+    let defaults = host.read(&places.defaults_file());
+    if let Some(file) = defaults.as_deref().and_then(recorded_answers) {
+        again.extend(["--answers".to_string(), file]);
+    }
+    let change = SchemaChange::of(&mark, &record, Some(&state), &dir);
+    for line in way_back(host, places, &from, &change, &display_line(&again)) {
+        transcript.say(&line);
+    }
+}
+
+/// The service user's document once more, a config that does not load
+/// included; `None` when it cannot be had.
+fn look_again(host: &mut dyn Host) -> Option<ArchiveState> {
+    let out = host.service(&STATE_ARGS).ok().filter(|out| out.success())?;
+    ArchiveState::from_json(&out.stdout).ok()
 }
 
 fn notes_file(places: &SystemPlaces, version: &str) -> PathBuf {
@@ -404,7 +531,7 @@ fn an_archive(cx: &mut Cx) -> Result<bool, StepError> {
             }))
         }
         CatalogState::Newer { schema, latest } => {
-            let copy = display_line(&[copy_of(&state, latest)]);
+            let copy = shown_path(&schema_copy_file(&state, latest));
             return Err(StepError::refused(UpgradeRefusal::CatalogNewer {
                 schema,
                 latest,
@@ -438,12 +565,10 @@ fn an_archive(cx: &mut Cx) -> Result<bool, StepError> {
     Ok(false)
 }
 
-fn copy_of(state: &Path, schema: i64) -> String {
-    let name = format!("{COPY}{schema}");
-    state.join(name).display().to_string()
+/// A path as a shell takes it.
+fn shown_path(path: &Path) -> String {
+    display_line(&[path.display().to_string()])
 }
-
-const COPY: &str = "tapectl.db.before-schema-";
 
 /// Run the step called `name` as the driver would.
 fn run_step(steps: &[Box<dyn Step>], name: &str, cx: &mut Cx) -> Result<(), StepError> {
@@ -614,12 +739,63 @@ fn host_files(cx: &mut Cx) -> Result<Files, StepError> {
     })
 }
 
-/// A copy of the catalog from before a schema change.
+/// What the new program did to the catalog's schema, as far as going back
+/// needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Copy {
-    schema: i64,
-    /// When it was written, in seconds since 1970.
-    at: i64,
+enum SchemaChange {
+    /// Nothing.
+    None,
+    /// It changed it, or may have.
+    Changed {
+        /// The copy from before, where one is.
+        copy: Option<PathBuf>,
+        /// Whether it is known that it did.
+        known: bool,
+    },
+}
+
+/// The schema before the upgrade: what the record says, else that of the
+/// oldest copy written since the mark, which is this upgrade's though another
+/// command than this run's was the first to open the catalog.
+fn schema_before(mark: &Mark, record: &Record, state: &ArchiveState) -> Option<i64> {
+    let since = |at: i64| {
+        let copies = state.schema_copies.iter();
+        copies
+            .filter(|copy| copy.written_at >= at)
+            .map(|copy| copy.schema)
+            .min()
+    };
+    let by_a_copy = || mark.at.filter(|_| !mark.is_a_way_back()).and_then(since);
+    record.schema_before.or_else(by_a_copy)
+}
+
+impl SchemaChange {
+    /// From the archive as it is now; `None`: it could not be looked at.
+    fn of(mark: &Mark, record: &Record, state: Option<&ArchiveState>, dir: &Path) -> SchemaChange {
+        let before = match state {
+            Some(state) => schema_before(mark, record, state),
+            None => record.schema_before,
+        };
+        let now = state.and_then(|state| match state.catalog {
+            CatalogState::Current { schema }
+            | CatalogState::Older { schema, .. }
+            | CatalogState::Newer { schema, .. } => Some(schema),
+            CatalogState::Absent | CatalogState::Unreadable { .. } => None,
+        });
+        match (before, now) {
+            (None, Some(_)) => SchemaChange::None,
+            (Some(before), Some(now)) if before == now => SchemaChange::None,
+            (before, now) => SchemaChange::Changed {
+                copy: before.and_then(|before| {
+                    let there = |copy: &super::state::SchemaCopy| copy.schema == before;
+                    let beside = state.is_none_or(|s| s.schema_copies.iter().any(there));
+                    let kept = record.kept_copy.clone().map(PathBuf::from);
+                    beside.then(|| schema_copy_file(dir, before)).or(kept)
+                }),
+                known: before.is_some() && now.is_some(),
+            },
+        }
+    }
 }
 
 struct Finish<'s> {
@@ -695,9 +871,13 @@ impl Finish<'_> {
 
     fn save(&self, cx: &mut Cx) -> Result<(), StepError> {
         let text = toml::to_string(&self.record).expect("strings and a number are TOML");
-        let file = self.record_file(cx);
-        cx.host
-            .root_install(&text, &file, 0o600, SERVICE_USER, SERVICE_GROUP)?;
+        let out = cx.host.service_input(&RECORD_ARGS, &text)?;
+        if !out.success() {
+            return Err(StepError::refused(UpgradeRefusal::RecordNotWritten {
+                file: self.record_file(cx),
+                status: out.status,
+            }));
+        }
         Ok(())
     }
 
@@ -713,62 +893,74 @@ impl Finish<'_> {
         let mut between: Vec<Version> = listed
             .lines()
             .filter_map(|name| version(name.trim().strip_suffix(".md")?))
+            .chain(RELEASES.into_iter().filter_map(version))
+            .chain(to)
             .filter(|v| match self.mark.from {
                 Some(from) => *v > from && Some(*v) <= to,
                 None => Some(*v) == to,
             })
             .collect();
         between.sort();
+        between.dedup();
         if self.mark.from.is_none() {
             cx.say(&format!(
                 "  the version before is not known: read the notes of each release after yours, \
                  in {dir}"
             ));
         }
-        if cx.mode == Mode::DryRun {
-            let names: Vec<String> = between.iter().map(|v| spelled(*v)).collect();
-            would(
-                cx,
-                &[format!("show the upgrading notes of {}", names.join(", "))],
-            );
-            return Ok(());
-        }
-        for release in &between {
-            let name = spelled(*release);
+        let mut missing = Vec::new();
+        for release in between {
+            let name = spelled(release);
             let file = notes_file(&cx.places, &name);
-            match cx.host.read(&file).as_deref().map(upgrading_section) {
-                Some(Some(section)) => {
+            let Some(text) = cx.host.read(&file) else {
+                cx.say(&format!(
+                    "  the notes of {name} are not at {}: read them on the release page",
+                    file.display()
+                ));
+                missing.push(file);
+                continue;
+            };
+            if cx.mode == Mode::DryRun {
+                would(
+                    cx,
+                    &[format!(
+                        "show the upgrading notes of {name} ({})",
+                        file.display()
+                    )],
+                );
+                continue;
+            }
+            match upgrading_section(&text) {
+                Some(section) => {
                     cx.say(&format!("  upgrading to {name} ({}):", file.display()));
                     for line in section {
                         cx.say(&format!("    {line}"));
                     }
                 }
-                _ => cx.say(&format!(
+                None => cx.say(&format!(
                     "  {name}: its notes have no part about upgrading. Read them whole: {}",
                     file.display()
                 )),
             }
         }
-        if between.last().copied() != to {
-            let version = cx.version.clone();
-            let file = notes_file(&cx.places, &version);
-            if cx.mode == Mode::Yes {
+        match (cx.mode, missing.is_empty()) {
+            (Mode::DryRun, _) => return Ok(()),
+            (Mode::Yes, true) => cx.say("  --yes goes on. Do what they ask of you"),
+            (Mode::Yes, false) => {
                 return Err(StepError::refused(UpgradeRefusal::NotesMissing {
-                    version,
-                    file,
-                }));
+                    files: missing,
+                }))
             }
-            cx.say(&format!(
-                "  the notes of {version} are not at {}: read them on the release page",
-                file.display()
-            ));
-            if !cx.confirm("Have you read them, and done what they ask?", false)? {
-                return Err(StepError::refused(UpgradeRefusal::NotesFirst));
+            (Mode::Ask, true) => {
+                if !cx.confirm("Is what they ask of you done? Enter goes on", true)? {
+                    return Err(StepError::refused(UpgradeRefusal::NotesFirst));
+                }
             }
-        } else if cx.mode == Mode::Yes {
-            cx.say("  --yes goes on. Do what they ask of you");
-        } else if !cx.confirm("Is what they ask of you done? Enter goes on", true)? {
-            return Err(StepError::refused(UpgradeRefusal::NotesFirst));
+            (Mode::Ask, false) => {
+                if !cx.confirm("Have you read them all, and done what they ask?", false)? {
+                    return Err(StepError::refused(UpgradeRefusal::NotesFirst));
+                }
+            }
         }
         Ok(())
     }
@@ -786,15 +978,11 @@ impl Finish<'_> {
         if cx.mode == Mode::DryRun {
             return Ok(());
         }
-        let mut lines =
-            vec![cx
-                .host
-                .install_line(&self.record_file(cx), 0o600, SERVICE_USER, SERVICE_GROUP)];
-        lines.extend(self.file_lines(cx));
+        let mut lines = self.file_lines(cx);
         lines.extend(self.last_lines(cx));
         cx.say(
-            "Root is needed for these. The first is the record of what is done, written after \
-             each part; the last ones come only when the rest went well:",
+            "Root is needed for these. The mark's removal and what is after it come only when the \
+             rest went well:",
         );
         if !cx.consent(&lines, "Go on?")? {
             return Err(StepError::Declined {
@@ -865,21 +1053,46 @@ impl Finish<'_> {
                 lines.push(format!(
                     "which changes the catalog's schema from {schema} to {latest}, after a copy: \
                      {}",
-                    copy_of(&state_dir(cx), *schema)
+                    schema_copy_file(&state_dir(cx), *schema).display()
                 ));
             }
             would(cx, &lines);
             return Ok(());
         }
-        if let Err(e) = config_check(cx) {
-            cx.say(&format!(
+        let Err(e) = self.open(cx) else {
+            return self.done(FIRST_OPEN, cx);
+        };
+        let busy = matches!(e.refusal(), Some(CheckRefusal::Busy { .. }));
+        let judged = matches!(e, StepError::Refused(_) | StepError::State(_));
+        if let (Some(from), true) = (self.mark.way_back_to(), judged && !busy) {
+            let state = look_again(cx.host);
+            self.say_way_back(cx, &from, state.as_ref());
+        }
+        Err(e)
+    }
+
+    fn open(&mut self, cx: &mut Cx) -> Result<(), StepError> {
+        config_check(cx).inspect_err(|_| {
+            cx.transcript.say(&format!(
                 "  what {} asks of a config is in its notes: {}",
                 cx.version,
                 notes_file(&cx.places, &cx.version).display()
             ));
-            return Err(e);
+        })?;
+        if let Err(e) = db_fsck(cx) {
+            // Every open brings the schema up to this program's first: an
+            // older one means that the open failed, and not the check.
+            let opened = !matches!(
+                e.refusal(),
+                Some(CheckRefusal::CatalogBroken | CheckRefusal::Failed { .. })
+            );
+            return Err(match look_again(cx.host).map(|state| state.catalog) {
+                Some(CatalogState::Older { schema, latest }) if !opened => {
+                    StepError::refused(UpgradeRefusal::NotMigrated { schema, latest })
+                }
+                _ => e,
+            });
         }
-        db_fsck(cx)?;
         cx.read_state()?;
         let schema = match &cx.state.catalog {
             CatalogState::Current { schema } => *schema,
@@ -889,16 +1102,18 @@ impl Finish<'_> {
                 }))
             }
         };
-        let copies = self.copies(cx)?;
+        self.record.schema_before = schema_before(&self.mark, &self.record, &cx.state);
+        let before = self.record.schema_before;
         let state = state_dir(cx);
-        match self.record.schema_before {
+        let there = |copy: i64| cx.state.schema_copies.iter().any(|c| c.schema == copy);
+        match before.filter(|before| *before != schema) {
             None => cx.say(&format!(
                 "  the catalog's schema is {schema}, as before the upgrade"
             )),
-            Some(before) if copies.iter().any(|copy| copy.schema == before) => cx.say(&format!(
+            Some(before) if there(before) => cx.say(&format!(
                 "  the catalog's schema is {schema} now. The copy from before, at schema \
                  {before}: {}",
-                copy_of(&state, before)
+                schema_copy_file(&state, before).display()
             )),
             Some(before) => cx.say(&format!(
                 "  the catalog's schema is {schema} now, and no copy from before, at schema \
@@ -906,10 +1121,10 @@ impl Finish<'_> {
                 state.display()
             )),
         }
+        let copies = cx.state.schema_copies.iter();
         let earlier: Vec<String> = copies
-            .iter()
-            .filter(|copy| Some(copy.schema) != self.record.schema_before)
-            .map(|copy| copy_of(&state, copy.schema))
+            .filter(|copy| Some(copy.schema) != before)
+            .map(|copy| schema_copy_file(&state, copy.schema).display().to_string())
             .collect();
         if !earlier.is_empty() {
             cx.say(&format!(
@@ -917,42 +1132,7 @@ impl Finish<'_> {
                 earlier.join(", ")
             ));
         }
-        self.done(FIRST_OPEN, cx)
-    }
-
-    /// The copies in the state folder, oldest schema first. One written
-    /// since the mark is this upgrade's, though another command than this
-    /// run's was the first to open the catalog.
-    fn copies(&mut self, cx: &mut Cx) -> Result<Vec<Copy>, StepError> {
-        let state = state_dir(cx).display().to_string();
-        let name = format!("{COPY}*");
-        let argv = [
-            "find",
-            &state,
-            "-maxdepth",
-            "1",
-            "-name",
-            &name,
-            "-printf",
-            "%f %T@\\n",
-        ];
-        let found = cx.host.root_look(&argv, "the catalog's copies")?.stdout;
-        let mut copies: Vec<Copy> = found
-            .lines()
-            .filter_map(|line| {
-                let (name, at) = line.split_once(' ')?;
-                Some(Copy {
-                    schema: name.strip_prefix(COPY)?.parse().ok()?,
-                    at: at.split('.').next()?.parse().ok()?,
-                })
-            })
-            .collect();
-        copies.sort_by_key(|copy| copy.schema);
-        if self.record.schema_before.is_none() && !self.mark.is_a_way_back() {
-            let since = |copy: &&Copy| self.mark.at.is_some_and(|at| copy.at >= at);
-            self.record.schema_before = copies.iter().filter(since).map(|c| c.schema).min();
-        }
-        Ok(copies)
+        Ok(())
     }
 
     /// Part 3: `/etc/default/tapectl` and the drop-ins.
@@ -1016,7 +1196,7 @@ impl Finish<'_> {
     fn rehearsal(&mut self, cx: &mut Cx) -> Result<(), StepError> {
         run_step(self.steps, "rehearsal", cx)?;
         self.record.rehearsal = Some(match &cx.state.rehearsal {
-            Some(record) => format!("passed at {} on {}", record.at, record.serial),
+            Some(record) => rehearsed(record),
             None => "no rehearsal".to_string(),
         });
         self.done_unless_dry(REHEARSAL, cx)
@@ -1063,29 +1243,58 @@ impl Finish<'_> {
         let dir = self.files.backup_dir.clone();
         let args = ["db", "backup", dir.as_str()];
         if cx.mode == Mode::DryRun {
-            would(cx, &[format!("run: {}", cx.host.service_line(&args))]);
+            let mut lines = Vec::new();
+            if matches!(cx.state.catalog, CatalogState::Older { .. }) {
+                lines.push(format!(
+                    "put the catalog's copy from before the schema change there too: {}",
+                    kept_schema_copy_file(Path::new(&dir), &cx.version).display()
+                ));
+            }
+            lines.push(format!("run: {}", cx.host.service_line(&args)));
+            would(cx, &lines);
             return Ok(());
         }
-        let said = match shown(cx, &args)? {
-            0 => "written",
-            EXIT_CATALOG_BUSY => "none written: the catalog was busy",
+        self.keep_copy(cx, &dir)?;
+        match shown(cx, &args)? {
+            0 => cx.say(&format!("  a copy was written into {dir}")),
+            EXIT_CATALOG_BUSY => {
+                return Err(StepError::refused(UpgradeRefusal::BackupBusy { dir }))
+            }
             status => {
                 return Err(StepError::refused(UpgradeRefusal::BackupFailed {
                     dir,
                     status,
                 }))
             }
-        };
-        cx.say(&match said {
-            "written" => format!("  a copy was written into {dir}"),
-            _ => format!(
-                "  NO copy was written: another tapectl command holds the catalog. Later: \
-                 `tapectl-op {}`",
-                display_line(&args.map(String::from))
-            ),
-        });
-        self.record.backup = Some(said.to_string());
+        }
+        self.record.backup = Some("written".to_string());
         self.done(BACKUP, cx)
+    }
+
+    /// The copy from before the schema change, in the backup folder too: the
+    /// one beside the catalog is on its disk (the ledger's G2).
+    fn keep_copy(&mut self, cx: &mut Cx, dir: &str) -> Result<(), StepError> {
+        let there = |schema: &i64| cx.state.schema_copies.iter().any(|c| c.schema == *schema);
+        let Some(schema) = self.record.schema_before.filter(there) else {
+            return Ok(());
+        };
+        let text = schema.to_string();
+        let args = [KEEP_COPY_ARGS[0], KEEP_COPY_ARGS[1], text.as_str(), dir];
+        let out = cx.host.service(&args)?;
+        if !out.success() {
+            return Err(StepError::refused(UpgradeRefusal::CopyNotKept {
+                copy: schema_copy_file(&state_dir(cx), schema),
+                dir: dir.to_string(),
+                status: out.status,
+            }));
+        }
+        let kept = kept_schema_copy_file(Path::new(dir), &cx.version);
+        let kept = kept.display().to_string();
+        cx.say(&format!(
+            "  the copy from before the schema change is there too: {kept}"
+        ));
+        self.record.kept_copy = Some(kept);
+        Ok(())
     }
 
     /// Part 8: the mark goes, and the jobs run again.
@@ -1097,6 +1306,10 @@ impl Finish<'_> {
         }
         // Recorded first: with the mark gone nothing would come back here.
         // It is not in `done`, so a removal that failed is tried again.
+        if let Some(passed) = &cx.state.rehearsal {
+            // One that passed since an earlier run said there was none.
+            self.record.rehearsal = Some(rehearsed(passed));
+        }
         self.record.finished = Some(chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string());
         self.save(cx)?;
         cx.root_ok(&strs(&remove_mark(cx)), "the upgrade is finished")?;
@@ -1116,13 +1329,12 @@ impl Finish<'_> {
             would(cx, &["print the way back for this host".to_string()]);
             return Ok(());
         }
-        match self.mark.from {
-            Some(from) if !self.mark.is_a_way_back() => {
-                for line in way_back(cx, &spelled(from), self.record.schema_before, &again) {
-                    cx.say(&format!("  {line}"));
-                }
+        match self.mark.way_back_to() {
+            Some(from) => {
+                let state = cx.state.clone();
+                self.say_way_back(cx, &from, Some(&state));
             }
-            _ => cx.say("  none to print: the version to go back to is not known"),
+            None => cx.say("  none to print: the version to go back to is not known"),
         }
         if self.record.rehearsal.as_deref() == Some("no rehearsal") {
             cx.say(
@@ -1139,27 +1351,82 @@ impl Finish<'_> {
     }
 }
 
-/// The lines that put the release before back (plan 7.1, "Rollback").
-fn way_back(cx: &Cx, from: &str, schema_before: Option<i64>, again: &str) -> Vec<String> {
-    let mut lines = vec![
-        format!("To go back to {from}, with its package from its release page:"),
-        format!("    sudo touch {}", cx.places.allow_downgrade().display()),
-        format!("    sudo apt install ./tapectl_{from}_amd64.deb"),
-    ];
-    if let Some(schema) = schema_before {
-        let copy = display_line(&[copy_of(&state_dir(cx), schema)]);
-        lines.push(format!("    tapectl-op db import {copy}"));
+impl Finish<'_> {
+    /// Print how to go back to `from`, with the archive as `state` has it.
+    fn say_way_back(&self, cx: &mut Cx, from: &str, state: Option<&ArchiveState>) {
+        let change = SchemaChange::of(&self.mark, &self.record, state, &state_dir(cx));
+        let again = setup_again(cx);
+        for line in way_back(cx.host, &cx.places, from, &change, &again) {
+            cx.say(&format!("  {line}"));
+        }
     }
+}
+
+fn rehearsed(record: &super::state::RehearsalRecord) -> String {
+    format!("passed at {} on {}", record.at, record.serial)
+}
+
+/// The lines that put the release before back (plan 7.1, "Rollback"), the
+/// tarball's where that is what was installed.
+fn way_back(
+    host: &dyn Host,
+    places: &SystemPlaces,
+    from: &str,
+    change: &SchemaChange,
+    again: &str,
+) -> Vec<String> {
+    // Only install.sh keeps this list.
+    let list = places.lib_dir().join("INSTALLED-FILES");
+    let tarball = matches!(host.stat(&list), Ok(Some(_)));
+    let (file, install) = if tarball {
+        let name = format!("tapectl-{from}-x86_64-linux");
+        let install = format!("tar -xzf {name}.tar.gz && sudo ./{name}/install.sh");
+        (format!("{name}.tar.gz"), install)
+    } else {
+        let deb = format!("tapectl_{from}_amd64.deb");
+        let install = format!("sudo apt install ./{deb}");
+        (deb, install)
+    };
+    let mut lines = vec![
+        format!("To go back to {from}, with {file} and {file}.sha256 from its release page:"),
+        format!("    sha256sum -c {file}.sha256"),
+        format!("    sudo touch {}", places.allow_downgrade().display()),
+        format!("    {install}"),
+    ];
+    let import = |copy: &Option<PathBuf>| match copy {
+        Some(copy) => format!("    tapectl-op db import {}", shown_path(copy)),
+        None => "    tapectl-op db import BACKUP".to_string(),
+    };
+    let last = match change {
+        SchemaChange::None => {
+            "The catalog's schema did not change, so the catalog stays as it is".to_string()
+        }
+        SchemaChange::Changed { copy, known } => {
+            if !known {
+                lines.push(
+                    "  this one only if the older program refuses the catalog, for it is not \
+                     known whether its schema changed:"
+                        .to_string(),
+                );
+            }
+            lines.push(import(copy));
+            let mut last = String::new();
+            if copy.is_none() {
+                last.push_str(
+                    "BACKUP is the newest daily copy from before the upgrade: there is no copy \
+                     beside the catalog. ",
+                );
+            }
+            last.push_str(
+                "The import loses what the catalog recorded after that copy, and the older \
+                 program may refuse a tape this one wrote",
+            );
+            last
+        }
+    };
     lines.push("    tapectl-op db fsck".to_string());
     lines.push(format!("    {again}"));
-    lines.push(match schema_before {
-        Some(_) => {
-            "The import loses what the catalog recorded after that copy, and the older program \
-             may refuse a tape this one wrote"
-                .to_string()
-        }
-        None => "The catalog's schema did not change, so the catalog stays as it is".to_string(),
-    });
+    lines.push(last);
     lines
 }
 
@@ -1238,28 +1505,23 @@ mod tests {
     use std::rc::Rc;
 
     use super::super::host::{Call, FakeHost, FileStat, Output};
-    use super::super::state::ArchiveState;
+    use super::super::state::{RehearsalRecord, SchemaCopy};
     use super::super::steps::check::bench::{set_up, Bench};
     use super::super::steps::next::printed_commands_parse;
     use super::super::steps::timers::script_timers;
-    use super::super::STATE_ARGS;
     use super::*;
 
     const MARK: &str = "2.4.0 2.6.0 2026-12-28T01:00:00Z\n";
     /// 2026-12-28T01:00:05Z, and a year earlier.
-    const JUST_NOW: &str = "1798419605.5";
-    const LONG_AGO: &str = "1766883605.5";
+    const JUST_NOW: i64 = 1798419605;
+    const LONG_AGO: i64 = 1766883605;
     const RECORD: &str = "/var/lib/tapectl/upgrade-2.6.0";
     const NOTES_DIR: &str = "/usr/share/doc/tapectl/releases";
-    const FIND: [&str; 8] = [
-        "find",
-        "/var/lib/tapectl",
-        "-maxdepth",
-        "1",
-        "-name",
-        "tapectl.db.before-schema-*",
-        "-printf",
-        "%f %T@\\n",
+    const KEEP: [&str; 4] = [
+        "setup-service",
+        "keep-schema-copy",
+        "38",
+        "/var/backups/tapectl",
     ];
     const RM: [&str; 3] = ["rm", "-f", "/etc/tapectl/upgrade-pending"];
     const START: [&str; 5] = [
@@ -1324,6 +1586,16 @@ mod tests {
         }
     }
 
+    /// The archive once the new program has opened it: its schema changed,
+    /// this upgrade's copy beside it and an earlier one's.
+    fn opened() -> ArchiveState {
+        let copy = |schema, written_at| SchemaCopy { schema, written_at };
+        ArchiveState {
+            schema_copies: vec![copy(31, LONG_AGO), copy(38, JUST_NOW)],
+            ..found(CatalogState::Current { schema: 40 })
+        }
+    }
+
     /// The default backup folder, which is new to a host with no defaults
     /// file and so is asked about.
     fn script_backup_folder(host: &mut FakeHost) {
@@ -1352,7 +1624,23 @@ mod tests {
         fn with_kits(sums: &[&str]) -> Upgrade {
             let mut bench = Bench::new().typing("\ny\n");
             bench.state = found(older());
-            let host = &mut bench.host;
+            bench.host = Upgrade::a_host(sums, &opened());
+            bench.host.set_transcript(bench.transcript.clone());
+            Upgrade {
+                bench,
+                kit_is_there: false,
+                ran: Rc::default(),
+            }
+        }
+
+        fn a_host(sums: &[&str], state: &ArchiveState) -> FakeHost {
+            // The accounts and the places are the bench's; its answers are not.
+            let mut host = Bench::new().host;
+            Upgrade::script(&mut host, sums, state);
+            host
+        }
+
+        fn script(host: &mut FakeHost, sums: &[&str], state: &ArchiveState) {
             script_timers(host, [TimerState::Stopped; 3]);
             host.script_look(
                 &["ls", NOTES_DIR],
@@ -1378,13 +1666,7 @@ mod tests {
                 Output::ok("database backed up\n"),
             );
             script_backup_folder(host);
-            host.script_root_look(
-                &FIND,
-                Output::ok(format!(
-                    "tapectl.db.before-schema-38 {JUST_NOW}\n\
-                     tapectl.db.before-schema-31 {LONG_AGO}\n"
-                )),
-            );
+            host.script_service(&KEEP, Output::ok("kept\n"));
             for unit in Unit::ALL {
                 let dir = host.places().unit_dropin_dir(unit).display().to_string();
                 host.script_root(
@@ -1406,15 +1688,7 @@ mod tests {
                 "/var/cache/tapectl/heir-kit/COVER.txt",
                 format!("      sha256  {SHA}\n"),
             );
-            host.script_service(
-                &STATE_ARGS,
-                Output::ok(found(CatalogState::Current { schema: 40 }).to_json()),
-            );
-            Upgrade {
-                bench,
-                kit_is_there: false,
-                ran: Rc::default(),
-            }
+            host.script_service(&STATE_ARGS, Output::ok(state.to_json()));
         }
 
         fn finish(&mut self) -> Result<bool, SetupError> {
@@ -1431,6 +1705,13 @@ mod tests {
             self.bench.with(|cx| finish(&steps, cx))
         }
 
+        /// The same host, whose archive is `state` once it is asked again.
+        fn host_answering(up: &Upgrade, state: &ArchiveState) -> FakeHost {
+            let mut host = Upgrade::a_host(&[SHA], state);
+            host.set_transcript(up.bench.transcript.clone());
+            host
+        }
+
         /// The refusal the finish ends with, and the part it was in.
         fn refusal(&mut self) -> (usize, UpgradeRefusal) {
             match self.finish().unwrap_err() {
@@ -1445,18 +1726,35 @@ mod tests {
             }
         }
 
+        /// The record as it was last written.
         fn record(&self) -> Record {
-            toml::from_str(&self.bench.host.read(RECORD.as_ref()).unwrap()).unwrap()
+            let written = self.bench.host.calls().iter().rev();
+            let mut written = written.filter_map(|call| match call {
+                Call::ServiceInput { args, input } if *args == RECORD_ARGS => Some(input),
+                _ => None,
+            });
+            toml::from_str(written.next().expect("a record was written")).unwrap()
         }
 
-        /// What was run, the record's writes and what only asks
-        /// (`setup-service state` and `probe-dir`) left out.
+        /// What was run, but for the record's writes and what only asks
+        /// (`setup-service state` and `probe-dir`).
         fn lines(&self) -> Vec<String> {
+            let left_out = [RECORD_ARGS, STATE_ARGS, ["setup-service", "probe-dir"]]
+                .map(|args| format!(" {}", args.join(" ")));
             self.bench
                 .lines()
                 .into_iter()
-                .filter(|line| !line.ends_with(RECORD) && !line.contains(" setup-service "))
+                .filter(|line| !left_out.iter().any(|args| line.contains(args)))
                 .collect()
+        }
+
+        /// Whether anything was changed, the record included.
+        fn changed_nothing(&self) -> bool {
+            let calls = self.bench.host.calls();
+            self.lines().is_empty()
+                && !calls.iter().any(
+                    |call| matches!(call, Call::ServiceInput { args, .. } if *args == RECORD_ARGS),
+                )
         }
 
         fn removed_the_mark(&self) -> bool {
@@ -1466,34 +1764,39 @@ mod tests {
 
     const SERVICE: &str = "sudo -u tapectl -H /usr/bin/tapectl --config /etc/tapectl/config.toml";
 
+    /// Every line of a fresh finish, the record's writes left out.
+    fn whole_run(service: &str, sudo: &str) -> Vec<String> {
+        let mut expected = vec![
+            format!("{service} config check"),
+            format!("{service} db fsck"),
+        ];
+        for unit in ["audit", "backup", "drive-poll"] {
+            let dir = format!("/etc/systemd/system/tapectl-{unit}.service.d");
+            expected.push(format!("{sudo} install -d -m 0755 -o root -g root {dir}"));
+            expected.push(format!(
+                "{sudo} install -m 0644 -o root -g root <temporary file> {dir}/10-paths.conf"
+            ));
+        }
+        expected.extend([
+            format!("{sudo} install -m 0644 -o root -g root <temporary file> /etc/default/tapectl"),
+            format!("{sudo} systemctl daemon-reload"),
+            format!("{service} status"),
+            format!("{service} audit"),
+            format!("{service} report failed-stages"),
+            format!("{service} {}", KEEP.join(" ")),
+            format!("{service} db backup /var/backups/tapectl"),
+            format!("{sudo} rm -f /etc/tapectl/upgrade-pending"),
+            format!("{sudo} {}", START.join(" ")),
+        ]);
+        expected
+    }
+
     /// The whole finish, in its order.
     #[test]
     fn the_nine_parts_run_in_order_and_the_mark_goes_last() {
         let mut up = Upgrade::new();
         assert!(up.finish().unwrap());
-        let mut expected = vec![
-            format!("{SERVICE} config check"),
-            format!("{SERVICE} db fsck"),
-        ];
-        for unit in ["audit", "backup", "drive-poll"] {
-            let dir = format!("/etc/systemd/system/tapectl-{unit}.service.d");
-            expected.push(format!("sudo install -d -m 0755 -o root -g root {dir}"));
-            expected.push(format!(
-                "sudo install -m 0644 -o root -g root <temporary file> {dir}/10-paths.conf"
-            ));
-        }
-        expected.extend([
-            "sudo install -m 0644 -o root -g root <temporary file> /etc/default/tapectl"
-                .to_string(),
-            "sudo systemctl daemon-reload".into(),
-            format!("{SERVICE} status"),
-            format!("{SERVICE} audit"),
-            format!("{SERVICE} report failed-stages"),
-            format!("{SERVICE} db backup /var/backups/tapectl"),
-            "sudo rm -f /etc/tapectl/upgrade-pending".into(),
-            format!("sudo {}", START.join(" ")),
-        ]);
-        assert_eq!(up.lines(), expected);
+        assert_eq!(up.lines(), whole_run(SERVICE, "sudo"));
         assert_eq!(*up.ran.borrow(), ["rehearsal", "kit"]);
 
         let record = up.record();
@@ -1502,6 +1805,10 @@ mod tests {
         assert_eq!(record.rehearsal.as_deref(), Some("no rehearsal"));
         assert_eq!(record.backup.as_deref(), Some("written"));
         assert!(record.finished.is_some());
+        assert_eq!(
+            record.kept_copy.as_deref(),
+            Some("/var/backups/tapectl/tapectl-pre-2.6.0.db")
+        );
 
         let said = up.bench.said();
         for part in [
@@ -1515,6 +1822,8 @@ mod tests {
             "a copy was written into /var/backups/tapectl",
             "    sudo touch /etc/tapectl/allow-downgrade\n",
             "    sudo apt install ./tapectl_2.4.0_amd64.deb\n",
+            "    sha256sum -c tapectl_2.4.0_amd64.deb.sha256\n",
+            "before the schema change is there too: /var/backups/tapectl/tapectl-pre-2.6.0.db",
             "    tapectl-op db import /var/lib/tapectl/tapectl.db.before-schema-38\n",
             "NO green rehearsal",
         ] {
@@ -1539,11 +1848,10 @@ mod tests {
                 ..
             }
         ));
-        assert!(up.lines().is_empty());
+        assert!(up.changed_nothing());
         assert!(up.bench.host.installed().is_empty());
         let said = up.bench.said();
         for line in [
-            "upgrade-2.6.0\n",
             "10-paths.conf\n",
             "/etc/default/tapectl\n",
             "    sudo systemctl daemon-reload\n",
@@ -1563,6 +1871,77 @@ mod tests {
         up.bench.side = ServiceSide::NoAccount;
         assert!(!up.finish().unwrap());
         assert!(up.bench.host.calls().is_empty());
+        assert_eq!(up.bench.said(), "", "there is no mark to speak of");
+        up.bench
+            .host
+            .with_stat("/etc/tapectl/upgrade-pending", FileStat::file(0, 0, 0o644));
+        up.bench.mode = Mode::DryRun;
+        assert!(!up.finish().unwrap());
+        assert!(up
+            .bench
+            .said()
+            .contains("is not known until step 1 has run"));
+    }
+
+    /// The fakes above stand in for steps that are there.
+    #[test]
+    fn the_steps_it_runs_are_among_the_thirteen() {
+        let names: Vec<&str> = super::super::steps::all()
+            .iter()
+            .map(|s| s.name())
+            .collect();
+        for name in ["keys", "rehearsal", "kit"] {
+            assert!(names.contains(&name), "{name} in {names:?}");
+        }
+    }
+
+    #[test]
+    fn a_record_that_is_not_written_stops_before_any_change() {
+        let mut up = Upgrade::new();
+        up.bench
+            .host
+            .script_service_input(&RECORD_ARGS, Output::exited(2, ""));
+        let (_, refusal) = up.refusal();
+        assert_eq!(
+            refusal,
+            UpgradeRefusal::RecordNotWritten {
+                file: RECORD.into(),
+                status: 2
+            }
+        );
+        assert!(up.lines().is_empty());
+    }
+
+    #[test]
+    fn a_rehearsal_that_passed_after_an_earlier_run_is_recorded_at_the_end() {
+        let mut up = Upgrade::new();
+        up.bench.input = "y\n".into();
+        up.bench.state = opened();
+        up.bench.state.rehearsal = Some(RehearsalRecord {
+            at: "2026-12-28T02:00:00Z".into(),
+            serial: "TEST01L6".into(),
+            version: "2.6.0".into(),
+            host: "h".into(),
+        });
+        up.bench.state.upgrade_record = Some(
+            toml::to_string(&Record {
+                mark: MARK.trim().into(),
+                done: PARTS[..=BACKUP]
+                    .iter()
+                    .map(|part| part.to_string())
+                    .collect(),
+                schema_before: Some(38),
+                rehearsal: Some("no rehearsal".into()),
+                ..Record::default()
+            })
+            .unwrap(),
+        );
+        assert!(up.finish().unwrap());
+        assert_eq!(
+            up.record().rehearsal.as_deref(),
+            Some("passed at 2026-12-28T02:00:00Z on TEST01L6")
+        );
+        assert!(!up.bench.said().contains("NO green rehearsal"));
     }
 
     #[test]
@@ -1570,12 +1949,14 @@ mod tests {
         let mut up = Upgrade::new();
         up.bench.mode = Mode::DryRun;
         assert!(up.finish().unwrap());
-        assert!(up.lines().is_empty(), "{:?}", up.lines());
+        assert!(up.changed_nothing(), "{:?}", up.lines());
         assert!(up.ran.borrow().is_empty());
         let said = up.bench.said();
         for part in [
             "part 9 of 9",
-            "would: show the upgrading notes of 2.5.0, 2.6.0",
+            "would: show the upgrading notes of 2.5.0 (",
+            "would: show the upgrading notes of 2.6.0 (",
+            "/var/backups/tapectl/tapectl-pre-2.6.0.db",
             "schema from 38 to 40",
             "would: do rehearsal",
             "would: sudo rm -f /etc/tapectl/upgrade-pending",
@@ -1594,7 +1975,7 @@ mod tests {
         let mut record = up.record();
         record.done.retain(|part| part != PARTS[BACKUP]);
         record.finished = None;
-        again.bench.state = found(CatalogState::Current { schema: 40 });
+        again.bench.state = opened();
         again.bench.state.upgrade_record = Some(toml::to_string(&record).unwrap());
         again.bench.input = "y\n".into();
         for (file, content) in ["audit", "backup", "drive-poll"]
@@ -1612,6 +1993,7 @@ mod tests {
         assert_eq!(
             again.lines(),
             [
+                format!("{SERVICE} {}", KEEP.join(" ")),
                 format!("{SERVICE} db backup /var/backups/tapectl"),
                 "sudo rm -f /etc/tapectl/upgrade-pending".into(),
                 format!("sudo {}", START.join(" ")),
@@ -1653,45 +2035,114 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_part_leaves_the_mark() {
-        let mut up = Upgrade::new();
-        up.bench.flags.backup_dir = Some("/srv/copies".into());
-        up.bench.host.script_service(
-            &["setup-service", "probe-dir", "/srv/copies"],
-            Output::ok(writable()),
-        );
-        up.bench
-            .host
-            .script_service(&["db", "backup", "/srv/copies"], Output::exited(2, "no\n"));
+    fn a_backup_that_was_not_written_leaves_the_mark() {
+        let dir = "/srv/copies";
+        let keep = ["setup-service", "keep-schema-copy", "38", dir];
+        let copies = |keeps: i32, backs_up: i32| {
+            let mut up = Upgrade::new();
+            up.bench.flags.backup_dir = Some(dir.into());
+            let host = &mut up.bench.host;
+            host.script_service(&["setup-service", "probe-dir", dir], Output::ok(writable()));
+            host.script_service(&keep, Output::exited(keeps, ""));
+            host.script_service(&["db", "backup", dir], Output::exited(backs_up, ""));
+            let (part, refusal) = up.refusal();
+            assert_eq!(part, 7);
+            assert!(!up.removed_the_mark());
+            let record = up.record();
+            assert!(record.done.contains(&PARTS[KIT].to_string()));
+            assert!(!record.done.contains(&PARTS[BACKUP].to_string()));
+            assert_eq!(record.backup, None);
+            refusal
+        };
         assert_eq!(
-            up.refusal(),
-            (
-                7,
-                UpgradeRefusal::BackupFailed {
-                    dir: "/srv/copies".into(),
-                    status: 2
-                }
-            )
+            copies(0, 2),
+            UpgradeRefusal::BackupFailed {
+                dir: dir.into(),
+                status: 2
+            }
         );
-        assert!(!up.removed_the_mark());
-        assert!(!up.record().done.contains(&PARTS[BACKUP].to_string()));
+        assert_eq!(
+            copies(0, EXIT_CATALOG_BUSY),
+            UpgradeRefusal::BackupBusy { dir: dir.into() }
+        );
+        assert_eq!(
+            copies(2, 0),
+            UpgradeRefusal::CopyNotKept {
+                copy: "/var/lib/tapectl/tapectl.db.before-schema-38".into(),
+                dir: dir.into(),
+                status: 2
+            }
+        );
+    }
 
-        // A busy catalog writes none, says so, and the finish goes on.
+    /// No schema change: no copy, and no import on the way back.
+    #[test]
+    fn a_catalog_whose_schema_stays_has_no_import_on_the_way_back() {
         let mut up = Upgrade::new();
-        up.bench.flags.backup_dir = Some("/srv/copies".into());
-        up.bench.host.script_service(
-            &["setup-service", "probe-dir", "/srv/copies"],
-            Output::ok(writable()),
-        );
-        up.bench
-            .host
-            .script_service(&["db", "backup", "/srv/copies"], Output::exited(75, ""));
+        let current = ArchiveState {
+            schema_copies: vec![SchemaCopy {
+                schema: 31,
+                written_at: LONG_AGO,
+            }],
+            ..found(CatalogState::Current { schema: 40 })
+        };
+        up.bench.state = current.clone();
+        up.bench.host = Upgrade::host_answering(&up, &current);
         assert!(up.finish().unwrap());
-        assert!(up.bench.said().contains("NO copy was written"));
-        assert_eq!(
-            up.record().backup.as_deref(),
-            Some("none written: the catalog was busy")
+        assert_eq!(up.record().schema_before, None);
+        let said = up.bench.said();
+        assert!(
+            said.contains("schema is 40, as before the upgrade"),
+            "{said}"
         );
+        assert!(said.contains("sudo apt install ./tapectl_2.4.0"), "{said}");
+        assert!(!said.contains("db import"), "{said}");
+        assert!(!up.lines().iter().any(|l| l.contains("keep-schema-copy")));
+    }
+
+    /// Another command's open, before this run's, was the one that changed
+    /// the schema: the copy it left since the mark tells.
+    #[test]
+    fn a_schema_changed_before_this_run_is_known_by_its_copy() {
+        let mut up = Upgrade::new();
+        up.bench.state = opened();
+        assert!(up.finish().unwrap());
+        assert_eq!(up.record().schema_before, Some(38));
+        assert!(up
+            .bench
+            .said()
+            .contains("tapectl-op db import /var/lib/tapectl/tapectl.db.before-schema-38"));
+    }
+
+    /// A copy that is not there is not named as the way back.
+    #[test]
+    fn the_way_back_names_no_copy_that_is_not_there() {
+        let mut up = Upgrade::new();
+        let gone = found(CatalogState::Current { schema: 40 });
+        up.bench.host = Upgrade::host_answering(&up, &gone);
+        assert!(up.finish().unwrap());
+        let said = up.bench.said();
+        assert!(said.contains("needs one of the daily copies"), "{said}");
+        assert!(said.contains("    tapectl-op db import BACKUP\n"), "{said}");
+        assert!(!said.contains("db import /var/lib"), "{said}");
+        assert!(!up.lines().iter().any(|l| l.contains("keep-schema-copy")));
+    }
+
+    /// install.sh's hosts have no package to put back.
+    #[test]
+    fn a_host_the_tarball_was_installed_on_goes_back_with_the_tarball() {
+        let mut up = Upgrade::new();
+        up.bench.host.with_stat(
+            "/usr/lib/tapectl/INSTALLED-FILES",
+            FileStat::file(0, 0, 0o644),
+        );
+        assert!(up.finish().unwrap());
+        let said = up.bench.said();
+        assert!(
+            said.contains("sudo ./tapectl-2.4.0-x86_64-linux/install.sh"),
+            "{said}"
+        );
+        assert!(!said.contains("apt install"), "{said}");
     }
 
     fn writable() -> String {
@@ -1713,22 +2164,31 @@ mod tests {
             "/etc/tapectl/upgrade-pending",
             FileStat::file(990, 989, 0o644),
         );
+        host.script_service(&STATE_ARGS, Output::ok(opened().to_json()));
         let error = SetupError::ConfigDoesNotLoad {
             config: "/etc/tapectl/config.toml".into(),
             why: "unknown key".into(),
         };
         let places = SystemPlaces::host();
-        name_the_notes(&host, &places, &heard, "2.6.0", &error);
+        name_the_notes(&mut host, &places, &heard, "2.6.0", &error);
         assert!(heard.text().contains("releases/2.6.0.md"));
+        assert!(heard.text().contains("sudo apt install ./tapectl_2.4.0"));
+        assert!(heard
+            .text()
+            .contains("tapectl-op db import /var/lib/tapectl/tapectl.db.before-schema-38"));
         // Not an upgrade: nothing is said.
         let quiet = Transcript::new();
         host.remove("/etc/tapectl/upgrade-pending".as_ref());
-        name_the_notes(&host, &places, &quiet, "2.6.0", &error);
+        name_the_notes(&mut host, &places, &quiet, "2.6.0", &error);
         assert_eq!(quiet.text(), "");
 
         // The same from `config check` itself.
         let mut up = Upgrade::new();
-        up.bench.host = first_open_host(Output::exited(2, "config: INVALID\n"), older());
+        up.bench.host = first_open_host(
+            Output::exited(2, "config: INVALID\n"),
+            Output::ok(""),
+            found(older()),
+        );
         up.bench.host.set_transcript(up.bench.transcript.clone());
         assert!(matches!(
             up.finish().unwrap_err(),
@@ -1737,6 +2197,9 @@ mod tests {
         let said = up.bench.said();
         assert!(said.contains("    config: INVALID\n"), "{said}");
         assert!(said.contains("asks of a config is in its notes"), "{said}");
+        // Nothing opened the catalog, so nothing is to be imported.
+        assert!(said.contains("sudo apt install ./tapectl_2.4.0"), "{said}");
+        assert!(!said.contains("db import"), "{said}");
         assert!(!up.removed_the_mark());
         assert!(!up.lines().iter().any(|line| line.contains("fsck")));
         // What the schema was is kept before the open that may change it.
@@ -1746,27 +2209,85 @@ mod tests {
     #[test]
     fn a_first_open_that_leaves_an_older_schema_is_refused() {
         let mut up = Upgrade::new();
-        up.bench.host = first_open_host(Output::ok(""), older());
+        up.bench.host = first_open_host(Output::ok(""), Output::ok(""), found(older()));
         let (part, refusal) = up.refusal();
         assert_eq!(part, 2);
         assert!(matches!(
             refusal,
             UpgradeRefusal::SchemaNotThisReleases { .. }
         ));
+        assert!(up.bench.said().contains("To go back to 2.4.0"));
+    }
+
+    /// The first open cannot change the schema, or finds the catalog broken
+    /// after it did: the way back is printed, with the import only where the
+    /// schema did change. A busy catalog is no reason to go back.
+    #[test]
+    fn a_first_open_that_fails_prints_the_way_back() {
+        let failing = |status: i32, after: ArchiveState| {
+            let mut up = Upgrade::new();
+            let mut host = first_open_host(Output::ok(""), Output::exited(status, ""), after);
+            host.set_transcript(up.bench.transcript.clone());
+            up.bench.host = host;
+            let error = match up.finish().unwrap_err() {
+                SetupError::Step {
+                    number: 2, source, ..
+                } => source,
+                other => panic!("{other}"),
+            };
+            assert!(!up.removed_the_mark());
+            assert!(!up.record().done.contains(&PARTS[FIRST_OPEN].to_string()));
+            let said = up.bench.said();
+            printed_commands_parse(&said);
+            (error, said)
+        };
+        let (error, said) = failing(2, found(older()));
+        assert_eq!(
+            error.refusal(),
+            Some(&UpgradeRefusal::NotMigrated {
+                schema: 38,
+                latest: 40
+            })
+        );
+        assert!(said.contains("sudo apt install ./tapectl_2.4.0"), "{said}");
+        assert!(!said.contains("db import"), "{said}");
+
+        let (error, said) = failing(2, opened());
+        assert_eq!(error.refusal(), Some(&CheckRefusal::CatalogBroken));
+        let import = "tapectl-op db import /var/lib/tapectl/tapectl.db.before-schema-38";
+        assert!(said.contains(import), "{said}");
+        assert!(!said.contains("only if the older program"), "{said}");
+
+        // It does not read any more: whether it changed is not known.
+        let (_, said) = failing(
+            2,
+            ArchiveState {
+                catalog: CatalogState::Unreadable { why: "x".into() },
+                ..opened()
+            },
+        );
+        assert!(said.contains(import), "{said}");
+        assert!(said.contains("only if the older program"), "{said}");
+
+        let (error, said) = failing(EXIT_CATALOG_BUSY, found(older()));
+        assert!(matches!(error.refusal(), Some(CheckRefusal::Busy { .. })));
+        assert!(!said.contains("To go back"), "{said}");
     }
 
     /// A host that answers up to the first open and no further, with no
     /// systemd.
-    fn first_open_host(check: Output, after: CatalogState) -> FakeHost {
+    fn first_open_host(check: Output, fsck: Output, after: ArchiveState) -> FakeHost {
         // The accounts and the places are the bench's; its answers are not.
         let mut host = Bench::new().host;
         host.remove("/run/systemd/system".as_ref());
         script_backup_folder(&mut host);
         host.script_service(&["config", "check"], check);
-        host.script_service(&["db", "fsck"], Output::ok(""));
-        host.script_service(&STATE_ARGS, Output::ok(found(after).to_json()));
+        host.script_service(&["db", "fsck"], fsck);
+        host.script_service(&STATE_ARGS, Output::ok(after.to_json()));
         host.script_look(&["ls", NOTES_DIR], Output::ok("2.6.0.md\n"));
-        host.with_file(format!("{NOTES_DIR}/2.6.0.md"), "x\n");
+        for version in ["2.5.0", "2.6.0"] {
+            host.with_file(format!("{NOTES_DIR}/{version}.md"), "x\n");
+        }
         for unit in Unit::ALL {
             let dir = host.places().unit_dropin_dir(unit);
             host.with_stat(dir, FileStat::dir(0, 0, 0o755));
@@ -1871,7 +2392,8 @@ mod tests {
         let mut up = Upgrade::new();
         up.bench = up.bench.yes();
         assert!(up.finish().unwrap());
-        assert!(up.removed_the_mark());
+        let service = SERVICE.replace("sudo", "sudo -n");
+        assert_eq!(up.lines(), whole_run(&service, "sudo -n"));
 
         let mut up = Upgrade::new();
         up.bench = up.bench.yes();
@@ -1884,11 +2406,53 @@ mod tests {
             (
                 1,
                 UpgradeRefusal::NotesMissing {
-                    version: "2.6.0".into(),
-                    file: notes_file(&places, "2.6.0"),
+                    files: vec![notes_file(&places, "2.5.0"), notes_file(&places, "2.6.0")],
                 }
             )
         );
+    }
+
+    /// The folder cannot say what it lacks: a release in between is named.
+    #[test]
+    fn the_notes_of_a_release_in_between_that_are_missing_are_named() {
+        let file = format!("{NOTES_DIR}/2.5.0.md");
+        let named = format!("the notes of 2.5.0 are not at {file}");
+        let without = || {
+            let mut up = Upgrade::new();
+            up.bench.host.remove(file.as_ref());
+            up
+        };
+        let mut up = without();
+        up.bench.input = "y\ny\n".into();
+        assert!(up.finish().unwrap());
+        assert!(up.bench.said().contains(&named));
+        // Enter does not say that they were read.
+        let mut up = without();
+        assert_eq!(up.refusal(), (1, UpgradeRefusal::NotesFirst));
+        assert!(up.changed_nothing());
+        let mut up = without();
+        up.bench.mode = Mode::DryRun;
+        assert!(up.finish().unwrap());
+        assert!(up.bench.said().contains(&named));
+    }
+
+    /// Each 2.x release before this program's is in the list.
+    #[test]
+    fn the_releases_listed_are_those_with_notes() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/releases");
+        let this = version(env!("CARGO_PKG_VERSION")).unwrap();
+        let listed: Vec<Version> = RELEASES.into_iter().filter_map(version).collect();
+        assert_eq!(listed.len(), RELEASES.len());
+        let mut noted: Vec<Version> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| {
+                let name = entry.unwrap().file_name().into_string().unwrap();
+                version(name.strip_suffix(".md")?)
+            })
+            .filter(|v| *v >= (2, 0, 0) && (*v < this || listed.contains(v)))
+            .collect();
+        noted.sort();
+        assert_eq!(listed, noted, "add the release to RELEASES");
     }
 
     #[test]

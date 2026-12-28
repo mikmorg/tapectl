@@ -617,7 +617,7 @@ fn run_these(
         },
     );
     if let Err(e) = &result {
-        upgrade::name_the_notes(&*host, places, transcript, invocation.version, e);
+        upgrade::name_the_notes(&mut *host, places, transcript, invocation.version, e);
         // The caller prints it; the log has it too.
         transcript.note(&format!("stopped: {e}"));
     }
