@@ -42,6 +42,11 @@ struct World {
     side: Side,
 }
 
+/// A program that prints `version` for `--version` and else nothing.
+fn says_its_version(version: &str) -> String {
+    format!("#!/bin/sh\n[ \"$1\" != --version ] || echo '{version}'\n")
+}
+
 impl World {
     fn new() -> World {
         let tmp = tempfile::tempdir().unwrap();
@@ -53,6 +58,8 @@ impl World {
         for (tool, _) in TOOLS {
             executable(&at("tools").join(tool), "#!/bin/sh\nexit 0\n");
         }
+        executable(&at("tools/tar"), &says_its_version("tar (GNU tar) 1.35"));
+        executable(&at("tools/age"), &says_its_version("v1.3.2"));
         std::fs::remove_file(at("tools/bash")).unwrap();
         std::os::unix::fs::symlink("/bin/bash", at("tools/bash")).unwrap();
         std::fs::write(at("program"), "this build").unwrap();
@@ -187,7 +194,11 @@ fn the_suite_is_given_the_programs_checked_and_nothing_of_this_process() {
     let world = World::new();
     let mut side = world.side.clone();
     side.tar = world.at("tools/gtar").display().to_string();
-    executable(&world.at("tools/gtar"), "#!/bin/sh\necho the named tar\n");
+    executable(
+        &world.at("tools/gtar"),
+        "#!/bin/sh\n[ \"$1\" != --version ] || exec echo 'tar (GNU tar) 1.35'\n\
+         echo the named tar\n",
+    );
     world.suite("tar > \"$(dirname \"$TAPECTL_BIN\")/tar-said\"");
     side.run(DEVICE, SERIAL, &world.at("work"), None).unwrap();
     assert_eq!(
@@ -558,6 +569,67 @@ fn the_check_names_what_is_missing_before_anything_else() {
         world.refused(),
         RehearseError::NoLockFolder { .. }
     ));
+}
+
+/// Found by the suite they would be found on an erased cartridge.
+#[test]
+fn a_tar_or_an_age_too_old_is_refused_by_the_check() {
+    let world = World::new();
+    let age = world.at("tools/age");
+    executable(&age, &says_its_version("v1.2.1"));
+    match world.refused() {
+        RehearseError::AgeUnfit { found } => {
+            assert!(found.contains("1.2.1"), "{found}");
+            assert!(found.contains(age.to_str().unwrap()), "{found}");
+        }
+        other => panic!("{other:?}"),
+    }
+    executable(&age, &says_its_version("(devel)"));
+    assert!(matches!(world.refused(), RehearseError::AgeUnfit { .. }));
+    executable(&age, &says_its_version("v1.3.0"));
+    world.side.check(None).unwrap();
+
+    for version in ["tar (GNU tar) 1.34", "bsdtar 3.7.2 - libarchive 3.7.2"] {
+        executable(&world.at("tools/tar"), &says_its_version(version));
+        match world.refused() {
+            RehearseError::TarUnfit { why } => assert!(why.contains("floor"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// A tarball that was unpacked and not installed has its `age` in
+/// `usr/lib/tapectl`, above the suite. It is taken before an older one of the
+/// `PATH`, and nothing else of that folder is.
+#[test]
+fn an_unpacked_suite_brings_its_own_age() {
+    let world = World::new();
+    executable(&world.at("tools/age"), &says_its_version("v1.2.1"));
+    std::fs::create_dir_all(world.at("unpacked/rehearsal")).unwrap();
+    executable(&world.at("unpacked/age"), &says_its_version("v1.3.2"));
+    executable(&world.at("unpacked/mt"), "#!/bin/sh\necho not this one\n");
+    let suite = world.at("unpacked/rehearsal");
+    let said = world.at("said");
+    std::fs::write(
+        suite.join(SUITE_FILE),
+        format!("{{ age --version; mt; }} > '{}'\n", said.display()),
+    )
+    .unwrap();
+    let outcome = world
+        .side
+        .run(DEVICE, SERIAL, &world.at("work"), Some(&suite))
+        .unwrap();
+    assert_eq!(outcome.status, 0);
+    assert_eq!(std::fs::read_to_string(&said).unwrap(), "v1.3.2\n");
+
+    // An installed package's comes before both.
+    std::fs::create_dir(world.at("lib")).unwrap();
+    executable(&world.at("lib/age"), &says_its_version("v1.4.0"));
+    world
+        .side
+        .run(DEVICE, SERIAL, &world.at("work"), Some(&suite))
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&said).unwrap(), "v1.4.0\n");
 }
 
 #[test]

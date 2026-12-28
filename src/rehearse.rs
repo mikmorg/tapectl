@@ -345,6 +345,27 @@ pub enum RehearseError {
         missing: Vec<MissingTool>,
     },
 
+    /// The `age` it would decrypt with cannot read a tape of this version.
+    #[error(
+        "{found}: the rehearsal needs one that reads this version's keys. The tapectl package \
+         carries it, and a release's tarball has it in the folder above its rehearsal suite \
+         (--suite DIR finds it there); or put a newer one first on PATH. Nothing was erased"
+    )]
+    AgeUnfit {
+        /// Which it is, and what is wrong with it.
+        found: String,
+    },
+
+    /// The tar it would write with is below the writer's floor.
+    #[error(
+        "{why}. Name another in `[tar] binary` of the config: build-gnu-tar.sh, which the \
+         package and the tarball carry, builds one. Nothing was erased"
+    )]
+    TarUnfit {
+        /// The writer's own refusal of it.
+        why: String,
+    },
+
     /// There is no suite.
     #[error(
         "the rehearsal suite is not in {}: the tapectl package installs it in \
@@ -694,6 +715,7 @@ pub struct Side {
 pub struct Checked {
     bash: PathBuf,
     tar: PathBuf,
+    age: PathBuf,
     chip_reader: PathBuf,
     suite: PathBuf,
 }
@@ -790,10 +812,25 @@ impl Side {
         std::env::join_paths(dirs).unwrap_or_else(|_| self.path_var.clone())
     }
 
-    /// `check`: that the suite, its programs and its lock's folder are there.
-    /// Nothing is changed and the drive is not touched, so it comes before
-    /// the timer is stopped (the guarantees ledger's G26).
+    /// The `age` the suite is given: the package's, else the one of the
+    /// release that `suite`, a folder named with `--suite`, was unpacked from
+    /// (`usr/lib/tapectl/age`, above its rehearsal suite), else the `PATH`'s.
+    fn find_age(&self, suite: Option<&Path>) -> Option<PathBuf> {
+        let unpacked = suite.and_then(Path::parent);
+        [Some(self.lib_dir.as_path()), unpacked]
+            .into_iter()
+            .flatten()
+            .find_map(|dir| find_on_path("age", Some(dir.as_os_str())))
+            .or_else(|| find_on_path("age", Some(&self.search_path(None))))
+    }
+
+    /// `check`: that the suite, its programs and its lock's folder are there,
+    /// and that its tar and `age` are ones it can use: with an older one it
+    /// would fail only once the cartridge is erased. Nothing is changed (the
+    /// tar is tried in a temporary folder) and the drive is not touched, so
+    /// it comes before the timer is stopped (the guarantees ledger's G26).
     pub fn check(&self, suite: Option<&Path>) -> Result<Checked, RehearseError> {
+        let age = self.find_age(suite);
         let dir = suite.unwrap_or(&self.suite_dir);
         let suite = dir.join(SUITE_FILE);
         if !suite.is_file() {
@@ -804,7 +841,9 @@ impl Side {
         let path = self.search_path(None);
         let mut missing = Vec::new();
         let mut find = |tool: &str, package: &'static str| {
-            let found = if tool.contains('/') {
+            let found = if tool == "age" {
+                age.clone()
+            } else if tool.contains('/') {
                 Some(PathBuf::from(tool)).filter(|file| file.is_file())
             } else {
                 find_on_path(tool, Some(&path))
@@ -831,10 +870,24 @@ impl Side {
         if !missing.is_empty() {
             return Err(RehearseError::ToolsMissing { missing });
         }
+        let age = age.unwrap_or_default();
+        if let Some(found) = age
+            .parent()
+            .and_then(|dir| crate::setup::age_problem("age", dir.as_os_str()))
+        {
+            return Err(RehearseError::AgeUnfit { found });
+        }
+        let unfit = |why: String| RehearseError::TarUnfit { why };
+        let tar = crate::tar::probe(&tar.to_string_lossy(), &std::env::temp_dir())
+            .map_err(|e| unfit(e.to_string()))?;
+        if let Some(why) = tar.refusal() {
+            return Err(unfit(why));
+        }
         self.check_lock_folder()?;
         Ok(Checked {
             bash,
-            tar,
+            tar: tar.path,
+            age,
             chip_reader,
             suite,
         })
@@ -1077,10 +1130,13 @@ impl Side {
             make_private_dir(&dir).map_err(|e| not_run(format!("{}: {e}", dir.display())))?;
             Ok(dir)
         };
-        // Only the tar that was checked: its folder may hold other programs.
+        // Only the tar and the age that were checked: the folder of either
+        // may hold other programs.
         let bin = made("bin")?;
-        std::os::unix::fs::symlink(&checked.tar, bin.join("tar"))
-            .map_err(|e| not_run(format!("{}: {e}", bin.display())))?;
+        for (program, name) in [(&checked.tar, "tar"), (&checked.age, "age")] {
+            std::os::unix::fs::symlink(program, bin.join(name))
+                .map_err(|e| not_run(format!("{}: {e}", bin.display())))?;
+        }
         let shell = &checked.bash;
         let mut command = Command::new(shell);
         command

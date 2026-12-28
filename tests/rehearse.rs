@@ -343,9 +343,13 @@ fn the_timer_comes_back_after_a_second_signal() {
 fn world_of_the_service(suite: &str) -> World {
     let world = World::new();
     drop(tapectl::db::open(&world.at("home/tapectl.db")).unwrap());
+    for (tool, version) in [("tar", "tar (GNU tar) 1.35"), ("age", "v1.3.2")] {
+        stub::executable(
+            &world.at("tools").join(tool),
+            &format!("#!/bin/sh\n[ \"$1\" != --version ] || echo '{version}'\n"),
+        );
+    }
     for tool in [
-        "tar",
-        "age",
         "mt",
         "sg_raw",
         "sg_inq",
