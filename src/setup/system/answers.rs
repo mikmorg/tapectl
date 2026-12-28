@@ -726,6 +726,20 @@ impl<T> Answer<T> {
     }
 }
 
+/// The priority of tape commands: two values checked as a pair (the ionice
+/// arguments mean nothing while the raise is off), each with its own source.
+/// A step compares each with [`Resolved::on_host`] by that source alone: one
+/// given on the command line consents to nothing about the other (#502).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PriorityAnswer {
+    /// The pair, checked.
+    pub value: TapePriority,
+    /// What gave the nice value.
+    pub nice_source: Source,
+    /// What gave the ionice arguments.
+    pub ionice_source: Source,
+}
+
 /// What the host already has for the values a later run must not move by
 /// saying nothing (the guarantees ledger's G3; #502): from the archive's
 /// state and `/etc/default/tapectl` ([`OnHost::read`]). `None`: the host has
@@ -852,8 +866,7 @@ pub struct Resolved {
     /// The folder of keys to adopt. `None`: mint.
     pub adopt_keys_from: Option<Answer<ArgumentPath>>,
     /// The priority of tape commands; default nice -10, ionice `-c2 -n0`.
-    /// Its source is the stronger of the two flags'.
-    pub tape_priority: Answer<TapePriority>,
+    pub tape_priority: PriorityAnswer,
     /// The drive's by-id node. `None`: found, or asked.
     pub device: Option<Answer<CheckedPath>>,
     /// The generation the drive writes. `None`: read from its model.
@@ -1126,14 +1139,15 @@ impl Resolved {
             Some(DEFAULT_TAPE_IONICE.to_string()),
         )
         .expect("it has a default");
-        let tape_priority = Answer {
+        let tape_priority = PriorityAnswer {
             value: TapePriority::new(
                 &origin("tape-nice", nice_source, file_path),
                 &nice,
                 &origin("tape-ionice", ionice_source, file_path),
                 &ionice,
             )?,
-            source: nice_source.min(ionice_source),
+            nice_source,
+            ionice_source,
         };
 
         let device = key("device").checked(
@@ -1560,7 +1574,7 @@ mod tests {
         assert_eq!(r.backup_keep.value.get(), 30);
         // The raise the host turned off stays off.
         assert_eq!(r.tape_priority.value, TapePriority::OFF);
-        assert_eq!(r.tape_priority.source, Source::Host);
+        assert_eq!(r.tape_priority.nice_source, Source::Host);
         let sudo = r.operator_sudo.clone().unwrap();
         assert_eq!((sudo.value, sudo.source), (false, Source::Host));
         assert_eq!(r.on_host, host);
@@ -1579,6 +1593,10 @@ mod tests {
         // Turned on again, the raise takes ionice's default, not the empty
         // text the host kept while it was off.
         assert_eq!(r.tape_priority.value.ionice_text(), "-c2 -n0");
+        assert_eq!(
+            (r.tape_priority.nice_source, r.tape_priority.ionice_source),
+            (Source::Flag, Source::Default)
+        );
 
         // The host's state folder is the one a backup may not be inside.
         let flags = SystemFlags {
@@ -2013,7 +2031,10 @@ unit-depth = 2
         assert_eq!(r.operator.value.as_str(), "mikmorg");
         assert_eq!(r.tape_priority.value.nice_text(), "-10");
         assert_eq!(r.tape_priority.value.ionice_text(), "-c2 -n0");
-        assert_eq!(r.tape_priority.source, Source::Default);
+        assert_eq!(
+            (r.tape_priority.nice_source, r.tape_priority.ionice_source),
+            (Source::Default, Source::Default)
+        );
         let places: Vec<&str> = r.locations.value.iter().map(|l| l.name.as_str()).collect();
         assert_eq!(places, ["home", "offsite"]);
         assert_eq!(r.locations.source, Source::Default);
@@ -2108,11 +2129,12 @@ name = "file-rack"
                 source: Source::Flag
             })
         );
-        // The nice value is the file's, the ionice the flag's: the pair's
-        // source is the stronger.
+        // The nice value is the file's, the ionice the flag's, and each says
+        // so: under --yes a flag consents to its own value alone (#502).
         assert_eq!(r.tape_priority.value.nice(), Some(5));
         assert_eq!(r.tape_priority.value.ionice_text(), "-c3");
-        assert_eq!(r.tape_priority.source, Source::Flag);
+        assert_eq!(r.tape_priority.nice_source, Source::File);
+        assert_eq!(r.tape_priority.ionice_source, Source::Flag);
         let contenders = r.contender_processes.unwrap();
         assert_eq!(contenders.source, Source::Flag);
         assert_eq!(contenders.value.len(), 1);
@@ -2131,7 +2153,8 @@ name = "file-rack"
         assert_eq!(r.staging.value.as_str(), "/srv/file-state/staging");
         assert_eq!(r.staging_jobs.unwrap().value.get(), 2);
         assert!(!r.operator_sudo.unwrap().value);
-        assert_eq!(r.tape_priority.source, Source::File);
+        assert_eq!(r.tape_priority.nice_source, Source::File);
+        assert_eq!(r.tape_priority.ionice_source, Source::Default);
         assert_eq!(r.contender_processes.unwrap().value.len(), 2);
         assert_eq!(r.locations.source, Source::File);
     }
@@ -2140,7 +2163,7 @@ name = "file-rack"
     fn an_empty_nice_in_the_file_turns_the_raise_off() {
         let r = resolve(&SystemFlags::default(), "tape-nice = \"\"\n").unwrap();
         assert_eq!(r.tape_priority.value, TapePriority::OFF);
-        assert_eq!(r.tape_priority.source, Source::File);
+        assert_eq!(r.tape_priority.nice_source, Source::File);
     }
 
     #[test]
@@ -2732,7 +2755,10 @@ name = "file-rack"
         // The priority values.
         assert_eq!(r.tape_priority.value.nice(), Some(-10));
         assert_eq!(r.tape_priority.value.ionice_text(), "-c2 -n0");
-        assert_eq!(r.tape_priority.source, Source::File);
+        assert_eq!(
+            (r.tape_priority.nice_source, r.tape_priority.ionice_source),
+            (Source::File, Source::File)
+        );
         // Tape 1's shelf first, then where copy 2 goes.
         let places: Vec<(&str, Option<&str>)> = r
             .locations
