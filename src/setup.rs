@@ -439,6 +439,7 @@ fn run_steps(
             println!("Enter takes the answer in [brackets]. Ctrl-C between steps is safe: run setup again to finish.");
         }
     }
+    setup.escrow_shown_earlier()?;
     for n in 1..=10 {
         crate::signal::check(|| {
             "setup stopped between steps; run `tapectl setup` again to finish".to_string()
@@ -464,7 +465,7 @@ fn run_steps(
              deleting that {dotfile}, or by creating the tenant (`tapectl tenant add NAME`); \
              then run `tapectl collection sync`, and `tapectl collection status` to see them \
              registered",
-            dotfile = crate::unit::dotfile::UNIT_DOTFILE
+            dotfile = ".tapectl-unit.toml"
         )));
     }
     if setup.check_failed {
@@ -568,21 +569,201 @@ impl Ask<'_> {
         }
     }
 
+    /// Ask for `word`, typed whole, up to [`WORD_TRIES`] times, Enter being a
+    /// try. `false`: it was not typed. `again` is the command that goes on
+    /// after a stop here.
+    ///
+    /// **What is typed is compared and dropped**, never shown, kept or put in
+    /// an error: at the question about the escrow secret it can be the secret
+    /// itself, pasted.
+    pub(crate) fn typed_word(&mut self, question: &str, word: &str, again: &str) -> Result<bool> {
+        for _ in 0..WORD_TRIES {
+            print!("  {question} (type: {word}): ");
+            let typed = self.line(&format!("setup stopped at a question; run `{again}` again"))?;
+            match typed {
+                None => {
+                    return Err(TapectlError::Other(format!(
+                        "stdin closed before \"{word}\" was typed; run `{again}` again in a \
+                         terminal"
+                    )))
+                }
+                Some(typed) if typed.eq_ignore_ascii_case(word) => return Ok(true),
+                Some(_) => println!("  Nothing goes on until you type: {word}"),
+            }
+        }
+        Ok(false)
+    }
+
     fn read_line(&mut self, question: &str, flag: &str) -> Result<String> {
+        self.line("setup stopped at a question; run `tapectl setup` again to finish")?
+            .ok_or_else(|| {
+                TapectlError::Other(format!(
+                    "setup: stdin closed at \"{question}\"; run `tapectl setup` again, or pass \
+                     {flag}"
+                ))
+            })
+    }
+
+    /// One line of stdin, trimmed; `None` when it is closed. `stopped` is
+    /// said when Ctrl-C ended the wait.
+    fn line(&mut self, stopped: &str) -> Result<Option<String>> {
         let _ = std::io::stdout().flush();
         let mut line = String::new();
         let n = self.input.read_line(&mut line)?;
-        crate::signal::check(|| {
-            "setup stopped at a question; run `tapectl setup` again to finish".to_string()
-        })?;
-        if n == 0 {
-            return Err(TapectlError::Other(format!(
-                "setup: stdin closed at \"{question}\"; run `tapectl setup` again, or pass \
-                 {flag}"
-            )));
-        }
-        Ok(line.trim().to_string())
+        crate::signal::check(|| stopped.to_string())?;
+        Ok((n > 0).then(|| line.trim().to_string()))
     }
+}
+
+/// How often [`Ask::typed_word`] asks before it gives up.
+const WORD_TRIES: usize = 5;
+
+// ── The escrow secret on paper ───────────────────────────────────────────
+//
+// Both modes: a minted escrow secret is shown once, so the mark
+// `escrow-not-confirmed` ([`system::state::ESCROW_MARK`]) is in the state
+// folder before it can be, and goes when the person has typed `written`
+// (ADR-0012 items 370 and 371 Q8).
+
+/// The word that says the escrow secret is on paper.
+pub(crate) const WRITTEN: &str = "written";
+
+/// The question [`WRITTEN`] answers, with the secret still on the screen.
+pub(crate) const ON_PAPER: &str =
+    "Is the escrow secret on paper, and the paper read back against the screen?";
+
+/// The same on a later run, when the screen is gone.
+pub(crate) const ON_PAPER_EARLIER: &str =
+    "Is that secret on paper, and was the paper read back against the screen?";
+
+/// What is said before [`ON_PAPER_EARLIER`].
+pub(crate) const SHOWN_EARLIER: &str =
+    "An earlier run made this archive's escrow identity, showed its secret once, and ended before \
+     anyone said that it is on paper. It is stored nowhere, and no command shows it again.";
+
+/// What is said once the secret is on paper.
+pub(crate) const CLEAR_THE_SCREEN: &str =
+    "Now clear the secret from this terminal and its scrollback (in tmux: tmux clear-history).";
+
+/// What is said before the escrow question.
+pub(crate) const ABOUT_THE_ESCROW: &str =
+    "the escrow identity is the one key that reads every tape if everything else is \
+     lost. Minting one shows its secret once, to copy onto paper by hand: have paper \
+     and a pen ready before you say yes. Or adopt the public key of one you already hold";
+
+/// The escrow question; Enter is no (ADR-0012 item 365 Q22).
+pub(crate) const MINT_QUESTION: &str =
+    "Paper ready? Mint a new escrow identity now (its secret is shown once)";
+
+/// The question after a no to [`MINT_QUESTION`]; Enter is no.
+pub(crate) const ADOPT_QUESTION: &str =
+    "Adopt the public key of an escrow identity you already hold?";
+
+/// The question after a yes to [`ADOPT_QUESTION`].
+pub(crate) const WHICH_KEY: &str = "The escrow public key to adopt (age1pq1…, or a .pub file)";
+
+/// Why setup does not go on with an archive whose escrow secret no one has
+/// said is on paper.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EscrowRefusal {
+    /// It was asked for, [`WORD_TRIES`] times, and `written` was not typed.
+    #[error("{}", .0.way_on())]
+    NotOnPaper(Unconfirmed),
+
+    /// It has to be asked, and `--yes` asks nothing.
+    #[error(
+        "the escrow secret of the archive in {} was shown once by an earlier run, and no one has \
+         said that it is on paper. --yes cannot ask: run `{}` without --yes and answer the \
+         question",
+        .0.state.display(), .0.setup()
+    )]
+    CannotAsk(Unconfirmed),
+}
+
+/// An archive whose escrow secret may be on no paper.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unconfirmed {
+    /// Its state folder.
+    pub state: PathBuf,
+    /// How many volumes its catalog records; `None` when that is not known.
+    pub volumes: Option<u64>,
+    /// Whether it is a system install's, the service user's.
+    pub system: bool,
+}
+
+impl Unconfirmed {
+    /// The command that sets this archive up.
+    pub fn setup(&self) -> &'static str {
+        if self.system {
+            "tapectl setup --system"
+        } else {
+            "tapectl setup"
+        }
+    }
+
+    /// What to do when `written` was not typed: go on when it is on paper
+    /// after all, and else the honest way out. Nothing here deletes a key.
+    fn way_on(&self) -> String {
+        let setup = self.setup();
+        let begin = format!(
+            "the escrow secret is not confirmed as on paper. If it is there after all, run \
+             `{setup}` again and type {WRITTEN}. If it is not, nothing can show it again and no \
+             command replaces an escrow identity"
+        );
+        let anew = format!(
+            "`{}`, delete the {} of each unit it has registered, then run `{setup}` again",
+            set_aside_line(&self.state, self.system, true),
+            ".tapectl-unit.toml"
+        );
+        let recorded = match self.volumes {
+            Some(0) => {
+                return format!(
+                    "{begin}: make a new archive. This one records no volume, so no tape is lost \
+                     with it. Set it aside with {anew}"
+                )
+            }
+            Some(1) => "Its catalog records 1 volume".to_string(),
+            Some(n) => format!("Its catalog records {n} volumes"),
+            None => "Its catalog may record volumes".to_string(),
+        };
+        let tapectl = if self.system { "tapectl-op" } else { "tapectl" };
+        format!(
+            "{begin}. {recorded}: those tapes open with the key files in {keys} and with nothing \
+             else, and a Heir Kit made from this archive opens none of them. Keep the key files, \
+             with a copy off this machine (`{tapectl} db backup DIR --include-keys`), and write no \
+             more tapes from it. Tapes an heir can open need a new archive, its secret on paper, \
+             and the same units written again: set this one aside with {anew}. Keep the folder it \
+             was set aside in as long as its tapes",
+            keys = self.state.join("keys").display()
+        )
+    }
+}
+
+/// The command that sets the archive in `state` aside, whole, in a folder of
+/// its own there: the catalog, the keys and, when it is there (`marked`), the
+/// mark. The state folder and the config stay, so setup then makes a new
+/// archive in the same place. For a system install it runs as the service
+/// user, whose folder no one else can look into (so the shell that expands
+/// the `*` is that user's too).
+pub(crate) fn set_aside_line(state: &Path, system: bool, marked: bool) -> String {
+    let word = |text: &str| crate::unit::shell_word(text);
+    let mark = if marked {
+        format!(" {}", system::state::ESCROW_MARK)
+    } else {
+        String::new()
+    };
+    let script = format!(r#"cd "$1" && mkdir -m 0700 "$2" && mv tapectl.db* keys{mark} "$2""#);
+    format!(
+        "{who}sh -c {} sh {} set-aside-{}",
+        word(&script),
+        word(&state.display().to_string()),
+        chrono::Utc::now().format("%Y%m%d-%H%M%S"),
+        who = if system {
+            format!("sudo -u {} ", system::places::SERVICE_USER)
+        } else {
+            String::new()
+        },
+    )
 }
 
 /// What step 4's question settled (ADR-0012 item 365, Q22).
@@ -615,6 +796,12 @@ struct Setup<'a> {
     /// Steps that ended "not done" or "skipped" (review 15 #22, G5-2):
     /// step 10 names them rather than say every step was done.
     not_done: Vec<&'static str>,
+}
+
+/// A typed refusal as this mode's error, whose commands [`run`] spells for
+/// the home.
+fn refused(refusal: impl std::fmt::Display) -> TapectlError {
+    TapectlError::Other(refusal.to_string())
 }
 
 fn header(n: usize, title: &str) {
@@ -1589,6 +1776,7 @@ impl Setup<'_> {
             return Ok(());
         }
         let paths = self.paths;
+        let waits = self.mode == Mode::Ask;
         let conn = self.conn()?.expect("the home exists");
         match adopt {
             Some(value) => {
@@ -1601,7 +1789,23 @@ impl Setup<'_> {
             None => {
                 // As `init` mints it (ADR-0005): the secret is shown once, on
                 // stderr, and stored nowhere.
-                let created = crate::cli::key::create_escrow_recipient(conn, paths, None)?;
+                //
+                // The mark first: from here to the word `written` a run that
+                // ends is asked again. Under --yes the flag is the consent,
+                // and nothing waits (the guarantees ledger's G13 a).
+                if waits {
+                    system::service::escrow_mark_set(paths).map_err(refused)?;
+                }
+                let created = match crate::cli::key::create_escrow_recipient(conn, paths, None) {
+                    Ok(created) => created,
+                    // Nothing was minted, so there is no secret to ask about.
+                    Err(e) => {
+                        if waits {
+                            self.forget_the_mark()?;
+                        }
+                        return Err(e);
+                    }
+                };
                 self.changed = true;
                 crate::cli::key::print_escrow_secret_warning(
                     &created.keypair.public_key,
@@ -1617,6 +1821,9 @@ impl Setup<'_> {
                      check it with `age-keygen -y | sha256sum`, typing the secret without the \
                      spaces, then Enter and Ctrl-D, and keep it in two places; ADR-0005)"
                 );
+                if waits {
+                    self.escrow_on_paper(ON_PAPER)?;
+                }
             }
         }
         Ok(())
@@ -1628,31 +1835,82 @@ impl Setup<'_> {
     /// no too: nothing is made, and a later run asks again. A dry run takes
     /// the mint, to show it.
     fn ask_escrow(&mut self) -> Result<EscrowChoice> {
-        println!(
-            "  the escrow identity is the one key that reads every tape if everything else is \
-             lost. Minting one shows its secret once, to copy onto paper by hand: have paper \
-             and a pen ready before you say yes. Or adopt the public key of one you already hold"
-        );
-        if self.ask.confirm(
-            "Paper ready? Mint a new escrow identity now (its secret is shown once)",
-            self.mode != Mode::Ask,
-        )? {
+        println!("  {ABOUT_THE_ESCROW}");
+        if self.ask.confirm(MINT_QUESTION, self.mode != Mode::Ask)? {
             return Ok(EscrowChoice::Mint);
         }
-        if !self.ask.confirm(
-            "Adopt the public key of an escrow identity you already hold?",
-            false,
-        )? {
+        if !self.ask.confirm(ADOPT_QUESTION, false)? {
             return Ok(EscrowChoice::NotNow);
         }
         Ok(self
             .ask
-            .text(
-                "The escrow public key to adopt (age1pq1…, or a .pub file)",
-                None,
-                "--escrow-public-key KEY_OR_FILE",
-            )?
+            .text(WHICH_KEY, None, "--escrow-public-key KEY_OR_FILE")?
             .map_or(EscrowChoice::NotNow, EscrowChoice::Adopt))
+    }
+
+    /// Before the first step: a mark an earlier run left. Its secret is asked
+    /// about before anything else is done, and `--yes`, which cannot ask, is
+    /// refused. A mark beside an archive with no escrow identity is a run
+    /// that stopped before it minted one: no secret was shown, and it goes.
+    fn escrow_shown_earlier(&mut self) -> Result<()> {
+        if system::state::escrow_mark_file(&self.paths.home)
+            .symlink_metadata()
+            .is_err()
+        {
+            return Ok(());
+        }
+        let minted = match self.conn()? {
+            Some(conn) => crate::db::queries::escrow_key_exists(conn)?,
+            None => false,
+        };
+        match (minted, self.mode) {
+            (false, Mode::DryRun) => Ok(()),
+            (false, _) => self.forget_the_mark(),
+            (true, Mode::DryRun) => {
+                println!(
+                    "\nBefore the first step: would ask whether the escrow secret an earlier run \
+                     showed is on paper"
+                );
+                Ok(())
+            }
+            (true, Mode::Yes) => {
+                let archive = self.unconfirmed()?;
+                Err(refused(EscrowRefusal::CannotAsk(archive)))
+            }
+            (true, Mode::Ask) => {
+                println!("\n  {SHOWN_EARLIER}");
+                self.escrow_on_paper(ON_PAPER_EARLIER)
+            }
+        }
+    }
+
+    /// Wait for the word [`WRITTEN`], then take the mark away.
+    fn escrow_on_paper(&mut self, question: &str) -> Result<()> {
+        if !self.ask.typed_word(question, WRITTEN, "tapectl setup")? {
+            let archive = self.unconfirmed()?;
+            return Err(refused(EscrowRefusal::NotOnPaper(archive)));
+        }
+        self.forget_the_mark()?;
+        println!("  {CLEAR_THE_SCREEN}");
+        Ok(())
+    }
+
+    fn unconfirmed(&mut self) -> Result<Unconfirmed> {
+        let volumes: i64 = match self.conn()? {
+            Some(conn) => conn.query_row("SELECT COUNT(*) FROM volumes", [], |r| r.get(0))?,
+            None => 0,
+        };
+        Ok(Unconfirmed {
+            state: self.paths.home.clone(),
+            volumes: Some(volumes.unsigned_abs()),
+            system: false,
+        })
+    }
+
+    fn forget_the_mark(&self) -> Result<()> {
+        system::service::escrow_mark_clear(self.paths)
+            .map(|_| ())
+            .map_err(refused)
     }
 
     // ── 5. Locations ─────────────────────────────────────────────────────
@@ -2732,6 +2990,201 @@ mod tests {
             "/dev/tape/by-id/d-nst",
             "one drive declined: a relative answer is asked again"
         );
+    }
+
+    /// Stdin a line at a time, noting before each whether the mark was
+    /// there: what a crash at that question would leave.
+    struct Typed<'a> {
+        lines: std::vec::IntoIter<&'static str>,
+        mark: PathBuf,
+        seen: &'a std::cell::RefCell<Vec<bool>>,
+    }
+
+    impl std::io::Read for Typed<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.seen.borrow_mut().push(self.mark.exists());
+            let Some(line) = self.lines.next() else {
+                return Ok(0);
+            };
+            buf[..line.len()].copy_from_slice(line.as_bytes());
+            Ok(line.len())
+        }
+    }
+
+    /// A home of an account's own, as step 1 leaves it.
+    struct EscrowHome {
+        tmp: tempfile::TempDir,
+        startup: Startup,
+        seen: std::cell::RefCell<Vec<bool>>,
+    }
+
+    impl EscrowHome {
+        fn new() -> EscrowHome {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let home = tmp.path().join("home");
+            let startup =
+                crate::startup::resolve_from(Some(home.to_str().unwrap()), None, None, None, None)
+                    .unwrap();
+            make_home(&startup.paths, true).unwrap();
+            EscrowHome {
+                tmp,
+                startup,
+                seen: Default::default(),
+            }
+        }
+
+        fn mark(&self) -> PathBuf {
+            system::state::escrow_mark_file(&self.startup.paths.home)
+        }
+
+        /// What `setup` does about the escrow: the question an earlier run
+        /// left, then step 4.
+        fn setup(&self, mode: Mode, args: SetupArgs, lines: &[&'static str]) -> Result<()> {
+            let args = SetupArgs {
+                operator: Some("friend".into()),
+                ..args
+            };
+            let facts = Facts {
+                user: "friend".into(),
+                euid: 1000,
+                user_home: self.tmp.path().to_path_buf(),
+                groups: vec!["friend".into()],
+                path_var: std::ffi::OsString::new(),
+                unit_dir: self.tmp.path().join("units"),
+                by_id_dir: self.tmp.path().join("by-id"),
+                tapectl_exe: PathBuf::from("/usr/local/bin/tapectl"),
+                stdin_is_terminal: true,
+                linger: false,
+            };
+            self.seen.borrow_mut().clear();
+            let mut input = std::io::BufReader::new(Typed {
+                lines: lines.to_vec().into_iter(),
+                mark: self.mark(),
+                seen: &self.seen,
+            });
+            let mut setup = Setup {
+                escrow_key: None,
+                startup: &self.startup,
+                paths: &self.startup.paths,
+                args: &args,
+                mode,
+                facts: &facts,
+                ask: Ask {
+                    mode,
+                    input: &mut input,
+                },
+                conn: None,
+                changed: false,
+                check_failed: false,
+                sync_failed: false,
+                timers_written: false,
+                not_done: Vec::new(),
+            };
+            setup.escrow_shown_earlier()?;
+            setup.keys()
+        }
+
+        fn has_escrow(&self) -> bool {
+            let conn = crate::db::open(&self.startup.paths.db_file).unwrap();
+            crate::db::queries::escrow_key_exists(&conn).unwrap()
+        }
+    }
+
+    fn mint() -> SetupArgs {
+        SetupArgs {
+            mint_escrow: true,
+            ..SetupArgs::default()
+        }
+    }
+
+    /// 2.6.0 T3.4: the mark is there from before the secret is shown until
+    /// `written` is typed, and a run that ends in between is asked again.
+    #[test]
+    fn a_minted_escrow_is_marked_until_the_word_is_typed() {
+        let home = EscrowHome::new();
+        home.setup(
+            Mode::Ask,
+            SetupArgs::default(),
+            &["y\n", "yes\n", "Written\n"],
+        )
+        .unwrap();
+        assert_eq!(
+            *home.seen.borrow(),
+            [false, true, true],
+            "the mint question, then the word twice"
+        );
+        assert!(!home.mark().exists() && home.has_escrow());
+
+        // The terminal goes away at the word. The flag answers the mint
+        // question, not that one.
+        let home = EscrowHome::new();
+        let error = home.setup(Mode::Ask, mint(), &[]).unwrap_err();
+        assert!(error.to_string().contains("run `tapectl setup` again"));
+        assert!(home.mark().exists() && home.has_escrow());
+        // --yes cannot answer, and a dry run changes nothing.
+        let error = home.setup(Mode::Yes, mint(), &[]).unwrap_err();
+        assert!(error.to_string().contains("without --yes"), "{error}");
+        home.setup(Mode::DryRun, mint(), &[]).unwrap();
+        assert!(home.mark().exists());
+        home.setup(Mode::Ask, SetupArgs::default(), &["written\n"])
+            .unwrap();
+        assert!(!home.mark().exists());
+    }
+
+    #[test]
+    fn yes_and_mint_escrow_leaves_no_mark() {
+        let home = EscrowHome::new();
+        home.setup(Mode::Yes, mint(), &[]).unwrap();
+        assert!(home.seen.borrow().is_empty(), "nothing was asked");
+        assert!(!home.mark().exists() && home.has_escrow());
+    }
+
+    #[test]
+    fn a_mark_with_no_escrow_identity_is_taken_away() {
+        let home = EscrowHome::new();
+        std::fs::write(home.mark(), "").unwrap();
+        home.setup(Mode::Ask, SetupArgs::default(), &["n\n", "n\n"])
+            .unwrap();
+        assert!(!home.mark().exists() && !home.has_escrow());
+    }
+
+    /// The way out that is printed works: the archive is set aside whole,
+    /// with nothing deleted, and setup then makes another in its place.
+    #[test]
+    fn an_archive_whose_secret_is_on_no_paper_can_be_set_aside() {
+        let home = EscrowHome::new();
+        let error = home
+            .setup(Mode::Ask, mint(), &["no\n", "\n", "n\n", "n\n", "n\n"])
+            .unwrap_err()
+            .to_string();
+        assert!(home.mark().exists());
+        assert!(error.contains("no tape is lost"), "{error}");
+        let command = error
+            .split('`')
+            .find(|part| part.starts_with("sh -c "))
+            .expect("the command");
+        let status = std::process::Command::new("sh")
+            .args(["-c", command])
+            .status()
+            .unwrap();
+        assert!(status.success(), "{command}");
+        let paths = &home.startup.paths;
+        assert!(!home.mark().exists() && !paths.db_file.exists() && !paths.keys_dir.exists());
+        let aside = std::fs::read_dir(&paths.home)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.display().to_string().contains("set-aside-"))
+            .expect("the folder");
+        for kept in [
+            "tapectl.db",
+            "keys/friend-primary.age.key",
+            "escrow-not-confirmed",
+        ] {
+            assert!(aside.join(kept).exists(), "{kept} in {}", aside.display());
+        }
+        make_home(paths, true).unwrap();
+        home.setup(Mode::Ask, mint(), &["written\n"]).unwrap();
+        assert!(home.has_escrow() && !home.mark().exists());
     }
 
     /// ADR-0012 item 365 (Q22, review 15 G5-4): asked, Enter at the
