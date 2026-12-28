@@ -531,13 +531,27 @@ pub fn resolve_from_host(
     };
 
     if let Some((home, source)) = named_home {
-        let mut paths = TapectlPaths::new(home);
+        let mut paths = TapectlPaths::new(home.clone());
         if let Some(config_path) = config_flag {
             // Both given: --home selects the archive, --config selects the
             // file within it. Unambiguous, so no notice.
             paths.config_file = PathBuf::from(non_empty_config(config_path)?);
         }
-        return Ok(startup(paths, false, source));
+        let mut named = startup(paths, false, source);
+        // Root passed `main`'s first refusal because it named the home. A
+        // `[paths] state` that is another folder has just taken that away.
+        let root = system_config.is_some_and(|s| s.euid == 0) && system_config_file.is_some();
+        if root
+            && named.state_is_placed()
+            && config::real_path(&named.paths.home) != config::real_path(&home)
+        {
+            named.layout_fault = Some(LayoutRefusal::RootNamedAnotherHome {
+                config_file: named.paths.config_file.clone(),
+                state: named.paths.home.clone(),
+                named: home,
+            });
+        }
+        return Ok(named);
     }
 
     if let Some(config_path) = config_flag {
@@ -776,7 +790,9 @@ pub fn root_refusal(
 /// root-owned files in it), so a plain command would open `/root/.tapectl`,
 /// an archive nobody chose (item 213). `--home` and a non-empty
 /// `TAPECTL_HOME` name a home on purpose and pass; `--config` does not, as
-/// beside a pointer.
+/// beside a pointer. The resolution then holds them to it: a config whose
+/// `[paths] state` is another folder than the one named is refused
+/// ([`LayoutRefusal::RootNamedAnotherHome`]).
 pub fn root_refusal_beside_system_config(
     euid: u32,
     system_config: &Path,
@@ -3522,6 +3538,58 @@ mod tests {
                 state: None,
             })
         );
+    }
+
+    /// Items 62 and 213: `--home` and `TAPECTL_HOME` pass root because they
+    /// name the home acted on. Where the config's `[paths] state` places the
+    /// archive somewhere else, they do not, and root is refused. Naming the
+    /// state folder itself, a link to it included, is the deliberate form.
+    #[test]
+    fn root_is_refused_a_home_that_paths_place_elsewhere_than_named() {
+        let fx = System::new();
+        let op = fx.op();
+        let sys = |euid| fx.system(&fx.split(), euid);
+        let other = fx.path("x");
+        let link = fx.path("link-to-state");
+        std::os::unix::fs::symlink(fx.state(), &link).unwrap();
+        let config = fx.config();
+        let resolve = |by_env: bool, home: &Path, config: Option<&Path>, sys: Option<&_>| {
+            let flag = home.to_str().filter(|_| !by_env);
+            let env = by_env.then_some(home.as_os_str());
+            resolve_from_host(
+                flag,
+                config.and_then(Path::to_str),
+                env,
+                Some(&op),
+                None,
+                sys,
+            )
+            .unwrap()
+            .require_layout()
+        };
+        for by_env in [false, true] {
+            for (home, file) in [(&other, Some(&*config)), (&fx.path("etc"), None)] {
+                let what = format!("env {by_env}, {}", home.display());
+                let said = resolve(by_env, home, file, Some(&sys(0)))
+                    .expect_err(&what)
+                    .to_string();
+                for needed in [
+                    "refusing to run as root",
+                    "tapectl-op",
+                    &fx.state().display().to_string(),
+                    &home.display().to_string(),
+                ] {
+                    assert!(said.contains(needed), "{what}: {needed:?} in {said}");
+                }
+                // Another account is not root's business, nor is a host with
+                // no system config.
+                resolve(by_env, home, file, Some(&sys(fx.operator()))).expect(&what);
+                resolve(by_env, home, file, None).expect(&what);
+            }
+            for home in [&fx.state(), &link] {
+                resolve(by_env, home, Some(&config), Some(&sys(0))).expect("named on purpose");
+            }
+        }
     }
 
     /// The system config names itself as the source: in `status`'s first

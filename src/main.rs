@@ -758,10 +758,11 @@ fn is_config_check(command: &Commands) -> bool {
 /// Whether `command` runs, or refuses in its own words, where the layout is
 /// at fault ([`startup::Startup::layout_fault`]): `config check`, which names
 /// the fault, unless the file is not there or cannot be read at all, when
-/// there is nothing to check; `host check`, which opens no archive; and `init` on a config that is
-/// not TOML, which refuses that file itself before anything is made
-/// (`setup::existing_config`, issue #538). Not on this host's own config,
-/// which nobody is to be told to move aside.
+/// there is nothing to check, or the fault is root's own; `host check`, which
+/// opens no archive; and `init` on a config that is not TOML, which refuses
+/// that file itself before anything is made (`setup::existing_config`, issue
+/// #538). Not on this host's own config, which nobody is to be told to move
+/// aside.
 fn answers_for_a_faulty_layout(command: &Commands, home: &startup::Startup) -> bool {
     use tapectl::config::LayoutRefusal;
     let fault = home.layout_fault.as_ref();
@@ -777,6 +778,7 @@ fn answers_for_a_faulty_layout(command: &Commands, home: &startup::Startup) -> b
                     Some(
                         LayoutRefusal::ConfigUnreadable { .. }
                             | LayoutRefusal::SystemConfigMissing { .. }
+                            | LayoutRefusal::RootNamedAnotherHome { .. }
                     )
                 )
         }

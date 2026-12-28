@@ -257,6 +257,15 @@ pub enum LayoutRefusal {
         system_config: PathBuf,
         state: Option<PathBuf>,
     },
+    /// Root, beside a system config, where `--home` or `TAPECTL_HOME` named
+    /// one folder (`named`) and the config's `[paths] state` places the
+    /// archive in another: the name is not the home acted on, so it is no
+    /// leave to act there as root (ADR-0012 items 62 and 213).
+    RootNamedAnotherHome {
+        config_file: PathBuf,
+        state: PathBuf,
+        named: PathBuf,
+    },
     /// Plain `tapectl setup` where the system config chose the archive: that
     /// one is the host's, and `setup --system` sets it up (the guarantees
     /// ledger's G18, `docs/design/v2.6-guarantees.md`).
@@ -368,6 +377,23 @@ impl std::fmt::Display for LayoutRefusal {
                     .as_ref()
                     .map(|s| format!(" ({})", s.display()))
                     .unwrap_or_default()
+            ),
+            LayoutRefusal::RootNamedAnotherHome {
+                config_file,
+                state,
+                named,
+            } => write!(
+                f,
+                "refusing to run as root: {} was named as the home, but `[paths] state` in {} \
+                 places the archive in {}, and root working there would leave files its owner \
+                 cannot use. Run this host's archive as the service user: tapectl-op \
+                 <command>. To act on that archive as root on purpose, name its own folder: \
+                 `tapectl --home {} --config {} <command>`.",
+                named.display(),
+                config_file.display(),
+                state.display(),
+                crate::unit::shell_word(&state.display().to_string()),
+                crate::unit::shell_word(&config_file.display().to_string())
             ),
             LayoutRefusal::SetupOfSystemArchive {
                 system_config,
