@@ -16,6 +16,7 @@
 //! there are safe.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use crate::error::{Result, TapectlError};
 
@@ -70,6 +71,49 @@ pub enum Action {
     ExitNow,
 }
 
+/// The one thing to be done before a second signal ends the process
+/// ([`before_exit_now`]). A type for the reason [`Signals`] is one.
+struct BeforeExit(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl BeforeExit {
+    fn set(&self, action: Option<Box<dyn FnOnce() + Send>>) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = action;
+    }
+
+    /// Do it, once. The lock is not held while it runs: an [`ExitAction`]
+    /// may drop meanwhile.
+    fn run(&self) {
+        let action = self.0.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(action) = action {
+            action();
+        }
+    }
+}
+
+static BEFORE_EXIT: BeforeExit = BeforeExit(Mutex::new(None));
+
+/// Have `action` done when a second signal ends the process, before it ends:
+/// an exit there runs no destructor and returns to no caller, so what must
+/// not be left behind (a timer that was stopped, a program in a process
+/// group of its own) is put right here. It runs on the handler's thread,
+/// beside a main thread that may be anywhere, so it is short and shares only
+/// what is behind a lock. One at a time: a later one takes its place, and
+/// none is left once the returned [`ExitAction`] drops.
+pub fn before_exit_now(action: impl FnOnce() + Send + 'static) -> ExitAction {
+    BEFORE_EXIT.set(Some(Box::new(action)));
+    ExitAction(())
+}
+
+/// Keeps [`before_exit_now`]'s action; none is left when it drops.
+#[must_use = "the action is taken back when this drops"]
+pub struct ExitAction(());
+
+impl Drop for ExitAction {
+    fn drop(&mut self) {
+        BEFORE_EXIT.set(None);
+    }
+}
+
 /// Install the handler for SIGINT, SIGTERM and SIGHUP. Call once at
 /// startup.
 pub fn install_handler() {
@@ -88,6 +132,7 @@ pub fn install_handler() {
         }
         Action::ExitNow => {
             let _ = writeln!(std::io::stderr(), "tapectl: second signal — stopping now");
+            BEFORE_EXIT.run();
             std::process::exit(EXIT_SIGNALLED_TWICE);
         }
     })
@@ -204,6 +249,30 @@ mod tests {
         state.clear();
         assert!(!state.is_interrupted());
         assert_eq!(state.on_signal(), Action::StopAtSafePoint);
+    }
+
+    /// What must be done before a second signal's exit, on a private
+    /// instance: once, and not at all when it was taken back.
+    #[test]
+    fn the_action_before_an_exit_runs_once_and_can_be_taken_back() {
+        use std::sync::Arc;
+        let ran = Arc::new(AtomicUsize::new(0));
+        let action = |ran: &Arc<AtomicUsize>| -> Option<Box<dyn FnOnce() + Send>> {
+            let ran = ran.clone();
+            Some(Box::new(move || {
+                ran.fetch_add(1, Ordering::SeqCst);
+            }))
+        };
+        let before = BeforeExit(Mutex::new(None));
+        before.run();
+        before.set(action(&ran));
+        before.run();
+        before.run();
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        before.set(action(&ran));
+        before.set(None);
+        before.run();
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
     }
 
     #[test]

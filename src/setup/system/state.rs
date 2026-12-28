@@ -511,7 +511,7 @@ fn read_catalog(file: &Path) -> (CatalogState, Option<CatalogFacts>) {
 /// the same rule. [`crate::db::with_read_only`] is not used: it removes
 /// sidecars it finds absent at the start, which on a live catalog could be
 /// ones another process made meanwhile.)
-fn open_leaving_no_trace(file: &Path) -> rusqlite::Result<Connection> {
+pub(crate) fn open_leaving_no_trace(file: &Path) -> rusqlite::Result<Connection> {
     use rusqlite::OpenFlags;
     let beside = |suffix: &str| {
         let mut name = file.as_os_str().to_os_string();
