@@ -572,6 +572,35 @@ fn the_check_names_what_is_missing_before_anything_else() {
     ));
 }
 
+/// The record a rehearsal of this very process writes is the one that
+/// `setup-service state` and `status` look for: the host's name and the
+/// program's hash are spelled alike. (`status` in the real program:
+/// `tests/setup_system_whole_run.rs`.)
+#[test]
+fn the_record_of_this_program_is_found_by_state_and_by_status() {
+    use crate::setup::system::service::surroundings;
+    use crate::setup::system::state::{read_rehearsal, ArchiveState};
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    make_private_dir(&home).unwrap();
+    let paths = crate::config::TapectlPaths::new(home.clone());
+    let places = SystemPlaces::under(tmp.path());
+    let side = Side::of_process(&paths, &places, TapeLock::Host(places.run_dir())).unwrap();
+    let hash = side.program_hash().unwrap();
+    // As `setup-service state` does, then as `status` does.
+    let state = || {
+        let printed = crate::setup::system::service::state(&paths, &surroundings(&places));
+        ArchiveState::from_json(&printed).unwrap().rehearsal
+    };
+    let status = || read_rehearsal(&home, &surroundings(&SystemPlaces::host()));
+    assert_eq!((state(), status()), (None, None));
+    side.record("TEST01", &hash).unwrap();
+    let found = state().expect("state finds it");
+    assert_eq!(found.serial, "TEST01");
+    assert!(!found.host.is_empty());
+    assert_eq!(status(), Some(found));
+}
+
 /// Found by the suite they would be found on an erased cartridge.
 #[test]
 fn a_tar_or_an_age_too_old_is_refused_by_the_check() {

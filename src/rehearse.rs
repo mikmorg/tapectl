@@ -429,8 +429,9 @@ pub enum RehearseError {
 }
 
 /// This host's name, as a [`RehearsalRecord`] spells it: the kernel's, whole.
-/// [`crate::setup::system::state::Surroundings::host`] is to be given the
-/// same, or a record is never found.
+/// [`crate::setup::system::service::surroundings`], which every reader of a
+/// record takes the host from, calls this one, or a record would never be
+/// found. Empty when it cannot be read, which is no record's host.
 pub fn host_name() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|name| name.trim().to_string())
