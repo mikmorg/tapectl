@@ -1010,6 +1010,31 @@ fn the_real_programs_answers_are_understood() {
     assert!(r.err.contains("not initialized"), "{r:?}");
 }
 
+/// A setup that stopped between the config and the archive. An empty state
+/// folder is also what an unmounted one looks like, so it refuses; the refusal
+/// names the setup, and the way round when the setup cannot be finished.
+#[test]
+fn a_setup_that_stopped_before_the_archive_is_told_both_ways_on() {
+    let h = Host::installed();
+    std::fs::remove_file(h.root("usr/bin/tapectl")).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_tapectl"), h.root("usr/bin/tapectl")).unwrap();
+    h.put("etc/tapectl/config.toml", "");
+    let word = "etc/tapectl/allow-unread-session";
+    let r = h.script("preinst", &["upgrade", "2.6.0", "2.6.1"]);
+    assert_eq!(r.code, 1, "{r:?}");
+    assert!(r.err.contains("not initialized"), "{r:?}");
+    let (_, after) = r.err.split_once("tapectl setup --system").expect("setup");
+    assert!(after.contains("no archive"), "{r:?}");
+    assert!(after.contains(word), "{r:?}");
+    assert_eq!(r.err.lines().count(), 1, "{r:?}");
+    assert_eq!(h.pending(), None);
+
+    h.put(word, "");
+    let r = h.script("preinst", &["upgrade", "2.6.0", "2.6.1"]);
+    assert_eq!(r.code, 0, "{r:?}");
+    assert!(h.pending().is_some());
+}
+
 // ---- remove and purge ----
 
 /// What holds the archive, wherever the host put it.
