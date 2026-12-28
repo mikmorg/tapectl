@@ -320,7 +320,7 @@ pub enum RehearseError {
     /// The production catalog cannot be read.
     #[error(
         "the catalog {} cannot be read ({why}), so nothing says this cartridge is not one of \
-         the archive's. Nothing was erased. `tapectl config check` says more about it",
+         the archive's. Nothing was erased",
         catalog.display()
     )]
     CatalogUnreadable {
@@ -580,8 +580,8 @@ pub fn known_in_catalog(db_file: &Path, serial: &str) -> Result<Option<String>, 
     if std::fs::metadata(beside("-wal")).is_ok_and(|m| m.len() > 0) && !beside("-shm").exists() {
         return Err(unreadable(
             "a command that wrote it was cut short, and its last rows are still in the file \
-             beside it; any tapectl command on this archive, `tapectl status` for one, puts \
-             them in"
+             beside it; a command that opens the archive puts them in: `tapectl-op unit list` \
+             on a host with the system archive, `tapectl unit list` in a home of your own"
                 .to_string(),
         ));
     }
@@ -931,8 +931,14 @@ impl Side {
         let status = match self.run_suite(&checked, device, &chip, &run, &interrupted) {
             Ok(status) => status,
             Err(e) => {
-                if !self.group.alive() {
+                if self.group.id().is_none() {
+                    // It was never started.
                     run.remove();
+                } else {
+                    println!(
+                        "tapectl rehearse: the suite's folder is kept: {}",
+                        run.keep().display()
+                    );
                 }
                 return Err(e);
             }
@@ -1795,6 +1801,16 @@ impl TimerOwed {
     fn lock(&self) -> std::sync::MutexGuard<'_, bool> {
         self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
+
+    /// Start the timer with `start` when it is owed: `false` when it is still
+    /// owed after that.
+    fn settle(&self, start: impl FnOnce() -> bool) -> bool {
+        let mut owed = self.lock();
+        if *owed {
+            *owed = !start();
+        }
+        !*owed
+    }
 }
 
 /// Starts the timer that is still owed when the operator's half unwinds from a
@@ -1806,11 +1822,11 @@ struct StartWhenLost {
 
 impl Drop for StartWhenLost {
     fn drop(&mut self) {
-        let mut owed = self.owed.lock();
-        if std::mem::take(&mut *owed) {
-            if let Some(start) = self.start.take() {
-                start();
-            }
+        if !std::thread::panicking() {
+            return;
+        }
+        if let Some(start) = self.start.take() {
+            self.owed.settle(start);
         }
     }
 }
@@ -1937,8 +1953,7 @@ pub fn operate(
         let start_it = host.root_at_exit(&start);
         let line = start_line.clone();
         crate::signal::before_exit_now(move || {
-            let mut owed = owed.lock();
-            if std::mem::take(&mut *owed) && !start_it() {
+            if !owed.settle(start_it) {
                 let _ = writeln!(
                     std::io::stderr(),
                     "tapectl rehearse: the drive poll's timer is still stopped. Start it \
@@ -1955,22 +1970,18 @@ pub fn operate(
     // Owed before it is stopped: a stop that was cut short may have worked.
     *owed.lock() = true;
     let ended = stop_and_run(host, &stop, request, work, &mut person);
-    let started = {
-        let mut owed = owed.lock();
-        if !*owed {
-            // A second signal's hook had it; the process is ending.
-            return ended;
-        }
-        let started = host.root(&start, "the drive poll goes on");
-        *owed = false;
-        started
-    };
-    let why = match started {
-        Ok(out) if out.success() => None,
-        Ok(out) => Some(format!("systemctl exited {}", out.status)),
-        Err(e) => Some(e.to_string()),
-    };
-    if let Some(why) = why {
+    // Still owed when this fails: a second signal that came meanwhile, and
+    // ended this start with it, has the hook try once more.
+    let mut why = String::new();
+    let started = owed.settle(|| {
+        why = match host.root(&start, "the drive poll goes on") {
+            Ok(out) if out.success() => return true,
+            Ok(out) => format!("systemctl exited {}", out.status),
+            Err(e) => e.to_string(),
+        };
+        false
+    });
+    if !started {
         let before = match &ended {
             Ok(0) => "the rehearsal was green and is recorded; ".to_string(),
             Ok(status) => format!("the rehearsal was not green (exit {status}); "),

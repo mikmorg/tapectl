@@ -429,6 +429,11 @@ fn a_second_signal_kills_a_suite_that_will_not_stop() {
     );
     assert!(is_gone(group));
     assert!(!world.at("home/rehearsals").exists());
+    assert_eq!(
+        std::fs::read_dir(world.at("work")).unwrap().count(),
+        1,
+        "its folder is kept"
+    );
 }
 
 // ── Which archive a cartridge is checked against ─────────────────────────

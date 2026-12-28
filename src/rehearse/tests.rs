@@ -1033,7 +1033,8 @@ fn a_timer_that_does_not_start_is_the_last_word() {
 fn a_panic_with_the_timer_stopped_starts_it() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let started = Arc::new(AtomicUsize::new(0));
-    for (is_owed, times) in [(true, 1), (false, 1)] {
+    // Owed; not owed; and owed, with no panic: the caller says so then.
+    for (is_owed, panics, times) in [(true, true, 1), (false, true, 1), (true, false, 1)] {
         let owed = TimerOwed::default();
         *owed.lock() = is_owed;
         let count = started.clone();
@@ -1047,10 +1048,64 @@ fn a_panic_with_the_timer_stopped_starts_it() {
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let _lost = lost;
             let _held = owed.lock();
-            panic!("stdout is on a full disk");
+            assert!(!panics, "stdout is on a full disk");
         }));
-        assert!(panicked.is_err());
+        assert_eq!(panicked.is_err(), panics);
         assert_eq!(started.load(Ordering::SeqCst), times);
+    }
+}
+
+#[test]
+fn a_start_that_failed_is_still_owed() {
+    let owed = TimerOwed::default();
+    assert!(owed.settle(|| panic!("nothing is owed")));
+    *owed.lock() = true;
+    // The start a second Ctrl-C took down with it, then the hook's.
+    assert!(!owed.settle(|| false));
+    assert!(*owed.lock());
+    assert!(owed.settle(|| true));
+    assert!(!*owed.lock());
+}
+
+/// The operator's half writes the service half's command line by hand; this
+/// holds it to what that half's parser reads.
+#[test]
+fn both_halves_speak_one_command_line() {
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Line {
+        #[command(subcommand)]
+        command: crate::cli::rehearse::ServiceCommand,
+    }
+    let suite = Some(PathBuf::from("/srv/suite"));
+    let run = |suite: Option<PathBuf>| ServiceAction::Run {
+        device: DEVICE.into(),
+        serial: SERIAL.into(),
+        work: WORK.into(),
+        suite,
+    };
+    for action in [
+        ServiceAction::Check { suite: None },
+        ServiceAction::Check {
+            suite: suite.clone(),
+        },
+        ServiceAction::Look {
+            device: DEVICE.into(),
+        },
+        run(None),
+        run(suite),
+        ServiceAction::Old { work: WORK.into() },
+        ServiceAction::Tidy {
+            work: WORK.into(),
+            names: vec!["rehearsal-1-1-1".into(), "rehearsal-2-2-2".into()],
+        },
+    ] {
+        let words = service_args(&action);
+        assert_eq!(words[..2], ["setup-service", "rehearse"]);
+        // The second word stands for the program's name.
+        let line = Line::try_parse_from(&words[1..]).unwrap_or_else(|e| panic!("{words:?}: {e}"));
+        assert_eq!(line.command.action(), action);
     }
 }
 
