@@ -1636,7 +1636,7 @@ mod tests {
         world.run(&steps).unwrap();
         let said = world.transcript.text();
         assert!(said.contains("step 13 of 13: next\n"), "{said}");
-        assert_eq!(said.matches("  would: not built yet\n").count(), 13);
+        assert_eq!(said.matches("  would: not built yet\n").count(), 9);
 
         let mut world = World::new(&[nothing()]);
         let err = world.run(&steps).unwrap_err();

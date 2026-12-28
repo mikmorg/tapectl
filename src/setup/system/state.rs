@@ -198,6 +198,9 @@ pub struct CollectionFacts {
     pub tenant: String,
     /// How deep under the root a unit folder is.
     pub unit_depth: usize,
+    /// Whether its units are known by their paths (`dotfiles = false`): the
+    /// service user then never writes in its root, and is given no right to.
+    pub no_dotfiles: bool,
 }
 
 /// The catalog's file.
@@ -246,6 +249,13 @@ pub struct CatalogFacts {
     pub locations: Vec<LocationFacts>,
     /// The tenants that are not deleted, the operator's included, by name.
     pub tenants: Vec<String>,
+    /// The tenants that are deleted, by name: a name is never given twice, so
+    /// `tenant add` refuses each of these.
+    pub deleted_tenants: Vec<String>,
+    /// For each configured collection, how far its sync has come. A
+    /// collection whose folders cannot be looked at (its disk is away, or the
+    /// service user may not read them) has no entry, or fewer than there are.
+    pub collection_units: BTreeMap<String, CollectionUnits>,
     /// How many volumes it records, in any condition: 0 is an archive that
     /// never had a tape (the closing step's question, the ledger's G27).
     pub volumes: u64,
@@ -253,6 +263,16 @@ pub struct CatalogFacts {
     /// `None` when none was. (The catalog does not record its version:
     /// [`ArchiveState::heir_kit`] has it.)
     pub heir_kit_made_at: Option<String>,
+}
+
+/// How far a collection's sync has come.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CollectionUnits {
+    /// The units under its root.
+    pub registered: u64,
+    /// The folders `collection sync` would look at that no unit holds.
+    pub unregistered: u64,
 }
 
 /// One location.
@@ -366,7 +386,10 @@ pub struct Surroundings {
 /// Gather the document for the archive at `paths`. See the module's three
 /// promises.
 pub fn collect(paths: &TapectlPaths, around: &Surroundings) -> ArchiveState {
-    let (catalog, archive) = read_catalog(&paths.db_file);
+    let (catalog, mut archive) = read_catalog(&paths.db_file);
+    if let Some(archive) = &mut archive {
+        archive.collection_units = read_collection_units(paths);
+    }
     ArchiveState {
         program_version: around.version.clone(),
         config: read_config(&paths.config_file),
@@ -450,6 +473,7 @@ fn config_facts(config: &Config) -> ConfigFacts {
                 root: collection.root.clone(),
                 tenant: collection.tenant.clone(),
                 unit_depth: collection.unit_depth,
+                no_dotfiles: !collection.dotfiles,
             })
             .collect(),
     }
@@ -502,6 +526,34 @@ fn read_catalog(file: &Path) -> (CatalogState, Option<CatalogFacts>) {
     read().unwrap_or_else(|e| unreadable(e.to_string()))
 }
 
+/// How far each configured collection's sync has come, by the listing
+/// `collection status` uses. What cannot be told is left out and never makes
+/// the catalog unreadable: an older one may lack a column this asks for.
+fn read_collection_units(paths: &TapectlPaths) -> BTreeMap<String, CollectionUnits> {
+    use crate::collection::{canonical_root, sync::unregistered_folders, units_under_root};
+    let Ok(config) = Config::load_tolerating_backend_ambiguity(&paths.config_file) else {
+        return BTreeMap::new();
+    };
+    if config.collections.is_empty() {
+        return BTreeMap::new();
+    }
+    let Ok(conn) = open_leaving_no_trace(&paths.db_file) else {
+        return BTreeMap::new();
+    };
+    config
+        .collections
+        .iter()
+        .filter_map(|collection| {
+            let root = canonical_root(collection).ok()?;
+            let units = CollectionUnits {
+                registered: units_under_root(&conn, &root).ok()?.len() as u64,
+                unregistered: unregistered_folders(&conn, collection).ok()?.len() as u64,
+            };
+            Some((collection.name.clone(), units))
+        })
+        .collect()
+}
+
 /// Open the catalog so that nothing is made, changed or removed beside it.
 ///
 /// With a `-wal` and a `-shm` both there, another process has the catalog
@@ -544,17 +596,23 @@ fn catalog_facts(conn: &Connection) -> crate::error::Result<CatalogFacts> {
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let mut tenants: Vec<String> = queries::list_tenants(conn, false)?
+    let (deleted, tenants): (Vec<_>, Vec<_>) = queries::list_tenants(conn, true)?
         .into_iter()
-        .map(|tenant| tenant.name)
-        .collect();
-    tenants.sort();
+        .partition(|tenant| tenant.status == "deleted");
+    let names = |tenants: Vec<crate::db::models::Tenant>| {
+        let mut names: Vec<String> = tenants.into_iter().map(|tenant| tenant.name).collect();
+        names.sort();
+        names
+    };
     let volumes: i64 = conn.query_row("SELECT COUNT(*) FROM volumes", [], |r| r.get(0))?;
     Ok(CatalogFacts {
         operator: queries::get_operator_tenant(conn)?.map(|tenant| tenant.name),
         escrow_key: queries::escrow_key_exists(conn)?,
         locations,
-        tenants,
+        tenants: names(tenants),
+        deleted_tenants: names(deleted),
+        // `collect` fills it in: it needs the config too.
+        collection_units: BTreeMap::new(),
         volumes: volumes.unsigned_abs(),
         heir_kit_made_at: conn.query_row(
             "SELECT MAX(timestamp) FROM events WHERE action = 'escrow_kit_generated'",
@@ -790,10 +848,81 @@ tenant = "family"
                 root: "/srv/keepsake".into(),
                 tenant: "family".into(),
                 unit_depth: 1,
+                no_dotfiles: false,
             }]
         );
         // The operator's process reads back exactly this.
         assert_eq!(ArchiveState::from_json(&state.to_json()).unwrap(), state);
+    }
+
+    #[test]
+    fn a_deleted_tenant_is_named_apart() {
+        let world = World::new();
+        world.init();
+        {
+            let conn = world.conn();
+            crate::db::queries::insert_tenant(&conn, "op", None, true).unwrap();
+            crate::db::queries::insert_tenant(&conn, "gone", None, false).unwrap();
+            conn.execute(
+                "UPDATE tenants SET status = 'deleted' WHERE name = 'gone'",
+                [],
+            )
+            .unwrap();
+        }
+        let archive = world.collect().archive.unwrap();
+        assert_eq!(archive.tenants, ["op"]);
+        assert_eq!(archive.deleted_tenants, ["gone"]);
+    }
+
+    /// A collection that is configured and was never synced is told from one
+    /// that was, and looking changes nothing.
+    #[test]
+    fn how_far_a_collection_s_sync_has_come_is_counted() {
+        let world = World::new();
+        world.init();
+        crate::db::queries::insert_tenant(&world.conn(), "op", None, true).unwrap();
+        let root = world.tmp.path().canonicalize().unwrap().join("photos");
+        for unit in ["2024", "2025"] {
+            std::fs::create_dir_all(root.join(unit)).unwrap();
+        }
+        let config = world.paths().config_file;
+        let text = std::fs::read_to_string(&config).unwrap()
+            + &format!(
+                "\n[[collections]]\nname = \"photos\"\nroot = \"{}\"\ntenant = \"op\"\n\
+                 \n[[collections]]\nname = \"away\"\nroot = \"/nonexistent/away\"\ntenant = \"op\"\n",
+                root.display()
+            );
+        std::fs::write(&config, text).unwrap();
+        let before = world.listing();
+        let archive = world.collect().archive.unwrap();
+        assert_eq!(
+            archive.collection_units,
+            BTreeMap::from([(
+                "photos".to_string(),
+                CollectionUnits {
+                    registered: 0,
+                    unregistered: 2
+                }
+            )])
+        );
+        assert_eq!(world.listing(), before);
+
+        let loaded = Config::load(&config).unwrap();
+        crate::collection::sync::sync_collection_with_config(
+            &world.conn(),
+            &loaded,
+            &loaded.collections[0],
+            false,
+        )
+        .unwrap();
+        std::fs::create_dir(root.join("2026")).unwrap();
+        assert_eq!(
+            world.collect().archive.unwrap().collection_units["photos"],
+            CollectionUnits {
+                registered: 2,
+                unregistered: 1
+            }
+        );
     }
 
     #[test]

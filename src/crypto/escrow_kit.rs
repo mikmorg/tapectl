@@ -621,6 +621,23 @@ pub fn generate_with_programs(
         (Some(was), Some(now)) if was != now => Some(was),
         _ => None,
     };
+    // An earlier kit's sheets go before anything else is changed, and this
+    // kit's are put in place last, whole: a folder with a COVER.txt holds the
+    // kit that sheet describes, wherever a run stopped (2.6.0 T3.5: setup's
+    // kit step tells a finished kit by it).
+    let cover_txt = out_dir.join("COVER.txt");
+    let html = out_dir.join("escrow-kit.html");
+    for sheet in [&cover_txt, &html] {
+        match fs::remove_file(sheet) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(TapectlError::Other(format!(
+                    "could not remove {}, the earlier kit's sheet: {e}",
+                    sheet.display()
+                )))
+            }
+            _ => {}
+        }
+    }
     if let Some(d) = &static_dropped {
         fs::remove_file(&d.path).map_err(|e| {
             TapectlError::Other(format!(
@@ -650,8 +667,6 @@ pub fn generate_with_programs(
     }
     let (programs_removed, other_files) = tidy_folder(out_dir, &writes, &sources)?;
 
-    let cover_txt = out_dir.join("COVER.txt");
-    let html = out_dir.join("escrow-kit.html");
     let catalog_age = out_dir.join("catalog.db.age");
 
     let catalog_bytes = write_encrypted_catalog(conn, paths, &catalog_age, &escrow)?;
@@ -791,8 +806,10 @@ pub fn generate_with_programs(
             },
         }),
     };
-    fs::write(&cover_txt, render_cover_text(&facts))?;
-    fs::write(&html, render_cover_html(&facts)?)?;
+    // Both are rendered before the first is written, and COVER.txt is last.
+    let (cover_text, html_text) = (render_cover_text(&facts), render_cover_html(&facts)?);
+    write_sheet(&html, &html_text)?;
+    write_sheet(&cover_txt, &cover_text)?;
 
     // Issue #69 / ADR-0009: this event is what makes the staleness check
     // possible. `audit` compares volumes sealed since this timestamp against
@@ -838,6 +855,24 @@ pub fn generate_with_programs(
         catalog_bytes,
         escrow_public_key: escrow,
         sealed_volumes,
+    })
+}
+
+/// Write a sheet beside its name and rename it there, so that it is whole or
+/// not there: a sheet cut short by a full disk is one an heir would trust.
+fn write_sheet(dest: &Path, text: &str) -> Result<()> {
+    use std::io::Write;
+    let name = dest.file_name().unwrap_or_default().to_string_lossy();
+    let partial = dest.with_file_name(format!(".{name}.partial"));
+    let write = || {
+        let mut file = fs::File::create(&partial)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&partial, dest)
+    };
+    write().map_err(|e| {
+        let _ = fs::remove_file(&partial);
+        TapectlError::Other(format!("could not write {}: {e}", dest.display()))
     })
 }
 
@@ -3408,6 +3443,40 @@ mod tests {
             !out.join("COVER.txt").exists(),
             "no cover sheet that names a program that is not there"
         );
+    }
+
+    /// A folder with a COVER.txt holds the kit it describes: an earlier kit's
+    /// sheets are gone as soon as its other files may be, and a sheet that
+    /// could not be written whole is not there.
+    #[test]
+    fn a_kit_that_stops_partway_leaves_no_sheet_an_older_one_s_included() {
+        let conn = conn_with_escrow();
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("kit");
+        fs::create_dir(&out).unwrap();
+        for name in ["COVER.txt", "escrow-kit.html", "tapectl-1.9.2"] {
+            fs::write(out.join(name), "an older kit's").unwrap();
+        }
+        let missing = tmp.path().join("no-such-program");
+        generate_with_program(&conn, &home_in(&tmp), &out, &missing).unwrap_err();
+        assert!(!out.join("tapectl-1.9.2").exists(), "positive control");
+        assert!(!out.join("COVER.txt").exists());
+        assert!(!out.join("escrow-kit.html").exists());
+
+        // The one write that fails is the last sheet's.
+        fs::create_dir(out.join(".COVER.txt.partial")).unwrap();
+        let err =
+            generate_with_program(&conn, &home_in(&tmp), &out, fake_program().path()).unwrap_err();
+        assert!(err.to_string().contains("COVER.txt"), "{err}");
+        assert!(out.join("escrow-kit.html").exists(), "positive control");
+        assert!(!out.join("COVER.txt").exists());
+
+        fs::remove_dir(out.join(".COVER.txt.partial")).unwrap();
+        generate_with_program(&conn, &home_in(&tmp), &out, fake_program().path()).unwrap();
+        assert!(files_in(&out)
+            .iter()
+            .all(|name| !name.ends_with(".partial")));
+        assert!(out.join("COVER.txt").exists());
     }
 
     /// With no program to name (the other tests' facts) the sheet says nothing
