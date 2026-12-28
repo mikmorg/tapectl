@@ -204,12 +204,14 @@ impl World {
         self.with_cx(|cx| step.run(cx))
     }
 
-    /// Every call so far, in order: tapectl's arguments as they are; root's
-    /// as `root ...`, `look ...` and `install DEST`.
+    /// Every call through sudo so far, in order: tapectl's arguments as they
+    /// are; root's as `root ...`, `look ...` and `install DEST`.
     pub fn commands(&self) -> Vec<String> {
         self.host
             .calls()
             .iter()
+            // The calling account's own looks change nothing and ask nothing.
+            .filter(|call| !matches!(call, Call::Look { .. }))
             .map(|call| match call {
                 Call::Service { args } | Call::ServiceTerminal { args } => display_line(args),
                 Call::Root { argv, .. } => format!("root {}", display_line(argv)),

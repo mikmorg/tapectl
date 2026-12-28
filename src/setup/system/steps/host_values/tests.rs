@@ -51,7 +51,24 @@ const HOME2_COMMANDS: [&str; 7] = [
 
 /// A host with every value set, by [`HOME2`].
 fn home2_set() -> World {
+    home2_set_reload("no")
+}
+
+const NEED_RELOAD: [&str; 5] = [
+    "systemctl",
+    "show",
+    "-p",
+    "NeedDaemonReload",
+    "tapectl-drive-poll.service",
+];
+
+/// [`home2_set`], where systemd says `owed` of a reload.
+fn home2_set_reload(owed: &str) -> World {
     let mut world = after_step_3();
+    world.host.script_look(
+        &NEED_RELOAD,
+        Output::ok(format!("NeedDaemonReload={owed}\n")),
+    );
     script_home2(&mut world);
     world.mode = Mode::Yes;
     world.run(&HostValues).unwrap();
@@ -136,6 +153,57 @@ fn a_half_done_host_gets_only_what_is_missing() {
             "root systemctl daemon-reload",
         ]
     );
+}
+
+/// A run that stopped after the drop-in was in place and before systemd read
+/// it: the poll would keep its old priority.
+#[test]
+fn a_reload_that_was_not_made_is_made() {
+    let mut world = home2_set_reload("yes");
+    let before = world.commands().len();
+    world.mode = Mode::DryRun;
+    assert_eq!(world.todo(&HostValues), ["sudo systemctl daemon-reload"]);
+    assert_eq!(world.commands().len(), before);
+    world.mode = Mode::Ask;
+    world.run(&HostValues).unwrap();
+    assert_eq!(world.commands()[before..], ["root systemctl daemon-reload"]);
+}
+
+/// No flag gives an empty list, so the refusal names a command that does.
+#[test]
+fn an_empty_list_in_the_answers_file_has_a_way_out_under_yes() {
+    let mut world = home2_set();
+    let before = world.commands().len();
+    world.file("contender-process = []\n");
+    let err = world.run(&HostValues).unwrap_err();
+    let Some(HostValuesRefusal::ReplacesUnasked {
+        flags, commands, ..
+    }) = err.refusal()
+    else {
+        panic!("{err}");
+    };
+    assert!(flags.is_empty());
+    let command = "tapectl-op config set host_check.contender_processes '[]'";
+    assert_eq!(commands, &[command]);
+    assert!(
+        err.to_string()
+            .contains(&format!(". Run `{command}` to replace it")),
+        "{err}"
+    );
+    assert_eq!(world.commands().len(), before);
+    // `config set` takes it, and the step is then done.
+    let edit = crate::config_edit::Edit::Set {
+        key: "host_check.contender_processes".into(),
+        value: "[]".into(),
+    };
+    let text = "[host_check]\ncontender_processes = [\"cargo\"]\n";
+    let text = crate::config_edit::plan(text, Path::new("config.toml"), &edit)
+        .unwrap()
+        .new_text;
+    let config = crate::config::Config::from_text(&text, Path::new("config.toml")).unwrap();
+    world.config().contender_processes = config.host_check().contender_processes;
+    assert!(world.config().contender_processes.is_empty());
+    assert_eq!(world.done(&HostValues), "the values are as asked");
 }
 
 #[test]
@@ -250,7 +318,7 @@ fn a_value_the_host_has_is_named_and_asked_about_before_it_is_replaced() {
     let before = world.commands().len();
     other(&mut world);
     let err = world.run(&HostValues).unwrap_err();
-    let Some(HostValuesRefusal::ReplacesUnasked { changes, flags }) = err.refusal() else {
+    let Some(HostValuesRefusal::ReplacesUnasked { changes, flags, .. }) = err.refusal() else {
         panic!("{err}");
     };
     assert_eq!(

@@ -63,16 +63,18 @@ pub enum HostValuesRefusal {
     /// command line did not give (#502).
     #[error(
         "--yes does not replace a value this host has unless the command line gives the new \
-         one: {}. Pass {} to replace it, or correct the answers file to what the host has, or \
-         run without --yes to be asked",
+         one: {}. {} to replace it, or correct the answers file to what the host has, or run \
+         without --yes to be asked",
         changes.join("; "),
-        flags.join(" ")
+        replace_by(flags, commands)
     )]
     ReplacesUnasked {
         /// Each value: its name, what it is, what it would be.
         changes: Vec<String>,
         /// The flags that would say so.
         flags: Vec<String>,
+        /// The commands for a value no flag can give.
+        commands: Vec<String>,
     },
 
     /// The drive has another `post_warning_bytes`.
@@ -105,6 +107,32 @@ pub enum HostValuesRefusal {
     },
 }
 
+/// "Pass FLAGS", "Run COMMANDS", or both.
+fn replace_by(flags: &[String], commands: &[String]) -> String {
+    let mut ways = Vec::new();
+    if !flags.is_empty() {
+        ways.push(format!("pass {}", flags.join(" ")));
+    }
+    if !commands.is_empty() {
+        let commands: Vec<String> = commands.iter().map(|c| format!("`{c}`")).collect();
+        ways.push(format!("run {}", commands.join(" and ")));
+    }
+    let mut text = ways.join(" and ");
+    if let Some(first) = text.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    text
+}
+
+/// What on the command line gives a value.
+#[derive(Debug, Clone)]
+enum Way {
+    /// A flag of this command.
+    Flag(String),
+    /// Another command: no flag of this one can say it.
+    Command(String),
+}
+
 /// One value to be written, and what it takes the place of.
 #[derive(Debug)]
 struct Change {
@@ -116,8 +144,8 @@ struct Change {
     new: String,
     /// Where the new one came from.
     source: Source,
-    /// The words of the command line that give it.
-    flag: String,
+    /// What gives it on the command line.
+    way: Way,
     /// Whether someone's value is replaced, as against a default or nothing.
     replaces: bool,
 }
@@ -150,13 +178,16 @@ struct Plan {
     dropin_text: Option<String>,
     /// Whether the drop-in's folder is missing.
     dropin_dir_missing: bool,
+    /// Whether systemd has to read the drop-in again: it changes, or a run
+    /// stopped after it was put in place.
+    reload: bool,
     /// What the person is told, once.
     notes: Vec<String>,
 }
 
 impl Plan {
     fn is_done(&self) -> bool {
-        self.config.is_empty() && self.defaults_text.is_none() && self.dropin_text.is_none()
+        self.config.is_empty() && self.defaults_text.is_none() && !self.reload
     }
 
     fn changes(&self) -> impl Iterator<Item = &Change> {
@@ -179,6 +210,8 @@ impl Plan {
             }
             let file = cx.places.unit_dropin(Unit::DrivePoll);
             lines.push(cx.host.install_line(&file, 0o644, "root", "root"));
+        }
+        if self.reload {
             lines.push(cx.host.root_line(&DAEMON_RELOAD));
         }
         lines
@@ -186,6 +219,15 @@ impl Plan {
 }
 
 const DAEMON_RELOAD: [&str; 2] = ["systemctl", "daemon-reload"];
+
+/// Whether systemd runs the drive poll by an older drop-in than the one on
+/// disk. A systemd that cannot be asked is not one to reload.
+fn reload_is_owed(cx: &mut Cx) -> bool {
+    let unit = Unit::DrivePoll.service();
+    let argv = ["systemctl", "show", "-p", "NeedDaemonReload", &unit];
+    let answer = cx.host.look(&argv);
+    answer.is_ok_and(|out| out.success() && out.stdout.trim() == "NeedDaemonReload=yes")
+}
 
 fn make_dir(dir: &str) -> [&str; 9] {
     [
@@ -214,7 +256,7 @@ fn config_changes(cx: &Cx, has: &ConfigFacts) -> Vec<Change> {
     let program = program_defaults();
     let answers = &cx.answers;
     let mut changes = Vec::new();
-    let mut want = |key: &str, flag: String, old: String, new: String, default: String, source| {
+    let mut want = |key: &str, way: Way, old: String, new: String, default: String, source| {
         if old != new {
             changes.push(Change {
                 key: key.to_string(),
@@ -224,14 +266,14 @@ fn config_changes(cx: &Cx, has: &ConfigFacts) -> Vec<Change> {
                 old,
                 new,
                 source,
-                flag,
+                way,
             });
         }
     };
     if let Some(Answer { value, source }) = &answers.staging_jobs {
         want(
             "staging.jobs",
-            format!("--staging-jobs {}", value.get()),
+            Way::Flag(format!("--staging-jobs {}", value.get())),
             has.staging_jobs.to_string(),
             value.get().to_string(),
             program.staging_jobs.to_string(),
@@ -241,7 +283,7 @@ fn config_changes(cx: &Cx, has: &ConfigFacts) -> Vec<Change> {
     if let Some(Answer { value, source }) = &answers.verify_interval_days {
         want(
             "defaults.verify_interval_days",
-            format!("--verify-interval-days {}", value.get()),
+            Way::Flag(format!("--verify-interval-days {}", value.get())),
             has.verify_interval_days.to_string(),
             value.get().to_string(),
             program.verify_interval_days.to_string(),
@@ -252,11 +294,15 @@ fn config_changes(cx: &Cx, has: &ConfigFacts) -> Vec<Change> {
         let names: Vec<String> = value.iter().map(|w| w.as_str().to_string()).collect();
         want(
             "host_check.contender_processes",
-            names
-                .iter()
-                .map(|name| format!("--contender-process {}", crate::unit::shell_word(name)))
-                .collect::<Vec<_>>()
-                .join(" "),
+            // A flag given no times is one that was not given.
+            if names.is_empty() {
+                Way::Command("tapectl-op config set host_check.contender_processes '[]'".into())
+            } else {
+                let flags = names
+                    .iter()
+                    .map(|name| format!("--contender-process {}", crate::unit::shell_word(name)));
+                Way::Flag(flags.collect::<Vec<_>>().join(" "))
+            },
             toml_list(&has.contender_processes),
             toml_list(&names),
             toml_list(&program.contender_processes),
@@ -266,7 +312,7 @@ fn config_changes(cx: &Cx, has: &ConfigFacts) -> Vec<Change> {
     if let Some(Answer { value, source }) = &answers.tar {
         want(
             "tar.binary",
-            format!("--tar {value}"),
+            Way::Flag(format!("--tar {value}")),
             has.tar_binary.clone(),
             value.to_string(),
             program.tar_binary,
@@ -328,7 +374,7 @@ fn drive_change(cx: &Cx, has: &ConfigFacts, plan: &mut Plan) -> Result<(), StepE
             old: String::new(),
             new: asked.value.to_string(),
             source: asked.source,
-            flag: format!("--post-warning-bytes {}", asked.value),
+            way: Way::Flag(format!("--post-warning-bytes {}", asked.value)),
             replaces: false,
         }),
         Some(has) => {
@@ -420,7 +466,7 @@ fn priority_lines(dropin: &str) -> Vec<&str> {
 /// The drive poll's drop-in, when its priority is not the host's. Its folders
 /// are the ones this host has (the config's and the defaults file's), not the
 /// ones asked for: a folder is step 3's to move, and one it left is left.
-fn dropin_change(cx: &Cx, defaults: &str, plan: &mut Plan) -> Result<(), StepError> {
+fn dropin_change(cx: &mut Cx, defaults: &str, plan: &mut Plan) -> Result<(), StepError> {
     let raise = &cx.answers.tape_priority.value;
     let priority = PollPriority {
         nice: raise.nice(),
@@ -433,8 +479,10 @@ fn dropin_change(cx: &Cx, defaults: &str, plan: &mut Plan) -> Result<(), StepErr
         .as_deref()
         .is_some_and(|text| priority_lines(text) == priority_lines(&wanted))
     {
+        plan.reload = reload_is_owed(cx);
         return Ok(());
     }
+    plan.reload = true;
     let answers = &cx.answers;
     let config = cx.state.config.facts();
     let paths = cx.state.paths.as_ref();
@@ -478,8 +526,8 @@ fn dropin_change(cx: &Cx, defaults: &str, plan: &mut Plan) -> Result<(), StepErr
 }
 
 /// What is not as asked, from the archive's state and the host. Nothing is
-/// run for it.
-fn plan(cx: &Cx) -> Result<Plan, StepError> {
+/// changed for it.
+fn plan(cx: &mut Cx) -> Result<Plan, StepError> {
     let mut plan = Plan::default();
     let program = program_defaults();
     let has = cx.state.config.facts().unwrap_or(&program);
@@ -507,7 +555,7 @@ fn plan(cx: &Cx) -> Result<Plan, StepError> {
             old,
             new: change.new.clone(),
             source: *source,
-            flag: flag.clone(),
+            way: Way::Flag(flag.clone()),
         });
     }
     if !changed.is_empty() {
@@ -560,9 +608,17 @@ impl Step for HostValues {
                 .filter(|change| change.replaces && change.source != Source::Flag)
                 .collect();
             if !unasked.is_empty() {
+                let (mut flags, mut commands) = (Vec::new(), Vec::new());
+                for change in &unasked {
+                    match &change.way {
+                        Way::Flag(flag) => flags.push(flag.clone()),
+                        Way::Command(command) => commands.push(command.clone()),
+                    }
+                }
                 return Err(StepError::refused(HostValuesRefusal::ReplacesUnasked {
                     changes: unasked.iter().map(|change| change.describe()).collect(),
-                    flags: unasked.iter().map(|change| change.flag.clone()).collect(),
+                    flags,
+                    commands,
                 }));
             }
         }
@@ -605,6 +661,8 @@ impl Step for HostValues {
             }
             let file = cx.places.unit_dropin(Unit::DrivePoll);
             cx.host.root_install(text, &file, 0o644, "root", "root")?;
+        }
+        if plan.reload {
             cx.root_ok(&DAEMON_RELOAD, "systemd reads the drop-in")?;
         }
         cx.say("  The values are set.");
