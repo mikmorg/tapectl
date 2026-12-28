@@ -16,6 +16,7 @@ ETC=$ROOT/etc/tapectl
 PENDING=$ETC/upgrade-pending
 PREVIOUS=$ETC/upgrade-pending.previous
 ALLOW=$ETC/allow-downgrade
+UNREAD=$ETC/allow-unread-session
 SERVICES='tapectl-audit.service tapectl-backup.service tapectl-drive-poll.service'
 
 refuse() {
@@ -54,15 +55,18 @@ refuse_beside_a_script_made_install() {
 	[ -z "$found" ] || refuse "an install made without this package is still on this host, and its files would be used in place of the package's:$found. Nothing was installed. Move the host first: docs/install.md, \"A host the old script installed\" (https://github.com/mikmorg/tapectl/blob/master/docs/install.md)"
 }
 
+# roots_word FILE: has root made FILE, to allow what is refused otherwise? The
+# folder is the service user's, so the word counts only when it is root's own
+# (the account this script runs as). `postinst configure` takes it back.
+roots_word() {
+	if [ ! -e "$1" ] && [ ! -L "$1" ]; then return 1; fi
+	[ "$(stat -c %u "$1")" = "$(id -u)" ] ||
+		refuse "$1 is there but root did not make it, so it allows nothing. Remove it, and make it again with sudo touch"
+}
+
 refuse_a_downgrade() {
 	older "$NEW" "$OLD" || return 0
-	# The folder is the service user's, so the word counts only when it is
-	# root's own (the account this script runs as).
-	if [ -e "$ALLOW" ] || [ -L "$ALLOW" ]; then
-		[ "$(stat -c %u "$ALLOW")" = "$(id -u)" ] ||
-			refuse "$ALLOW is there but root did not make it, so it allows nothing. Remove it, and make it again with sudo touch"
-		return 0
-	fi
+	if roots_word "$ALLOW"; then return 0; fi
 	refuse "$NEW is older than the installed $OLD, and an older program refuses a catalog a newer one has changed. To go back on purpose, see \"Rolling back\" in docs/install.md: sudo touch $ALLOW, then install again"
 }
 
@@ -106,7 +110,9 @@ refuse_while_running() {
 
 # Asked of the OLD program: a session it left open must be finished by it, or
 # the tape would be finished by another build. It fails closed: any answer that
-# does not hold the list refuses.
+# does not hold the list refuses, unless root has said to go on without one. A
+# program that cannot open the catalog is what a rollback or a fixed release is
+# installed for. No word gets past a session that is known to be open.
 refuse_an_interrupted_session() {
 	program=$ROOT/usr/bin/tapectl
 	config=$ETC/config.toml
@@ -126,19 +132,25 @@ refuse_an_interrupted_session() {
 	rm -f "$errors"
 	# In JSON a quote inside a string is escaped, so this key is a key.
 	flat=$(printf '%s' "$answer" | tr -d '[:space:]')
-	if [ "$rc" = 0 ]; then
-		case $flat in
-		*[\{,]'"interrupted":[]'*) return 0 ;;
-		*[\{,]'"interrupted":['*)
-			names=${flat##*'"interrupted":['}
-			names=$(printf '%s' "${names%%]*}" | tr -d '"')
-			refuse "a write session is interrupted on $names. Finish it with the installed $OLD first (tapectl-op volume resume LABEL, or end it with tapectl-op volume abort LABEL), then install again: after the upgrade another build would finish the tape"
-			;;
-		esac
-	fi
+	case $flat in
+	*[\{,]'"interrupted":[]'*) [ "$rc" != 0 ] || return 0 ;;
+	*[\{,]'"interrupted":['*)
+		names=${flat##*'"interrupted":['}
+		names=$(printf '%s' "${names%%]*}" | tr -d '"')
+		refuse "a write session is interrupted on $names. Finish it with the installed $OLD first (tapectl-op volume resume LABEL, or end it with tapectl-op volume abort LABEL), then install again: after the upgrade another build would finish the tape"
+		;;
+	esac
 	why=$(printf '%s' "$answer" | tr '\n' ' ' | sed -n 's/.*[{,][[:space:]]*"error"[[:space:]]*:[[:space:]]*"\(\([^"\\]\|\\.\)*\)".*/\1/p' | cut -c 1-300)
 	[ "$rc" != 75 ] || refuse "the catalog is busy, so the installed $OLD could not say whether a write session is interrupted (${why:-$said}). Another tapectl holds it: install again when it is done"
-	refuse "the installed $OLD could not say whether a write session is interrupted (status --json, exit $rc: ${why:-${said:-it printed no list of them}}). Put that right, then install again. If the setup of this host stopped before it made the archive, finish it first: tapectl setup --system"
+	why="the installed $OLD could not say whether a write session is interrupted (status --json, exit $rc: ${why:-${said:-it printed no list of them}})"
+	# A downgrade got here on root's word for it.
+	word=$UNREAD
+	if older "$NEW" "$OLD"; then word=$ALLOW; fi
+	if roots_word "$word"; then
+		echo "tapectl: $why. Going on without an answer, because root made $word" >&2
+		return 0
+	fi
+	refuse "$why. Put that right, then install again. If no session is open and only another version can put it right: sudo touch $word, then install again. If the setup of this host stopped before it made the archive, finish it first: tapectl setup --system"
 }
 
 # dpkg replaces a changed unit file without a word. Named, never refused.

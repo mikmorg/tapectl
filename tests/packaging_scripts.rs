@@ -677,6 +677,79 @@ fn a_downgrade_wants_roots_own_word_and_configure_takes_it_back() {
     assert!(r.err.contains("root did not make it"), "{r:?}");
 }
 
+/// An installed program that cannot answer is what a rollback, or a fixed
+/// release, is installed for: root's own word gets past "could not say". It
+/// never gets past a session that is known to be open, nor a busy catalog.
+#[test]
+fn roots_word_gets_past_a_program_that_cannot_answer_and_nothing_else() {
+    // (from, to, the word that counts there, the one that does not)
+    let ways = [
+        ("2.6.1", "2.6.0", "allow-downgrade", None),
+        (
+            "2.6.1",
+            "2.6.2",
+            "allow-unread-session",
+            Some("allow-downgrade"),
+        ),
+    ];
+    let unreadable =
+        r#"{"error": "failed to load config: x", "exit_code": 2, "interrupted": null}"#;
+    for (old, new, word, other) in ways {
+        let word = format!("etc/tapectl/{word}");
+        let h = Host::installed();
+        h.state("status", unreadable);
+        h.state("status.rc", "2");
+        if let Some(other) = other {
+            h.put(&format!("etc/tapectl/{other}"), "");
+            let before = h.snapshot();
+            let r = h.upgrade(old, new);
+            assert_eq!(r.code, 1, "{old} to {new}: {r:?}");
+            assert!(r.err.contains(&word), "the refusal names it: {r:?}");
+            assert!(r.err.contains("failed to load config: x"), "{r:?}");
+            assert_eq!(r.err.lines().count(), 1, "{r:?}");
+            assert_eq!(h.snapshot(), before);
+        }
+        h.put(&word, "");
+
+        // A list that names a tape refuses, whatever else the program said.
+        for rc in ["0", "2"] {
+            h.state("status", r#"{"interrupted": ["L6-0001"]}"#);
+            h.state("status.rc", rc);
+            let r = h.upgrade(old, new);
+            assert_eq!(r.code, 1, "{old} to {new}, exit {rc}: {r:?}");
+            assert!(r.err.contains("interrupted on L6-0001."), "{r:?}");
+        }
+        // Busy is another tapectl's work: it ends by itself.
+        h.state("status", r#"{"error": "locked", "interrupted": null}"#);
+        h.state("status.rc", "75");
+        let r = h.upgrade(old, new);
+        assert_eq!(r.code, 1, "{old} to {new}: {r:?}");
+        assert!(r.err.contains("is busy"), "{r:?}");
+        assert_eq!(h.pending(), None);
+
+        h.state("status", unreadable);
+        h.state("status.rc", "2");
+        let r = h.upgrade(old, new);
+        assert_eq!(r.code, 0, "{old} to {new}: {r:?}");
+        // Said, since nobody looked.
+        assert!(r.err.contains("failed to load config: x"), "{r:?}");
+        assert!(r.err.contains(&word), "{r:?}");
+        assert!(h.pending().unwrap().starts_with(&format!("{old} {new} ")));
+        // It is one time's word.
+        assert!(h.root(&word).exists());
+        h.script("postinst", &["configure", old]);
+        assert!(!h.root(&word).exists());
+    }
+    // The folder is the service user's; its own file is not root's word.
+    let h = Host::installed();
+    h.state("status.rc", "2");
+    h.put("etc/tapectl/allow-unread-session", "");
+    stub::executable(&h.dir.path().join("stubs/id"), "#!/bin/sh\necho 4242\n");
+    let r = h.script("preinst", &["upgrade", "2.6.0", "2.6.1"]);
+    assert_eq!(r.code, 1, "{r:?}");
+    assert!(r.err.contains("root did not make it"), "{r:?}");
+}
+
 /// pgrep is not in every minimal system: without it /proc is read.
 #[test]
 fn without_pgrep_the_processes_are_read_from_proc() {

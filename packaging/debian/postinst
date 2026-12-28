@@ -67,7 +67,7 @@ configure)
 	# /run/tapectl, which the same rule makes at every boot.
 	systemd-tmpfiles ${ROOT:+--root="$ROOT"} --create tapectl.conf ||
 		echo "tapectl: systemd-tmpfiles could not make /run/tapectl; the next boot does" >&2
-	rm -f "$ETC/allow-downgrade" "$PENDING.previous"
+	rm -f "$ETC/allow-downgrade" "$ETC/allow-unread-session" "$PENDING.previous"
 	# On a first install no timer is enabled, so this starts none. After the
 	# same version was installed again it starts what `prerm` stopped.
 	start_enabled_timers
