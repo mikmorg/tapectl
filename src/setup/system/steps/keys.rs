@@ -66,9 +66,20 @@ pub enum KeysRefusal {
         "--yes never decides about the escrow identity, the one key that reads every tape if \
          everything else is lost: nothing was made. Run it again with --mint-escrow (its secret \
          is shown once, to copy onto paper), --escrow-public-key FILE to adopt the public key of \
-         one you already hold, or --no-escrow to go on without one"
+         one you already hold, or --no-escrow to go on without one{}",
+        match not_known {
+            Some(side) => format!(
+                ". What this host has already is not known yet ({side}): if it may have an archive, \
+                 run `{SETUP}` without --yes instead"
+            ),
+            None => String::new(),
+        }
     )]
-    NoEscrowAnswer,
+    NoEscrowAnswer {
+        /// Why the service user's side could not be asked whether there is
+        /// an escrow key; `None` when it was, and there is none.
+        not_known: Option<ServiceSide>,
+    },
 
     /// `--adopt-keys-from` names a folder that does not hold the operator's
     /// key. It never becomes a new one (the guarantees ledger's G7).
@@ -306,7 +317,16 @@ pub(in crate::setup::system) fn before_the_steps(
     let reached = through.and_then(at).is_none_or(|last| last >= keys);
     let has_one = cx.state.archive.as_ref().is_some_and(|a| a.escrow_key);
     if cx.mode == Mode::Yes && reached && !has_one && !answered(&cx.answers) {
-        return Err(stopped(StepError::refused(KeysRefusal::NoEscrowAnswer)));
+        let mut not_known = Some(cx.service_side);
+        if cx.service_side == ServiceSide::Ready {
+            // An archive that is there and cannot be used has its own
+            // refusal: an answer about the escrow would not help it.
+            found(cx).map_err(stopped)?;
+            not_known = None;
+        }
+        return Err(stopped(StepError::refused(KeysRefusal::NoEscrowAnswer {
+            not_known,
+        })));
     }
     Ok(())
 }
@@ -1031,11 +1051,23 @@ mod tests {
             let mut world = World::new(&[archive]).mode(Mode::Yes);
             assert!(matches!(
                 world.stop().refusal(),
-                Some(KeysRefusal::NoEscrowAnswer)
+                Some(KeysRefusal::NoEscrowAnswer { not_known: None })
             ));
             assert_eq!(world.calls(), [STATE]);
             assert!(world.reached().is_empty());
         }
+        // No one could be asked what the host has.
+        let mut world = World::new(&[]).mode(Mode::Yes);
+        world.host.remove(Path::new("/etc/tapectl"));
+        let error = world.stop();
+        assert!(matches!(
+            error.refusal(),
+            Some(KeysRefusal::NoEscrowAnswer {
+                not_known: Some(ServiceSide::NoConfigFolder)
+            })
+        ));
+        assert!(error.to_string().contains("not known yet"), "{error}");
+        assert!(world.calls().is_empty() && world.reached().is_empty());
         // A run that ends before this step needs none, and neither does an
         // archive that has its key.
         let mut world = World::new(&[fresh()]).mode(Mode::Yes);
@@ -1381,6 +1413,46 @@ mod tests {
             ));
             assert_eq!(world.calls(), [STATE]);
         }
+    }
+
+    /// `--yes` with no word on the escrow: what is wrong with the archive is
+    /// said, not that a word is missing, and before the first step.
+    #[test]
+    fn yes_names_what_is_wrong_with_the_archive_first() {
+        let refusal = |state: ArchiveState| {
+            let mut world = World::new(&[state]).mode(Mode::Yes);
+            let error = world.stop();
+            assert_eq!(world.calls(), [STATE]);
+            assert!(world.reached().is_empty());
+            error
+        };
+        for catalog in [
+            CatalogState::Unreadable { why: "torn".into() },
+            CatalogState::Newer {
+                schema: 9,
+                latest: 1,
+            },
+        ] {
+            let error = refusal(ArchiveState { catalog, ..fresh() });
+            assert!(
+                matches!(error.refusal(), Some(KeysRefusal::CatalogOutOfReach { .. })),
+                "{error:?}"
+            );
+        }
+        let error = refusal(ArchiveState {
+            keys_without_catalog: true,
+            ..fresh()
+        });
+        assert!(matches!(
+            error.refusal(),
+            Some(KeysRefusal::CatalogLost { .. })
+        ));
+        let mut half = made(false);
+        half.archive.as_mut().unwrap().operator = None;
+        assert!(matches!(
+            refusal(half).refusal(),
+            Some(KeysRefusal::HalfMade { .. })
+        ));
     }
 
     /// Before a question is asked, and with the mark, if there is one, left.
