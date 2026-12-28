@@ -198,6 +198,9 @@ pub struct CollectionFacts {
     pub tenant: String,
     /// How deep under the root a unit folder is.
     pub unit_depth: usize,
+    /// Whether its units are known by their paths (`dotfiles = false`): the
+    /// service user then never writes in its root, and is given no right to.
+    pub no_dotfiles: bool,
 }
 
 /// The catalog's file.
@@ -450,6 +453,7 @@ fn config_facts(config: &Config) -> ConfigFacts {
                 root: collection.root.clone(),
                 tenant: collection.tenant.clone(),
                 unit_depth: collection.unit_depth,
+                no_dotfiles: !collection.dotfiles,
             })
             .collect(),
     }
@@ -790,6 +794,7 @@ tenant = "family"
                 root: "/srv/keepsake".into(),
                 tenant: "family".into(),
                 unit_depth: 1,
+                no_dotfiles: false,
             }]
         );
         // The operator's process reads back exactly this.
