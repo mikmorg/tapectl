@@ -107,7 +107,7 @@ pub fn run_edit(paths: &TapectlPaths, command: &ConfigCommands, globals: Globals
 /// comes from, through [`crate::config_edit::get`]. Reads only.
 fn run_get(paths: &TapectlPaths, key: &str, json_output: bool) -> Result<()> {
     let original = std::fs::read_to_string(&paths.config_file)?;
-    let effective = crate::config::Config::load(&paths.config_file)?;
+    let effective = crate::config::Config::load(&paths.config_file)?.for_archive(paths);
     let got = crate::config_edit::get(&original, &effective, key)?;
     if json_output {
         crate::render::print_json(&serde_json::json!({
@@ -242,7 +242,7 @@ fn run_check(
     // already; the lenient parse of one that does not never was, so it is
     // done here (idempotent) and the checks below read the same thing every
     // other command would.
-    let mut best_effort = report.best_effort.clone();
+    let mut best_effort = report.best_effort.clone().map(|cfg| cfg.for_archive(paths));
     if let Some(cfg) = best_effort.as_mut() {
         cfg.fill_derived_sg_nodes();
     }
