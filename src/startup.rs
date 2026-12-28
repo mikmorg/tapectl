@@ -462,12 +462,13 @@ pub fn resolve_from_host(
     let startup = |single: TapectlPaths, ambiguous: bool, source: HomeSource| {
         let system = matches!(source, HomeSource::SystemConfig(_));
         let placed = place(single, system);
-        // A home that `[paths] state` named was not "taken from the config
-        // file's parent directory": the notice would be wrong, and on every
-        // command of a host whose wrapper passes --config.
-        let stated = placed.layout.as_ref().is_some_and(|l| l.state.is_some());
+        // A config that has `[paths]` names its own archive (plan 3.3), so
+        // `--config` alone is not ambiguous about it: the wrapper and the
+        // units pass it on every command, and the notice is for a config
+        // that says nothing of where its archive is.
+        let names_its_own = placed.layout.is_some();
         Startup {
-            ambiguous_config_home: (ambiguous && !stated).then(|| placed.paths.home.clone()),
+            ambiguous_config_home: (ambiguous && !names_its_own).then(|| placed.paths.home.clone()),
             paths: placed.paths,
             source,
             pointer_file: pointer_file.clone(),
@@ -2935,11 +2936,12 @@ mod tests {
                     "{what}"
                 );
                 assert_eq!(r.paths.work_dir, want_home.join("tmp"), "{what}");
-                // `--config` alone is announced only while it is what chose
-                // the home; a `state` in the file chose it instead.
+                // `--config` alone is announced for a config without the
+                // table; one that has it names its own archive.
+                let has_table = config.is_some_and(|(table, _, _)| table);
                 assert_eq!(
                     r.ambiguous_config_home,
-                    (rung.ambiguous && !has_state).then(|| want_home.clone()),
+                    (rung.ambiguous && !has_table).then(|| want_home.clone()),
                     "{what}"
                 );
                 assert_eq!(
@@ -3395,9 +3397,8 @@ mod tests {
                 ),
                 "{what}"
             );
-            // The state folder was named by the file, not taken from the
-            // file's folder: no notice, on any command of a host whose
-            // wrapper passes --config.
+            // The file names its own archive: no notice, on any command of
+            // a host whose wrapper passes --config.
             assert_eq!(r.ambiguous_config_home, None, "{what}");
 
             let again = resolve_from(
@@ -3417,11 +3418,11 @@ mod tests {
         }
 
         // Without `state` the home is still the config's folder, and the
-        // word and the notice are what they were.
+        // word is what it was. The table alone is what silences the notice.
         std::fs::write(&config, paths_table(None, Some(&fx.logs()))).unwrap();
         let r = resolve_from(None, config.to_str(), None, Some(&op), None).unwrap();
         assert_eq!(r.command_word(), format!("tapectl --home {}", quoted(&etc)));
-        assert_eq!(r.ambiguous_config_home, Some(etc.clone()));
+        assert_eq!(r.ambiguous_config_home, None);
         assert_eq!(r.paths.logs_dir, fx.logs());
         assert_eq!(
             r.home_line(),
