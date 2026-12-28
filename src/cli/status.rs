@@ -892,13 +892,24 @@ fn due_verify(conn: &Connection, defaults_interval: i64) -> Result<Vec<DueVerify
 /// continues it). A crashed session's rows were turned `interrupted` by the
 /// catalog's open; a live one's stay `in_progress` and show as running.
 fn interrupted_write_targets(conn: &Connection) -> Result<Vec<String>> {
+    write_targets_where(conn, "w.status = 'interrupted'")
+}
+
+/// [`interrupted_write_targets`] of a catalog no open has swept, one opened
+/// read-only (`setup-service sessions`): a row still `in_progress` counts,
+/// since a session that crashed is told from one that runs only by the sweep.
+pub(crate) fn unfinished_write_targets(conn: &Connection) -> Result<Vec<String>> {
+    write_targets_where(conn, "w.status IN ('interrupted', 'in_progress')")
+}
+
+fn write_targets_where(conn: &Connection, session: &str) -> Result<Vec<String>> {
     let rows: Vec<(String, String, String)> = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT DISTINCT v.label, v.status, v.observed_condition
                FROM volumes v JOIN writes w ON w.volume_id = v.id
-              WHERE w.status = 'interrupted'
-              ORDER BY v.label",
-        )?
+              WHERE {session}
+              ORDER BY v.label"
+        ))?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<std::result::Result<_, _>>()?;
     Ok(rows

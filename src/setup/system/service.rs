@@ -1,16 +1,19 @@
-//! The actions of the hidden command `tapectl setup-service`, as library
-//! functions (`docs/design/v2.6-install-plan.md` 5.1 and 6.1): `state`,
+//! The actions of the hidden command `setup-service`, as library functions
+//! (`docs/design/v2.6-install-plan.md` 5.1, 6.1 and 15): `state`,
 //! `probe-dir`, `probe-device`, `probe-tar`, `probe-kit`,
-//! `escrow-mark set|clear` and `log`.
+//! `escrow-mark set|clear`, `log` and `sessions`. Its command line, with the
+//! one list of what each action calls, is `src/cli/setup.rs`.
 //!
-//! **Side: the service user's.** The operator's process never calls these: it
-//! asks for them through [`super::host::Host::service`], since "can the
+//! **Side: the service user's.** The operator's process never calls these
+//! (`sessions` is asked by the package's `preinst`): it asks for them through [`super::host::Host::service`], since "can the
 //! service user reach this folder" has only one account that can answer it,
 //! and reads the answer back ([`DirProbe`], [`DeviceProbe`] and [`TarProbe`]
 //! are JSON, as [`super::state::ArchiveState`] is).
 //!
-//! Each needs no archive to exist. The command refuses unless it runs as the
-//! owner of the config's folder ([`require_config_owner`]).
+//! Each needs no archive to exist, and none opens a catalog in a way that
+//! migrates or sweeps it. The command refuses unless it runs as the owner of
+//! the config's folder ([`require_config_owner`]), and works on this host's
+//! system archive alone ([`archive`]).
 
 use std::io::Write;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -19,24 +22,26 @@ use std::path::{Path, PathBuf};
 use nix::unistd::{access, AccessFlags};
 use serde::{Deserialize, Serialize};
 
-use super::places::SystemPlaces;
+use super::places::{SystemPlaces, SERVICE_USER};
 use super::state::{
-    collect, escrow_mark_file, read_heir_kit, HeirKitFacts, NotTheDocument, Surroundings,
+    collect, escrow_mark_file, open_leaving_no_trace, read_heir_kit, HeirKitFacts, NotTheDocument,
+    Surroundings,
 };
-use crate::config::TapectlPaths;
+use crate::config::{LayoutRefusal, TapectlPaths};
 use crate::error::TapectlError;
+use crate::startup::{resolve_from, resolve_from_host, HomeSource, Startup, SystemConfigFile};
 use crate::tar::AclSupport;
 
 /// Why an action was refused or failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ServiceError {
     /// The config's folder is not there: the package is not installed.
-    #[error("{} is not there: `tapectl setup-service` is for a host the tapectl package is installed on", dir.display())]
+    #[error("{} is not there: `setup-service` is for a host the tapectl package is installed on", dir.display())]
     NoConfigFolder { dir: PathBuf },
 
     /// Another account than the config folder's owner ran it.
     #[error(
-        "`tapectl setup-service` is `tapectl setup --system`'s own command, and runs only as \
+        "`setup-service` is the own command of `tapectl setup --system`, and runs only as \
          the owner of {} (uid {owner}); this is uid {euid}",
         dir.display()
     )]
@@ -51,9 +56,85 @@ pub enum ServiceError {
     #[error("the state folder {} is not there: is its filesystem mounted?", dir.display())]
     NoStateFolder { dir: PathBuf },
 
-    /// A file could not be written or removed.
+    /// A file could not be written or removed, or what is there could not be
+    /// told.
     #[error("{}: {why}", path.display())]
     Io { path: PathBuf, why: String },
+
+    /// Root ran it. Nothing runs tapectl as root against an archive.
+    #[error("`setup-service` is never run as root: run it as the service user, {SERVICE_USER}")]
+    AsRoot,
+
+    /// It was pointed at another archive than this host's.
+    #[error(
+        "`setup-service` works on this host's one system archive, whose config is {}, and {named} \
+         names another: leave it out",
+        config.display()
+    )]
+    AnotherArchive {
+        /// What named it: `--home`, or `--config` and its file.
+        named: String,
+        config: PathBuf,
+    },
+
+    /// There is no config, so where this host's archive is is not known.
+    #[error(
+        "{} is not there, so where this host's archive is is not known: `tapectl setup --system` \
+         makes it",
+        config.display()
+    )]
+    NoConfig { config: PathBuf },
+
+    /// The config does not say where the archive is, or names a state folder
+    /// that is not there.
+    #[error("{}", one_line(.0))]
+    Layout(LayoutRefusal),
+
+    /// The state folder holds an archive's keys and no catalog.
+    #[error(
+        "{} holds an archive's keys and no catalog, so its write sessions cannot be told: put the \
+         catalog back from a backup (`tapectl-op db import BACKUP`)",
+        dir.display()
+    )]
+    NoCatalog { dir: PathBuf },
+
+    /// The state folder is empty and is another account's: it may be the
+    /// mount point of a filesystem that is not mounted.
+    #[error(
+        "the state folder {} holds no archive and belongs to uid {owner}, not to {SERVICE_USER}: \
+         is its filesystem mounted?",
+        dir.display()
+    )]
+    StateFolderNotOwned { dir: PathBuf, owner: u32 },
+
+    /// What a stopped command wrote last is in a file that only an ordinary
+    /// open reads, so the catalog alone may be out of date.
+    #[error(
+        "{} holds changes a stopped command left, so the catalog cannot be read without changing \
+         it: run `tapectl-op status` once, then this again",
+        wal.display()
+    )]
+    UnreadChanges { wal: PathBuf },
+
+    /// It is no catalog this program reads.
+    #[error("{} {why}", file.display())]
+    NotThisPrograms { file: PathBuf, why: String },
+
+    /// Reading the catalog failed (a busy one keeps its own exit code).
+    #[error("the catalog {} could not be read", file.display())]
+    Catalog {
+        file: PathBuf,
+        #[source]
+        source: TapectlError,
+    },
+}
+
+/// `text` on one line: `sessions` says why it could not tell on one.
+fn one_line(text: &impl std::fmt::Display) -> String {
+    text.to_string()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn io_error(path: &Path, why: impl std::fmt::Display) -> ServiceError {
@@ -79,6 +160,97 @@ pub fn require_config_owner(places: &SystemPlaces, euid: u32) -> Result<(), Serv
         });
     }
     Ok(())
+}
+
+/// This host's system archive, as the service user `euid` finds it: the one
+/// `places`' config names, whatever `TAPECTL_HOME`, `~/.tapectl` or an older
+/// install's pointer say. Resolved as the system config's rung is
+/// ([`crate::startup`]), so a config that cannot be read, or a state folder
+/// that is not there, is in [`Startup::layout_fault`]. With no config yet, the
+/// source is [`HomeSource::ConfigFlag`] and nothing else is known.
+///
+/// `home_flag` and `config_flag` are the command line's: the config's own
+/// file may be named (each call of [`super::host::Host::service`] does), and
+/// nothing else ([`ServiceError::AnotherArchive`]).
+pub fn archive(
+    places: &SystemPlaces,
+    euid: u32,
+    home_flag: Option<&str>,
+    config_flag: Option<&str>,
+) -> Result<Startup, ServiceError> {
+    let config = places.config_file();
+    let another = |named: String| ServiceError::AnotherArchive {
+        named,
+        config: config.clone(),
+    };
+    if home_flag.is_some() {
+        return Err(another("--home".to_string()));
+    }
+    if let Some(given) = config_flag.filter(|given| Path::new(given) != config) {
+        return Err(another(format!("--config {given}")));
+    }
+    if euid == 0 {
+        return Err(ServiceError::AsRoot);
+    }
+    let gone =
+        matches!(config.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    let resolved = if gone {
+        resolve_from(None, Some(&config.to_string_lossy()), None, None, None)
+    } else {
+        let system = SystemConfigFile {
+            path: config.clone(),
+            euid,
+        };
+        resolve_from_host(None, None, None, None, None, Some(&system))
+    };
+    resolved.map_err(|e| io_error(&config, e))
+}
+
+/// What `state` is told of this process: its program, its `PATH`, the host's
+/// name and the fixed places.
+pub fn surroundings(places: &SystemPlaces) -> Surroundings {
+    Surroundings {
+        program: std::env::current_exe().unwrap_or_else(|_| places.program()),
+        version: crate::build_info::PKG_VERSION.to_string(),
+        host: host_name(),
+        path_var: std::env::var_os("PATH").unwrap_or_default(),
+        heir_kit_dir: places.heir_kit_dir(),
+        upgrade_pending: places.upgrade_pending(),
+        old_pointer: places.old_pointer(),
+    }
+}
+
+/// This host's name as the kernel has it: what a rehearsal's record names.
+/// Empty when it cannot be read, which is no record's host.
+pub fn host_name() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|name| name.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Refuse unless the config says where the archive is and its state folder
+/// is there: for an action that a guess would send to the wrong folder.
+fn require_known(archive: &Startup) -> Result<(), ServiceError> {
+    if !matches!(archive.source, HomeSource::SystemConfig(_)) {
+        return Err(ServiceError::NoConfig {
+            config: archive.paths.config_file.clone(),
+        });
+    }
+    match &archive.layout_fault {
+        Some(fault) => Err(ServiceError::Layout(fault.clone())),
+        None => Ok(()),
+    }
+}
+
+/// `escrow-mark set|clear` on the archive [`archive`] found, once where it is
+/// is known.
+pub fn escrow_mark(archive: &Startup, set: bool) -> Result<(), ServiceError> {
+    require_known(archive)?;
+    if set {
+        escrow_mark_set(&archive.paths)
+    } else {
+        escrow_mark_clear(&archive.paths).map(|_| ())
+    }
 }
 
 /// `state`: the document of [`collect`] as JSON.
@@ -411,6 +583,98 @@ pub fn escrow_mark_clear(paths: &TapectlPaths) -> Result<bool, ServiceError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(io_error(&mark, e)),
     }
+}
+
+// ── sessions ─────────────────────────────────────────────────────────────
+
+/// What `sessions` prints.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sessions {
+    /// The volumes whose write session is not finished, by label.
+    pub interrupted: Vec<String>,
+}
+
+impl Sessions {
+    /// The answer as the command prints it, on one line.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("plain data is JSON")
+    }
+}
+
+/// `sessions`: the volumes `status` would call interrupted, for the package's
+/// `preinst`, which asks the old program before it puts a new one in its
+/// place (plan section 15). `status` cannot be asked: it opens the catalog,
+/// and an open migrates it. Here the catalog is opened read-only, never
+/// migrated and never swept, and nothing beside it is made or removed.
+///
+/// The sweep is what turns a crashed session's rows from `in_progress` to
+/// `interrupted`, so a row still `in_progress` counts. That one may be
+/// running at this moment is no harm: whoever asks waits for it too.
+///
+/// Every answer it is not sure of is an error. No catalog is an empty list
+/// only where the state folder is there, is `euid`'s own, and holds no
+/// `keys/` either: an archive not made yet.
+pub fn sessions(archive: &Startup, euid: u32) -> Result<Sessions, ServiceError> {
+    require_known(archive)?;
+    let paths = &archive.paths;
+    let there = |path: &Path| match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(io_error(path, e)),
+    };
+    let file = &paths.db_file;
+    if !there(file)? {
+        let dir = paths.home.clone();
+        if there(&paths.keys_dir)? {
+            return Err(ServiceError::NoCatalog { dir });
+        }
+        let owner = std::fs::metadata(&dir)
+            .map_err(|e| io_error(&dir, e))?
+            .uid();
+        if owner != euid {
+            return Err(ServiceError::StateFolderNotOwned { dir, owner });
+        }
+        return Ok(Sessions::default());
+    }
+
+    let beside = |suffix: &str| {
+        let mut name = file.as_os_str().to_os_string();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    // `open_leaving_no_trace` reads the main file alone unless both are
+    // there, which is right only when the log has nothing in it.
+    let wal = beside("-wal");
+    if !there(&beside("-shm"))? && wal.metadata().is_ok_and(|m| m.len() > 0) {
+        return Err(ServiceError::UnreadChanges { wal });
+    }
+    let failed = |source: TapectlError| ServiceError::Catalog {
+        file: file.clone(),
+        source,
+    };
+    let conn = open_leaving_no_trace(file).map_err(|e| failed(e.into()))?;
+    let pragma = |name: &str| -> Result<i64, ServiceError> {
+        conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))
+            .map_err(|e| failed(e.into()))
+    };
+    let not_ours = |why: String| ServiceError::NotThisPrograms {
+        file: file.clone(),
+        why,
+    };
+    let schema = pragma("user_version")?;
+    if pragma("application_id")? != crate::db::APPLICATION_ID || schema < 1 {
+        return Err(not_ours("is not a catalog of tapectl 2.x".to_string()));
+    }
+    let latest = crate::db::latest_schema_version().map_err(failed)?;
+    if schema > latest {
+        return Err(not_ours(format!(
+            "was written by a newer tapectl (schema {schema}; this one reads up to {latest}): \
+             ask that one"
+        )));
+    }
+    Ok(Sessions {
+        interrupted: crate::cli::status::unfinished_write_targets(&conn).map_err(failed)?,
+    })
 }
 
 // ── log ──────────────────────────────────────────────────────────────────
@@ -787,5 +1051,326 @@ mod tests {
             Err(ServiceError::NotAbsolute { .. })
         ));
         assert!(kit_from_json("sudo: a password is required").is_err());
+    }
+
+    /// A host with the system archive's config and an empty state folder.
+    struct Installed {
+        tmp: tempfile::TempDir,
+        places: SystemPlaces,
+        state: PathBuf,
+        me: u32,
+    }
+
+    impl Installed {
+        fn new() -> Installed {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let host = Installed {
+                places: SystemPlaces::under(tmp.path().join("root")),
+                state: tmp.path().join("state"),
+                me: nix::unistd::geteuid().as_raw(),
+                tmp,
+            };
+            std::fs::create_dir_all(host.places.config_dir()).unwrap();
+            std::fs::create_dir(&host.state).unwrap();
+            host.config(&format!("[paths]\nstate = {:?}\n", host.state));
+            host
+        }
+
+        fn config(&self, text: &str) {
+            std::fs::write(self.places.config_file(), text).unwrap();
+        }
+
+        fn archive(&self) -> Startup {
+            archive(&self.places, self.me, None, None).unwrap()
+        }
+
+        fn ask(&self) -> Result<Vec<String>, ServiceError> {
+            sessions(&self.archive(), self.me).map(|answer| answer.interrupted)
+        }
+
+        fn db(&self) -> PathBuf {
+            self.state.join("tapectl.db")
+        }
+
+        /// A catalog of schema 1, by the migration that made it, in WAL mode
+        /// as every catalog is.
+        fn catalog_one_schema_behind(&self) -> Connection {
+            let conn = Connection::open(self.db()).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+            conn.execute_batch(include_str!("../../db/migrations/001_baseline.sql"))
+                .unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            conn
+        }
+
+        /// Every file of the state folder with its bytes.
+        fn files(&self) -> Vec<(PathBuf, Vec<u8>)> {
+            let mut files: Vec<_> = std::fs::read_dir(&self.state)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .map(|path| (path.clone(), std::fs::read(&path).unwrap_or_default()))
+                .collect();
+            files.sort();
+            files
+        }
+    }
+
+    use rusqlite::Connection;
+
+    /// One volume and one write of it.
+    fn write(conn: &Connection, label: &str, volume: &str, condition: &str, session: &str) {
+        conn.execute(
+            "INSERT INTO volumes (label, backend_type, backend_name, capacity_bytes, status,
+                                  observed_condition)
+             VALUES (?1, 'lto', 'd', 1, ?2, ?3)",
+            [label, volume, condition],
+        )
+        .unwrap();
+        let id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+             VALUES (?1, 1, ?1, ?2)",
+            rusqlite::params![id, session],
+        )
+        .unwrap();
+    }
+
+    /// The preinst's question, on the catalog an upgrade finds: one schema
+    /// behind. Answered, and the catalog is byte for byte what it was, with
+    /// nothing beside it.
+    #[test]
+    fn sessions_reads_an_older_catalog_and_leaves_it_as_it_was() {
+        if skipped_as_root("the service user's command") {
+            return;
+        }
+        let host = Installed::new();
+        assert!(crate::db::latest_schema_version().unwrap() > 1);
+        let conn = host.catalog_one_schema_behind();
+        write(&conn, "DONE", "sealed", "ok", "completed");
+        write(&conn, "PLANNED", "initialized", "ok", "planned");
+        drop(conn);
+        let before = host.files();
+        assert_eq!(before.len(), 1, "a closed catalog is one file");
+        assert_eq!(host.ask().unwrap(), Vec::<String>::new());
+        assert_eq!(host.files(), before);
+
+        let conn = Connection::open(host.db()).unwrap();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        // One the sweep has marked, one it has not, and one no command could
+        // go on with, which `status` leaves out too.
+        write(&conn, "L-STOPPED", "initialized", "ok", "interrupted");
+        write(&conn, "L-CRASHED", "initialized", "ok", "in_progress");
+        write(&conn, "L-BAD", "initialized", "quarantined", "interrupted");
+        drop(conn);
+        let before = host.files();
+        assert_eq!(host.ask().unwrap(), ["L-CRASHED", "L-STOPPED"]);
+        assert_eq!(host.files(), before);
+        let schema: i64 = Connection::open(host.db())
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(schema, 1, "never migrated");
+        assert_eq!(
+            Sessions {
+                interrupted: host.ask().unwrap()
+            }
+            .to_json(),
+            r#"{"interrupted":["L-CRASHED","L-STOPPED"]}"#
+        );
+    }
+
+    /// A crash leaves the last changes in the `-wal`. They are read through
+    /// it while SQLite's `-shm` is there; without that, reading them would
+    /// change the folder, so it is not known.
+    #[test]
+    fn sessions_sees_what_a_crash_left_in_the_log_or_says_it_cannot() {
+        if skipped_as_root("the service user's command") {
+            return;
+        }
+        let host = Installed::new();
+        drop(host.catalog_one_schema_behind());
+        let conn = Connection::open(host.db()).unwrap();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        write(&conn, "L", "initialized", "ok", "in_progress");
+        let names = |host: &Installed| {
+            host.files()
+                .into_iter()
+                .map(|(path, _)| path.file_name().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let before = names(&host);
+        assert_eq!(before.len(), 3, "the write is in the log: {before:?}");
+        assert_eq!(host.ask().unwrap(), ["L"]);
+        assert_eq!(names(&host), before);
+
+        // The same files as a crash and a copy leave them, without the index.
+        let copy = Installed::new();
+        for name in ["tapectl.db", "tapectl.db-wal"] {
+            std::fs::copy(host.state.join(name), copy.state.join(name)).unwrap();
+        }
+        let before = copy.files();
+        let refused = copy.ask();
+        assert!(
+            matches!(&refused, Err(ServiceError::UnreadChanges { wal })
+                if wal.ends_with("tapectl.db-wal")),
+            "{refused:?}"
+        );
+        assert_eq!(copy.files(), before);
+    }
+
+    #[test]
+    fn sessions_of_an_archive_not_made_yet_is_none_and_of_a_lost_one_unknown() {
+        if skipped_as_root("the service user's command") {
+            return;
+        }
+        let host = Installed::new();
+        assert_eq!(host.ask().unwrap(), Vec::<String>::new());
+        assert_eq!(host.files(), [], "nothing was made");
+
+        // The empty mount point of a filesystem that is not mounted is
+        // another account's.
+        let other = sessions(&host.archive(), host.me + 1);
+        assert!(
+            matches!(&other, Err(ServiceError::StateFolderNotOwned { owner, .. })
+                if *owner == host.me),
+            "{other:?}"
+        );
+
+        std::fs::create_dir(host.state.join("keys")).unwrap();
+        let lost = host.ask();
+        assert!(
+            matches!(&lost, Err(ServiceError::NoCatalog { dir }) if *dir == host.state),
+            "{lost:?}"
+        );
+        std::fs::remove_dir(host.state.join("keys")).unwrap();
+
+        std::fs::remove_dir(&host.state).unwrap();
+        let unmounted = host.ask();
+        assert!(
+            matches!(
+                &unmounted,
+                Err(ServiceError::Layout(LayoutRefusal::StateMissing { state, .. }))
+                    if *state == host.state
+            ),
+            "{unmounted:?}"
+        );
+        assert!(!host.state.exists());
+    }
+
+    #[test]
+    fn sessions_says_so_when_the_config_or_the_catalog_cannot_be_read() {
+        if skipped_as_root("the service user's command") {
+            return;
+        }
+        let host = Installed::new();
+        let good = std::fs::read_to_string(host.places.config_file()).unwrap();
+        host.config("[paths\nstate = ");
+        let refused = host.ask().unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                ServiceError::Layout(LayoutRefusal::ConfigNotToml { .. })
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(refused.to_string().lines().count(), 1);
+        host.config(&good);
+        chmod(&host.places.config_file(), 0o000);
+        let refused = host.ask();
+        chmod(&host.places.config_file(), 0o600);
+        assert!(
+            matches!(
+                refused,
+                Err(ServiceError::Layout(LayoutRefusal::ConfigUnreadable { .. }))
+            ),
+            "never \"beside the config\": {refused:?}"
+        );
+
+        std::fs::write(host.db(), "not a database, however long this text goes on").unwrap();
+        let refused = host.ask();
+        assert!(
+            matches!(refused, Err(ServiceError::Catalog { .. })),
+            "{refused:?}"
+        );
+        std::fs::remove_file(host.db()).unwrap();
+
+        let conn = host.catalog_one_schema_behind();
+        let newer = crate::db::latest_schema_version().unwrap() + 1;
+        conn.pragma_update(None, "user_version", newer).unwrap();
+        drop(conn);
+        let refused = host.ask();
+        assert!(
+            matches!(&refused, Err(ServiceError::NotThisPrograms { why, .. })
+                if why.contains("newer")),
+            "{refused:?}"
+        );
+        let conn = Connection::open(host.db()).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        conn.pragma_update(None, "application_id", 7).unwrap();
+        drop(conn);
+        assert!(matches!(
+            host.ask(),
+            Err(ServiceError::NotThisPrograms { .. })
+        ));
+
+        std::fs::remove_file(host.places.config_file()).unwrap();
+        assert!(matches!(host.ask(), Err(ServiceError::NoConfig { .. })));
+    }
+
+    /// The command works on the archive of the config in its fixed place and
+    /// on no other, and the mark never goes where a guess would put it.
+    #[test]
+    fn the_command_has_one_archive_and_a_mark_needs_to_know_where() {
+        if skipped_as_root("the service user's command") {
+            return;
+        }
+        let host = Installed::new();
+        let config = host.places.config_file();
+        let config = config.to_str().unwrap();
+        let ask = |euid, home, config| archive(&host.places, euid, home, config);
+        assert_eq!(
+            ask(host.me, None, Some(config)).unwrap().paths.home,
+            host.state
+        );
+        let elsewhere = host.tmp.path().join("other.toml");
+        for (home, config) in [
+            (Some("/h"), None),
+            (Some("/h"), Some(config)),
+            (None, elsewhere.to_str()),
+        ] {
+            assert!(matches!(
+                ask(host.me, home, config),
+                Err(ServiceError::AnotherArchive { .. })
+            ));
+        }
+        assert!(matches!(ask(0, None, None), Err(ServiceError::AsRoot)));
+
+        let mark = host.state.join("escrow-not-confirmed");
+        escrow_mark(&host.archive(), true).unwrap();
+        assert!(mark.exists());
+        escrow_mark(&host.archive(), false).unwrap();
+        escrow_mark(&host.archive(), false).unwrap();
+        assert!(!mark.exists());
+
+        host.config("[paths\n");
+        assert!(matches!(
+            escrow_mark(&host.archive(), true),
+            Err(ServiceError::Layout(_))
+        ));
+        std::fs::remove_file(config).unwrap();
+        let none = host.archive();
+        assert!(matches!(
+            escrow_mark(&none, true),
+            Err(ServiceError::NoConfig { .. })
+        ));
+        assert_eq!(
+            std::fs::read_dir(host.places.config_dir()).unwrap().count(),
+            0,
+            "nothing was put beside the config"
+        );
+        // `state` answers all the same.
+        let document = state(&none.paths, &surroundings(&host.places));
+        assert!(crate::setup::system::state::ArchiveState::from_json(&document).is_ok());
     }
 }
