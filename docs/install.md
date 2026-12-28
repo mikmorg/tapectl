@@ -1655,7 +1655,6 @@ the backup folder in them.
    sudo rm -rf /usr/local/lib/tapectl
    sudo rm -rf /etc/systemd/system/tapectl-audit.* /etc/systemd/system/tapectl-backup.* /etc/systemd/system/tapectl-drive-poll.*
    sudo rm -f /etc/tmpfiles.d/tapectl.conf
-   sudo rm -f /usr/local/bin/tapectl-[0-9]*
    sudo rm -f /usr/local/share/man/man1/tapectl.1 /usr/local/share/man/man1/tapectl-*.1
    sudo rm -f /usr/local/share/bash-completion/completions/tapectl /usr/local/share/bash-completion/completions/tapectl-op
    sudo systemctl daemon-reload
@@ -1665,6 +1664,12 @@ the backup folder in them.
    The archive, the backups, the account and the groups stay. So do the old
    sudoers rule `/etc/sudoers.d/tapectl-operator`, which step 1 of the setup
    offers to remove, and an `age` in `/usr/local/bin`, which is yours to keep.
+
+   The programs the old script replaced stay too, each as
+   `/usr/local/bin/tapectl-<version>`; the package installs beside them. List them
+   with `ls /usr/local/bin/tapectl-*`, and remove by its full name each one you no
+   longer want. Keep `tapectl-1.9.2` for as long as a Layout 2 tape of yours is
+   unread: no 2.x release reads one.
 5. Install the package (§2).
 6. Give `/etc/tapectl` to the service user, and move `config.toml` there with a
    `[paths]` table that names the old home as the state folder and
