@@ -15,12 +15,21 @@
 //! names any, two are wanted: a host with two of its own gets none of the
 //! defaults. With `copies_at` set, `audit` names a unit with no copy at either
 //! place (ADR-0012 item 365); a config that names one keeps it.
+//!
+//! `copies_at` is set before the last of the two places is added, that
+//! place's own key first: wherever a run stops, a place is still missing, so
+//! the next run goes on, and a `copies_at` that names no place but a missing
+//! one is a run's that stopped and not the operator's.
+
+use std::collections::BTreeMap;
 
 use super::super::answers::{LocationSpec, Source, DEFAULT_LOCATIONS};
 use super::super::service::DirProbe;
 use super::super::state::{CatalogFacts, CatalogState, NotTheDocument};
+use super::super::values::LocationName;
 use super::super::{ServiceSide, SetupError};
 use super::{Cx, Step, StepError, StepState};
+use crate::setup::Mode;
 
 /// Step 7, `locations`.
 pub struct Locations;
@@ -28,18 +37,17 @@ pub struct Locations;
 /// Why step 7 stopped.
 #[derive(Debug, thiserror::Error)]
 pub enum LocationsRefusal {
-    /// The places are there and `copies_at` is not: a later run, which adds
-    /// no place, does not set it.
+    /// `copies_at` was not set. The last place is added after it, so the next
+    /// run still has one to add, and sets it.
     #[error(
-        "the locations are there, but {what} was not set (the reason is above). Once that is \
-         put right, set it yourself, since the next run of setup does not: {}",
-        commands.join("; ")
+        "{key} was not set (the reason is above), so the location {place} was not added yet. \
+         Put that right and run this again: it goes on from here"
     )]
     NotArmed {
         /// The key that failed.
-        what: String,
-        /// What is left to run.
-        commands: Vec<String>,
+        key: String,
+        /// The place that waits for it.
+        place: String,
     },
 }
 
@@ -111,43 +119,145 @@ pub(super) fn probe_dir(cx: &mut Cx, path: &str) -> Result<DirProbe, StepError> 
 struct Plan {
     /// The places to add, in order.
     add: Vec<LocationSpec>,
-    /// The two places to arm, when both will be there and none is armed.
-    arm: Option<[String; 2]>,
+    /// What is set in `copies_at` before the last of its two places is added.
+    arm: Option<Arming>,
 }
 
-fn plan(cx: &Cx, there: &[String]) -> Plan {
-    let asked = &cx.answers.locations;
-    let is_there = |name: &str| there.iter().any(|t| t == name);
-    let mut add: Vec<LocationSpec> = asked
-        .value
-        .iter()
-        .filter(|location| !is_there(location.name.as_str()))
-        .cloned()
-        .collect();
-    let mut order: Vec<String> = asked
-        .value
-        .iter()
-        .map(|location| location.name.to_string())
-        .collect();
-    if asked.source == Source::Default {
-        // Two are wanted, whatever they are called: the last of the defaults
-        // is the one away from here, which a host with one place lacks.
-        let short = DEFAULT_LOCATIONS.len().saturating_sub(there.len());
-        let spare = add.len().saturating_sub(short);
-        add.drain(..spare);
-        order = there.to_vec();
-        order.extend(add.iter().map(|location| location.name.to_string()));
+/// `copies_at`: one copy at each of two places.
+#[derive(Debug)]
+struct Arming {
+    /// The two.
+    places: [String; 2],
+    /// The one of them that is added last.
+    before: String,
+    /// The ones whose key is to be set, in order.
+    set: Vec<String>,
+}
+
+fn copies_at(cx: &Cx) -> BTreeMap<String, i64> {
+    let config = cx.state.config.facts();
+    config
+        .map(|config| config.copies_at.clone())
+        .unwrap_or_default()
+}
+
+/// The places that are missing of two, whatever they are called. The one a
+/// stopped run named in `copies_at` comes first; then the defaults, of which
+/// the last is the one away from here, which a host with one place lacks.
+fn missing_of_two(cx: &Cx, there: &[String]) -> Vec<LocationSpec> {
+    let mut names: Vec<String> = Vec::new();
+    if there.len() == 1 {
+        names.extend(copies_at(cx).into_keys());
+        names.extend(DEFAULT_LOCATIONS.iter().rev().map(|name| name.to_string()));
+    } else {
+        names.extend(DEFAULT_LOCATIONS.iter().map(|name| name.to_string()));
     }
-    let armed = cx
-        .state
-        .config
-        .facts()
-        .is_some_and(|config| !config.copies_at.is_empty());
-    let arm = match &order[..] {
-        [first, second, ..] if !add.is_empty() && !armed => Some([first.clone(), second.clone()]),
-        _ => None,
+    names
+        .into_iter()
+        .filter(|name| !there.contains(name))
+        .filter_map(|name| LocationName::new("--location", &name).ok())
+        .map(|name| LocationSpec {
+            name,
+            description: None,
+        })
+        .take(DEFAULT_LOCATIONS.len().saturating_sub(there.len()))
+        .collect()
+}
+
+fn missing(cx: &Cx, there: &[String]) -> Vec<LocationSpec> {
+    let asked = &cx.answers.locations;
+    if asked.source == Source::Default {
+        return missing_of_two(cx, there);
+    }
+    asked
+        .value
+        .iter()
+        .filter(|location| !there.iter().any(|t| t == location.name.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// `add`, in the order it is run, with what is armed on the way.
+fn plan(cx: &Cx, there: &[String], mut add: Vec<LocationSpec>) -> Plan {
+    let name = |location: &LocationSpec| location.name.to_string();
+    let asked = &cx.answers.locations;
+    let order: Vec<String> = if asked.source == Source::Default {
+        there.iter().cloned().chain(add.iter().map(name)).collect()
+    } else {
+        asked.value.iter().map(name).collect()
     };
+    let [first, second, ..] = &order[..] else {
+        return Plan { add, arm: None };
+    };
+    let places = [first.clone(), second.clone()];
+    // The two come before any other: then what is armed is armed on the way
+    // to a place that is still missing.
+    add.sort_by_key(|location| !places.contains(&name(location)));
+    let last = add.iter().map(name).rfind(|name| places.contains(name));
+    let Some(before) = last else {
+        // Both are the host's own.
+        return Plan { add, arm: None };
+    };
+    let has = copies_at(cx);
+    let a_stopped_run_s = has.contains_key(&before)
+        && has
+            .iter()
+            .all(|(name, copies)| places.contains(name) && *copies == 1);
+    if !has.is_empty() && !a_stopped_run_s {
+        return Plan { add, arm: None };
+    }
+    let mut set = places.to_vec();
+    set.sort_by_key(|name| *name != before);
+    set.retain(|name| !has.contains_key(name));
+    let arm = (!set.is_empty()).then_some(Arming {
+        places,
+        before,
+        set,
+    });
     Plan { add, arm }
+}
+
+/// Ask what the places are called that no one has named: a location can be
+/// renamed later and not removed. `add` holds the names Enter takes.
+fn ask_names(
+    cx: &mut Cx,
+    there: &[String],
+    add: Vec<LocationSpec>,
+) -> Result<Vec<LocationSpec>, StepError> {
+    let mut places = there.to_vec();
+    let mut named = Vec::new();
+    for default in add {
+        // Unless it is the name that was just given to another.
+        let default = if places.iter().any(|place| place == default.name.as_str()) {
+            missing_of_two(cx, &places)
+                .into_iter()
+                .next()
+                .unwrap_or(default)
+        } else {
+            default
+        };
+        let question = match places.is_empty() {
+            true => "The first place cartridges are kept".to_string(),
+            false => format!("Another place, away from {}", places.join(" and ")),
+        };
+        let name = loop {
+            let enter = Some(default.name.as_str());
+            let Some(text) = cx.ask_text(&question, enter, "--location NAME")? else {
+                break default.name.clone();
+            };
+            let name = LocationName::new("--location", &text)?;
+            if !places.iter().any(|place| place == name.as_str()) {
+                break name;
+            }
+            cx.say(&format!("  {name} is there already: name another place"));
+        };
+        places.push(name.to_string());
+        named.push(LocationSpec {
+            name,
+            description: None,
+        });
+    }
+    Ok(named)
 }
 
 fn add_args(location: &LocationSpec) -> Vec<&str> {
@@ -164,10 +274,6 @@ fn is_bare_key(name: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-fn arm_keys(places: &[String; 2]) -> [String; 2] {
-    [0, 1].map(|i| format!("defaults.copies_at.{}", places[i]))
-}
-
 /// The line for places whose names `config set` cannot take.
 fn by_hand(places: &[String; 2]) -> String {
     format!(
@@ -177,30 +283,37 @@ fn by_hand(places: &[String; 2]) -> String {
     )
 }
 
-/// `copies_at`: one copy at each place.
-fn arm(cx: &mut Cx, places: &[String; 2]) -> Result<(), StepError> {
-    if !places.iter().all(|name| is_bare_key(name)) {
-        cx.say(&format!("  note: {}", by_hand(places)));
-        return Ok(());
+impl Arming {
+    /// The keys to set; `None` when `config set` cannot take them all.
+    fn keys(&self) -> Option<Vec<String>> {
+        self.places.iter().all(|name| is_bare_key(name)).then(|| {
+            self.set
+                .iter()
+                .map(|name| format!("defaults.copies_at.{name}"))
+                .collect()
+        })
     }
-    let keys = arm_keys(places);
-    for (i, key) in keys.iter().enumerate() {
-        if !cx.host.service(&["config", "set", key, "1"])?.success() {
-            return Err(StepError::refused(LocationsRefusal::NotArmed {
-                what: key.clone(),
-                commands: keys[i..]
-                    .iter()
-                    .map(|key| format!("`tapectl-op config set {key} 1`"))
-                    .collect(),
-            }));
+
+    fn run(&self, cx: &mut Cx) -> Result<(), StepError> {
+        let Some(keys) = self.keys() else {
+            cx.say(&format!("  note: {}", by_hand(&self.places)));
+            return Ok(());
+        };
+        for key in keys {
+            if !cx.host.service(&["config", "set", &key, "1"])?.success() {
+                return Err(StepError::refused(LocationsRefusal::NotArmed {
+                    key,
+                    place: self.before.clone(),
+                }));
+            }
         }
+        cx.say(&format!(
+            "  config.toml asks for one copy at {} and one at {}: audit names a unit that lacks \
+             either",
+            self.places[0], self.places[1]
+        ));
+        Ok(())
     }
-    cx.say(&format!(
-        "  config.toml asks for one copy at {} and one at {}: audit names a unit that lacks \
-         either",
-        places[0], places[1]
-    ));
-    Ok(())
 }
 
 impl Step for Locations {
@@ -224,46 +337,44 @@ impl Step for Locations {
             )]));
         }
         let there = names(catalog(cx)?);
-        let plan = plan(cx, &there);
-        if plan.add.is_empty() {
+        let add = missing(cx, &there);
+        if add.is_empty() {
             return Ok(StepState::Done(format!("{} there", listed(&there))));
         }
-        let mut lines: Vec<String> = plan
-            .add
-            .iter()
-            .map(|location| cx.host.service_line(&add_args(location)))
-            .collect();
-        if let Some(places) = &plan.arm {
-            if places.iter().all(|name| is_bare_key(name)) {
-                for key in arm_keys(places) {
-                    lines.push(cx.host.service_line(&["config", "set", &key, "1"]));
+        let plan = plan(cx, &there, add);
+        let mut lines = Vec::new();
+        for location in &plan.add {
+            if let Some(arm) = &plan.arm {
+                if arm.before == location.name.as_str() {
+                    match arm.keys() {
+                        Some(keys) => lines.extend(
+                            keys.iter()
+                                .map(|key| cx.host.service_line(&["config", "set", key, "1"])),
+                        ),
+                        None => lines.push(format!("say: {}", by_hand(&arm.places))),
+                    }
                 }
-            } else {
-                lines.push(format!("say: {}", by_hand(places)));
             }
+            lines.push(cx.host.service_line(&add_args(location)));
         }
         Ok(StepState::Todo(lines))
     }
 
     fn run(&self, cx: &mut Cx) -> Result<(), StepError> {
-        let mut there = names(Some(catalog_now(cx)?));
-        let mut plan = plan(cx, &there);
-        if let Some(places) = &plan.arm {
-            // The two that are armed first: a stop after them leaves nothing
-            // that the next run would not see.
-            plan.add
-                .sort_by_key(|location| !places.iter().any(|p| p == location.name.as_str()));
+        let there = names(Some(catalog_now(cx)?));
+        let mut add = missing(cx, &there);
+        if cx.mode == Mode::Ask && cx.answers.locations.source == Source::Default {
+            add = ask_names(cx, &there, add)?;
         }
+        let plan = plan(cx, &there, add);
         for location in &plan.add {
+            if let Some(arm) = &plan.arm {
+                if arm.before == location.name.as_str() {
+                    arm.run(cx)?;
+                }
+            }
             cx.service_ok(&add_args(location))?;
             cx.say(&format!("  added the location {}", location.name));
-            there.push(location.name.to_string());
-            if let Some(places) = plan
-                .arm
-                .take_if(|two| two.iter().all(|p| there.contains(p)))
-            {
-                arm(cx, &places)?;
-            }
         }
         Ok(())
     }
@@ -285,9 +396,9 @@ mod tests {
     use super::super::super::host::Output;
     use super::super::host_values::testing::World;
     use super::*;
-    use crate::setup::Mode;
 
     fn script_defaults(world: &mut World) {
+        world.input = "\n\n".into();
         world.service_ok(&["location", "add", "home"]);
         world.service_ok(&["location", "add", "offsite"]);
         world.service_ok(&["config", "set", "defaults.copies_at.home", "1"]);
@@ -296,9 +407,9 @@ mod tests {
 
     const DEFAULTS: [&str; 4] = [
         "location add home",
-        "location add offsite",
-        "config set defaults.copies_at.home 1",
         "config set defaults.copies_at.offsite 1",
+        "config set defaults.copies_at.home 1",
+        "location add offsite",
     ];
 
     #[test]
@@ -356,6 +467,7 @@ mod tests {
         ] {
             let mut world = World::made();
             world.locations(&[has]);
+            world.input = "\n".into();
             world.service_ok(&["location", "add", adds]);
             let keys = [has, adds].map(|name| format!("defaults.copies_at.{name}"));
             for key in &keys {
@@ -365,9 +477,9 @@ mod tests {
             assert_eq!(
                 world.commands(),
                 [
-                    format!("location add {adds}"),
-                    format!("config set {} 1", keys[0]),
                     format!("config set {} 1", keys[1]),
+                    format!("config set {} 1", keys[0]),
+                    format!("location add {adds}"),
                 ]
             );
         }
@@ -398,9 +510,9 @@ mod tests {
             world.commands(),
             [
                 "location add home2-rack --description 'the shelf beside it'",
-                "location add offsite",
-                "config set defaults.copies_at.home2-rack 1",
                 "config set defaults.copies_at.offsite 1",
+                "config set defaults.copies_at.home2-rack 1",
+                "location add offsite",
             ]
         );
         world.locations(&["bank", "home2-rack", "offsite"]);
@@ -410,6 +522,7 @@ mod tests {
     #[test]
     fn a_copies_at_the_config_names_is_kept() {
         let mut world = World::made();
+        world.input = "\n\n".into();
         world.config().copies_at.insert("bank".into(), 2);
         world.service_ok(&["location", "add", "home"]);
         world.service_ok(&["location", "add", "offsite"]);
@@ -436,25 +549,109 @@ mod tests {
             .contains("copies_at = { \"my shelf\" = 1, \"bank\" = 1 }"));
     }
 
+    /// Wherever a run stops, the next one ends where one run would have.
     #[test]
-    fn a_copies_at_that_fails_names_what_is_left_to_run() {
+    fn a_run_that_stops_anywhere_is_finished_by_the_next() {
+        for mode in [Mode::Ask, Mode::Yes] {
+            for done in 0..DEFAULTS.len() {
+                let mut world = World::made();
+                script_defaults(&mut world);
+                world.mode = mode;
+                if done > 0 {
+                    world.locations(&["home"]);
+                }
+                for place in ["offsite", "home"].iter().take(done.saturating_sub(1)) {
+                    world.config().copies_at.insert(place.to_string(), 1);
+                }
+                world.run(&Locations).unwrap();
+                assert_eq!(world.commands(), DEFAULTS[done..], "{mode:?}");
+            }
+        }
+    }
+
+    /// The name a person typed before the run stopped is not replaced by a
+    /// default.
+    #[test]
+    fn the_place_a_stopped_run_was_adding_is_the_one_added() {
         let mut world = World::made();
-        world.service_ok(&["location", "add", "home"]);
-        world.service_ok(&["location", "add", "offsite"]);
-        world.service_ok(&["config", "set", "defaults.copies_at.home", "1"]);
+        world.mode = Mode::Yes;
+        world.locations(&["shelf"]);
+        world.config().copies_at.insert("vault".into(), 1);
+        world.service_ok(&["config", "set", "defaults.copies_at.shelf", "1"]);
+        world.service_ok(&["location", "add", "vault"]);
+        world.run(&Locations).unwrap();
+        assert_eq!(
+            world.commands(),
+            [
+                "config set defaults.copies_at.shelf 1",
+                "location add vault"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_person_is_asked_what_the_places_are_called() {
+        let mut world = World::made();
+        // The second answer names the first place again.
+        world.input = "shelf\nshelf\nvault\n".into();
+        world.service_ok(&["location", "add", "shelf"]);
+        world.service_ok(&["config", "set", "defaults.copies_at.vault", "1"]);
+        world.service_ok(&["config", "set", "defaults.copies_at.shelf", "1"]);
+        world.service_ok(&["location", "add", "vault"]);
+        world.run(&Locations).unwrap();
+        assert_eq!(
+            world.commands(),
+            [
+                "location add shelf",
+                "config set defaults.copies_at.vault 1",
+                "config set defaults.copies_at.shelf 1",
+                "location add vault",
+            ]
+        );
+        assert!(world.said().contains("shelf is there already"));
+
+        // One that is no name is refused before anything is added.
+        let mut world = World::made();
+        world.input = "a=b\n".into();
+        let err = world.run(&Locations).unwrap_err();
+        assert!(matches!(err, StepError::Value(_)), "{err}");
+        assert!(world.commands().is_empty());
+    }
+
+    /// A host with two places of its own and no `copies_at` chose that, as
+    /// far as can be told: a third place arms nothing.
+    #[test]
+    fn a_third_place_arms_nothing() {
+        let mut world = World::made();
+        world.file(TWO);
+        world.locations(&["home2-rack", "offsite"]);
+        world.service_ok(&["location", "add", "bank"]);
+        world.run(&Locations).unwrap();
+        assert_eq!(world.commands(), ["location add bank"]);
+    }
+
+    #[test]
+    fn a_copies_at_that_fails_leaves_a_place_for_the_next_run_to_add() {
+        let mut world = World::made();
         world.host.script_service(
             &["config", "set", "defaults.copies_at.offsite", "1"],
             Output::exited(2, ""),
         );
+        script_defaults(&mut world);
         let err = world.run(&Locations).unwrap_err();
-        let Some(LocationsRefusal::NotArmed { what, commands }) = err.refusal() else {
-            panic!("{err}");
-        };
-        assert_eq!(what, "defaults.copies_at.offsite");
-        assert_eq!(
-            commands,
-            &["`tapectl-op config set defaults.copies_at.offsite 1`"]
+        assert!(
+            matches!(
+                err.refusal(),
+                Some(LocationsRefusal::NotArmed { key, place })
+                    if key == "defaults.copies_at.offsite" && place == "offsite"
+            ),
+            "{err}"
         );
+        assert_eq!(world.commands(), DEFAULTS[..2]);
+        world.locations(&["home"]);
+        world.input = "\n".into();
+        world.run(&Locations).unwrap();
+        assert_eq!(world.commands()[2..], DEFAULTS[1..]);
     }
 
     #[test]
