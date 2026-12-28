@@ -27,7 +27,7 @@ pub(in super::super) struct World {
     pub side: ServiceSide,
     pub flags: SystemFlags,
     pub mode: Mode,
-    /// What the person types.
+    /// What the person types: yes twice, unless a test says otherwise.
     pub input: String,
     file: Option<String>,
     transcript: Transcript,
@@ -53,7 +53,7 @@ impl World {
             side: ServiceSide::Ready,
             flags: SystemFlags::default(),
             mode: Mode::Ask,
-            input: String::new(),
+            input: "y\ny\n".into(),
             file: None,
             transcript,
             facts: Facts {

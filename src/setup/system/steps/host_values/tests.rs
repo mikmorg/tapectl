@@ -6,7 +6,7 @@ use std::path::Path;
 
 const HOME2: &str = r#"
 staging-jobs = 2
-verify-interval-days = 365
+verify-interval-days = 180
 contender-process = ["cargo", "java"]
 tar = "/usr/local/bin/tar"
 tape-nice = -10
@@ -29,7 +29,7 @@ fn after_step_3() -> World {
 fn script_home2(world: &mut World) {
     world.file(HOME2);
     world.service_ok(&["config", "set", "staging.jobs", "2"]);
-    world.service_ok(&["config", "set", "defaults.verify_interval_days", "365"]);
+    world.service_ok(&["config", "set", "defaults.verify_interval_days", "180"]);
     world.service_ok(&[
         "config",
         "set",
@@ -41,7 +41,7 @@ fn script_home2(world: &mut World) {
 
 const HOME2_COMMANDS: [&str; 7] = [
     "config set staging.jobs 2",
-    "config set defaults.verify_interval_days 365",
+    "config set defaults.verify_interval_days 180",
     r#"config set host_check.contender_processes '["cargo", "java"]'"#,
     "config set tar.binary /usr/local/bin/tar",
     "install /etc/default/tapectl",
@@ -57,7 +57,7 @@ fn home2_set() -> World {
     world.run(&HostValues).unwrap();
     let config = world.config();
     config.staging_jobs = 2;
-    config.verify_interval_days = 365;
+    config.verify_interval_days = 180;
     config.contender_processes = vec!["cargo".into(), "java".into()];
     config.tar_binary = "/usr/local/bin/tar".into();
     world
@@ -150,7 +150,10 @@ fn a_no_changes_nothing_and_says_so() {
     // Root's lines were shown whole, before the question.
     let shown = said
         .find("    sudo install -m 0644 -o root -g root <temporary file> /etc/default/tapectl\n");
-    assert!(shown < said.find("Write these host files?"), "{said}");
+    assert!(
+        shown.is_some() && shown < said.find("Write these host files?"),
+        "{said}"
+    );
     assert!(
         said.contains("    sudo systemctl daemon-reload\n"),
         "{said}"
@@ -166,7 +169,7 @@ fn a_dry_run_says_each_value_and_root_line_and_runs_nothing() {
         world.todo(&HostValues),
         [
             "set staging.jobs = 2",
-            "set defaults.verify_interval_days = 365",
+            "set defaults.verify_interval_days = 180",
             r#"set host_check.contender_processes = ["cargo", "java"]"#,
             "set tar.binary = /usr/local/bin/tar",
             "set TAPECTL_TAPE_NICE = -10",
@@ -460,7 +463,7 @@ fn config_set_takes_every_key_and_value_as_they_are_given() {
     }
     let config = crate::config::Config::from_text(&text, Path::new("config.toml")).unwrap();
     assert_eq!(config.staging.jobs, 2);
-    assert_eq!(config.defaults.verify_interval_days, 365);
+    assert_eq!(config.defaults.verify_interval_days, 180);
     assert_eq!(config.host_check().contender_processes, ["cargo", "java"]);
     assert_eq!(config.tar.binary, "/usr/local/bin/tar");
     assert_eq!(config.defaults.copies_at["home2-rack"], 1);

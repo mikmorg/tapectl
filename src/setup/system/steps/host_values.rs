@@ -29,7 +29,6 @@
 //! (the ledger's G3, #502).
 
 use super::super::answers::{defaults_value, Answer, Source};
-use super::super::host::Host;
 use super::super::host_files::{defaults_with, unit_dropin, PollPriority};
 use super::super::places::Unit;
 use super::super::state::{ConfigFacts, DriveFacts};

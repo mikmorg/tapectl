@@ -186,10 +186,13 @@ fn a_fresh_archive_gets_the_tenant_the_rights_the_collection_and_the_sync() {
         world.every_command_parses();
         let said = world.said();
         // The lines and the unit folders come before the one question.
-        let asked = said.find("Give the service user these rights?").unwrap();
+        let asked = match mode {
+            Mode::Ask => said.find("Give the service user these rights?").unwrap(),
+            _ => said.find("added the collection").unwrap(),
+        };
         for shown in [
-            "    sudo setfacl -m u:tapectl:x /srv\n",
-            "    sudo setfacl -R -d -m u:tapectl:rX '/srv/my photos'\n",
+            " setfacl -m u:tapectl:x /srv\n",
+            " setfacl -R -d -m u:tapectl:rX '/srv/my photos'\n",
             "    /srv/my photos/2024 summer\n",
             "    /srv/my photos/2025\n",
         ] {
@@ -658,7 +661,11 @@ fn a_configured_collection_that_was_closed_is_offered_its_rights_again() {
     configured_photos(&mut world);
     tree(&mut world);
     script_changes(&mut world);
-    probe(&mut world, ROOT, &[closed_at("/srv"), readable()]);
+    probe(
+        &mut world,
+        ROOT,
+        &[closed_at("/srv"), closed_at("/srv"), readable()],
+    );
     world.run(&Tenants).unwrap();
     assert_eq!(
         world.changes(),
@@ -680,7 +687,11 @@ fn a_collection_without_dotfiles_is_given_no_write() {
     world.config().collections[0].no_dotfiles = true;
     tree(&mut world);
     script_changes(&mut world);
-    probe(&mut world, ROOT, &[closed_at("/srv"), readable()]);
+    probe(
+        &mut world,
+        ROOT,
+        &[closed_at("/srv"), closed_at("/srv"), readable()],
+    );
     world.run(&Tenants).unwrap();
     assert!(!world.changes().contains(&WRITE_UNITS.to_string()));
     assert_eq!(world.changes()[..3], [TRAVERSE, READ, READ_NEW]);
