@@ -690,12 +690,17 @@ fn shown(text: &str) -> Vec<String> {
 }
 
 /// Whether every line of the old rule's file is a comment, or the rule an
-/// older install wrote: `LOGIN ALL=(tapectl) NOPASSWD: ALL`.
+/// older install wrote: `LOGIN ALL=(tapectl) NOPASSWD: ALL`. To sudo,
+/// `#1000` is an account's uid and `#include` a directive, not comments.
 fn only_the_old_rule(text: &str) -> bool {
     let rule = format!("ALL=({SERVICE_USER}) NOPASSWD: ALL");
     shown(text).iter().all(|line| {
         let words: Vec<&str> = line.split_whitespace().collect();
-        words[0].starts_with('#') || words[1..].join(" ") == rule
+        let comment = words[0].strip_prefix('#').is_some_and(|rest| {
+            !rest.starts_with(|c: char| c.is_ascii_digit() || c == '-')
+                && !rest.starts_with("include")
+        });
+        comment || (!words[0].starts_with('#') && words[1..].join(" ") == rule)
     })
 }
 
@@ -798,23 +803,29 @@ impl Found {
         if self.login == cx.facts.user && !cx.facts.groups.iter().any(|g| g == OPS_GROUP) {
             note.push_str(" (from your next login)");
         }
-        if self.folder == Folder::Left {
-            let dir = cx.places.config_dir();
-            note.push_str(&format!(
-                "; {} has another group or mode than the package gave it, left as it is because \
-                 a config is in it: `sudo chgrp {OPS_GROUP} {}`, `sudo chmod 2750 {}`",
-                dir.display(),
-                dir.display(),
-                dir.display()
-            ));
+        if let Some(left) = self.folder_left(&cx.places) {
+            note.push_str(&format!("; {left}"));
         }
         note
+    }
+
+    /// `/etc/tapectl` with another group or mode, beside a config: named,
+    /// with what puts it right by hand.
+    fn folder_left(&self, places: &SystemPlaces) -> Option<String> {
+        let dir = places.config_dir();
+        let dir = dir.display();
+        (self.folder == Folder::Left).then(|| {
+            format!(
+                "{dir} has another group or mode than the package gave it, and is left so because \
+                 a config is in it: `sudo chgrp {OPS_GROUP} {dir}`, `sudo chmod 2750 {dir}`"
+            )
+        })
     }
 
     /// Everything a run would do, for a dry run.
     fn plan(&self, cx: &Cx) -> Vec<String> {
         let places = &cx.places;
-        let mut plan = Vec::new();
+        let mut plan: Vec<String> = self.folder_left(places).into_iter().collect();
         let folder = self.folder_actions(places);
         if !folder.is_empty() {
             plan.push(self.folder_words(places));
@@ -1095,6 +1106,9 @@ impl Step for HostStep {
             Err(Stop::Refused(why)) => return Err(StepError::refused(why)),
             Err(Stop::Failed(e)) => return Err(e),
         };
+        if let Some(left) = found.folder_left(&cx.places) {
+            cx.say(&format!("  {left}."));
+        }
         correct_the_folder(cx, &found)?;
         if let Some(pointer) = &found.pointer {
             offer_to_remove_the_pointer(cx, pointer)?;
@@ -1719,6 +1733,17 @@ mod tests {
             panic!("not done");
         };
         assert!(note.contains("sudo chmod 2750 /etc/tapectl"), "{note}");
+        // It is named when something else is left to do, too.
+        world.group("tapectl-ops", 989, &[]);
+        world.root(&USERMOD);
+        world.input = "\n";
+        world.run().unwrap();
+        assert_eq!(world.lines(), [JOIN]);
+        assert!(world.says("`sudo chmod 2750 /etc/tapectl`."));
+        let StepState::Todo(plan) = world.state() else {
+            panic!("done");
+        };
+        assert!(plan[0].contains("`sudo chmod 2750 /etc/tapectl`"));
     }
 
     #[test]
@@ -1940,6 +1965,8 @@ mod tests {
         for more in [
             "op ALL=(ALL) ALL\n",
             "op ALL=(tapectl) NOPASSWD: ALL, (root) ALL\n",
+            "#1000 ALL=(ALL) ALL\n",
+            "#includedir /etc/x\n",
         ] {
             let mut world = World::finished(true);
             world.mode = Mode::Yes;

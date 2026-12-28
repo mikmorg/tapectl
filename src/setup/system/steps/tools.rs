@@ -171,6 +171,8 @@ struct Checked {
     faults: Vec<ToolFault>,
     /// What passed, in a few words each.
     passed: Vec<String>,
+    /// What only the rehearsal needs and is missing: said, and no fault.
+    for_the_rehearsal: Option<String>,
 }
 
 /// Hold the package's `age` pair to the program's pin, by sha256 (4.3). No
@@ -266,6 +268,7 @@ fn check(cx: &mut Cx) -> Result<Checked, StepError> {
     let mut checked = Checked {
         faults: Vec::new(),
         passed: Vec::new(),
+        for_the_rehearsal: None,
     };
     if cx.service_side == ServiceSide::Ready {
         check_tar(cx, &mut checked)?;
@@ -280,8 +283,8 @@ fn check(cx: &mut Cx) -> Result<Checked, StepError> {
         }
         let missing = missing_tools(&cx.state.tools, Need::Rehearsal);
         if !missing.is_empty() {
-            checked.passed.push(format!(
-                "but not what the rehearsal needs: {}",
+            checked.for_the_rehearsal = Some(format!(
+                "the rehearsal needs what the {SERVICE_USER} user does not find: {}",
                 name_with_packages(&missing)
             ));
         }
@@ -301,6 +304,9 @@ impl Step for Tools {
             .iter()
             .map(|fault| format!("stop here: {fault}"))
             .collect();
+        if !lines.is_empty() {
+            lines.extend(checked.for_the_rehearsal.clone());
+        }
         if cx.mode == Mode::DryRun && cx.service_side != ServiceSide::Ready {
             lines.push(format!(
                 "check the tar against the writer's floor, and the tools on the {SERVICE_USER} \
@@ -308,7 +314,11 @@ impl Step for Tools {
             ));
         }
         Ok(if lines.is_empty() {
-            StepState::Done(checked.passed.join(", "))
+            let mut note = checked.passed.join(", ");
+            if let Some(missing) = checked.for_the_rehearsal {
+                note.push_str(&format!("; {missing}"));
+            }
+            StepState::Done(note)
         } else {
             StepState::Todo(lines)
         })
@@ -319,6 +329,9 @@ impl Step for Tools {
         let checked = check(cx)?;
         if checked.faults.is_empty() {
             return Ok(());
+        }
+        if let Some(missing) = &checked.for_the_rehearsal {
+            cx.say(&format!("  {missing}"));
         }
         Err(StepError::refused(ToolsRefusal {
             faults: checked.faults,
@@ -601,6 +614,8 @@ mod tests {
         }
         let faults = world.faults();
         assert_eq!(faults.len(), 4);
+        // What only the rehearsal needs is named beside them.
+        assert!(world.said.text().contains("`sudo apt-get install mtx`"));
         assert_eq!(
             faults[3].to_string(),
             "the tapectl user does not find mt (package mt-st), sg_raw (package sg3-utils), \
@@ -621,7 +636,7 @@ mod tests {
         };
         assert!(
             note.ends_with(
-                "but not what the rehearsal needs: mtx (package mtx), python3 (package \
+                "; the rehearsal needs what the tapectl user does not find: mtx (package mtx), python3 (package \
                  python3): `sudo apt-get install mtx python3`"
             ),
             "{note}"
