@@ -664,6 +664,8 @@ fn run_args() -> Vec<String> {
 /// What the machine answers.
 struct Machine {
     timer: &'static str,
+    /// The timer when it is asked again, after a start that failed.
+    timer_after: &'static str,
     /// The poll's service, asked before the stop and after it.
     poll: [&'static str; 2],
     chip: String,
@@ -676,6 +678,7 @@ impl Default for Machine {
     fn default() -> Machine {
         Machine {
             timer: "active",
+            timer_after: "inactive",
             poll: ["inactive", "inactive"],
             chip: format!("{{\"is\":\"serial\",\"serial\":\"{SERIAL}\"}}\n"),
             check: 0,
@@ -703,6 +706,7 @@ impl Machine {
             Output::exited(status, format!("{state}\n"))
         };
         host.script_look(&["systemctl", "is-active", TIMER], says(self.timer));
+        host.script_look(&["systemctl", "is-active", TIMER], says(self.timer_after));
         for state in self.poll {
             host.script_look(&["systemctl", "is-active", POLL], says(state));
         }
@@ -1027,6 +1031,45 @@ fn a_timer_that_does_not_start_is_the_last_word() {
         host.lines().last().unwrap(),
         &format!("sudo systemctl start {TIMER}")
     );
+}
+
+/// A sudo that refuses both lines: the timer was never touched, and the word
+/// of it is not that it is stopped.
+#[test]
+fn a_timer_that_was_never_stopped_is_not_called_stopped() {
+    let refusing = |timer_after: &'static str| {
+        Machine {
+            stop: 1,
+            start: 1,
+            timer_after,
+            ..Machine::default()
+        }
+        .host()
+    };
+    let mut host = refusing("active");
+    let (ended, _) = operated(&mut host, &request(Mode::Ask, None), &["y"]);
+    assert!(
+        matches!(ended, Err(RehearseError::TimerNotStopped { status: 1, .. })),
+        "{ended:?}"
+    );
+    let lines = host.lines();
+    assert_eq!(
+        lines[lines.len() - 3..],
+        [
+            format!("sudo systemctl stop {TIMER}"),
+            format!("sudo systemctl start {TIMER}"),
+            format!("systemctl is-active {TIMER}"),
+        ]
+    );
+    // Anything but a plain "active" is still owed.
+    for state in ["inactive", "failed", "deactivating", ""] {
+        let mut host = refusing(state);
+        let (ended, _) = operated(&mut host, &request(Mode::Ask, None), &["y"]);
+        assert!(
+            matches!(ended, Err(RehearseError::TimerNotStarted { .. })),
+            "{state}: {ended:?}"
+        );
+    }
 }
 
 #[test]

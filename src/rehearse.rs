@@ -1959,8 +1959,8 @@ pub fn operate(
             if !owed.settle(start_it) {
                 let _ = writeln!(
                     std::io::stderr(),
-                    "tapectl rehearse: the drive poll's timer is still stopped. Start it \
-                     yourself:\n    {line}"
+                    "tapectl rehearse: the drive poll's timer could not be started again. Start \
+                     it yourself:\n    {line}"
                 );
             }
         })
@@ -1982,7 +1982,9 @@ pub fn operate(
             Ok(out) => format!("systemctl exited {}", out.status),
             Err(e) => e.to_string(),
         };
-        false
+        // A sudo that refused this start refused the stop too, as a rule, and
+        // the timer never stopped. This needs no sudo.
+        is_active(host, &timer).is_ok_and(|state| state == "active")
     });
     if !started {
         let before = match &ended {
