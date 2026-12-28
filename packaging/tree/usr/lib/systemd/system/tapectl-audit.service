@@ -1,0 +1,61 @@
+[Unit]
+Description=tapectl scheduled advisory audit (read-only, no tape)
+Documentation=file:/usr/share/doc/tapectl/operator-guide.md
+# Ordering only — this unit is harmless if the network never comes up.
+After=network-online.target
+# A package upgrade writes this file and `tapectl setup --system` removes it
+# when the upgrade is finished: until then nothing scheduled opens the catalog
+# with the new program. A skipped run is not a failed one.
+ConditionPathExists=!/etc/tapectl/upgrade-pending
+
+[Service]
+Type=oneshot
+
+# The package's service user and its home. A systemd service inherits no
+# $HOME, so it is set. Which archive the run works on is never left to $HOME:
+# the wrapper gives every tapectl call --config /etc/tapectl/config.toml, and
+# that file's [paths] table says where the catalog and the logs are.
+User=tapectl
+Environment=HOME=/var/lib/tapectl
+Environment=TAPECTL_BIN=/usr/bin/tapectl
+
+# Host values, written by `tapectl setup --system`. A host that has none yet
+# runs on the defaults, so a missing file is not an error (the leading -).
+EnvironmentFile=-/etc/default/tapectl
+# TAPECTL_HOME outranks --config, so one that got in by any way (a line added
+# to that file, a drop-in) would send the run to another archive: it is taken
+# out last, after everything above.
+UnsetEnvironment=TAPECTL_HOME
+
+# Optional healthchecks.io-style endpoint. Leave unset for no pinging.
+# Set it in a drop-in (sudo systemctl edit tapectl-audit.service), not here:
+# this file is the package's, an upgrade replaces it, and a drop-in is left
+# alone (ADR-0012 item 191).
+#Environment=TAPECTL_HEALTHCHECK_URL=https://hc-ping.com/YOUR-UUID
+# A second check, red while the audit is not clean; the first stays green on warnings.
+#Environment=TAPECTL_WARNINGS_HEALTHCHECK_URL=https://hc-ping.com/YOUR-WARNINGS-UUID
+
+ExecStart=/usr/lib/tapectl/tapectl-scheduled-audit.sh
+
+# The wrapper propagates `tapectl audit`'s real exit code so it is visible in
+# `systemctl status`, but exit 1 means "advisory warnings" and must not be a
+# unit failure — ADR-0004's audit warns, it never blocks. Only exit 2
+# (violations) is a real failure. Exit 75 is "the catalog was busy; retry
+# later", not a verdict and not a failure (#470).
+SuccessExitStatus=1 75
+
+# Read-only advisory work: no tape device, no writes outside tapectl's own
+# folders. `audit` still walks each active unit's source directory, so reads
+# must stay broad — do not add ProtectHome=, which would hide the very trees
+# it checks.
+#
+# ReadWritePaths= names the default places: the state folder (the catalog is
+# in WAL mode, so even a read-only open writes the -wal/-shm sidecars beside
+# tapectl.db), the session logs, and the config's folder. A leading - means a
+# folder that is not there is passed over: a host that keeps its state or logs
+# elsewhere has them named in the drop-in `tapectl setup --system` writes,
+# tapectl-audit.service.d/10-paths.conf, which adds to this list.
+PrivateDevices=true
+ProtectSystem=strict
+ReadWritePaths=-/var/lib/tapectl -/var/log/tapectl /etc/tapectl
+NoNewPrivileges=true
