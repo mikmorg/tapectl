@@ -235,6 +235,10 @@ const TABLE: &[(&[&str], Verdict)] = &[
     (&["location", "info"], Verdict::ReadOnly),
     (&["location", "list"], Verdict::ReadOnly),
     (&["location", "rename"], Verdict::Honours),
+    // 2.6.0 plan section 8: the lines it would run, in order, and none run
+    // (`rehearse::tests`: a_dry_run_prints_the_lines_in_order_and_runs_none,
+    // and a_home_of_ones_own_runs_the_same_checks_with_no_sudo).
+    (&["rehearse"], Verdict::Honours),
     (&["report", "age"], Verdict::ReadOnly),
     (&["report", "capacity"], Verdict::ReadOnly),
     (&["report", "cartridge-health"], Verdict::ReadOnly),
