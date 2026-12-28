@@ -441,6 +441,7 @@ fn run_steps(
             println!("Enter takes the answer in [brackets]. Ctrl-C between steps is safe: run setup again to finish.");
         }
     }
+    setup.refuse_another_escrow_key()?;
     setup.escrow_shown_earlier()?;
     for n in 1..=10 {
         crate::signal::check(|| {
@@ -698,6 +699,48 @@ pub enum EscrowRefusal {
         /// The command that sets this archive up.
         setup: &'static str,
     },
+
+    /// `--escrow-public-key`, on an archive that has another escrow key.
+    /// Tapes would go on being sealed to the first.
+    #[error(
+        "this archive's escrow key is not the one given: the archive has the key with the \
+         FINGERPRINT {registered}, and the one given has {given}. No command replaces an escrow \
+         identity. To go on with the archive's own, leave --escrow-public-key out. {}",
+        other_key_way_out(state, *volumes, false)
+    )]
+    OtherKey {
+        /// The FINGERPRINT of the archive's.
+        registered: String,
+        /// The FINGERPRINT of the one given.
+        given: String,
+        /// The archive's folder.
+        state: PathBuf,
+        /// How many volumes its catalog records.
+        volumes: u64,
+    },
+}
+
+/// How an archive comes to have the escrow key that was given, where it has
+/// another.
+pub(crate) fn other_key_way_out(state: &Path, volumes: u64, system: bool) -> String {
+    let setup = if system {
+        "tapectl setup --system"
+    } else {
+        "tapectl setup"
+    };
+    let anew = format!(
+        "Only a new archive can have the one given: set this one aside with `{}`, delete the \
+         .tapectl-unit.toml of each unit it has registered, then run `{setup}` again",
+        set_aside_line(state, system, false)
+    );
+    match volumes {
+        0 => anew,
+        n => format!(
+            "The catalog records {n} volume{}, sealed to the archive's own key: keep that key's \
+             paper, and the folder this archive is set aside in, as long as those tapes. {anew}",
+            if n == 1 { "" } else { "s" }
+        ),
+    }
 }
 
 /// An archive whose escrow secret may be on no paper.
@@ -1180,19 +1223,66 @@ fn environment_line(home: &Path) -> String {
     }
 }
 
-/// Whether the service units already in `dir` run tapectl for `home`
-/// (`None`: the default home, no `TAPECTL_HOME` at all).
-fn units_serve_home(dir: &Path, home: Option<&Path>) -> bool {
-    let want = home.map(environment_line);
-    [UNIT_FILES[0], UNIT_FILES[2]].iter().all(|f| {
-        let Ok(text) = std::fs::read_to_string(dir.join(f)) else {
-            return false;
-        };
-        match &want {
-            Some(line) => text.lines().any(|l| l == line.trim_end()),
-            None => !text.contains("TAPECTL_HOME="),
+/// How a unit names the archive its tapectl works on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnitArchive {
+    /// `TAPECTL_HOME`; `None` for the default home.
+    pub home: Option<PathBuf>,
+    /// `--config`; `None` for the `config.toml` in the home. A `[paths]`
+    /// config places the home, so the home alone would find no config.
+    pub config: Option<PathBuf>,
+}
+
+impl UnitArchive {
+    /// The archive at `paths`, for an account whose default home is
+    /// `default_home`.
+    fn of(paths: &TapectlPaths, default_home: &Path) -> UnitArchive {
+        let absolute =
+            |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let config = (paths.config_file != paths.home.join("config.toml"))
+            .then(|| absolute(&paths.config_file));
+        // Beside a config the home is always named: `--config` alone would
+        // take its folder for one that has no `[paths]`.
+        let home = (paths.home != default_home || config.is_some()).then(|| paths.home.clone());
+        UnitArchive { home, config }
+    }
+
+    fn environment(&self) -> String {
+        self.home
+            .as_deref()
+            .map(environment_line)
+            .unwrap_or_default()
+    }
+
+    /// What `ExecStart=` has between the program and its command.
+    fn argument(&self) -> String {
+        match &self.config {
+            Some(config) => format!(" --config {}", exec_word(config)),
+            None => String::new(),
         }
-    })
+    }
+
+    /// Whether the service units already in `dir` run tapectl for it.
+    fn is_served_by(&self, dir: &Path) -> bool {
+        let env = self.environment();
+        let argument = self.argument();
+        [(UNIT_FILES[0], " db backup "), (UNIT_FILES[2], " audit")]
+            .iter()
+            .all(|(file, command)| {
+                let Ok(text) = std::fs::read_to_string(dir.join(file)) else {
+                    return false;
+                };
+                let home = match env.is_empty() {
+                    false => text.lines().any(|l| l == env.trim_end()),
+                    true => !text.contains("TAPECTL_HOME="),
+                };
+                let config = match argument.is_empty() {
+                    false => text.contains(&format!("{argument}{command}")),
+                    true => !text.contains(" --config "),
+                };
+                home && config
+            })
+    }
 }
 
 /// The catalog-backup timer setup writes ([`UNIT_FILES`]`[1]`): daily, as
@@ -1271,11 +1361,11 @@ fn backup_service_with_keep(old: &str, env: &str) -> Option<String> {
 /// The four user unit files: name and text.
 pub fn unit_files(
     exe: &Path,
-    tapectl_home: Option<&Path>,
+    archive: &UnitArchive,
     backup_dir: &Path,
 ) -> Vec<(&'static str, String)> {
-    let env = tapectl_home.map(environment_line).unwrap_or_default();
-    let exe = exec_word(exe);
+    let env = archive.environment();
+    let exe = exec_word(exe) + &archive.argument();
     let backup = exec_word(backup_dir);
     vec![
         (
@@ -1683,6 +1773,32 @@ impl Setup<'_> {
             }
             println!("  (\"{answer}\" is not an absolute path: give the whole path, from /)");
         }
+    }
+
+    /// `--escrow-public-key K` on an archive whose escrow key is another:
+    /// before any step, since nothing the steps do would seal a tape to K.
+    fn refuse_another_escrow_key(&mut self) -> Result<()> {
+        let Some(given) = self.escrow_key.clone() else {
+            return Ok(());
+        };
+        let state = self.paths.home.clone();
+        let Some(conn) = self.conn()? else {
+            return Ok(());
+        };
+        let Some(registered) = crate::db::queries::escrow_public_key(conn)? else {
+            return Ok(());
+        };
+        if registered == given {
+            return Ok(());
+        }
+        let volumes: i64 = conn.query_row("SELECT COUNT(*) FROM volumes", [], |row| row.get(0))?;
+        use crate::crypto::escrow_kit::fingerprint;
+        Err(refused(EscrowRefusal::OtherKey {
+            registered: fingerprint(&registered),
+            given: fingerprint(&given),
+            state,
+            volumes: volumes.unsigned_abs(),
+        }))
     }
 
     // ── 4. Keys ──────────────────────────────────────────────────────────
@@ -2304,9 +2420,8 @@ impl Setup<'_> {
             return Ok(());
         }
         let default_home = self.facts.user_home.join(".tapectl");
-        let tapectl_home = (self.paths.home != default_home).then_some(self.paths.home.as_path());
-        if UNIT_FILES.iter().all(|f| dir.join(f).exists()) && !units_serve_home(&dir, tapectl_home)
-        {
+        let archive = UnitArchive::of(self.paths, &default_home);
+        if UNIT_FILES.iter().all(|f| dir.join(f).exists()) && !archive.is_served_by(&dir) {
             // One account has one pair of user timers; these run tapectl for
             // another home, so this home is neither backed up nor audited
             // (#599 9-5). Overwriting them would unmake that home's.
@@ -2317,9 +2432,17 @@ impl Setup<'_> {
                 dir.display(),
                 self.paths.home.display()
             );
+            let config = match &archive.config {
+                Some(config) => {
+                    let config = crate::unit::shell_word(&config.display().to_string());
+                    format!(" --config {config}")
+                }
+                None => String::new(),
+            };
             println!(
                 "  one account has one pair of user timers: back this home up with `tapectl \
-                 --home {} db backup DIR`, or move those four files away and run setup again",
+                 --home {}{config} db backup DIR`, or move those four files away and run setup \
+                 again",
                 self.paths.home.display()
             );
             self.not_done
@@ -2334,7 +2457,7 @@ impl Setup<'_> {
             // is replaced only when it is that setup's text byte for byte;
             // the audit units are left.
             let service = dir.join(UNIT_FILES[0]);
-            let env = tapectl_home.map(environment_line).unwrap_or_default();
+            let env = archive.environment();
             let new_service = std::fs::read_to_string(&service)
                 .ok()
                 .and_then(|old| backup_service_with_keep(&old, &env));
@@ -2440,7 +2563,7 @@ impl Setup<'_> {
                 self.paths.home.display()
             );
         }
-        let files = unit_files(&self.facts.tapectl_exe, tapectl_home, &backup_dir);
+        let files = unit_files(&self.facts.tapectl_exe, &archive, &backup_dir);
         if self.dry() {
             for (name, _) in &files {
                 println!("  would write {}", dir.join(name).display());
@@ -2663,12 +2786,78 @@ mod tests {
         );
     }
 
+    fn at_home(home: &str) -> UnitArchive {
+        UnitArchive {
+            home: Some(home.into()),
+            config: None,
+        }
+    }
+
+    /// The units reach the config this command used: a `[paths]` config is
+    /// not in the home it places.
+    #[test]
+    fn units_of_an_archive_whose_config_is_elsewhere_name_it() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let etc = tmp.path().join("etc dir");
+        std::fs::create_dir(&etc).unwrap();
+        let (config, state) = (etc.join("config.toml"), tmp.path().join("state"));
+        std::fs::create_dir(&state).unwrap();
+        let text = format!("[paths]\nstate = \"{}\"\n", state.display());
+        std::fs::write(&config, text).unwrap();
+        let given = Some(config.to_str().unwrap());
+        let startup = crate::startup::resolve_from(None, given, None, None, None).unwrap();
+        assert_eq!(startup.paths.home, state);
+        let archive = UnitArchive::of(&startup.paths, Path::new("/home/me/.tapectl"));
+        let files = unit_files(Path::new("/bin/tapectl"), &archive, Path::new("/mnt/b"));
+        let line = format!("ExecStart=/bin/tapectl --config \"{}\" ", config.display());
+        for (i, command) in [(0, "db backup /mnt/b --keep 14\n"), (2, "audit\n")] {
+            let text = &files[i].1;
+            assert!(text.contains(&format!("{line}{command}")), "{text}");
+            assert!(
+                text.contains(&format!("Environment=TAPECTL_HOME={}\n", state.display())),
+                "{text}"
+            );
+        }
+        // And that is the same archive.
+        let home = Some(state.as_os_str());
+        let again = crate::startup::resolve_from(None, given, home, None, None).unwrap();
+        assert_eq!(again.paths.home, startup.paths.home);
+        assert_eq!(again.paths.config_file, startup.paths.config_file);
+
+        // They are known as its own on the next run, and no other's.
+        let dir = tmp.path().join("units");
+        std::fs::create_dir(&dir).unwrap();
+        for (name, text) in &files {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        assert!(archive.is_served_by(&dir));
+        let state = state.to_str().unwrap();
+        for other in [at_home(state), UnitArchive::default()] {
+            assert!(!other.is_served_by(&dir), "{other:?}");
+            for (name, text) in unit_files(Path::new("/b"), &other, Path::new("/mnt/b")) {
+                std::fs::write(dir.join(name), text).unwrap();
+            }
+            assert!(other.is_served_by(&dir), "{other:?}");
+            assert!(!archive.is_served_by(&dir), "{other:?}");
+            for (name, text) in &files {
+                std::fs::write(dir.join(name), text).unwrap();
+            }
+        }
+        // The one folder of old needs nothing but its home.
+        let home = tmp.path().join("one");
+        let given = Some(home.to_str().unwrap());
+        let one = crate::startup::resolve_from(given, None, None, None, None).unwrap();
+        let archive = UnitArchive::of(&one.paths, Path::new("/home/me/.tapectl"));
+        assert_eq!(archive, at_home(home.to_str().unwrap()));
+        assert_eq!(UnitArchive::of(&one.paths, &home), UnitArchive::default());
+    }
+
     /// #599 9-4: a home with a space is one quoted `Environment=` assignment.
     #[test]
     fn a_home_with_a_space_is_one_quoted_environment_assignment() {
         let files = unit_files(
             Path::new("/usr/local/bin/tapectl"),
-            Some(Path::new("/home/a/My Archive")),
+            &at_home("/home/a/My Archive"),
             Path::new("/mnt/b"),
         );
         for i in [0, 2] {
@@ -2915,7 +3104,7 @@ mod tests {
     fn the_unit_files_run_tapectl_as_the_user() {
         let files = unit_files(
             Path::new("/usr/local/bin/tapectl"),
-            None,
+            &UnitArchive::default(),
             Path::new("/mnt/b"),
         );
         let names: Vec<&str> = files.iter().map(|(n, _)| *n).collect();
@@ -2934,7 +3123,7 @@ mod tests {
         }
         let elsewhere = unit_files(
             Path::new("/opt/my tools/tapectl"),
-            Some(Path::new("/srv/archive")),
+            &at_home("/srv/archive"),
             Path::new("/mnt/b"),
         );
         assert!(elsewhere[0]
@@ -3071,7 +3260,7 @@ mod tests {
         }
 
         /// What `setup` does about the escrow: the question an earlier run
-        /// left, then step 4.
+        /// left, then step 4; and before both, another key than it has.
         fn setup(&self, mode: Mode, args: SetupArgs, lines: &[&'static str]) -> Result<()> {
             let args = SetupArgs {
                 operator: Some("friend".into()),
@@ -3096,7 +3285,7 @@ mod tests {
                 seen: &self.seen,
             });
             let mut setup = Setup {
-                escrow_key: None,
+                escrow_key: args.escrow_public_key.clone(),
                 startup: &self.startup,
                 paths: &self.startup.paths,
                 args: &args,
@@ -3114,6 +3303,7 @@ mod tests {
                 timers_written: false,
                 not_done: Vec::new(),
             };
+            setup.refuse_another_escrow_key()?;
             setup.escrow_shown_earlier()?;
             setup.keys()
         }
@@ -3192,6 +3382,47 @@ mod tests {
         home.setup(Mode::Yes, mint(), &[]).unwrap();
         assert!(home.seen.borrow().is_empty(), "nothing was asked");
         assert!(!home.mark().exists() && home.has_escrow());
+    }
+
+    /// Another escrow key than the archive's is refused in every mode, with
+    /// both named; the archive's own is no change. The way out works.
+    #[test]
+    fn another_escrow_key_than_the_archives_is_refused() {
+        use crate::crypto::escrow_kit::fingerprint;
+        let key = || crate::crypto::keys::generate_keypair().public_key;
+        let adopt = |key: &str| SetupArgs {
+            escrow_public_key: Some(key.to_string()),
+            ..SetupArgs::default()
+        };
+        let home = EscrowHome::new();
+        let (first, other) = (key(), key());
+        for _ in 0..2 {
+            home.setup(Mode::Yes, adopt(&first), &[]).unwrap();
+        }
+        let registered = || {
+            let conn = crate::db::open(&home.startup.paths.db_file).unwrap();
+            crate::db::queries::escrow_public_key(&conn).unwrap()
+        };
+        let mut error = String::new();
+        for mode in [Mode::Yes, Mode::Ask, Mode::DryRun] {
+            error = home
+                .setup(mode, adopt(&other), &[])
+                .unwrap_err()
+                .to_string();
+            for named in [&fingerprint(&first), &fingerprint(&other)] {
+                assert!(error.contains(named), "{error}");
+            }
+            assert!(error.contains("run `tapectl setup` again"), "{error}");
+            assert_eq!(registered().as_ref(), Some(&first));
+        }
+        let command = error.split('`').find(|part| part.starts_with("sh -c "));
+        let aside = std::process::Command::new("sh")
+            .args(["-c", command.expect("the command")])
+            .status();
+        assert!(aside.unwrap().success());
+        make_home(&home.startup.paths, true).unwrap();
+        home.setup(Mode::Yes, adopt(&other), &[]).unwrap();
+        assert_eq!(registered(), Some(other));
     }
 
     #[test]
