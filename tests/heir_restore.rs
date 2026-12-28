@@ -7110,7 +7110,7 @@ fn the_cartridge_prompt_keeps_an_answer_typed_slowly_and_takes_the_end_of_input_
 #[test]
 fn a_signal_just_after_a_slice_was_fed_leaves_no_partial_file_from_that_slice() {
     let t = two();
-    let python = heir::host_tool("python3").expect("python3 is needed (first-run.sh needs it too)");
+    let python = heir::host_tool("python3").expect("python3 is needed (docs/install.md)");
     let real = heir::host_tool("tar").unwrap();
     let truth: std::collections::BTreeMap<&str, &[u8]> = t
         .units
@@ -13531,7 +13531,7 @@ fn plain_files_in(rows: &[Row], k: usize) -> Vec<String> {
 #[test]
 fn an_interrupted_path_restore_removes_no_file_it_was_not_asked_for() {
     let t = two();
-    let python = heir::host_tool("python3").expect("python3 is needed (first-run.sh needs it too)");
+    let python = heir::host_tool("python3").expect("python3 is needed (docs/install.md)");
     let real = heir::host_tool("tar").unwrap();
     let h = Heir::of(t);
     let kb = key(&h, Who::TenantB);

@@ -7,8 +7,8 @@
 //! through its type here before the first step makes anything, so a value a
 //! later step would refuse is refused while the host is still untouched.
 //!
-//! These are the refusals of `scripts/lib/install-values.sh`, which the
-//! shell installer sourced, moved into one place in the program, with the
+//! These are the refusals of the shell installer (`install-values.sh`,
+//! retired in 2.6.0), moved into one place in the program, with the
 //! residuals item 364 recorded closed: a path that reaches a unit is always
 //! absolute (the script let a relative binary path through), a value read
 //! back from a host file goes through the same types as one typed on the
@@ -761,8 +761,7 @@ fn parse_ionice(flag: &str, value: &str) -> Result<Ionice, ValueError> {
 /// A login name that goes onto a sudo command line (`usermod -aG tapectl-ops
 /// LOGIN`).
 ///
-/// The rule is the installer's for an account name
-/// (`scripts/lib/install-values.sh`, `iv_name`): no whitespace, no `'`, `"`
+/// The rule is the old installer's for an account name: no whitespace, no `'`, `"`
 /// or `%`, no backslash, `$`, backtick, `|` or `&`; and, since the name is a
 /// word of a command line here, not empty, no control character and no
 /// leading dash. Whether the account exists is the host's to say
@@ -1170,7 +1169,7 @@ impl StagingJobs {
 /// How many daily catalog copies the scheduled backup keeps
 /// (`TAPECTL_BACKUP_KEEP` in `/etc/default/tapectl`): 1 or more, the rule
 /// the backup's own wrapper holds it to
-/// (`contrib/systemd/tapectl-scheduled-backup.sh`).
+/// (`packaging/tree/usr/lib/tapectl/tapectl-scheduled-backup.sh`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BackupKeep(u32);
 

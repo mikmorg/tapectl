@@ -392,7 +392,7 @@ fn every_command_says_the_one_line(sg: Option<&str>) {
     );
 }
 
-/// What `setup` and `first-run.sh` write: no `device_sg` line.
+/// What `setup` and `setup --system` write: no `device_sg` line.
 #[test]
 fn with_no_device_sg_every_command_says_no_drive_answers_and_nothing_else() {
     every_command_says_the_one_line(None);

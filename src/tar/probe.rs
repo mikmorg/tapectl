@@ -489,9 +489,9 @@ mod tests {
     /// tar in the unit's root, would look for it there.
     #[test]
     fn a_bare_name_found_through_a_relative_path_entry_is_absolute() {
-        let p = resolve_in("first-run.sh", std::ffi::OsStr::new("scripts")).unwrap();
+        let p = resolve_in("lifecycle-suite.sh", std::ffi::OsStr::new("scripts")).unwrap();
         assert!(p.is_absolute(), "{}", p.display());
-        assert!(p.ends_with("scripts/first-run.sh"), "{}", p.display());
+        assert!(p.ends_with("scripts/lifecycle-suite.sh"), "{}", p.display());
         assert!(p.is_file(), "the same file: {}", p.display());
     }
 

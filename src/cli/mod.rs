@@ -764,7 +764,7 @@ Examples:
     /// Print a shell completion script
     ///
     /// `tapectl completions bash` prints the script bash-completion loads;
-    /// scripts/install-systemd.sh installs it for `tapectl` and `tapectl-op`.
+    /// the package installs it for `tapectl` and `tapectl-op`.
     /// The script is the whole of stdout: `--json` does not wrap it.
     Completions {
         /// Shell to generate completions for

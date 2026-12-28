@@ -3683,8 +3683,8 @@ pub fn error_contract(command: &VolumeCommands) -> crate::error::ErrorContract {
 /// the JSON can never disagree about which outcome this was. Until #356
 /// both failures exited 2 and only `--json` told them apart; issue #234 had
 /// declined a third code as "a CLI contract nobody asked for", and the
-/// systemd timers' health ping and `first-run.sh` step 13 turned out to be
-/// the ones asking.
+/// systemd timers' health ping and the installer of the time turned out to
+/// be the ones asking.
 fn verify_exit_code(report: &verify::VerifyReport) -> i32 {
     if report.quarantine.is_some() {
         crate::error::EXIT_VERIFY_MEDIUM_BAD
@@ -3991,7 +3991,7 @@ struct VolumeInfo {
     /// cleared, so it is set on a volume whose confirm did not finish, or
     /// whose session was then aborted — the fact `volume resume`'s
     /// re-confirmation of an aborted session turns on (ADR-0012
-    /// 2026-09-23), and that `scripts/first-run.sh` step 13 reads.
+    /// 2026-09-23), and that a script can read.
     #[serde(serialize_with = "crate::render::json_time_opt_ser")]
     sealed_at: Option<String>,
     /// Whether the drive checked the write with Logical Block Protection

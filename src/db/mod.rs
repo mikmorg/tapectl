@@ -2226,8 +2226,8 @@ mod tests {
     }
 
     /// `db import` puts a schema 1 backup in place at schema 1, so the build
-    /// that wrote it can still open it (`first-run.sh --upgrade`'s way back
-    /// is this import): the record is its event alone, in a table schema 1
+    /// that wrote it can still open it (an upgrade's way back is this
+    /// import): the record is its event alone, in a table schema 1
     /// has. The next open by this build migrates it and raises the marks
     /// from that event; and a second import, over a catalog that still has
     /// only the event, carries them on from it.

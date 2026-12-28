@@ -8,8 +8,8 @@
 //! `collection sync`, `config check`), says what it is about to do and what
 //! it did, and is skipped when its work is already done, so a second run
 //! finishes a first one that stopped and a run on a finished home changes
-//! nothing. `scripts/first-run.sh` stays the path of a host with a service
-//! user (item 228).
+//! nothing. A host whose archive belongs to a service user is set up by
+//! `tapectl setup --system` instead (`src/setup/system/`).
 //!
 //! The steps, in order: the home; the staging directory; the drive (its
 //! identity only, from the kernel's records: the tape is never opened); the
@@ -48,7 +48,7 @@ const TOOLS: &[(&str, &str)] = &[("sg_logs", "sg3-utils"), ("mt", "mt-st")];
 
 /// The age programs setup checks, both at [`AGE_FLOOR`] or later: RESTORE.sh
 /// runs `age`, and the Heir Kit's cover sheet checks the escrow secret with
-/// `age-keygen -y` (as `scripts/first-run.sh` step 2 checks them).
+/// `age-keygen -y` (`setup --system` checks both too).
 const AGE_PROGRAMS: [&str; 2] = ["age", "age-keygen"];
 
 /// The oldest age that reads a post-quantum (`mlkem768x25519`) key, which
@@ -355,13 +355,13 @@ fn refuse_who_and_where(startup: &Startup, json_output: bool, facts: &Facts) -> 
         ));
     }
     // Review 15 #22 (G5-6): a home the system pointer chose is the service
-    // user's, which scripts/first-run.sh sets up and upgrades (ADR-0012
-    // items 228, 229); setup is for an account's own home.
+    // user's, which `setup --system` sets up; this is for an account's own
+    // home (ADR-0012 items 228, 229).
     if let HomeSource::Pointer(pointer) = &startup.source {
         return Err(TapectlError::Other(format!(
             "`tapectl setup` refuses this home, {}: it was named by the home pointer {}, so it \
-             is this host's service home, set up and upgraded by scripts/first-run.sh and \
-             used through `tapectl-op <command>`. For a home of your own, name it: `tapectl \
+             is this host's service home, used through `tapectl-op <command>`; a host's \
+             own archive is set up with `tapectl setup --system`. For a home of your own, name it: `tapectl \
              --home DIR setup`",
             startup.paths.home.display(),
             pointer.display()
@@ -1018,8 +1018,8 @@ pub struct RootLine {
 }
 
 /// The major and minor version in the first word of an `age --version` or
-/// `age-keygen --version` line, read as `scripts/first-run.sh` and the
-/// tapes' RESTORE.sh read it: `v1.3.2` and `1.3.2` are 1.3; `(devel)`, an
+/// `age-keygen --version` line, read as the
+/// tapes' RESTORE.sh reads it: `v1.3.2` and `1.3.2` are 1.3; `(devel)`, an
 /// empty line or anything else without a number, a dot and a number at its
 /// start is `None`.
 fn age_version(line: &str) -> Option<(u64, u64)> {
@@ -1090,8 +1090,7 @@ pub(crate) fn age_problem(program: &str, path_var: &std::ffi::OsStr) -> Option<S
 /// The root block's line for age: `None` when `age` and `age-keygen` are
 /// both on `path_var` at [`AGE_FLOOR`] or later. Otherwise the commands that
 /// fetch the release `key escrow-kit` carries ([`HEIR_AGE`]), check its
-/// sha256 and install both programs into /usr/local/bin, as
-/// `scripts/first-run.sh` step 2 does. Never `apt install age`: the age
+/// sha256 and install both programs into /usr/local/bin. Never `apt install age`: the age
 /// Debian 13 and Ubuntu 26.04 install, 1.2.1, cannot read a post-quantum
 /// key. A version setup cannot read counts as too old: setup is the
 /// operator's tool, and the operator can install a known one; only the
@@ -1126,8 +1125,8 @@ fn age_line(path_var: &std::ffi::OsStr) -> Option<RootLine> {
              a key line not typed exactly as the paper shows it, capitals \
              included). The line fetches age \
              {tag}'s release ({url}, an {arch} build), checks the tarball's sha256 \
-             ({sha}) and installs age and age-keygen into /usr/local/bin, as \
-             scripts/first-run.sh step 2 does; an older copy earlier on PATH still answers \
+             ({sha}) and installs age and age-keygen into /usr/local/bin; \
+             an older copy earlier on PATH still answers \
              first. A version setup cannot read counts as too old: setup is the operator's \
              tool, and only the heir's RESTORE.sh goes on past one",
             found = problems.join("; "),
@@ -1149,8 +1148,8 @@ pub fn root_lines(
     linger: bool,
 ) -> Vec<RootLine> {
     let mut lines = Vec::new();
-    // A node owned by group `root` (no udev tape rule) is no group to join:
-    // first-run.sh step 6 excludes it the same way (#599 9-3).
+    // A node owned by group `root` (no udev tape rule) is no group to join
+    // (#599 9-3).
     if drive_group != "root" && !groups.iter().any(|g| g == drive_group) {
         lines.push(RootLine {
             topic: "usermod".to_string(),
@@ -1866,8 +1865,7 @@ impl Setup<'_> {
             Some(k) => Some(k.clone()),
             None if self.args.mint_escrow => None,
             // Item 320 (amending 188): unattended, the permanent identity is
-            // minted only when asked for, as `first-run.sh --auto` refuses
-            // without `--mint-escrow`. No command replaces it (ADR-0005).
+            // minted only when asked for. No command replaces it (ADR-0005).
             None if self.mode == Mode::Yes => {
                 return Err(TapectlError::Other(
                     "setup --yes: the escrow identity is permanent and no command replaces it \
@@ -2999,7 +2997,7 @@ mod tests {
     }
 
     #[test]
-    fn age_versions_are_read_as_first_run_and_restore_read_them() {
+    fn age_versions_are_read_as_restore_reads_them() {
         assert_eq!(age_version("v1.3.2"), Some((1, 3)));
         assert_eq!(age_version("1.3.2"), Some((1, 3)));
         assert_eq!(age_version("v1.2.1"), Some((1, 2)));
@@ -3040,7 +3038,6 @@ mod tests {
         for needle in [
             pins.tarball_url,
             pins.tarball_sha256,
-            "scripts/first-run.sh step 2",
             "/usr/local/bin",
             "Not `apt install age`",
         ] {

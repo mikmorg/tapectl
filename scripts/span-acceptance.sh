@@ -62,9 +62,8 @@
 # counters, MAM and log pages 0x02 0x03 0x0c 0x17 before and after every step.
 #
 # REFUSES unless every one of these holds (exit 2, nothing touched):
-#   - TAPECTL_HOME is set, absent or empty, and none of production's homes: /etc/tapectl/home's
-#     target, the tapectl service user's home, /srv/archive_meta/tapectl (home2.profile), or
-#     this account's ~/.tapectl;
+#   - TAPECTL_HOME is set, absent or empty, and none of production's homes (lib/production-homes.sh: the
+#     system config's, the old pointer's, the tapectl service user's, home2's, this account's);
 #   - the drive's serial is HUJ808A5L4 and the cartridge's chip serial is EW7VWMVKF6, named
 #     again with --i-will-lose-the-cartridge (the barcode is a sticker; ADR-0012) -- or --mhvtl,
 #     on an mhvtl drive, never that one;
@@ -88,9 +87,6 @@ SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
 
 TEST_DRIVE_SERIAL="HUJ808A5L4"
 TEST_CARTRIDGE="EW7VWMVKF6"
-# contrib/hosts/home2.profile: SVC_HOME_WANT and STAGING_DIR, production's home and staging.
-HOME2_SVC_HOME="/srv/archive_meta/tapectl"
-HOME2_STAGING="/srv/acache/tapectl-staging"
 # Where this cartridge's early warning came on the HP LTO-6 (docs/runs/2026-10-21-1.6.0-acceptance.md).
 WARNING_AT_MEASURED=2502136692736
 
@@ -147,6 +143,8 @@ die() { echo "span-acceptance: REFUSED: $*" >&2; exit 2; }
 # The tape lock and its directory (#603): TAPE_LOCK, tape_lock_mkdir, tape_lock_take.
 # shellcheck source=lib/tape-lock.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib/tape-lock.sh"
+# shellcheck source=lib/production-homes.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib/production-homes.sh"
 
 TAPE_DEV=""; LOSE_SERIAL=""; OUT_DIR=""; MHVTL=0; HOOK_AT=""; FILLER_DIR=""; PRINT_PLAN=0
 SPAN_SOURCE=""; WORK=""; WARNING_AT=""
@@ -315,14 +313,7 @@ inside() { # <path> <dir>: path is dir or inside it
     return 1
 }
 HOME_C="$(canon "$TAPECTL_HOME")"
-PROD_HOMES=("$HOME2_SVC_HOME" "$HOME2_SVC_HOME/.tapectl" "$HOME/.tapectl")
-if [ -e /etc/tapectl/home ]; then
-    POINTED="$(head -1 /etc/tapectl/home 2>/dev/null | tr -d '\r')" || die "/etc/tapectl/home exists but cannot be read: refusing without knowing production's home"
-    [ -n "$POINTED" ] || die "/etc/tapectl/home is empty: refusing without knowing production's home"
-    PROD_HOMES+=("$POINTED")
-fi
-SVC_DIR="$(getent passwd tapectl 2>/dev/null | cut -d: -f6 || true)"
-[ -z "$SVC_DIR" ] || PROD_HOMES+=("$SVC_DIR" "$SVC_DIR/.tapectl")
+prod_homes_find
 for p in "${PROD_HOMES[@]}"; do
     inside "$HOME_C" "$p" && die "TAPECTL_HOME=$TAPECTL_HOME is (or is inside) production's home $p"
     inside "$p" "$HOME_C" && die "TAPECTL_HOME=$TAPECTL_HOME contains production's home $p"
@@ -411,7 +402,7 @@ SAFE_SERIAL="$(printf '%s' "$SERIAL" | tr -c 'A-Za-z0-9_.-' '_')"
 RUN="$OUT_DIR/spn-$STAMP-$SAFE_SERIAL"
 : "${WORK:=$RUN/work}"
 case "$WORK" in /*) ;; *) die "--work must be an absolute path (got '$WORK')" ;; esac
-for p in "${PROD_HOMES[@]}" "$HOME2_STAGING"; do
+for p in "${PROD_HOMES[@]}" "${HOME2_STAGING[@]}"; do
     inside "$WORK" "$p" && die "--work $WORK is (or is inside) production's $p"
 done
 inside "$WORK" "$HOME_C" && die "--work is inside TAPECTL_HOME"
@@ -458,9 +449,9 @@ if [ -z "$FILLER_DIR" ] && [ -d /dev/shm ]; then
     fi
 fi
 
-# Every tapectl call: this run's home and config, the system home pointer switched off, and the
+# Every tapectl call: this run's home and config, the host's system config and home pointer switched off, and the
 # test hook unset (the rehearsal's tape 1 write sets it on its own command line).
-export TAPECTL_HOME_POINTER="$RUN/no-home-pointer"
+prod_unreachable "$RUN"
 TEE_OPT=(); if tee --output-error=warn </dev/null >/dev/null 2>&1; then TEE_OPT=(--output-error=warn); fi
 log() { echo "[$(date -u +%H:%M:%S)] $*" | tee -a "${TEE_OPT[@]}" "$RUN/run.log"; }
 trap '' HUP

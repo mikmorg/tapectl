@@ -178,7 +178,7 @@ changes exactly one thing, the Control Data Protection page, and never saves
 it, so a power cycle always clears it. tapectl never sends a WRITE ATTRIBUTE,
 a MODE SELECT of any page but 0Ah/F0h, a LOAD/UNLOAD, a LOG SELECT, or any raw
 CDB over SG but that READ POSITION, TEST UNIT READY and LOG SENSE, and never runs `mt` itself (the operator's tool;
-`first-run.sh` and the lifecycle suite use it, the binary does not).
+the lifecycle suite and the acceptance scripts use it, the binary does not).
 
 READ POSITION is sent raw because st cannot ask it on the production drive.
 st's `MTIOCPOS` sends the vendor-specific form (service action 01h) unless

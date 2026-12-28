@@ -157,10 +157,7 @@ pub fn detect(device_tape: &str, device_sg: &str) -> Detected {
 /// outright, not merely shorten it. `MTIOCGET`'s `mt_gstat` register is then
 /// read for the `GMT_DR_OPEN` bit, which both the kernel doc and `man 4 st`
 /// on this box define as "the drive does not have a tape in place" — exactly
-/// the bit `mt status` reports as `DR_OPEN`, and exactly what
-/// `scripts/first-run.sh` already greps `mt status` output for before its own
-/// write step. This is an in-process version of the same check, not a new
-/// idea, and the ENOMEDIUM this issue's own report captured (the driver-
+/// the bit `mt status` reports as `DR_OPEN`, and the ENOMEDIUM this issue's own report captured (the driver-
 /// density failure logged 2m05s after the MAM one) is itself evidence that
 /// mhvtl already drives the driver into exactly this state — it is the
 /// slow-path proof that the fast path below is asking the right question.
@@ -572,7 +569,7 @@ fn density_phrase(code: Option<u8>) -> String {
 /// Two halves, and the second is the one issue #178 added. The physics is
 /// only half an answer: the *other* reason this fires is that `generation`
 /// in the `[[backends.lto]]` block is wrong — which is exactly what happened
-/// when `first-run.sh` defaulted the DRIVE's generation from whatever
+/// when an old installer defaulted the DRIVE's generation from whatever
 /// cartridge was loaded during setup. An operator reading only the physics
 /// sentence goes looking for the wrong cartridge, when the cartridge is fine
 /// and the config is not.
@@ -1010,7 +1007,7 @@ mod tests {
     /// Both halves matter. The physics sentence alone sends an operator hunting
     /// for the wrong cartridge when the cartridge is fine and
     /// `[[backends.lto]].generation` is wrong — which is precisely what
-    /// `first-run.sh` used to produce by defaulting the DRIVE's generation from
+    /// an old installer used to produce by defaulting the DRIVE's generation from
     /// whatever tape happened to be loaded during setup. There is no
     /// `backend edit`, so the message has to say which block, and the
     /// `config set` that corrects it (issue #467).

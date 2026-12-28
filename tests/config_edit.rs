@@ -940,9 +940,9 @@ fn config_get_names_the_value_in_force_and_where_it_comes_from() {
     config_check_passes(h);
 }
 
-/// The key forms scripts already use keep working exactly (first-run.sh
-/// step 8 sets `backends.lto[NAME].post_warning_bytes` and reads it back
-/// from `config show --json`'s `backends.lto[]`), beside the new bare and
+/// The key forms scripts already use keep working exactly (set
+/// `backends.lto[NAME].post_warning_bytes`, and read it back from `config
+/// show --json`'s `backends.lto[]`), beside the new bare and
 /// one-drive forms, which refuse naming each drive once there are two.
 #[test]
 fn the_existing_key_forms_work_beside_the_new_ones() {

@@ -4,8 +4,8 @@
 # it lives in (issue #603, ADR-0012 item 333).
 #
 # One tape user at a time, across processes (#9): the mhvtl gate, the
-# lifecycle suite, the acceptance scripts, the profiler and first-run.sh's
-# step 13 each take an flock on one file before they touch a drive. That file
+# lifecycle suite, the acceptance scripts and the profiler each take an flock on
+# one file before they touch a drive. That file
 # was the fixed name /tmp/tapectl-tape.lock, in a directory every account can
 # write, so another account could create it first and hold every tape script
 # out. It is now /run/tapectl/tape.lock, and /run/tapectl belongs to the
@@ -14,8 +14,6 @@
 #     `tapectl rehearse` runs the suite as; /usr/lib/tmpfiles.d/tapectl.conf
 #     makes it at every boot. A developer's harness there names a lock of its
 #     own with TAPECTL_TAPE_LOCK;
-#   - on a host first-run.sh installed it is the operator, by
-#     /etc/tmpfiles.d/tapectl.conf (contrib/tmpfiles.d/tapectl.conf);
 #   - on the dev VM the mhvtl harnesses make it when it is missing
 #     (tape_lock_mkdir, below: sudo install -d, never a password prompt).
 # An mhvtl rehearsal takes its drive's own lock beside the global one,
@@ -111,8 +109,8 @@ tape_lock_take() {
 }
 
 # tape_lock_free LOCK — tape_lock_check, then succeed when no process holds
-# LOCK, without holding it: for a harness whose child (first-run.sh, the
-# lifecycle suite) takes it itself, since a parent holding it would deadlock
+# LOCK, without holding it: for a harness whose child (the lifecycle
+# suite) takes it itself, since a parent holding it would deadlock
 # the child (flock is per open file description).
 tape_lock_free() {
     local lock="$1"

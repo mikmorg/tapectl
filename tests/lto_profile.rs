@@ -161,40 +161,35 @@ fn the_helper_s_media_table_equals_src_media_rs() {
     );
 }
 
-/// The python drive-generation reader agrees with the bash one `first-run.sh` uses
-/// (`scripts/lib/drive-generation.sh`) on every model string either knows.
+/// The profiler's python reader of a drive's model agrees with the program's
+/// (`tape::drive_identity::generation_from_model`) on every spelling of the
+/// drives in use, and both leave an unknown one, Type M media's among them,
+/// unnamed.
 #[test]
-fn the_drive_generation_reader_agrees_with_the_bash_library() {
-    let lib = repo().join("scripts/lib/drive-generation.sh");
-    for model in [
-        "ULT3580-TD6",
-        "ULT3580-HH8",
-        "ULT3580-TD9",
-        "ULTRIUM-TD5",
-        "ULTRIUM-HH7",
-        "Ultrium 6-SCSI",
-        "Ultrium 9-SCSI",
-        "ULT3580-TD7-M8",
-        "DAT160",
-        "",
+fn the_drive_generation_reader_agrees_with_the_program() {
+    for (model, want) in [
+        ("ULT3580-TD6", Some("LTO-6")),
+        ("ULT3580-HH8", Some("LTO-8")),
+        ("ULT3580-TD9", Some("LTO-9")),
+        ("ULTRIUM-TD5", Some("LTO-5")),
+        ("ULTRIUM-HH7", Some("LTO-7")),
+        ("Ultrium 6-SCSI", Some("LTO-6")),
+        ("Ultrium 9-SCSI", Some("LTO-9")),
+        ("ULT3580-TD7-M8", None),
+        ("Ultrium 7-M8-SCSI", None),
+        ("DAT160", None),
+        ("", None),
     ] {
-        let bash = Command::new("bash")
-            .args([
-                "-c",
-                "source \"$1\"; drive_generation_from_model \"$2\"",
-                "_",
-            ])
-            .arg(&lib)
-            .arg(model)
-            .output()
-            .unwrap();
+        let program =
+            tapectl::tape::drive_identity::generation_from_model(model).map(|g| g.to_string());
+        assert_eq!(program.as_deref(), want, "{model:?}");
         let py = run_py(&["drive-generation", model]);
         assert_eq!(
-            String::from_utf8_lossy(&bash.stdout).trim(),
             String::from_utf8_lossy(&py.stdout).trim(),
-            "{model:?}: bash and python read the drive generation differently"
+            want.unwrap_or(""),
+            "{model:?}"
         );
-        assert_eq!(bash.status.success(), py.status.success(), "{model:?}");
+        assert_eq!(py.status.success(), want.is_some(), "{model:?}");
     }
 }
 

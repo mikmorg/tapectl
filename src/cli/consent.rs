@@ -55,8 +55,8 @@ use crate::error::{Result, TapectlError};
 /// such a gate: "left with 1 copy, below its policy of 2").
 /// Whether stdin is an interactive terminal — the one place the answer is
 /// read. In a unit-test build it is always `false`: `cargo test` does NOT
-/// capture stdin, so a suite run from a terminal (first-run.sh step 4 on
-/// home2, 2026-09-28) otherwise reaches a real prompt in every test that
+/// capture stdin, so a suite run from a terminal (home2,
+/// 2026-09-28) otherwise reaches a real prompt in every test that
 /// calls a gated command with `assume_yes: false` — the prompt reads the
 /// terminal, and the "refuses without consent" assertions fail or hang.
 /// Tests that need the interactive branch inject it through `confirm_with`.

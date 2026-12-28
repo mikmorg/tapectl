@@ -130,13 +130,20 @@ jobs:
       - name: Cache cargo registry & build
         uses: Swatinem/rust-cache@v2
 
-      - name: Install the pinned age v1.3.2
-        # The pin of src/crypto/heir_age.rs and scripts/first-run.sh (AGE_SHA256).
+      - name: Install the pinned age
+        # The pin is src/crypto/heir_age.rs's alone; it is read here as
+        # packaging/build.sh reads it.
         run: |
           set -euo pipefail
-          curl -fsSL -o "$RUNNER_TEMP/age.tar.gz" \
-            https://github.com/FiloSottile/age/releases/download/v1.3.2/age-v1.3.2-linux-amd64.tar.gz
-          echo "cbe24006683f8eb669266162894b9a522a1af52f2665fbc63a4bb032ed26ac10  $RUNNER_TEMP/age.tar.gz" | sha256sum -c -
+          pin() {
+            sed -n '/^pub const HEIR_AGE:/,/^};/p' src/crypto/heir_age.rs | tr '\n' ' ' |
+              grep -oE "[ {]$1: *\"[^\"]*\"" | sed 's/.*"\(.*\)"$/\1/'
+          }
+          url="$(pin tarball_url)"
+          sha="$(pin tarball_sha256)"
+          [[ $sha =~ ^[0-9a-f]{64}$ ]]
+          curl -fsSL -o "$RUNNER_TEMP/age.tar.gz" "$url"
+          echo "$sha  $RUNNER_TEMP/age.tar.gz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/agebin"
           tar -xzf "$RUNNER_TEMP/age.tar.gz" -C "$RUNNER_TEMP/agebin" --strip-components=1 age/age age/age-keygen
           echo "$RUNNER_TEMP/agebin" >> "$GITHUB_PATH"

@@ -2577,9 +2577,9 @@ check st_stats_recorded step_st_stats_recorded
 # ---------- #444: cartridge erase, then volume init with no --force ----------
 # ADR-0012 2026-10-15 item 57 (#434): a short `cartridge erase` that this
 # catalog verified proves the EMPTY File 0 it leaves blank, so `volume init`
-# needs no --force; a catalog with no such record still refuses. first-run.sh
-# step 13 depends on exactly this (f54964c removed its --force retry), and until
-# #444 no repo harness ran it: the gate and the suites blank with `mt erase`.
+# needs no --force; a catalog with no such record still refuses. The way to use a
+# written cartridge again depends on exactly this, and until #444 no repo
+# harness ran it: the gate and the suites blank with `mt erase`.
 # Three throwaway homes on the gate's cartridge: P writes and seals a volume;
 # C, which knows nothing of it, erases it with typed consent; D, another
 # stranger, must still be refused at init (run BEFORE C's init writes File 0,

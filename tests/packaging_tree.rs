@@ -981,3 +981,38 @@ fn lint_the_build_and_the_installers() {
         }
     }
 }
+
+/// Whether `text` holds a version of the form N.N.N.
+fn names_a_release(text: &str) -> bool {
+    text.split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .any(|word| {
+            let parts: Vec<&str> = word.trim_matches('.').split('.').collect();
+            parts.len() == 3 && parts.iter().all(|p| !p.is_empty())
+        })
+}
+
+/// Which release a host installs is `docs/handoff.md`'s alone, and which key is
+/// its escrow is the command line's: a host's answers file, which the package
+/// carries, holds neither.
+#[test]
+fn a_hosts_answers_file_names_no_release_and_no_key() {
+    let handoff = std::fs::read_to_string(repo().join("docs/handoff.md")).unwrap();
+    assert!(names_a_release(&handoff), "the control: docs/handoff.md");
+    let mut files = 0;
+    for entry in std::fs::read_dir(repo().join("contrib/hosts")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "toml") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        for (number, line) in text.lines().enumerate() {
+            let at = format!("{}:{}: {line}", path.display(), number + 1);
+            assert!(!names_a_release(line), "a release: {at}");
+            let upper = line.to_ascii_uppercase();
+            assert!(!upper.contains("AGE1"), "an age key: {at}");
+            assert!(!upper.contains("AGE-SECRET-KEY"), "a secret key: {at}");
+        }
+        files += 1;
+    }
+    assert!(files >= 2, "{files} answers files");
+}

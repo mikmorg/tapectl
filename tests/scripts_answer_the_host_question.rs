@@ -1,13 +1,13 @@
 //! ADR-0012 item 346 (Q6) and item 347 (Q24): `volume resume` asks the
 //! quiet-host pre-flight as `volume write` does, and a session with no terminal
 //! declines it unless `--yes` answers it. The scripts run both commands with no
-//! terminal (the mhvtl gate, first-run.sh's step 13 under `--auto` or
-//! `</dev/null`, the acceptance harnesses) on hosts that nearly always have a
+//! terminal (the mhvtl gate, the package's scenario, the acceptance
+//! harnesses) on hosts that nearly always have a
 //! finding, so every such invocation passes `--yes`, as the writes always have
 //! (the gate's own note above `step_vol_write`).
 //!
 //! A source scan: a line that is not a comment, in which a tapectl invoker
-//! (`TCTL`, `tctl`, or first-run.sh's `tc`), after any global flags, runs
+//! (`TCTL`, `tctl`, or `"$OP"`, the installed `tapectl-op`), after any global flags, runs
 //! `volume write` or `volume resume`. Prose and `PLAN:` echoes name no invoker
 //! and are not counted. The positive control is the count of what it found,
 //! and the named invocations the item 346 change made decline.
@@ -40,7 +40,7 @@ struct Invocation {
 }
 
 fn invocations() -> Vec<Invocation> {
-    const INVOKERS: [&str; 3] = ["TCTL", "tctl", "tc"];
+    const INVOKERS: [&str; 3] = ["TCTL", "tctl", "\"$OP\""];
     let mut files = Vec::new();
     scripts(&repo().join("scripts"), &mut files);
     files.sort();
@@ -87,7 +87,7 @@ fn every_scripted_volume_write_and_resume_answers_the_host_question_with_yes() {
     let found = invocations();
 
     // Positive control: the scan sees the invocations it is meant to hold,
-    // the five resumes item 346 made decline among them.
+    // the gate's resumes item 346 made decline among them.
     let resumes = |script: &str| {
         found
             .iter()
@@ -99,7 +99,15 @@ fn every_scripted_volume_write_and_resume_answers_the_host_question_with_yes() {
         4,
         "the gate's four resume legs"
     );
-    assert_eq!(resumes("scripts/first-run.sh"), 1, "step 13's resume");
+    // The package's scenario writes through the installed wrapper, once.
+    assert_eq!(
+        found
+            .iter()
+            .filter(|i| i.script == "scripts/package-mhvtl.sh" && i.verb == "write")
+            .count(),
+        1,
+        "the scenario's second copy"
+    );
     assert!(
         found.iter().filter(|i| i.verb == "write").count() >= 20,
         "the scan found too few `volume write` invocations to mean anything: {}",

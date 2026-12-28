@@ -2857,8 +2857,8 @@ mod tests {
         );
     }
 
-    /// The forms that worked before 1.9.0 resolve to themselves: first-run.sh
-    /// sets `backends.lto[NAME].post_warning_bytes`, the collection refusals
+    /// The forms that worked before 1.9.0 resolve to themselves: scripts
+    /// set `backends.lto[NAME].post_warning_bytes`, the collection refusals
     /// point at `collections[NAME].exclude`, and a whole table or list is
     /// still named by its own name.
     #[test]

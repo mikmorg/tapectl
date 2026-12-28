@@ -66,7 +66,8 @@
 //!
 //! The **system home pointer** (issue #437, ADR-0012 2026-10-15 item 62) is
 //! `/etc/tapectl/home`: one absolute path, the service user's tapectl home,
-//! written by `scripts/install-systemd.sh` and first-run step 7. It is what
+//! written by the shell installer of tapectl 2.5 and before; a host set up
+//! with the package has `/etc/tapectl/config.toml` instead. It is what
 //! lets an `[ops] group` member run a plain `tapectl status` — their `$HOME`
 //! is their own, not the service user's. It is consulted only when nothing
 //! above it names a home AND this account has no `~/.tapectl` of its own, so

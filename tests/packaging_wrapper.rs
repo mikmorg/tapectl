@@ -12,15 +12,13 @@
 //!
 //! - each command of the table is raised, and every other is not (the
 //!   positive control of "raised": the same stubs, a different verdict);
-//! - the scan and the table are `contrib/systemd/tapectl-op.in`'s, byte for
-//!   byte, while that file exists, and each pair of the table is a command
-//!   the program really has;
+//! - each pair of the table is a command the program really has, and is in the
+//!   block of the script the runs above take;
 //! - `--config /etc/tapectl/config.toml` is given on every route, with the
 //!   operator's words after it unchanged, and is not given beside a `--home`
 //!   or `--config` of the operator's own, which names the archive alone;
 //! - the two priority values come from the host's file (a missing file is the
-//!   defaults), read as text; a value that breaks a rule of
-//!   `scripts/lib/install-values.sh` is refused by name and reaches no
+//!   defaults), read as text; a bad value is refused by name and reaches no
 //!   command line, and the command runs at normal priority with a notice
 //!   (the guarantees ledger's G6);
 //! - the fallback notice when root's sudo is refused, and that the password
@@ -38,7 +36,6 @@ use std::process::Command;
 use tempfile::TempDir;
 
 const OP: &str = "packaging/tree/usr/bin/tapectl-op";
-const OLD: &str = "contrib/systemd/tapectl-op.in";
 
 /// What the service user is started with, before the operator's words, unless
 /// they name an archive themselves.
@@ -266,7 +263,7 @@ impl Rig {
             return None;
         }
         let mut c = self.command("python3");
-        c.arg(repo().join("tests/common/first_run_tty.py"))
+        c.arg(repo().join("tests/common/script_tty.py"))
             .arg("[]")
             .arg("sh")
             .arg(repo().join(OP))
@@ -461,12 +458,11 @@ fn scan_and_table(text: &str) -> String {
     lines[start..=end].join("\n")
 }
 
-/// The scan and the table are the old wrapper's, byte for byte, while the old
-/// one exists (it is retired with `contrib/systemd/`), and so is the fallback
-/// notice. The block read here is the one the behaviour tests above run: it
-/// names every pair of [`TABLE`].
+/// The block the behaviour tests above run names every pair of [`TABLE`], and
+/// the wrapper has one fallback notice, on stderr. (Both were held to the old
+/// rendered wrapper, byte for byte, until 2.6.0 retired it.)
 #[test]
-fn the_scan_the_table_and_the_notice_are_the_old_wrappers() {
+fn the_script_holds_the_whole_table_and_one_notice() {
     let new = read(OP);
     let block = scan_and_table(&new);
     for (first, seconds) in TABLE {
@@ -485,13 +481,6 @@ fn the_scan_the_table_and_the_notice_are_the_old_wrappers() {
         line
     };
     assert!(notice(&new).contains(">&2"), "the notice goes to stderr");
-    if !repo().join(OLD).exists() {
-        eprintln!("{OLD} is retired: nothing to compare with");
-        return;
-    }
-    let old = read(OLD);
-    assert_eq!(block, scan_and_table(&old), "the scan and the table");
-    assert_eq!(notice(&new), notice(&old), "the fallback notice");
 }
 
 /// The table names commands the program has, and the scan's one assumption
@@ -714,14 +703,13 @@ fn the_priority_is_the_hosts_and_a_missing_file_is_the_defaults() {
     }
 }
 
-/// A value the rules of `scripts/lib/install-values.sh` refuse is refused
+/// A priority value that is not one `nice` or `ionice` takes is refused
 /// here, for a tape command: the file, the variable and the value are named in
 /// one line, the value reaches no command line, and the command runs as the
 /// service user at normal priority (the guarantees ledger's G6: the priority
 /// is never a reason to fail a write). Nothing is run as root, not even the
-/// probe. The reasons are the installer's own
-/// (`the_tape_priority_shapes_are_refused_by_reason`), then the words a
-/// sourced file would have run.
+/// probe. The reasons first, then the words a sourced file would have
+/// run.
 #[test]
 fn a_bad_value_is_refused_by_name_and_reaches_no_command_line() {
     let rig = Rig::new(Root::Open);
