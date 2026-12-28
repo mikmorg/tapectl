@@ -406,7 +406,7 @@ fn the_runs_answers_name_no_place_outside_its_folder() {
         ("staging", "staging"),
         ("backup-dir", "backups"),
         ("kit-out", "kit"),
-        ("rehearse-work", "work"),
+        ("rehearse-work", "rehearsal"),
     ] {
         assert_eq!(toml[key].as_str(), Some(&*format!("{run}/{place}")));
     }

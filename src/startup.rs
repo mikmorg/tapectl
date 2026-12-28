@@ -3834,9 +3834,9 @@ mod tests {
             assert_eq!(by.command_word(), "tapectl-op");
             assert_eq!(
                 by.commands_for_this_home(
-                    "tapectl audit\n  tapectl setup --system\n  tapectl rehearse --device D\n"
+                    "tapectl audit\n  tapectl setup --system \n  tapectl rehearse --device D\n"
                 ),
-                "tapectl-op audit\n  tapectl setup --system\n  tapectl rehearse --device D\n"
+                "tapectl-op audit\n  tapectl setup --system \n  tapectl rehearse --device D\n"
             );
         }
 

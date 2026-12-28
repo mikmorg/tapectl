@@ -1238,7 +1238,7 @@ impl UnitArchive {
     fn of(paths: &TapectlPaths, default_home: &Path) -> UnitArchive {
         let absolute =
             |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-        let config = (paths.config_file != paths.home.join("config.toml"))
+        let config = (paths.config_file != TapectlPaths::new(paths.home.clone()).config_file)
             .then(|| absolute(&paths.config_file));
         // Beside a config the home is always named: `--config` alone would
         // take its folder for one that has no `[paths]`.
