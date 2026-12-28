@@ -1,7 +1,10 @@
 use std::path::PathBuf;
 
-use super::super::super::host::Output;
+use super::super::super::host::{Host, Output, SudoHost};
+use super::super::super::places::SystemPlaces;
 use super::super::super::service::DirFacts;
+use super::super::super::state::CollectionUnits;
+use super::super::super::transcript::Transcript;
 use super::super::host_values::testing::{World, SERVICE_UID};
 use super::*;
 
@@ -12,17 +15,20 @@ const PHOTOS: &str = "[[tenant]]\nname = \"family\"\ndescription = \"family phot
 
 const ADD_FAMILY: &str = "tenant add family --description 'family photos'";
 const TRAVERSE: &str = "root setfacl -m u:tapectl:x /srv";
-const READ: &str = "root setfacl -R -m u:tapectl:rX '/srv/my photos'";
+const READ: &str = "root find '/srv/my photos' -mindepth 1 -maxdepth 1 -exec setfacl -R -P -m \
+                    u:tapectl:rX '{}' +";
 const READ_NEW: &str = "root setfacl -R -d -m u:tapectl:rX '/srv/my photos'";
 const WRITE_UNITS: &str = "root find '/srv/my photos' -mindepth 1 -maxdepth 1 -type d -exec \
                            setfacl -m u:tapectl:rwX '{}' +";
+const OPEN_ROOT: &str = "root setfacl -m u:tapectl:rX '/srv/my photos'";
 const ADD_PHOTOS: &str = "collection add photos '/srv/my photos' --tenant family --unit-depth 1";
-const ALL: [&str; 8] = [
+const ALL: [&str; 9] = [
     ADD_FAMILY,
-    TRAVERSE,
     READ,
     READ_NEW,
     WRITE_UNITS,
+    OPEN_ROOT,
+    TRAVERSE,
     ADD_PHOTOS,
     "collection sync --dry-run",
     "collection sync",
@@ -67,7 +73,29 @@ fn kinds(world: &mut World, parts: &[&str], modes: &str) {
     world.host.script_root_look(&argv, Output::ok(modes));
 }
 
+const LOOK: [&str; 7] = ["getfacl", "-R", "-P", "-s", "-p", "--", ROOT];
+const READ_ARGV: [&str; 14] = [
+    "find",
+    ROOT,
+    "-mindepth",
+    "1",
+    "-maxdepth",
+    "1",
+    "-exec",
+    "setfacl",
+    "-R",
+    "-P",
+    "-m",
+    "u:tapectl:rX",
+    "{}",
+    "+",
+];
+
+/// The unit folders under `root`, and no entry in its tree beside the modes.
 fn units(world: &mut World, root: &str, depth: &str, found: &str) {
+    let mut look = LOOK;
+    look[6] = root;
+    world.host.script_root_look(&look, Output::ok(""));
     world.host.script_root_look(
         &[
             "find",
@@ -103,7 +131,8 @@ fn tree(world: &mut World) {
 fn script_changes(world: &mut World) {
     world.service_ok(&["tenant", "add", "family", "--description", "family photos"]);
     world.root_ok(&["setfacl", "-m", "u:tapectl:x", "/srv"]);
-    world.root_ok(&["setfacl", "-R", "-m", "u:tapectl:rX", ROOT]);
+    world.root_ok(&READ_ARGV);
+    world.root_ok(&["setfacl", "-m", "u:tapectl:rX", ROOT]);
     world.root_ok(&["setfacl", "-R", "-d", "-m", "u:tapectl:rX", ROOT]);
     world.root_ok(&[
         "find",
@@ -214,11 +243,13 @@ fn a_dry_run_says_all_of_it_and_changes_nothing() {
          file:",
         "  /srv/my photos/2024 summer",
         "  /srv/my photos/2025",
-        "sudo setfacl -m u:tapectl:x /srv",
-        "sudo setfacl -R -m u:tapectl:rX '/srv/my photos'",
+        "sudo find '/srv/my photos' -mindepth 1 -maxdepth 1 -exec setfacl -R -P -m u:tapectl:rX \
+         '{}' +",
         "sudo setfacl -R -d -m u:tapectl:rX '/srv/my photos'",
         "sudo find '/srv/my photos' -mindepth 1 -maxdepth 1 -type d -exec setfacl -m \
          u:tapectl:rwX '{}' +",
+        "sudo setfacl -m u:tapectl:rX '/srv/my photos'",
+        "sudo setfacl -m u:tapectl:x /srv",
         ADD_PHOTOS,
         "collection sync --dry-run",
     ]
@@ -291,8 +322,26 @@ fn a_no_to_the_sync_names_the_command_that_does_it() {
     let mut world = fresh();
     world.input = "y\nn\n".into();
     world.run(&Tenants).unwrap();
-    assert_eq!(world.changes(), ALL[..7]);
+    assert_eq!(world.changes(), ALL[..8]);
     assert!(world.said().contains("`tapectl-op collection sync`"));
+}
+
+/// What `collection sync --dry-run --json` says: each collection, the units
+/// it would create and its errors.
+fn judge(world: &mut World, rows: &[(&str, Option<u64>, &[&str])]) {
+    let rows: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|(collection, created, errors)| {
+            serde_json::json!({
+                "collection": collection, "created": created, "errors": errors,
+            })
+        })
+        .collect();
+    let status = 2;
+    world.host.script_service(
+        &SYNC_JUDGE,
+        Output::exited(status, serde_json::Value::from(rows).to_string()),
+    );
 }
 
 #[test]
@@ -302,6 +351,7 @@ fn a_sync_s_warnings_stop_nothing_and_its_errors_do() {
             world
                 .host
                 .script_service(&SYNC_DRY, Output::exited(status, "a line\n"));
+            judge(world, &[("photos", None, &["no such tenant"])]);
         });
         let result = world.run(&Tenants);
         assert_eq!(result.is_err(), stops);
@@ -314,6 +364,21 @@ fn a_sync_s_warnings_stop_nothing_and_its_errors_do() {
     }
 }
 
+fn configured_films(world: &mut World) {
+    let films = CollectionFacts {
+        name: "films".into(),
+        root: "/mnt/films".into(),
+        tenant: "op".into(),
+        unit_depth: 1,
+        no_dotfiles: false,
+    };
+    world.config().collections.push(films);
+    let away = DirProbe::Missing {
+        first_missing: "/mnt/films".into(),
+    };
+    probe(world, "/mnt/films", &[away]);
+}
+
 /// A sync goes over every collection: one whose disk is away makes it exit
 /// 2, and that was a note before this run began.
 #[test]
@@ -324,23 +389,107 @@ fn a_new_collection_is_not_stopped_by_another_s_missing_disk() {
                 .host
                 .script_service(args, Output::exited(2, "a line\n"));
         }
+        let films: (&str, Option<u64>, &[&str]) = ("films", None, &["not there"]);
+        judge(world, &[films, ("photos", Some(2), &[])]);
+        judge(world, &[films, ("photos", Some(0), &[])]);
     });
-    world.config().collections = vec![CollectionFacts {
-        name: "films".into(),
-        root: "/mnt/films".into(),
-        tenant: "op".into(),
-        unit_depth: 1,
-        no_dotfiles: false,
-    }];
-    let away = DirProbe::Missing {
-        first_missing: "/mnt/films".into(),
-    };
-    probe(&mut world, "/mnt/films", &[away]);
+    configured_films(&mut world);
     world.run(&Tenants).unwrap();
-    assert_eq!(world.changes(), ALL);
-    assert!(world
-        .said()
-        .contains("while the folder of films is not there"));
+    let judge = "--json collection sync --dry-run";
+    let mut expected = ALL.to_vec();
+    expected.insert(8, judge);
+    expected.push(judge);
+    assert_eq!(world.changes(), expected);
+    world.every_command_parses();
+    assert!(world.said().contains("the errors above are of films"));
+}
+
+/// The other's missing disk hides no error of the collection this run added,
+/// and no other end of the sync.
+#[test]
+fn another_s_missing_disk_hides_no_error_of_the_new_collection() {
+    let films: (&str, Option<u64>, &[&str]) = ("films", None, &["not there"]);
+    type Rows<'a> = Vec<(&'a str, Option<u64>, &'a [&'a str])>;
+    let cases: [(i32, Rows); 4] = [
+        (2, vec![films, ("photos", Some(1), &["permission denied"])]),
+        // Its unit file could not be written, which a dry run does not see.
+        (2, vec![films, ("photos", Some(1), &[])]),
+        (2, vec![films]),
+        (130, vec![films, ("photos", Some(0), &[])]),
+    ];
+    for (status, rows) in cases {
+        let mut world = fresh_but(|world| {
+            world
+                .host
+                .script_service(&SYNC, Output::exited(status, "a line\n"));
+            judge(world, &rows);
+        });
+        configured_films(&mut world);
+        let err = world.run(&Tenants).unwrap_err();
+        assert!(
+            matches!(
+                err.refusal(),
+                Some(TenantsRefusal::SyncFailed { status: s, .. }) if *s == status
+            ),
+            "{rows:?}: {err}"
+        );
+    }
+}
+
+/// sudo exits 1 when it refuses, as a sync with warnings does.
+#[test]
+fn a_sync_that_never_ran_is_not_one_with_warnings() {
+    let mut world = fresh_but(|world| {
+        world.host.script_service(&SYNC, Output::exited(1, ""));
+    });
+    let err = world.run(&Tenants).unwrap_err();
+    assert!(
+        matches!(
+            err.refusal(),
+            Some(TenantsRefusal::SyncFailed { status: 1, .. })
+        ),
+        "{err}"
+    );
+}
+
+/// A run that stopped after `collection add` and before the sync.
+#[test]
+fn a_collection_no_unit_of_is_registered_is_synced_by_the_next_run() {
+    let unsynced = |registered| {
+        let mut world = World::made();
+        world.file(PHOTOS);
+        configured_photos(&mut world);
+        world.catalog().collection_units.insert(
+            "photos".into(),
+            CollectionUnits {
+                registered,
+                unregistered: 2,
+            },
+        );
+        probe(&mut world, ROOT, &[readable()]);
+        script_changes(&mut world);
+        world
+    };
+    let mut world = unsynced(0);
+    world.input = "y\n".into();
+    world.todo(&Tenants);
+    world.run(&Tenants).unwrap();
+    assert_eq!(world.changes(), ALL[7..]);
+
+    let mut world = unsynced(0);
+    world.mode = Mode::DryRun;
+    let lines = world.todo(&Tenants);
+    assert_eq!(world.short(&lines)[0], ALL[7]);
+    assert!(lines[1].starts_with("ask, then "), "{lines:?}");
+    assert!(world.changes().is_empty());
+
+    // With some registered, or when the run does not name it, it is said.
+    let note = "2 folders under its root are in no unit; `tapectl-op collection sync`";
+    let mut world = unsynced(5);
+    assert!(world.done(&Tenants).contains(note));
+    let mut world = unsynced(0);
+    world.file("");
+    assert!(world.done(&Tenants).contains(note));
 }
 
 /// A slash at the end would make `stat` follow a link and not name it.
@@ -518,6 +667,33 @@ fn a_tenant_that_exists_keeps_its_key_whatever_the_folder_holds() {
     assert!(world.commands().is_empty());
 }
 
+/// A name is never given twice, so a deleted tenant that is still in the
+/// answers file would fail `tenant add` on every run.
+#[test]
+fn a_tenant_that_was_deleted_is_a_note_and_stops_nothing() {
+    for mode in [Mode::Ask, Mode::Yes, Mode::DryRun] {
+        let mut world = World::made();
+        world.mode = mode;
+        world.file(TWO);
+        world.catalog().tenants.push("work".into());
+        world.catalog().deleted_tenants = vec!["family".into()];
+        let note = world.done(&Tenants);
+        assert!(
+            note.contains("the tenant family was deleted on this host"),
+            "{note}"
+        );
+        assert!(world.commands().is_empty());
+    }
+
+    let mut world = World::made();
+    world.file(PHOTOS);
+    world.catalog().deleted_tenants = vec!["family".into()];
+    assert!(matches!(
+        refused(&mut world),
+        TenantsRefusal::TenantDeleted { tenant, .. } if tenant == "family"
+    ));
+}
+
 // ── the collections ──────────────────────────────────────────────────────
 
 fn collection(name: &str, root: &str, more: &str) -> String {
@@ -616,11 +792,11 @@ fn the_folders_above_the_root_get_no_more_than_they_need() {
     world.mode = Mode::DryRun;
     let lines = world.todo(&Tenants);
     assert_eq!(
-        lines[1..4],
+        lines[4..7],
         [
+            "sudo setfacl -m u:tapectl:rX /a/b/c/d/root",
             "sudo setfacl -m u:tapectl:rx /a/b",
             "sudo setfacl -m u:tapectl:rx /a/b/c/d",
-            "sudo setfacl -R -m u:tapectl:rX /a/b/c/d/root",
         ],
         "{lines:?}"
     );
@@ -651,11 +827,11 @@ fn a_folder_everyone_passes_gets_no_entry_that_would_take_its_read_away() {
     let lines = world.todo(&Tenants);
     // The service user may be in /a/b/c's group, which may not pass.
     assert_eq!(
-        lines[1..4],
+        lines[4..7],
         [
+            "sudo setfacl -m u:tapectl:rX /a/b/c/root",
             "sudo setfacl -m u:tapectl:x /a",
             "sudo setfacl -m u:tapectl:x /a/b/c",
-            "sudo setfacl -R -m u:tapectl:rX /a/b/c/root",
         ],
         "{lines:?}"
     );
@@ -679,17 +855,14 @@ fn a_unit_folder_s_name_cannot_change_the_terminal() {
 #[test]
 fn rights_that_cannot_be_given_or_do_not_hold_stop_before_the_collection() {
     let mut world = fresh_but(|world| {
-        world.host.script_root(
-            &["setfacl", "-R", "-m", "u:tapectl:rX", ROOT],
-            Output::exited(1, ""),
-        );
+        world.host.script_root(&READ_ARGV, Output::exited(1, ""));
     });
     let err = world.run(&Tenants).unwrap_err();
     assert!(matches!(
         err.refusal(),
         Some(TenantsRefusal::GrantFailed { .. })
     ));
-    assert_eq!(world.changes(), ALL[..3]);
+    assert_eq!(world.changes(), ALL[..2]);
 
     let mut world = World::made();
     world.file(PHOTOS);
@@ -701,7 +874,7 @@ fn rights_that_cannot_be_given_or_do_not_hold_stop_before_the_collection() {
         err.refusal(),
         Some(TenantsRefusal::GrantDidNotHold { .. })
     ));
-    assert_eq!(world.changes(), ALL[..5]);
+    assert_eq!(world.changes(), ALL[..6]);
 }
 
 #[test]
@@ -719,14 +892,206 @@ fn a_configured_collection_that_was_closed_is_offered_its_rights_again() {
     assert_eq!(
         world.changes(),
         [
-            TRAVERSE,
             READ,
             READ_NEW,
             WRITE_UNITS,
+            OPEN_ROOT,
+            TRAVERSE,
             "collection sync --dry-run",
             "collection sync"
         ]
     );
+}
+
+/// Whichever line fails, what opens the root has not run: the next run finds
+/// it closed and gives all the rights again.
+#[test]
+fn rights_that_stop_partway_leave_the_root_closed() {
+    let lines: [&[&str]; 2] = [
+        &READ_ARGV,
+        &["setfacl", "-R", "-d", "-m", "u:tapectl:rX", ROOT],
+    ];
+    for (n, line) in lines.iter().enumerate() {
+        let mut world = World::made();
+        configured_photos(&mut world);
+        tree(&mut world);
+        world.host.script_root(line, Output::exited(1, ""));
+        script_changes(&mut world);
+        probe(
+            &mut world,
+            ROOT,
+            &[
+                closed_at("/srv"),
+                closed_at("/srv"),
+                closed_at("/srv"),
+                closed_at("/srv"),
+                readable(),
+            ],
+        );
+        let err = world.run(&Tenants).unwrap_err();
+        assert!(
+            matches!(
+                err.refusal(),
+                Some(TenantsRefusal::GrantFailed {
+                    configured: true,
+                    ..
+                })
+            ),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("was not added"), "{err}");
+        let before = world.changes();
+        assert_eq!(before.len(), n + 1);
+        for opens in [OPEN_ROOT, TRAVERSE] {
+            assert!(!before.contains(&opens.to_string()), "{before:?}");
+        }
+        world.run(&Tenants).unwrap();
+        assert_eq!(world.changes()[n + 1..][..5], ALL[1..6]);
+    }
+}
+
+/// A folder closed by `chmod 700` whose ACL names another account, and an
+/// ordinary file made under a default ACL.
+const HELD_BACK: &str = "\
+# file: /srv/my photos/2025/ssh
+# owner: me
+# group: me
+user::rwx
+user:daemon:rwx\t#effective:---
+user:tapectl:r-x\t#effective:---
+group::rwx\t#effective:---
+mask::---
+other::---
+
+# file: /srv/my photos/2025/note
+# owner: me
+# group: me
+user::rw-
+user:daemon:rwx\t#effective:rw-
+group::rwx\t#effective:rw-
+mask::rw-
+other::r--
+
+";
+
+/// `setfacl -m` works the mask out anew, so it would turn those entries on.
+#[test]
+fn access_a_mode_holds_back_is_named_and_asked_about_by_itself() {
+    let held_back = || {
+        fresh_but(|world| {
+            world.host.script_root_look(&LOOK, Output::ok(HELD_BACK));
+        })
+    };
+    let named = "'/srv/my photos/2025/ssh' (user:daemon:rwx, group::rwx)";
+
+    // Enter is no: the collection is left out, and nothing was changed.
+    let mut world = held_back();
+    world.input = "\n".into();
+    world.run(&Tenants).unwrap();
+    assert_eq!(world.changes(), [ADD_FAMILY]);
+    let said = world.said();
+    let asked = said.find("Turn that access on too").unwrap();
+    assert!(said.find(named).is_some_and(|at| at < asked), "{said}");
+    assert!(!said.contains("2025/note"), "{said}");
+    assert!(said.contains("The collection photos was not added"));
+
+    let mut world = held_back();
+    world.input = "y\ny\ny\n".into();
+    world.run(&Tenants).unwrap();
+    assert_eq!(world.changes(), ALL);
+
+    let mut world = held_back();
+    world.mode = Mode::DryRun;
+    assert!(world.todo(&Tenants).contains(&format!("  {named}")));
+
+    // --yes invents no consent, and stops before the first change.
+    let mut world = held_back();
+    world.mode = Mode::Yes;
+    let refusal = refused(&mut world);
+    assert!(
+        matches!(&refusal, TenantsRefusal::WouldReopen { what, .. } if what == named),
+        "{refusal}"
+    );
+}
+
+#[test]
+fn a_folder_above_the_root_with_held_back_access_is_named_too() {
+    let mut world = fresh_but(|world| {
+        world.host.script_root_look(
+            &["getfacl", "-cp", "--", "/srv"],
+            Output::ok(
+                "user::rwx\nuser:daemon:r-x\t#effective:---\ngroup::---\nmask::---\n\
+                 other::---\n\n",
+            ),
+        );
+    });
+    world.mode = Mode::Yes;
+    assert!(matches!(
+        refused(&mut world),
+        TenantsRefusal::WouldReopen { what, .. } if what == "/srv (user:daemon:r-x)"
+    ));
+}
+
+/// The real `getfacl` and `setfacl` on a temporary tree, run as this account:
+/// what is said is what would happen, the pass over the contents leaves the
+/// root as it is and follows no link, and the refusal's way out holds.
+#[test]
+fn the_rights_do_with_the_real_tools_what_is_said_of_them() {
+    use std::os::unix::fs::{symlink, DirBuilderExt};
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = tmp.path().join("root");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(&outside, "").unwrap();
+    let mut host = SudoHost::new(
+        SystemPlaces::host(),
+        false,
+        "".into(),
+        Transcript::default(),
+    );
+    let mut run = |argv: &[&str]| host.look(argv).map(|out| (out.success(), out.stdout));
+    let at = |name: &str| root.join(name).to_string_lossy().into_owned();
+    let top = root.to_string_lossy().into_owned();
+    if !run(&["setfacl", "-d", "-m", "u:daemon:rwX", &top]).is_ok_and(|(ok, _)| ok) {
+        eprintln!("SKIPPED: no setfacl here, or this filesystem keeps no ACLs");
+        return;
+    }
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(at("ssh"))
+        .unwrap();
+    std::fs::write(at("note"), "").unwrap();
+    symlink(&outside, at("link")).unwrap();
+    let mut look = LOOK;
+    look[6] = &top;
+    let found = |text: &str| -> Vec<String> {
+        text.split("\n\n")
+            .filter(|block| !super::grants::held_back(block).is_empty())
+            .map(|block| block.lines().next().unwrap().to_string())
+            .collect()
+    };
+    let (ok, text) = run(&look).unwrap();
+    assert!(ok);
+    assert_eq!(found(&text), [format!("# file: {}", at("ssh"))]);
+
+    // The way out.
+    assert!(run(&["setfacl", "-b", &at("ssh")]).unwrap().0);
+
+    // The pass over the contents, for an account every host has.
+    let argv = READ_ARGV.map(|word| match word {
+        ROOT => top.as_str(),
+        "u:tapectl:rX" => "u:nobody:rX",
+        word => word,
+    });
+    assert!(run(&argv).unwrap().0);
+    let mut acl = |path: &str| run(&["getfacl", "-cp", "--", path]).unwrap().1;
+    let ssh = acl(&at("ssh"));
+    assert!(ssh.contains("user:nobody:r-x\n"), "{ssh}");
+    assert!(ssh.contains("\ngroup::---\n"), "{ssh}");
+    assert!(!ssh.contains("daemon"), "{ssh}");
+    assert!(acl(&at("note")).contains("user:nobody:r"));
+    assert!(!acl(&top).contains("nobody"), "the root is opened last");
+    assert!(!acl(&outside.to_string_lossy()).contains("nobody"));
 }
 
 #[test]
@@ -743,7 +1108,7 @@ fn a_collection_without_dotfiles_is_given_no_write() {
     );
     world.run(&Tenants).unwrap();
     assert!(!world.changes().contains(&WRITE_UNITS.to_string()));
-    assert_eq!(world.changes()[..3], [TRAVERSE, READ, READ_NEW]);
+    assert_eq!(world.changes()[..4], [READ, READ_NEW, OPEN_ROOT, TRAVERSE]);
 }
 
 #[test]

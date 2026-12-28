@@ -125,6 +125,19 @@ pub enum TenantsRefusal {
         tenant: String,
     },
 
+    /// A collection's tenant was deleted.
+    #[error(
+        "the collection {collection} is for the tenant {tenant}, which was deleted on this host, \
+         and a deleted tenant takes no new units: give the collection another tenant in the \
+         answers file (or with --tenant)"
+    )]
+    TenantDeleted {
+        /// The collection.
+        collection: String,
+        /// The tenant it names.
+        tenant: String,
+    },
+
     /// `unit-depth = 0`.
     #[error(
         "the collection {collection} has unit-depth 0, which would make its root the unit: give \
@@ -222,18 +235,39 @@ pub enum TenantsRefusal {
         link: String,
     },
 
+    /// `--yes`, and the rights would turn on what others were given and a
+    /// file's mode holds back.
+    #[error(
+        "the rights the collection {collection} needs on {root} would also turn on access that \
+         is written on these files and that their modes hold back now: {what}. --yes does not \
+         decide that. Run this without --yes to be asked, or take the written entries off each \
+         one (`sudo setfacl -b PATH`: its owner keeps what the mode gives, everyone else named \
+         on it loses it) and run this again"
+    )]
+    WouldReopen {
+        /// The collection.
+        collection: String,
+        /// Its root.
+        root: String,
+        /// The files and folders, each with its entries.
+        what: String,
+    },
+
     /// A right could not be given.
     #[error(
-        "`{line}` failed (the reason is above), so the collection {collection} was not added. \
-         If the filesystem keeps no ACLs, turn them on (the mount option acl; on ZFS \
-         acltype=posixacl), or let the service user read it through a group and add it with \
-         `tapectl-op collection add`; then run this again"
+        "`{line}` failed (the reason is above), so the rights on the collection {collection} are \
+         not complete{}. If one file stops it, put that file right; if the filesystem keeps no \
+         ACLs, turn them on (the mount option acl; on ZFS acltype=posixacl). Then run this \
+         again: it gives all of them again",
+        if *configured { "" } else { " and it was not added" }
     )]
     GrantFailed {
         /// The collection.
         collection: String,
         /// The line that failed.
         line: String,
+        /// Whether config.toml has the collection already.
+        configured: bool,
     },
 
     /// The rights were given and the service user still cannot read the root.
@@ -250,10 +284,11 @@ pub enum TenantsRefusal {
         root: String,
     },
 
-    /// `collection add` refused.
+    /// `collection add` refused, or failed after it wrote the table: it
+    /// shows what a sync would do last.
     #[error(
-        "tapectl refused the collection {collection} (the reason is above), and wrote nothing \
-         for it. Put that right and run this again"
+        "`tapectl collection add` did not finish for the collection {collection} (the reason is \
+         above). Put that right and run this again: it goes on from what config.toml then has"
     )]
     CollectionRefused {
         /// The collection.
@@ -334,6 +369,8 @@ fn add_collection_args<'a>(new: &'a NewCollection, depth: &'a str) -> [&'a str; 
 
 const SYNC: [&str; 2] = ["collection", "sync"];
 const SYNC_DRY: [&str; 3] = ["collection", "sync", "--dry-run"];
+/// Whose the errors of a sync are.
+const SYNC_JUDGE: [&str; 4] = ["--json", "collection", "sync", "--dry-run"];
 
 /// What is missing, before the source trees and the key files are looked at.
 #[derive(Debug, Default)]
@@ -342,20 +379,24 @@ struct Needs {
     collections: Vec<NewCollection>,
     /// Configured collections whose root the service user can no longer read.
     closed: Vec<Source>,
-    /// Configured collections whose root is not there now.
-    away: Vec<String>,
+    /// Configured collections named again of which no unit is registered: a
+    /// run stopped between `collection add` and the sync.
+    unsynced: Vec<String>,
     /// What the person is told of the others.
     notes: Vec<String>,
 }
 
 impl Needs {
     fn nothing(&self) -> bool {
-        self.tenants.is_empty() && self.collections.is_empty() && self.closed.is_empty()
+        self.tenants.is_empty()
+            && self.collections.is_empty()
+            && self.closed.is_empty()
+            && self.unsynced.is_empty()
     }
 }
 
 /// The tenants to add. One that exists keeps its keys, whatever is in the
-/// folder.
+/// folder; one that was deleted cannot be added again ([`deleted_notes`]).
 fn new_tenants(cx: &Cx) -> Result<Vec<NewTenant>, StepError> {
     let there: &[String] = catalog(cx)?.map_or(&[], |facts| &facts.tenants);
     let operator = operator(cx)?;
@@ -363,7 +404,7 @@ fn new_tenants(cx: &Cx) -> Result<Vec<NewTenant>, StepError> {
     let mut tenants = Vec::new();
     for spec in &cx.answers.tenants {
         let name = spec.name.as_str();
-        if name == operator || there.iter().any(|t| t == name) {
+        if name == operator || there.iter().any(|t| t == name) || is_deleted(cx, name)? {
             continue;
         }
         let key = match from {
@@ -382,6 +423,26 @@ fn new_tenants(cx: &Cx) -> Result<Vec<NewTenant>, StepError> {
         });
     }
     Ok(tenants)
+}
+
+fn is_deleted(cx: &Cx, tenant: &str) -> Result<bool, StepError> {
+    Ok(catalog(cx)?.is_some_and(|facts| facts.deleted_tenants.iter().any(|t| t == tenant)))
+}
+
+/// A named tenant that was deleted on this host stops nothing: its name is
+/// never given twice, so there is nothing to add.
+fn deleted_notes(cx: &Cx) -> Result<Vec<String>, StepError> {
+    let mut notes = Vec::new();
+    for spec in &cx.answers.tenants {
+        if is_deleted(cx, spec.name.as_str())? {
+            notes.push(format!(
+                "the tenant {} was deleted on this host, and a deleted tenant's name is not used \
+                 again, so it is not added: take it out of the answers",
+                spec.name
+            ));
+        }
+    }
+    Ok(notes)
 }
 
 /// The operator tenant's name: the catalog's, or before there is one the one
@@ -457,6 +518,9 @@ fn new_collections(cx: &Cx, tenants: &[NewTenant]) -> Result<Vec<NewCollection>,
         let known = tenant == operator
             || there.contains(&tenant)
             || tenants.iter().any(|t| t.spec.name.as_str() == tenant);
+        if is_deleted(cx, &tenant)? {
+            return refuse(TenantsRefusal::TenantDeleted { collection, tenant });
+        }
         if !known {
             return refuse(TenantsRefusal::UnknownTenant { collection, tenant });
         }
@@ -507,6 +571,7 @@ fn new_collections(cx: &Cx, tenants: &[NewTenant]) -> Result<Vec<NewCollection>,
                 root: plain.clone(),
                 depth,
                 dotfiles: true,
+                configured: false,
             },
             tenant,
         });
@@ -522,6 +587,7 @@ fn needs(cx: &mut Cx) -> Result<Needs, StepError> {
     let mut needs = Needs {
         tenants,
         collections,
+        notes: deleted_notes(cx)?,
         ..Needs::default()
     };
     for has in configured(cx).to_vec() {
@@ -540,9 +606,10 @@ fn needs(cx: &mut Cx) -> Result<Needs, StepError> {
             continue;
         };
         match probe_dir(cx, root.as_str())? {
-            DirProbe::ReadOnly(facts) | DirProbe::Writable(facts) if facts.readable => {}
+            DirProbe::ReadOnly(facts) | DirProbe::Writable(facts) if facts.readable => {
+                sync_owed(cx, &has, &mut needs)?;
+            }
             DirProbe::Missing { .. } | DirProbe::NotAFolder { .. } => {
-                needs.away.push(has.name.clone());
                 needs.notes.push(format!(
                     "the collection {}: its folder {root} is not there; is its filesystem \
                      mounted?",
@@ -554,10 +621,40 @@ fn needs(cx: &mut Cx) -> Result<Needs, StepError> {
                 root,
                 depth: has.unit_depth.max(1),
                 dotfiles: !has.no_dotfiles,
+                configured: true,
             }),
         }
     }
     Ok(needs)
+}
+
+/// Whether a configured collection the service user can read still waits for
+/// its sync. One that was named and has no unit does: its sync never ran. One
+/// that has some and lacks others is a note, since a folder the sync refuses
+/// is in no unit however often it runs; and so is one this run did not name.
+fn sync_owed(cx: &Cx, has: &CollectionFacts, needs: &mut Needs) -> Result<(), StepError> {
+    let Some(facts) = catalog(cx)? else {
+        return Ok(());
+    };
+    let units = facts.collection_units.get(&has.name).copied();
+    let units = units.unwrap_or_default();
+    if units.unregistered == 0 {
+        return Ok(());
+    }
+    let named = &cx.answers.collections.value;
+    let named = named.iter().any(|spec| spec.name.as_str() == has.name);
+    if named && units.registered == 0 && facts.tenants.contains(&has.tenant) {
+        needs.unsynced.push(has.name.clone());
+    } else {
+        needs.notes.push(format!(
+            "the collection {}: {} under its root {} in no unit; `tapectl-op collection sync` \
+             registers what it can and says why not for the rest",
+            has.name,
+            crate::render::plural(units.unregistered as i64, "folder", "folders"),
+            if units.unregistered == 1 { "is" } else { "are" },
+        ));
+    }
+    Ok(())
 }
 
 /// Every key file is there and the service user can get to it. `probe-dir`
@@ -684,76 +781,153 @@ fn examine(cx: &mut Cx, needs: &mut Needs) -> Result<Vec<Grants>, StepError> {
 }
 
 /// Say what a sync printed; exit 1 is a warning about a folder, which stops
-/// nothing. A sync goes over every collection, and its error for one that is
-/// `away` (known before this run began) is no reason to stop either.
-fn sync(cx: &mut Cx, args: &[&str], away: &[String]) -> Result<(), StepError> {
+/// nothing. A sync goes over every collection, and an error of one that is
+/// not `mine` (one this run added, opened or found with no unit) is no reason
+/// to stop either.
+fn sync(cx: &mut Cx, args: &[&str], mine: &[String]) -> Result<(), StepError> {
     let out = cx.host.service(args)?;
     for line in out.stdout.lines() {
         cx.say(&format!("    {line}"));
     }
-    match i64::from(out.status) {
+    let failed = |cx: &Cx| {
+        Err(StepError::refused(TenantsRefusal::SyncFailed {
+            line: cx.host.service_line(args),
+            status: out.status,
+        }))
+    };
+    match out.status {
         0 => Ok(()),
-        1 => {
+        // A sync says a line for each collection. sudo exits 1 too, when it
+        // refuses, and nothing has run then.
+        1 if !out.stdout.trim().is_empty() => {
             cx.say(
                 "  note: the sync has warnings, above. They stop nothing; each says what to do \
                  about it",
             );
             Ok(())
         }
-        _ if !away.is_empty() => {
+        crate::error::EXIT_ERROR => {
+            let others = errors_of_others(cx, mine, args == SYNC)?;
+            if others.is_empty() {
+                return failed(cx);
+            }
             cx.say(&format!(
-                "  note: the sync has errors, above, as it must while the folder of {} is not \
-                 there. Once it is, `tapectl-op collection sync` goes over it again",
-                away.join(", ")
+                "  note: the errors above are of {}, which this run did not add or change. Once \
+                 they are put right, `tapectl-op collection sync` goes over it again",
+                others.join(", ")
             ));
             Ok(())
         }
-        _ => Err(StepError::refused(TenantsRefusal::SyncFailed {
-            line: cx.host.service_line(args),
-            status: out.status,
-        })),
+        _ => failed(cx),
     }
+}
+
+/// The collections a sync that exited 2 has errors for, when none of them is
+/// one of `mine`; empty when one is, or when it cannot be told. After the
+/// sync itself (`registered`) none of `mine` may have a folder left that a
+/// sync would register: one whose unit file could not be written is no error
+/// of a dry run.
+fn errors_of_others(
+    cx: &mut Cx,
+    mine: &[String],
+    registered: bool,
+) -> Result<Vec<String>, StepError> {
+    #[derive(serde::Deserialize)]
+    struct Synced {
+        collection: String,
+        created: Option<u64>,
+        errors: Vec<String>,
+    }
+    let out = cx.host.service(&SYNC_JUDGE)?;
+    let Ok(rows) = serde_json::from_str::<Vec<Synced>>(&out.stdout) else {
+        return Ok(Vec::new());
+    };
+    let is_well = |row: &Synced| {
+        row.errors.is_empty() && row.created.is_some_and(|left| !registered || left == 0)
+    };
+    let well = |name: &String| {
+        rows.iter()
+            .any(|row| row.collection == *name && is_well(row))
+    };
+    if !mine.iter().all(well) {
+        return Ok(Vec::new());
+    }
+    Ok(rows
+        .into_iter()
+        .filter(|row| !row.errors.is_empty())
+        .map(|row| row.collection)
+        .collect())
+}
+
+/// Say what a collection that was not given its rights goes without.
+fn say_left_out(cx: &Cx, source: &Source) {
+    let (collection, root) = (&source.collection, &source.root);
+    cx.say(&match source.configured {
+        false => format!(
+            "  The collection {collection} was not added: no right was given on {root}. The next \
+             run of setup asks again; a tree the service user can read already is added with \
+             `tapectl-op collection add`.",
+        ),
+        true => format!(
+            "  The collection {collection} stays closed to the service user: its folders cannot \
+             be archived until it can read {root}.",
+        ),
+    });
+}
+
+/// Give the rights, after one yes, and before it one for each collection
+/// whose rights would turn on what others were given. Returns the collections
+/// that got them.
+fn give_rights(cx: &mut Cx, all: &[Grants]) -> Result<Vec<String>, StepError> {
+    if all.is_empty() {
+        return Ok(Vec::new());
+    }
+    cx.say(
+        "  The service user has to read these trees. It is given POSIX ACL entries: no owner or \
+         group changes, and no one else gets access but where that is said below. `ls -l` then \
+         shows the entries in the group's place, so a program that wants a file private, as ssh \
+         does its keys, may refuse one there. A large tree takes a while.",
+    );
+    let mut agreed = Vec::new();
+    for grants in all {
+        for line in grants.describe() {
+            cx.say(&format!("  {line}"));
+        }
+        if grants.reopened.count > 0
+            && !cx.confirm("Turn that access on too, for the others it names?", false)?
+        {
+            say_left_out(cx, &grants.source);
+            continue;
+        }
+        agreed.push(grants);
+    }
+    if agreed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let lines: Vec<String> = agreed.iter().flat_map(|grants| grants.lines(cx)).collect();
+    if !cx.consent(&lines, "Give the service user these rights?")? {
+        for grants in agreed {
+            say_left_out(cx, &grants.source);
+        }
+        return Ok(Vec::new());
+    }
+    for grants in &agreed {
+        grants.apply(cx)?;
+    }
+    Ok(agreed
+        .iter()
+        .map(|grants| grants.source.collection.clone())
+        .collect())
 }
 
 /// Add the collections: the rights after one yes, `collection add`, a dry run
 /// of the sync, and the sync after another.
 fn collections(cx: &mut Cx, needs: &Needs, all: &[Grants]) -> Result<(), StepError> {
-    if all.is_empty() {
-        return Ok(());
-    }
-    cx.say(
-        "  The service user has to read these trees. It is given POSIX ACL entries: owners, \
-         groups and modes stay as they are. A large tree takes a while.",
-    );
-    let mut lines = Vec::new();
-    for grants in all {
-        for line in grants.describe() {
-            cx.say(&format!("  {line}"));
-        }
-        lines.extend(grants.lines(cx));
-    }
-    if !cx.consent(&lines, "Give the service user these rights?")? {
-        for new in &needs.collections {
-            cx.say(&format!(
-                "  The collection {} was not added: no right was given on {}. The next run of \
-                 setup asks again; a tree the service user can read already is added with \
-                 `tapectl-op collection add`.",
-                new.source.collection, new.source.root
-            ));
-        }
-        for source in &needs.closed {
-            cx.say(&format!(
-                "  The collection {} stays closed to the service user: its folders cannot be \
-                 archived until it can read {}.",
-                source.collection, source.root
-            ));
-        }
-        return Ok(());
-    }
-    for grants in all {
-        grants.apply(cx)?;
-    }
+    let mut mine = give_rights(cx, all)?;
     for new in &needs.collections {
+        if !mine.contains(&new.source.collection) {
+            continue;
+        }
         let depth = new.depth();
         if !cx
             .host
@@ -769,11 +943,15 @@ fn collections(cx: &mut Cx, needs: &Needs, all: &[Grants]) -> Result<(), StepErr
             new.source.collection, new.source.root, new.tenant
         ));
     }
+    mine.extend(needs.unsynced.iter().cloned());
+    if mine.is_empty() {
+        return Ok(());
+    }
     cx.say("  What a sync would register:");
-    sync(cx, &SYNC_DRY, &needs.away)?;
+    sync(cx, &SYNC_DRY, &mine)?;
     let question = "Register these units (each folder gets a .tapectl-unit.toml)?";
     if cx.confirm(question, true)? {
-        sync(cx, &SYNC, &needs.away)
+        sync(cx, &SYNC, &mine)
     } else {
         cx.say("  No unit was registered: `tapectl-op collection sync` does it.");
         Ok(())
@@ -814,15 +992,15 @@ impl Step for Tenants {
                 .iter()
                 .map(|new| cx.host.service_line(&new.args())),
         );
-        if !all.is_empty() {
-            for grants in &all {
-                lines.extend(grants.describe());
-                lines.extend(grants.lines(cx));
-            }
-            for new in &needs.collections {
-                let depth = new.depth();
-                lines.push(cx.host.service_line(&add_collection_args(new, &depth)));
-            }
+        for grants in &all {
+            lines.extend(grants.describe());
+            lines.extend(grants.lines(cx));
+        }
+        for new in &needs.collections {
+            let depth = new.depth();
+            lines.push(cx.host.service_line(&add_collection_args(new, &depth)));
+        }
+        if !all.is_empty() || !needs.unsynced.is_empty() {
             lines.push(cx.host.service_line(&SYNC_DRY));
             lines.push(format!("ask, then {}", cx.host.service_line(&SYNC)));
         }
