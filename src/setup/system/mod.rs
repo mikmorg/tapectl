@@ -41,6 +41,7 @@
 
 pub mod answers;
 pub mod host;
+pub mod host_files;
 pub mod places;
 pub mod service;
 pub mod state;
