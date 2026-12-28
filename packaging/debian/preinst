@@ -174,29 +174,37 @@ name_changed_units() {
 	echo "  keep a change of your own in a drop-in, which no upgrade touches: systemctl edit UNIT"
 }
 
-# One line: the version upgraded from, the version upgraded to, the time. The
+# One line: the version upgraded from, the version upgraded to, the time that
+# upgrade began (the first one's, when it carries on an unfinished one). The
 # packaged services do not run while it is there, and `tapectl setup --system`
 # removes it.
 write_pending() {
 	# No config folder: no archive, and no config a service could open.
 	[ -d "$ETC" ] || return 0
 	from=$OLD
+	at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 	rm -f "$PREVIOUS"
 	if [ -f "$PENDING" ]; then
-		first='' second=''
-		read -r first second _ <"$PENDING" || :
+		first='' second='' began=''
+		read -r first second began <"$PENDING" || :
 		# An upgrade to the installed version was never finished. It is kept for
 		# an abort, and its first version is carried on, so the finish shows the
-		# notes of every release in between.
+		# notes of every release in between. So is its time: a catalog copy
+		# written since then is from before a schema change of this upgrade.
 		if [ "$second" = "$OLD" ]; then
 			ln "$PENDING" "$PREVIOUS"
-			if [ -n "$first" ] && older "$first" "$NEW" && older "$OLD" "$NEW"; then from=$first; fi
+			if [ -n "$first" ] && older "$first" "$NEW" && older "$OLD" "$NEW"; then
+				from=$first
+				case $began in
+				[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z) at=$began ;;
+				esac
+			fi
 		fi
 	fi
 	# The folder is the service user's: a new file renamed into place follows
 	# no link someone left under the name.
 	new=$(mktemp "$PENDING.XXXXXX")
-	echo "$from $NEW $(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$new"
+	echo "$from $NEW $at" >"$new"
 	chmod 0644 "$new"
 	mv -f "$new" "$PENDING"
 }

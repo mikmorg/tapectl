@@ -23,6 +23,7 @@
 //! | [`host`] | operator | the one way to the machine: sudo, and the fake |
 //! | [`answers`] | operator | the flags, the answers file, and what they and the host come to |
 //! | [`steps`] | operator | the thirteen steps, one file each |
+//! | [`upgrade`] | operator | the finish of an upgrade by package, before the steps |
 //! | [`state`] | service user (the document: both) | what the archive is, as one document |
 //! | [`service`] | service user | the hidden command's actions |
 //!
@@ -47,6 +48,7 @@ pub mod service;
 pub mod state;
 pub mod steps;
 pub mod transcript;
+pub mod upgrade;
 pub mod values;
 
 use std::io::BufRead;
@@ -608,10 +610,14 @@ fn run_these(
                 transcript: transcript.clone(),
                 version: invocation.version.to_string(),
             };
+            if upgrade::finish(steps, &mut cx)? {
+                return Ok(());
+            }
             drive(steps, &mut cx, through.as_deref())
         },
     );
     if let Err(e) = &result {
+        upgrade::name_the_notes(&mut *host, places, transcript, invocation.version, e);
         // The caller prints it; the log has it too.
         transcript.note(&format!("stopped: {e}"));
     }
@@ -1636,7 +1642,7 @@ mod tests {
         world.run(&steps).unwrap();
         let said = world.transcript.text();
         assert!(said.contains("step 13 of 13: next\n"), "{said}");
-        assert_eq!(said.matches("  would: not built yet\n").count(), 9);
+        assert_eq!(said.matches("  would: not built yet\n").count(), 5);
 
         let mut world = World::new(&[nothing()]);
         let err = world.run(&steps).unwrap_err();

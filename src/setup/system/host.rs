@@ -11,6 +11,9 @@
 //! sudo [-n] -u tapectl -H /usr/bin/tapectl --config /etc/tapectl/config.toml ARGS
 //! ```
 //!
+//! and runs tapectl as itself for the two commands that are an operator's own
+//! (`status` as the group sees it, and the rehearsal), [`Host::operator_terminal`].
+//!
 //! Two implementations: [`SudoHost`] runs them, [`FakeHost`] records them
 //! and answers from a table a test wrote. Every step is written against the
 //! trait and tested against the fake; no test runs sudo.
@@ -37,6 +40,7 @@ use std::process::Stdio;
 
 use super::places::{SystemPlaces, SERVICE_USER};
 use super::transcript::Transcript;
+use super::values::Login;
 
 /// What a captured command gave back.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -304,6 +308,23 @@ pub trait Host {
     /// rehearsal. Returns the exit status only.
     fn service_terminal(&mut self, args: &[&str]) -> Result<i32, HostError>;
 
+    /// Run tapectl as the operator, on the system's archive, with the
+    /// terminal attached and nothing captured: `/usr/bin/tapectl --config
+    /// /etc/tapectl/config.toml ARGS`. For `status` as a member of the
+    /// operators' group runs it, and for `rehearse`, which is an operator's
+    /// command and borrows root and the service user itself. Returns the exit
+    /// status only.
+    ///
+    /// `new_login` is the calling account's own login when this process does
+    /// not have the operators' group yet (step 1 added it a moment ago). The
+    /// command is then `sudo [-n] -u LOGIN -H /usr/bin/tapectl ...`: sudo
+    /// gives it the groups the account has now, as a new login would.
+    fn operator_terminal(
+        &mut self,
+        args: &[&str],
+        new_login: Option<&Login>,
+    ) -> Result<i32, HostError>;
+
     /// Run `argv` as the calling account, with no sudo, to look at the host:
     /// `findmnt -T DIR`, `lsblk -s`, `systemctl is-enabled UNIT`. Returns
     /// the exit status and stdout; stderr is dropped. **Only for a command
@@ -366,6 +387,16 @@ pub trait Host {
     /// The line [`Host::service`] would print for `args`, without the `+`.
     fn service_line(&self, args: &[&str]) -> String {
         display_line(&service_argv(self.non_interactive(), self.places(), args))
+    }
+
+    /// The line [`Host::operator_terminal`] would print, without the `+`.
+    fn operator_line(&self, args: &[&str], new_login: Option<&Login>) -> String {
+        display_line(&operator_argv(
+            self.non_interactive(),
+            self.places(),
+            args,
+            new_login,
+        ))
     }
 
     /// The line [`Host::root_install`] would print, without the `+`, with
@@ -478,6 +509,30 @@ pub fn service_argv(non_interactive: bool, places: &SystemPlaces, args: &[&str])
         "-u".to_string(),
         SERVICE_USER.to_string(),
         "-H".to_string(),
+        places.program().to_string_lossy().into_owned(),
+        "--config".to_string(),
+        places.config_file().to_string_lossy().into_owned(),
+    ]);
+    line.extend(args.iter().map(|a| a.to_string()));
+    line
+}
+
+/// `/usr/bin/tapectl --config /etc/tapectl/config.toml ARGS`: tapectl run as
+/// the operator, on the system's archive whatever `~/.tapectl` the operator
+/// has; after `sudo [-n] -u LOGIN -H` when the calling process lacks a group
+/// its account has by now ([`Host::operator_terminal`]).
+pub fn operator_argv(
+    non_interactive: bool,
+    places: &SystemPlaces,
+    args: &[&str],
+    new_login: Option<&Login>,
+) -> Vec<String> {
+    let mut line = Vec::new();
+    if let Some(login) = new_login {
+        line = sudo(non_interactive);
+        line.extend(["-u", login.as_str(), "-H"].map(String::from));
+    }
+    line.extend([
         places.program().to_string_lossy().into_owned(),
         "--config".to_string(),
         places.config_file().to_string_lossy().into_owned(),
@@ -654,7 +709,7 @@ impl SudoHost {
 
     /// The same host for `--dry-run`: [`Host::root`],
     /// [`Host::root_install`], [`Host::service_input`],
-    /// [`Host::service_terminal`], and every [`Host::service`] call that is
+    /// [`Host::service_terminal`], [`Host::operator_terminal`], and every [`Host::service`] call that is
     /// not known to change nothing ([`only_reads`]) print their line and run
     /// nothing, and answer as a silent success. [`Host::look`] and
     /// [`Host::root_look`] run as always.
@@ -690,6 +745,28 @@ impl SudoHost {
             });
         }
         Ok(())
+    }
+
+    /// Print `+ line` and run `argv` with nothing captured: its stdin,
+    /// stdout and stderr are the terminal's. `probe` is the same sudo with a
+    /// command that prints no secret; `None` when `argv` has no sudo.
+    fn on_the_terminal(&self, argv: &[String], probe: Option<&[String]>) -> Result<i32, HostError> {
+        if self.held_back(argv) {
+            return Ok(0);
+        }
+        let line = display_line(argv);
+        if let Some(probe) = probe.filter(|_| self.non_interactive) {
+            // Nothing of the command itself may pass through a pipe, so
+            // whether sudo would stop for a password is asked first.
+            if let Err(HostError::SudoNeedsPassword { .. }) = self.run(probe, None) {
+                return Err(HostError::SudoNeedsPassword { line });
+            }
+        }
+        self.transcript.say(&format!("+ {line}"));
+        let status = command_of(argv)
+            .status()
+            .map_err(|source| HostError::Spawn { line, source })?;
+        Ok(exit_code(status))
     }
 
     /// Print `+ line`, run `argv` with stdout captured, and give its status
@@ -909,24 +986,18 @@ impl Host for SudoHost {
 
     fn service_terminal(&mut self, args: &[&str]) -> Result<i32, HostError> {
         let argv = service_argv(self.non_interactive, &self.places, args);
-        if self.held_back(&argv) {
-            return Ok(0);
-        }
-        let line = display_line(&argv);
-        if self.non_interactive {
-            // Nothing of the command itself may pass through a pipe, so
-            // whether sudo would stop for a password is asked first, of a
-            // command that prints no secret.
-            let probe = service_argv(true, &self.places, &["--version"]);
-            if let Err(HostError::SudoNeedsPassword { .. }) = self.run(&probe, None) {
-                return Err(HostError::SudoNeedsPassword { line });
-            }
-        }
-        self.transcript.say(&format!("+ {line}"));
-        let status = command_of(&argv)
-            .status()
-            .map_err(|source| HostError::Spawn { line, source })?;
-        Ok(exit_code(status))
+        let probe = service_argv(true, &self.places, &["--version"]);
+        self.on_the_terminal(&argv, Some(&probe))
+    }
+
+    fn operator_terminal(
+        &mut self,
+        args: &[&str],
+        new_login: Option<&Login>,
+    ) -> Result<i32, HostError> {
+        let argv = operator_argv(self.non_interactive, &self.places, args, new_login);
+        let probe = new_login.map(|_| operator_argv(true, &self.places, &["--version"], new_login));
+        self.on_the_terminal(&argv, probe.as_deref())
     }
 
     fn keep_sudo(&mut self) -> KeptSudo {
@@ -1082,6 +1153,13 @@ pub enum Call {
         /// tapectl's arguments, after `--config FILE`.
         args: Vec<String>,
     },
+    /// [`Host::operator_terminal`].
+    OperatorTerminal {
+        /// tapectl's arguments, after `--config FILE`.
+        args: Vec<String>,
+        /// The login whose groups sudo reads again, when it was given.
+        new_login: Option<Login>,
+    },
     /// [`Host::look`].
     Look {
         /// The command.
@@ -1131,8 +1209,8 @@ fn words(args: &[&str]) -> Vec<String> {
 ///   that was not scripted panics, naming the call**: a test fails loudly on a command it did not expect.
 /// - `look` answers the same way from [`FakeHost::script_look`], and is
 ///   recorded too.
-/// - `service_input` and `service_terminal` exit 0 unless scripted
-///   otherwise.
+/// - `service_input`, `service_terminal` and `operator_terminal` exit 0
+///   unless scripted otherwise, and are recorded too.
 /// - `root_install` puts the file in the fake's own file map: it is then
 ///   there for [`Host::read`] and [`Host::stat`], and in
 ///   [`FakeHost::installed`]. `root_install_checked` records its check
@@ -1152,6 +1230,7 @@ pub struct FakeHost {
     look_answers: Answers<Output>,
     input_answers: Answers<Output>,
     terminal_answers: Answers<i32>,
+    operator_answers: Answers<i32>,
     installed: BTreeMap<PathBuf, InstalledFile>,
     failing_checks: BTreeMap<PathBuf, i32>,
     stats: BTreeMap<PathBuf, FileStat>,
@@ -1179,6 +1258,7 @@ impl FakeHost {
             look_answers: Answers::new(),
             input_answers: Answers::new(),
             terminal_answers: Answers::new(),
+            operator_answers: Answers::new(),
             installed: BTreeMap::new(),
             failing_checks: BTreeMap::new(),
             stats: BTreeMap::new(),
@@ -1275,6 +1355,14 @@ impl FakeHost {
             .push_back(status);
     }
 
+    /// Make `operator_terminal(args, _)` exit `status` in place of 0.
+    pub fn script_operator_terminal(&mut self, args: &[&str], status: i32) {
+        self.operator_answers
+            .entry(words(args))
+            .or_default()
+            .push_back(status);
+    }
+
     /// Make `path` exist, as `stat` describes it.
     pub fn with_stat(&mut self, path: impl Into<PathBuf>, stat: FileStat) {
         self.stats.insert(path.into(), stat);
@@ -1358,6 +1446,9 @@ impl FakeHost {
             Call::Service { args }
             | Call::ServiceInput { args, .. }
             | Call::ServiceTerminal { args } => self.service_line(&strs(args)),
+            Call::OperatorTerminal { args, new_login } => {
+                self.operator_line(&strs(args), new_login.as_ref())
+            }
             Call::Look { argv } => display_line(argv),
         }
     }
@@ -1367,8 +1458,15 @@ impl FakeHost {
     fn record(&mut self, call: Call) -> Result<(), HostError> {
         let line = self.line_of(&call);
         self.transcript.note(&format!("+ {line}"));
+        let no_sudo = matches!(
+            call,
+            Call::OperatorTerminal {
+                new_login: None,
+                ..
+            }
+        );
         self.calls.push(call);
-        if self.password_needed {
+        if self.password_needed && !no_sudo {
             return Err(HostError::SudoNeedsPassword { line });
         }
         Ok(())
@@ -1509,6 +1607,18 @@ impl Host for FakeHost {
     fn service_terminal(&mut self, args: &[&str]) -> Result<i32, HostError> {
         self.record(Call::ServiceTerminal { args: words(args) })?;
         Ok(next_answer(&mut self.terminal_answers, &words(args)).unwrap_or(0))
+    }
+
+    fn operator_terminal(
+        &mut self,
+        args: &[&str],
+        new_login: Option<&Login>,
+    ) -> Result<i32, HostError> {
+        self.record(Call::OperatorTerminal {
+            args: words(args),
+            new_login: new_login.cloned(),
+        })?;
+        Ok(next_answer(&mut self.operator_answers, &words(args)).unwrap_or(0))
     }
 
     fn look(&mut self, argv: &[&str]) -> Result<Output, HostError> {
@@ -2469,5 +2579,47 @@ mod tests {
         assert_eq!(host.lines(), ["sudo visudo -cf <temporary file>"]);
         assert!(host.installed().is_empty());
         assert_eq!(host.read(&dest).as_deref(), Some("the rule before\n"));
+    }
+
+    #[test]
+    fn the_operators_own_command_has_no_sudo_unless_its_groups_are_read_again() {
+        let login = Login::new("--operator-login", "op").unwrap();
+        let mut host = fake();
+        host.script_operator_terminal(&["status"], 2);
+        assert_eq!(host.operator_terminal(&["status"], None).unwrap(), 2);
+        assert_eq!(
+            host.operator_terminal(&["rehearse"], Some(&login)).unwrap(),
+            0
+        );
+        host.set_non_interactive(true);
+        host.set_password_needed(true);
+        // No sudo in it, so no password is needed for it.
+        assert_eq!(host.operator_terminal(&["status"], None).unwrap(), 2);
+        assert!(matches!(
+            host.operator_terminal(&["status"], Some(&login)),
+            Err(HostError::SudoNeedsPassword { .. })
+        ));
+        // The last two lines are as `--yes` spells them.
+        assert_eq!(
+            host.lines()[2..],
+            [
+                "/usr/bin/tapectl --config /etc/tapectl/config.toml status",
+                "sudo -n -u op -H /usr/bin/tapectl --config /etc/tapectl/config.toml status"
+            ]
+        );
+        assert_eq!(
+            operator_argv(false, &host_places(), &["status"], Some(&login))[..4],
+            ["sudo", "-u", "op", "-H"]
+        );
+    }
+
+    #[test]
+    fn a_dry_run_does_not_run_the_operators_command() {
+        let transcript = Transcript::new();
+        let places = SystemPlaces::under("/nonexistent/no-such-root");
+        let mut host = SudoHost::new(places, false, OsString::new(), transcript.clone()).dry_run();
+        // The program is not there: running it would be an error.
+        assert_eq!(host.operator_terminal(&["rehearse"], None).unwrap(), 0);
+        assert!(transcript.text().contains("rehearse   (dry run: not run)"));
     }
 }

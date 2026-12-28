@@ -1,7 +1,7 @@
 //! The actions of the hidden command `tapectl setup-service`, as library
 //! functions (`docs/design/v2.6-install-plan.md` 5.1 and 6.1): `state`,
 //! `probe-dir`, `probe-device`, `probe-tar`, `probe-kit`,
-//! `escrow-mark set|clear` and `log`.
+//! `escrow-mark set|clear`, `upgrade-record`, `keep-schema-copy` and `log`.
 //!
 //! **Side: the service user's.** The operator's process never calls these: it
 //! asks for them through [`super::host::Host::service`], since "can the
@@ -12,7 +12,7 @@
 //! Each needs no archive to exist. The command refuses unless it runs as the
 //! owner of the config's folder ([`require_config_owner`]).
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -21,7 +21,8 @@ use serde::{Deserialize, Serialize};
 
 use super::places::SystemPlaces;
 use super::state::{
-    collect, escrow_mark_file, read_heir_kit, HeirKitFacts, NotTheDocument, Surroundings,
+    collect, escrow_mark_file, read_heir_kit, schema_copy_file, upgrade_record_file, HeirKitFacts,
+    NotTheDocument, Surroundings,
 };
 use crate::config::TapectlPaths;
 use crate::error::TapectlError;
@@ -431,6 +432,69 @@ pub fn rehearse(
     serve(&side, action, out)
 }
 
+// ── The finish of an upgrade ─────────────────────────────────────────────
+
+/// `upgrade-record`: put `text` (the command's stdin) in place as
+/// `<state>/upgrade-<version>`, the record of what an upgrade's finish has
+/// done (plan 7.1), 0600, whole or not at all, and on stable storage before
+/// this returns. `version` is this program's own. The state folder is never
+/// made ([`ServiceError::NoStateFolder`]).
+pub fn upgrade_record_write(
+    paths: &TapectlPaths,
+    version: &str,
+    text: &str,
+) -> Result<(), ServiceError> {
+    if !paths.home.is_dir() {
+        return Err(ServiceError::NoStateFolder {
+            dir: paths.home.clone(),
+        });
+    }
+    let record = upgrade_record_file(&paths.home, version);
+    put_in_place(&mut text.as_bytes(), &record)
+}
+
+/// Where `keep-schema-copy` puts its copy: `<dir>/tapectl-pre-<version>.db`,
+/// a name the daily backup's prune does not match (the ledger's G2).
+pub fn kept_schema_copy_file(dir: &Path, version: &str) -> PathBuf {
+    dir.join(format!("tapectl-pre-{version}.db"))
+}
+
+/// `keep-schema-copy SCHEMA DIR`: copy the catalog's copy from before its
+/// schema `schema` was changed ([`schema_copy_file`]) into the backup folder
+/// `dir`, which is another disk than the catalog's where the host has one
+/// (the ledger's G2), and give the file's name. 0600, whole or not at all. An
+/// earlier one of this `version` (this program's own) is replaced. No folder
+/// is made.
+pub fn keep_schema_copy(
+    paths: &TapectlPaths,
+    version: &str,
+    schema: i64,
+    dir: &Path,
+) -> Result<PathBuf, ServiceError> {
+    if !dir.is_absolute() {
+        return Err(ServiceError::NotAbsolute {
+            path: dir.to_path_buf(),
+        });
+    }
+    let copy = schema_copy_file(&paths.home, schema);
+    let mut source = std::fs::File::open(&copy).map_err(|e| io_error(&copy, e))?;
+    let kept = kept_schema_copy_file(dir, version);
+    put_in_place(&mut source, &kept)?;
+    Ok(kept)
+}
+
+/// Write `content` to a new file, 0600, beside `file` and rename it over
+/// `file`, so that a stop leaves the old one or the new one and no link
+/// under the name is followed.
+fn put_in_place(content: &mut dyn Read, file: &Path) -> Result<(), ServiceError> {
+    let dir = file.parent().unwrap_or(file);
+    let mut new = tempfile::NamedTempFile::new_in(dir).map_err(|e| io_error(file, e))?;
+    std::io::copy(content, &mut new).map_err(|e| io_error(file, e))?;
+    new.as_file().sync_all().map_err(|e| io_error(file, e))?;
+    let new = new.persist(file).map_err(|e| io_error(file, e.error))?;
+    crate::staging::make_durable(&new, file).map_err(|e| io_error(file, e))
+}
+
 // ── log ──────────────────────────────────────────────────────────────────
 
 /// `log`: append `text` to `setup.log` ([`SystemPlaces::setup_log`]), ending
@@ -670,6 +734,74 @@ mod tests {
             std::fs::read_to_string(&log).unwrap(),
             "first\nsecond AGE-SECRET-KEY-(not shown)\n"
         );
+    }
+
+    /// The names in `dir`.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn an_upgrades_record_is_replaced_whole_and_its_folder_is_never_made() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = TapectlPaths::new(tmp.path().join("state"));
+        assert!(matches!(
+            upgrade_record_write(&paths, "2.6.0", "x"),
+            Err(ServiceError::NoStateFolder { .. })
+        ));
+        assert!(!paths.home.exists());
+
+        std::fs::create_dir(&paths.home).unwrap();
+        // A link someone left under the name is replaced, not followed.
+        let other = tmp.path().join("other");
+        std::fs::write(&other, "mine").unwrap();
+        let record = upgrade_record_file(&paths.home, "2.6.0");
+        std::os::unix::fs::symlink(&other, &record).unwrap();
+        for text in ["a longer first record\n", "second\n"] {
+            upgrade_record_write(&paths, "2.6.0", text).unwrap();
+            assert_eq!(std::fs::read_to_string(&record).unwrap(), text);
+            assert_eq!(mode(&record), 0o600);
+        }
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "mine");
+        assert_eq!(names(&paths.home), ["upgrade-2.6.0"]);
+    }
+
+    /// The ledger's G2.
+    #[test]
+    fn the_copy_from_before_a_schema_change_is_kept_in_the_backup_folder_too() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = TapectlPaths::new(tmp.path().join("state"));
+        let backups = tmp.path().join("backups");
+        std::fs::create_dir(&paths.home).unwrap();
+        std::fs::create_dir(&backups).unwrap();
+        let keep = |dir: &Path| keep_schema_copy(&paths, "2.7.0", 40, dir);
+        assert!(matches!(
+            keep(&backups),
+            Err(ServiceError::Io { path, .. }) if path == schema_copy_file(&paths.home, 40)
+        ));
+        std::fs::write(schema_copy_file(&paths.home, 40), "the catalog").unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                keep(&backups).unwrap(),
+                backups.join("tapectl-pre-2.7.0.db")
+            );
+        }
+        let kept = backups.join("tapectl-pre-2.7.0.db");
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "the catalog");
+        assert_eq!(mode(&kept), 0o600);
+        assert_eq!(names(&backups), ["tapectl-pre-2.7.0.db"]);
+        assert!(matches!(
+            keep(Path::new("backups")),
+            Err(ServiceError::NotAbsolute { .. })
+        ));
+        let missing = tmp.path().join("not-there");
+        assert!(matches!(keep(&missing), Err(ServiceError::Io { .. })));
+        assert!(!missing.exists());
     }
 
     #[test]
