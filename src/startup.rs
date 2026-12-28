@@ -2878,7 +2878,8 @@ mod tests {
     fn paths_place_the_state_and_the_logs_on_every_rung() {
         // What the config holds: `None` is no file; then whether it has the
         // table, a `state` and a `logs`.
-        let variants: [(&str, Option<(bool, bool, bool)>); 6] = [
+        type Variant = (&'static str, Option<(bool, bool, bool)>);
+        let variants: [Variant; 6] = [
             ("no config file", None),
             ("a config without [paths]", Some((false, false, false))),
             ("an empty [paths]", Some((true, false, false))),
