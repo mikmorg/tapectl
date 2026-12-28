@@ -8,6 +8,8 @@ The home screen: the home, what is running, units by state, next steps
 
 The home and why it was chosen, what is running, the units by state, the volumes due a verify, and the next commands. The home is named with the rule that chose it (see --home). What is running and how the last sessions ended come from the session logs: the live session's phase, progress, rate and ETA, and each recent session's outcome and phase timings. Then, from the catalog, the units by state (pending: never archived or dirty; staged, awaiting a write; under-copied, below their copy floor), the volumes due a verify (no full readback, or past the verify_interval_days of a unit on them), and at most three next commands: an interrupted write to resume, pending units, staged or under-copied units, a volume to verify.
 
+Under the home it says what `setup` or an upgrade left to finish: an upgrade by package that is not finished, an escrow secret no one has said is on paper, and, on a host with the system config, a build that has not passed `tapectl rehearse` there. In JSON these are `upgrade_pending` (`null`, or its `from` and `to`), `escrow_not_confirmed` and `rehearsed`, each `null` where it is not known or does not apply.
+
 An account in the home's `[ops] group` reads the session logs but not the catalog: it is shown the home and the sessions, and is told that the overview needs the service user (`tapectl-op status`).
 
 Exit status: 0 = shown (the catalog read, or an `[ops] group` account shown its part); 2 = the catalog could not be read (not initialized or damaged); 75 = the catalog was busy, run it again. Either failure is said on stderr after the home and the sessions.
