@@ -410,8 +410,8 @@ pub fn install_argv(
 }
 
 /// Whether tapectl run with `args` changes nothing, so that a dry run may
-/// run it: `setup-service state`, `probe-dir`, `probe-device` and
-/// `probe-tar` (which makes and removes a temporary file of its own), and
+/// run it: `setup-service state`, `probe-dir`, `probe-device`, `probe-kit`
+/// and `probe-tar` (which makes and removes a temporary file of its own), and
 /// `--version`. (A public command that opens the catalog may migrate it, so
 /// none is one, `status` included.)
 pub fn only_reads(args: &[&str]) -> bool {
@@ -420,7 +420,7 @@ pub fn only_reads(args: &[&str]) -> bool {
         ["setup-service", "state"]
             | [
                 "setup-service",
-                "probe-dir" | "probe-device" | "probe-tar",
+                "probe-dir" | "probe-device" | "probe-tar" | "probe-kit",
                 ..
             ]
             | ["--version"]
@@ -1716,6 +1716,7 @@ mod tests {
             &["setup-service", "probe-dir", "/srv"],
             &["setup-service", "probe-device", "/dev/nst0"],
             &["setup-service", "probe-tar", "/usr/local/bin/tar"],
+            &["setup-service", "probe-kit", "/scratch/fr-kit"],
             &["--version"],
         ] {
             assert!(only_reads(reads), "{reads:?}");

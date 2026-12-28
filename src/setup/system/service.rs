@@ -1,7 +1,7 @@
 //! The actions of the hidden command `tapectl setup-service`, as library
 //! functions (`docs/design/v2.6-install-plan.md` 5.1 and 6.1): `state`,
-//! `probe-dir`, `probe-device`, `probe-tar`, `escrow-mark set|clear` and
-//! `log`.
+//! `probe-dir`, `probe-device`, `probe-tar`, `probe-kit`,
+//! `escrow-mark set|clear` and `log`.
 //!
 //! **Side: the service user's.** The operator's process never calls these: it
 //! asks for them through [`super::host::Host::service`], since "can the
@@ -20,7 +20,9 @@ use nix::unistd::{access, AccessFlags};
 use serde::{Deserialize, Serialize};
 
 use super::places::SystemPlaces;
-use super::state::{collect, escrow_mark_file, Surroundings};
+use super::state::{
+    collect, escrow_mark_file, read_heir_kit, HeirKitFacts, NotTheDocument, Surroundings,
+};
 use crate::config::TapectlPaths;
 use crate::error::TapectlError;
 use crate::tar::AclSupport;
@@ -344,6 +346,32 @@ pub fn probe_tar(binary: &str, scratch: &Path) -> Result<TarProbe, ServiceError>
         },
         refusal,
     }))
+}
+
+// ── probe-kit ────────────────────────────────────────────────────────────
+
+/// `probe-kit DIR`: the Heir Kit in `dir`, known by the program every kit
+/// carries. `None`: there is no kit there, or this account cannot list the
+/// folder (`probe-dir` says which). For a host that keeps its kit elsewhere
+/// (`--kit-out`) than the folder [`super::state::ArchiveState::heir_kit`] is
+/// about.
+pub fn probe_kit(dir: &Path) -> Result<Option<HeirKitFacts>, ServiceError> {
+    if !dir.is_absolute() {
+        return Err(ServiceError::NotAbsolute {
+            path: dir.to_path_buf(),
+        });
+    }
+    Ok(read_heir_kit(dir))
+}
+
+/// [`probe_kit`]'s answer as the command prints it: the facts, or `null`.
+pub fn kit_to_json(kit: &Option<HeirKitFacts>) -> String {
+    serde_json::to_string(kit).expect("plain data is JSON")
+}
+
+/// Read what `probe-kit` printed.
+pub fn kit_from_json(text: &str) -> Result<Option<HeirKitFacts>, NotTheDocument> {
+    Ok(serde_json::from_str(text)?)
 }
 
 // ── escrow-mark ──────────────────────────────────────────────────────────
@@ -720,5 +748,32 @@ mod tests {
                 Err(ServiceError::NotAbsolute { .. })
             ));
         }
+    }
+
+    #[test]
+    fn a_kit_is_found_in_the_folder_that_is_named() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("fr-kit");
+        let probe = || {
+            let kit = probe_kit(&dir).unwrap();
+            assert_eq!(kit_from_json(&kit_to_json(&kit)).unwrap(), kit);
+            kit
+        };
+        assert_eq!(probe(), None, "no folder");
+        std::fs::create_dir(&dir).unwrap();
+        assert_eq!(probe(), None, "no kit in it");
+        std::fs::write(dir.join("tapectl-2.6.0"), "").unwrap();
+        assert_eq!(
+            probe(),
+            Some(HeirKitFacts {
+                dir: dir.clone(),
+                version: "2.6.0".into()
+            })
+        );
+        assert!(matches!(
+            probe_kit(Path::new("fr-kit")),
+            Err(ServiceError::NotAbsolute { .. })
+        ));
+        assert!(kit_from_json("sudo: a password is required").is_err());
     }
 }

@@ -82,7 +82,10 @@ pub struct ArchiveState {
     pub archive: Option<CatalogFacts>,
     /// Whether the mark [`ESCROW_MARK`] is there.
     pub escrow_not_confirmed: bool,
-    /// The newest Heir Kit in the default kit folder.
+    /// The newest Heir Kit in the default kit folder. A host that names
+    /// another (`--kit-out`) asks `setup-service probe-kit DIR`
+    /// ([`super::service::probe_kit`]): the state is read before the answers
+    /// are settled, so it cannot know the folder.
     pub heir_kit: Option<HeirKitFacts>,
     /// This build's green rehearsal on this host; `None` when it has none
     /// (a record that names another host does not count, plan 8).
@@ -316,9 +319,7 @@ pub fn escrow_mark_file(state_dir: &Path) -> PathBuf {
 
 /// The document could not be read by the operator's process.
 #[derive(Debug, thiserror::Error)]
-#[error(
-    "what `tapectl setup-service state` printed is not the document this program expects: {source}"
-)]
+#[error("what `tapectl setup-service` printed is not the document this program expects: {source}")]
 pub struct NotTheDocument {
     #[from]
     source: serde_json::Error,
@@ -561,7 +562,7 @@ fn catalog_facts(conn: &Connection) -> crate::error::Result<CatalogFacts> {
 }
 
 /// The kit in `dir`, known by the program every kit carries.
-fn read_heir_kit(dir: &Path) -> Option<HeirKitFacts> {
+pub(super) fn read_heir_kit(dir: &Path) -> Option<HeirKitFacts> {
     let newest = std::fs::read_dir(dir)
         .ok()?
         .flatten()

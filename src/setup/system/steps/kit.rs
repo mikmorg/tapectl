@@ -12,6 +12,10 @@
 //! >
 //! > Was: 9
 //!
+//! The kit is looked for in the folder the answers name (`Resolved::kit_out`),
+//! by `setup-service probe-kit DIR`: `ArchiveState::heir_kit` knows the
+//! default folder alone.
+//!
 //! Not built yet: a run stops here.
 
 use super::{Cx, Step, StepError, StepState};
