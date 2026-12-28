@@ -29,6 +29,7 @@ use super::super::values::CheckedPath;
 use super::super::{ServiceSide, SetupError};
 use super::locations::{catalog, catalog_now, probe_dir};
 use super::{Cx, Step, StepError, StepState};
+use crate::crypto::heir_age::KIT_AGE_FILES;
 use crate::unit::shell_word;
 
 /// Step 9, `kit`.
@@ -68,13 +69,13 @@ pub enum KitRefusal {
     /// The folder is there and the service user cannot write in it.
     #[error(
         "the service user cannot write in the kit's folder {dir}, and setup changes no \
-         folder's owner. Give --kit-out a folder that is the service user's (`{make}` makes \
-         one), or leave --kit-out out"
+         folder's owner. Make a folder in it for the kit with `{make}` and give that one to \
+         --kit-out, or leave --kit-out out"
     )]
     FolderNotWritable {
         /// The kit's folder.
         dir: String,
-        /// The line that makes a fit one.
+        /// The line that makes a fit one inside it.
         make: String,
     },
 
@@ -171,6 +172,26 @@ fn age_dir(cx: &Cx) -> String {
     cx.places.lib_dir().to_string_lossy().into_owned()
 }
 
+/// Whether `key escrow-kit` writes a file of this name. One that stopped
+/// leaves some of them and no program, so no kit is found in the folder: it
+/// is made again there.
+fn is_kit_file(name: &str) -> bool {
+    // A copy it was killed in the middle of.
+    let name = name
+        .strip_prefix('.')
+        .and_then(|name| name.strip_suffix(".partial"))
+        .unwrap_or(name);
+    [
+        "COVER.txt",
+        "escrow-kit.html",
+        "catalog.db.age",
+        "RESTORE.sh",
+    ]
+    .contains(&name)
+        || KIT_AGE_FILES.contains(&name)
+        || name.starts_with("tapectl-")
+}
+
 /// The kit's folder must be no part of another of tapectl's folders, nor
 /// hold one: `key escrow-kit` sets its mode. The default lies in the cache
 /// folder, which is its place.
@@ -218,12 +239,16 @@ fn refuse_folder(
             let out = cx
                 .host
                 .root_look(&argv, "does the kit's folder hold anything")?;
-            if out.success() && out.stdout.trim().is_empty() {
+            if out.success() && out.stdout.lines().all(is_kit_file) {
                 return Ok(());
             }
             KitRefusal::HoldsOtherFiles { dir: text }
         }
-        DirProbe::ReadOnly(_) => KitRefusal::FolderNotWritable { dir: text, make },
+        DirProbe::ReadOnly(_) => KitRefusal::FolderNotWritable {
+            // A new folder: the same line on this one would take it over.
+            make: make_line(dir.child("--kit-out", "heir-kit")?.as_str()),
+            dir: text,
+        },
         DirProbe::NotTraversable { ancestor } => KitRefusal::FolderOutOfReach {
             dir: text,
             ancestor: ancestor.display().to_string(),
@@ -261,13 +286,15 @@ fn refuse_folder(
     Err(StepError::refused(refusal))
 }
 
-/// The kit in `dir`, when there is one with its sheet: the sheet is what
-/// `key escrow-kit` writes last, so a run that stopped leaves none.
+/// The kit in `dir`, by the program it carries.
 fn kit_in(cx: &mut Cx, dir: &CheckedPath) -> Result<Option<HeirKitFacts>, StepError> {
     let out = cx.service_ok(&["setup-service", "probe-kit", dir.as_str()])?;
     kit_from_json(&out).map_err(|e| StepError::from(SetupError::from(e)))
 }
 
+/// Whether the kit has its sheet, which `key escrow-kit` writes last: a first
+/// kit that was not finished has none. (One that was to replace an older kit
+/// has the older sheet: [`KitRefusal::NotMade`] says not to print it.)
 fn has_sheet(cx: &mut Cx, dir: &CheckedPath) -> Result<bool, StepError> {
     let sheet = dir.child("--kit-out", "COVER.txt")?;
     // `probe-dir` answers for a file too: it is there, and is no folder.
@@ -440,7 +467,7 @@ mod tests {
     fn probe(world: &mut World, path: &str, answer: DirProbe) {
         world.host.script_service(
             &["setup-service", "probe-dir", path],
-            Output::ok(&answer.to_json()),
+            Output::ok(answer.to_json()),
         );
     }
 
@@ -458,7 +485,7 @@ mod tests {
         });
         world.host.script_service(
             &["setup-service", "probe-kit", dir],
-            Output::ok(&serde_json::to_string(&kit).unwrap()),
+            Output::ok(serde_json::to_string(&kit).unwrap()),
         );
         let file = format!("{dir}/COVER.txt");
         let answer = match sheet {
@@ -672,6 +699,34 @@ mod tests {
             Some(KitRefusal::HoldsOtherFiles { .. })
         ));
         assert!(world.changes().is_empty());
+    }
+
+    /// `key escrow-kit` writes the catalogue and RESTORE.sh before the program
+    /// a kit is known by.
+    #[test]
+    fn a_kit_that_stopped_before_its_program_is_made_again_in_its_folder() {
+        let mut world = World::made();
+        probe(&mut world, DIR, DirProbe::Writable(facts(0o700)));
+        kit(&mut world, DIR, None, false);
+        world.host.script_root_look(
+            &["ls", "-A", "--", DIR],
+            Output::ok(".tapectl-2.6.0.partial\nRESTORE.sh\nage\ncatalog.db.age\n"),
+        );
+        script_make(&mut world, DIR);
+        world.run(&Kit).unwrap();
+        assert_eq!(world.changes(), [MAKE, OPEN]);
+    }
+
+    /// The line it prints makes a new folder; on the one that is there it
+    /// would change the owner.
+    #[test]
+    fn the_way_out_of_an_unwritable_folder_takes_no_folder_over() {
+        let mut world = World::made();
+        world.flags.kit_out = Some("/srv/me".into());
+        probe(&mut world, "/srv/me", DirProbe::ReadOnly(facts(0o755)));
+        kit(&mut world, "/srv/me", None, false);
+        let err = world.run(&Kit).unwrap_err().to_string();
+        assert!(err.contains("-g tapectl-ops /srv/me/heir-kit`"), "{err}");
     }
 
     #[test]
