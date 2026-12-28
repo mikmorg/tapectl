@@ -673,12 +673,13 @@ fn the_timers_keep_their_schedules() {
     }
 }
 
-/// `Documentation=` names a file the package really installs under
-/// `/usr/share/doc/tapectl/`: one the tree holds there, or one of `docs/`,
-/// which the package build copies there (the plan's 3.2 and T2.3). The old
-/// units named two files that nothing installed.
+/// `Documentation=` names a file under `/usr/share/doc/tapectl/`: one the tree
+/// holds there, or one of `docs/`, which the package build may copy there (the
+/// plan's 3.2 and T2.3). That the built package holds it is
+/// `tests/packaging_tree.rs`'s to say. The old units named two files that
+/// nothing installed.
 #[test]
-fn documentation_points_at_files_the_package_installs() {
+fn documentation_points_at_files_of_the_doc_folder() {
     let mut seen = 0;
     for f in tree_files() {
         if !f.starts_with(UNIT_REL) {
@@ -700,7 +701,7 @@ fn documentation_points_at_files_the_package_installs() {
                     .join("usr/share/doc/tapectl")
                     .join(name)
                     .is_file(),
-            "{f}: nothing installs {name}"
+            "{f}: there is no {name} to install"
         );
         seen += 1;
     }

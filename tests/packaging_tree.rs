@@ -33,7 +33,7 @@ const TOP: &str = "tapectl-2.5.0-x86_64-linux";
 
 /// Every file of the package but the three kinds one a source file: the man
 /// pages, the release notes and the example answers files. `true`: 0755.
-const FILES: [(&str, bool); 30] = [
+const FILES: [(&str, bool); 31] = [
     ("usr/bin/tapectl", true),
     ("usr/bin/tapectl-op", true),
     ("usr/lib/systemd/system/tapectl-audit.service", false),
@@ -59,6 +59,7 @@ const FILES: [(&str, bool); 30] = [
     ("usr/share/doc/tapectl/configuration.md", false),
     ("usr/share/doc/tapectl/install.md", false),
     ("usr/share/doc/tapectl/keys-and-recovery.md", false),
+    ("usr/share/doc/tapectl/operator-guide.md", false),
     // One of each kind that follows its source folder, so an empty folder
     // cannot pass.
     ("usr/share/man/man1/tapectl.1.gz", false),
@@ -264,6 +265,27 @@ fn the_package_holds_exactly_the_files_of_the_layout_and_all_are_roots() {
         assert!(!path.contains("sudoers") && !path.contains("limits.d"));
         assert!(path.is_empty() || path.starts_with("usr/"), "{path}");
     }
+}
+
+/// A file a unit's `Documentation=` names is in the package itself.
+#[test]
+fn the_documentation_of_each_unit_is_in_the_package() {
+    let Some(b) = built() else { return };
+    let units = b.deb_tree().join("usr/lib/systemd/system");
+    let mut seen = 0;
+    for e in std::fs::read_dir(units).unwrap() {
+        let p = e.unwrap().path();
+        let unit = std::fs::read_to_string(&p).unwrap();
+        for doc in unit
+            .lines()
+            .filter_map(|l| l.strip_prefix("Documentation="))
+        {
+            let file = doc.strip_prefix("file:/").expect("a file");
+            assert!(b.deb_tree().join(file).is_file(), "{}: {doc}", p.display());
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 6);
 }
 
 #[test]
