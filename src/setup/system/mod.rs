@@ -335,10 +335,10 @@ pub enum SetupError {
         steps: Vec<&'static str>,
     },
 
-    /// `/etc/default/tapectl` is there and this account cannot read it, so
+    /// `/etc/default/tapectl` is not known to be absent and this account cannot read it, so
     /// what the host was set up with is not known.
     #[error(
-        "{} is there and this account cannot read it: it says which answers this host was set up \
+        "{} is there, or may be, and this account cannot read it: it says which answers this host was set up \
          with, so setup does not go on without it. It is root's, mode 0644",
         file.display()
     )]
@@ -547,8 +547,8 @@ fn first_line(flags: &SystemFlags, invocation: Invocation) -> String {
 
 /// Whether the service user's side can be asked anything: the account and
 /// the program are there.
-fn service_side_is_there(host: &dyn Host) -> bool {
-    host.user(SERVICE_USER).is_some() && host.stat(&host.places().program()).is_some()
+fn service_side_is_there(host: &dyn Host) -> Result<bool, HostError> {
+    Ok(host.user(SERVICE_USER).is_some() && host.stat(&host.places().program())?.is_some())
 }
 
 /// Append `text` to `setup.log`, through the service user. A log that could
@@ -559,7 +559,7 @@ fn hand_to_the_log(
     transcript: &Transcript,
     text: &str,
 ) -> Result<(), HostError> {
-    if !service_side_is_there(host) {
+    if !service_side_is_there(host)? {
         return Ok(());
     }
     // The arguments are as they were typed: no secret goes on.
@@ -577,7 +577,7 @@ fn hand_to_the_log(
 
 /// The archive's state, from the service user's side.
 fn read_state(host: &mut dyn Host) -> Result<ArchiveState, SetupError> {
-    if !service_side_is_there(host) {
+    if !service_side_is_there(host)? {
         return Ok(ArchiveState::default());
     }
     let out = host.service(&STATE_ARGS)?;
@@ -619,7 +619,7 @@ fn settle(
     }
     let defaults_file = places.defaults_file();
     let defaults = host.read(&defaults_file);
-    if defaults.is_none() && host.stat(&defaults_file).is_some() {
+    if defaults.is_none() && !matches!(host.stat(&defaults_file), Ok(None)) {
         return Err(SetupError::DefaultsFileUnreadable {
             file: defaults_file,
         });
@@ -1271,6 +1271,13 @@ mod tests {
         world
             .host
             .with_stat("/etc/default/tapectl", FileStat::file(0, 0, 0o600));
+        assert!(matches!(
+            world.run(&[]),
+            Err(SetupError::DefaultsFileUnreadable { .. })
+        ));
+        // Nor is one whose folder this account cannot enter.
+        let mut world = World::new(&[nothing()]);
+        world.host.close_dir("/etc/default");
         assert!(matches!(
             world.run(&[]),
             Err(SetupError::DefaultsFileUnreadable { .. })

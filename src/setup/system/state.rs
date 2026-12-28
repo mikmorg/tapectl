@@ -90,6 +90,14 @@ pub struct ArchiveState {
     /// The text of the record a finished upgrade to this version left
     /// (`<state>/upgrade-<version>`, plan 7.1).
     pub upgrade_record: Option<String>,
+    /// The text of `/etc/tapectl/upgrade-pending`, the mark of an upgrade no
+    /// one has finished (plan 7.1); `None` only when it is not there. While
+    /// it is there the scheduled jobs are off, so a mark that cannot be read
+    /// is `Some` too, and empty.
+    pub upgrade_pending: Option<String>,
+    /// The text of `/etc/tapectl/home`, the pointer an older install left
+    /// (plan 5.2 step 1), told as [`ArchiveState::upgrade_pending`] is.
+    pub old_pointer: Option<String>,
     /// Where each of [`SERVICE_TOOLS`] is on the service user's `PATH`; a
     /// tool that is not there has no entry.
     pub tools: BTreeMap<String, PathBuf>,
@@ -343,6 +351,12 @@ pub struct Surroundings {
     /// The folder the Heir Kit is looked for in
     /// ([`super::places::SystemPlaces::heir_kit_dir`]).
     pub heir_kit_dir: PathBuf,
+    /// The mark of an unfinished upgrade
+    /// ([`super::places::SystemPlaces::upgrade_pending`]).
+    pub upgrade_pending: PathBuf,
+    /// An older install's pointer
+    /// ([`super::places::SystemPlaces::old_pointer`]).
+    pub old_pointer: PathBuf,
 }
 
 /// Gather the document for the archive at `paths`. See the module's three
@@ -361,6 +375,8 @@ pub fn collect(paths: &TapectlPaths, around: &Surroundings) -> ArchiveState {
         rehearsal: read_rehearsal(&paths.home, around),
         upgrade_record: std::fs::read_to_string(upgrade_record_file(&paths.home, &around.version))
             .ok(),
+        upgrade_pending: read_mark(&around.upgrade_pending),
+        old_pointer: read_mark(&around.old_pointer),
         tools: SERVICE_TOOLS
             .iter()
             .filter_map(|tool| {
@@ -368,6 +384,19 @@ pub fn collect(paths: &TapectlPaths, around: &Surroundings) -> ArchiveState {
                 Some((tool.to_string(), at))
             })
             .collect(),
+    }
+}
+
+/// The text of a file whose being there is what counts: `None` only when it
+/// is not there, and what cannot be read of one that is reads as nothing.
+fn read_mark(file: &Path) -> Option<String> {
+    match file.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        _ => Some(
+            std::fs::read(file)
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_default(),
+        ),
     }
 }
 
@@ -599,6 +628,8 @@ mod tests {
                 host: "testhost".into(),
                 path_var: self.tmp.path().join("bin").into(),
                 heir_kit_dir: self.tmp.path().join("heir-kit"),
+                upgrade_pending: self.tmp.path().join("upgrade-pending"),
+                old_pointer: self.tmp.path().join("home-pointer"),
             }
         }
 
@@ -996,5 +1027,34 @@ tenant = "family"
             "2.7.0"
         );
         assert!(ArchiveState::from_json("sudo: a password is required").is_err());
+    }
+
+    #[test]
+    fn an_unfinished_upgrade_and_an_old_pointer_are_reported_even_unreadable() {
+        let world = World::new();
+        let state = world.collect();
+        assert_eq!((state.upgrade_pending, state.old_pointer), (None, None));
+        let around = world.around();
+        std::fs::write(&around.upgrade_pending, "2.6.0 2.7.0 2027-01-02\n").unwrap();
+        std::fs::write(&around.old_pointer, "/srv/archive_meta/tapectl/home\n").unwrap();
+        let state = world.collect();
+        assert_eq!(
+            state.upgrade_pending.as_deref(),
+            Some("2.6.0 2.7.0 2027-01-02\n")
+        );
+        assert_eq!(
+            state.old_pointer.as_deref(),
+            Some("/srv/archive_meta/tapectl/home\n")
+        );
+        assert_eq!(ArchiveState::from_json(&state.to_json()).unwrap(), state);
+
+        // There, whatever it holds and whether or not it can be read.
+        std::fs::write(&around.upgrade_pending, b"\xff").unwrap();
+        assert!(world.collect().upgrade_pending.is_some());
+        std::fs::write(&around.upgrade_pending, "").unwrap();
+        assert_eq!(world.collect().upgrade_pending.as_deref(), Some(""));
+        std::fs::remove_file(&around.upgrade_pending).unwrap();
+        std::fs::create_dir(&around.upgrade_pending).unwrap();
+        assert_eq!(world.collect().upgrade_pending.as_deref(), Some(""));
     }
 }

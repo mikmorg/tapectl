@@ -549,6 +549,8 @@ mod tests {
             host: "h".into(),
             path_var: Default::default(),
             heir_kit_dir: tmp.path().join("kit"),
+            upgrade_pending: tmp.path().join("upgrade-pending"),
+            old_pointer: tmp.path().join("home-pointer"),
         };
         let paths = TapectlPaths::new(tmp.path().join("home"));
         let text = state(&paths, &around);

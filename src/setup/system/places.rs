@@ -165,6 +165,13 @@ impl SystemPlaces {
         self.at("etc/tapectl/upgrade-pending")
     }
 
+    /// `/etc/tapectl/home`: the pointer `first-run.sh` left to its archive.
+    /// 2.6.0 does not read it; setup's step 1 names it and removes it after
+    /// a yes (plan 5.2).
+    pub fn old_pointer(&self) -> PathBuf {
+        self.at("etc/tapectl/home")
+    }
+
     /// `/etc/tapectl/allow-downgrade`: the mark root makes by hand to let an
     /// older package in (the rollback of plan 7.1); the package removes it.
     pub fn allow_downgrade(&self) -> PathBuf {
@@ -334,6 +341,7 @@ mod tests {
             (p.config_dir(), "/etc/tapectl"),
             (p.config_file(), "/etc/tapectl/config.toml"),
             (p.upgrade_pending(), "/etc/tapectl/upgrade-pending"),
+            (p.old_pointer(), "/etc/tapectl/home"),
             (p.allow_downgrade(), "/etc/tapectl/allow-downgrade"),
             (p.setup_log(), "/var/log/tapectl/setup.log"),
             (p.defaults_file(), "/etc/default/tapectl"),

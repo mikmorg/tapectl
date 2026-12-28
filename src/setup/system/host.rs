@@ -200,6 +200,17 @@ pub enum HostError {
         status: i32,
     },
 
+    /// What a path is could not be told: a folder on the way to it is closed
+    /// to this account, or the filesystem gave an error. Never "it is not
+    /// there".
+    #[error("cannot tell whether {} is there: {source}", path.display())]
+    CannotTell {
+        /// The path asked about.
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
     /// [`Host::root_look`] was given a command that is not known to change
     /// nothing ([`only_looks`]): nothing was run.
     #[error("`{line}` is not one of the commands that may look at the host as root before a yes")]
@@ -271,8 +282,12 @@ pub trait Host {
     fn look(&mut self, argv: &[&str]) -> Result<Output, HostError>;
 
     /// What `path` is, to the calling account, links followed; `None` when
-    /// it does not exist or cannot be reached. No sudo.
-    fn stat(&self, path: &Path) -> Option<FileStat>;
+    /// it is not there. No sudo. A path this account cannot reach is
+    /// [`HostError::CannotTell`], never `None`: an operator whose login is
+    /// not yet in `tapectl-ops` cannot see into `/etc/tapectl` (2750), and
+    /// what is there is then root's to say ([`Host::root_look`]) or the
+    /// service user's ([`super::state::ArchiveState`]).
+    fn stat(&self, path: &Path) -> Result<Option<FileStat>, HostError>;
 
     /// The text of `path`, as the calling account reads it; `None` when it
     /// does not exist or may not be read ([`Host::stat`] tells which). No
@@ -622,6 +637,15 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
 }
 
+/// Whether `error`, from asking what a path is, says that nothing is there
+/// (a part of the path is missing, or is a file where a folder should be).
+fn is_not_there(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
 /// The filesystem `path` is on: its own device when it exists, else its
 /// nearest existing ancestor's.
 fn device_of(path: &Path) -> Option<u64> {
@@ -749,9 +773,18 @@ impl Host for SudoHost {
         })
     }
 
-    fn stat(&self, path: &Path) -> Option<FileStat> {
+    fn stat(&self, path: &Path) -> Result<Option<FileStat>, HostError> {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
-        let meta = std::fs::metadata(path).ok()?;
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if is_not_there(&e) => return Ok(None),
+            Err(source) => {
+                return Err(HostError::CannotTell {
+                    path: path.to_path_buf(),
+                    source,
+                })
+            }
+        };
         let file_type = meta.file_type();
         let kind = if file_type.is_dir() {
             FileKind::Dir
@@ -764,13 +797,13 @@ impl Host for SudoHost {
         } else {
             FileKind::Other
         };
-        Some(FileStat {
+        Ok(Some(FileStat {
             kind,
             uid: meta.uid(),
             gid: meta.gid(),
             mode: meta.mode() & 0o7777,
             symlink: std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()),
-        })
+        }))
     }
 
     fn read(&self, path: &Path) -> Option<String> {
@@ -930,6 +963,7 @@ pub struct FakeHost {
     groups: BTreeMap<String, GroupEntry>,
     tools: BTreeMap<String, PathBuf>,
     mounts: BTreeMap<PathBuf, u64>,
+    closed: Vec<PathBuf>,
 }
 
 impl FakeHost {
@@ -954,6 +988,7 @@ impl FakeHost {
             groups: BTreeMap::new(),
             tools: BTreeMap::new(),
             mounts: BTreeMap::new(),
+            closed: Vec::new(),
         }
     }
 
@@ -1042,6 +1077,13 @@ impl FakeHost {
         self.files.insert(path, content.into());
     }
 
+    /// Close the folder `dir` to the calling account: what is below it can be
+    /// neither read nor told to be there ([`HostError::CannotTell`]). The
+    /// folder itself still has its [`Host::stat`].
+    pub fn close_dir(&mut self, dir: impl Into<PathBuf>) {
+        self.closed.push(dir.into());
+    }
+
     /// Take `path` away: neither [`Host::stat`] nor [`Host::read`] finds it.
     pub fn remove(&mut self, path: &Path) {
         self.stats.remove(path);
@@ -1116,6 +1158,12 @@ impl FakeHost {
             return Err(HostError::SudoNeedsPassword { line });
         }
         Ok(())
+    }
+
+    fn is_closed(&self, path: &Path) -> bool {
+        self.closed
+            .iter()
+            .any(|dir| path != dir && path.starts_with(dir))
     }
 
     fn filesystem_of(&self, path: &Path) -> Option<u64> {
@@ -1232,11 +1280,20 @@ impl Host for FakeHost {
         }
     }
 
-    fn stat(&self, path: &Path) -> Option<FileStat> {
-        self.stats.get(path).cloned()
+    fn stat(&self, path: &Path) -> Result<Option<FileStat>, HostError> {
+        if self.is_closed(path) {
+            return Err(HostError::CannotTell {
+                path: path.to_path_buf(),
+                source: std::io::ErrorKind::PermissionDenied.into(),
+            });
+        }
+        Ok(self.stats.get(path).cloned())
     }
 
     fn read(&self, path: &Path) -> Option<String> {
+        if self.is_closed(path) {
+            return None;
+        }
         self.files.get(path).cloned()
     }
 
@@ -1451,14 +1508,15 @@ mod tests {
         std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o2750))
             .unwrap();
 
-        let d = host.stat(&dir).unwrap();
+        let d = host.stat(&dir).unwrap().unwrap();
         assert_eq!((d.kind, d.mode, d.symlink), (FileKind::Dir, 0o2750, false));
         assert_eq!(d.uid, nix::unistd::geteuid().as_raw());
-        let f = host.stat(&file).unwrap();
+        let f = host.stat(&file).unwrap().unwrap();
         assert_eq!((f.kind, f.symlink), (FileKind::File, false));
-        let l = host.stat(&dir.join("link")).unwrap();
+        let l = host.stat(&dir.join("link")).unwrap().unwrap();
         assert_eq!((l.kind, l.symlink), (FileKind::File, true));
-        assert_eq!(host.stat(&dir.join("absent")), None);
+        assert_eq!(host.stat(&dir.join("absent")).unwrap(), None);
+        assert_eq!(host.stat(&file.join("below")).unwrap(), None);
         assert_eq!(host.read(&file).as_deref(), Some("text\n"));
         assert_eq!(host.read(&dir.join("absent")), None);
         assert_eq!(host.which("mt"), Some(tool));
@@ -1668,7 +1726,7 @@ mod tests {
             members: vec![],
         });
         let dest = host.places().sudoers_file();
-        assert_eq!(host.stat(&dest), None);
+        assert_eq!(host.stat(&dest).unwrap(), None);
         host.root_install(
             "%tapectl-ops ALL=(tapectl) NOPASSWD: /usr/bin/tapectl\n",
             &dest,
@@ -1681,7 +1739,10 @@ mod tests {
             host.read(&dest).as_deref(),
             Some("%tapectl-ops ALL=(tapectl) NOPASSWD: /usr/bin/tapectl\n")
         );
-        assert_eq!(host.stat(&dest), Some(FileStat::file(0, 990, 0o440)));
+        assert_eq!(
+            host.stat(&dest).unwrap(),
+            Some(FileStat::file(0, 990, 0o440))
+        );
         assert_eq!(
             host.installed()[&dest],
             InstalledFile {
@@ -1699,7 +1760,7 @@ mod tests {
             ]
         );
         host.remove(&dest);
-        assert_eq!((host.stat(&dest), host.read(&dest)), (None, None));
+        assert_eq!((host.stat(&dest).unwrap(), host.read(&dest)), (None, None));
     }
 
     #[test]
@@ -1723,14 +1784,18 @@ mod tests {
         host.with_mount("/", 1);
         host.with_mount("/srv/local_backup", 2);
 
-        assert!(host.stat(Path::new("/var/lib/tapectl")).unwrap().is_dir());
-        assert_eq!(host.stat(Path::new("/var/lib")), None);
+        assert!(host
+            .stat(Path::new("/var/lib/tapectl"))
+            .unwrap()
+            .unwrap()
+            .is_dir());
+        assert_eq!(host.stat(Path::new("/var/lib")).unwrap(), None);
         assert_eq!(
             host.read(Path::new("/etc/default/tapectl")).as_deref(),
             Some("TAPECTL_BACKUP_KEEP=14\n")
         );
         assert_eq!(
-            host.stat(Path::new("/etc/default/tapectl")),
+            host.stat(Path::new("/etc/default/tapectl")).unwrap(),
             Some(FileStat::file(0, 0, 0o644))
         );
         assert_eq!(host.read(Path::new("/etc/tapectl/config.toml")), None);
@@ -2022,5 +2087,45 @@ mod tests {
         assert!(body("root").contains("held_back"), "positive control");
         assert!(!body("root_look").contains("held_back"));
         assert!(!body("root_look").contains("dry_run"));
+    }
+
+    /// "Not there" and "not mine to see" are two answers: what an upgrade
+    /// left in a folder this account cannot enter is not absent.
+    #[test]
+    fn a_path_that_cannot_be_reached_is_never_said_to_be_absent() {
+        let mut host = fake();
+        host.with_stat("/etc/tapectl", FileStat::dir(990, 989, 0o2750));
+        host.with_file("/etc/tapectl/upgrade-pending", "2.6.0 2.7.0\n");
+        host.close_dir("/etc/tapectl");
+        let pending = Path::new("/etc/tapectl/upgrade-pending");
+        assert!(matches!(
+            host.stat(pending),
+            Err(HostError::CannotTell { path, .. }) if path == pending
+        ));
+        assert_eq!(host.read(pending), None);
+        assert!(host.stat(Path::new("/etc/tapectl")).unwrap().is_some());
+
+        if nix::unistd::geteuid().is_root() {
+            eprintln!("SKIPPED: root passes every permission check");
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let closed = tmp.path().join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        let chmod = |mode| {
+            std::fs::set_permissions(&closed, std::os::unix::fs::PermissionsExt::from_mode(mode))
+                .unwrap()
+        };
+        let host = SudoHost::new(host_places(), false, OsString::new(), Transcript::new());
+        chmod(0o000);
+        let below = host.stat(&closed.join("f"));
+        let itself = host.stat(&closed);
+        chmod(0o700);
+        assert!(
+            matches!(below, Err(HostError::CannotTell { .. })),
+            "{below:?}"
+        );
+        assert!(itself.unwrap().is_some());
+        assert_eq!(host.stat(&closed.join("f")).unwrap(), None);
     }
 }
