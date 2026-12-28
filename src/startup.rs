@@ -282,7 +282,14 @@ impl Startup {
     /// A config whose `[paths] state` placed the home is named too: the
     /// state folder holds no `config.toml`, so `--home <state>` alone would
     /// reach the catalog with every default in place of this config.
+    ///
+    /// This host's own archive, whichever rung chose it, is the service
+    /// user's: an operator, who reads the line, reaches it by the wrapper,
+    /// and cannot enter the state folder a `--home` would name.
     pub fn command_word(&self) -> String {
+        if self.on_system_config {
+            return "tapectl-op".to_string();
+        }
         let word = |path: &Path| {
             let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
             crate::unit::shell_word(&absolute.display().to_string())
@@ -334,7 +341,8 @@ impl Startup {
     }
 
     /// `text` with each `tapectl ` that follows one of `after` spelled as
-    /// [`Self::command_word`] spells it (`None`: the text's own start).
+    /// [`Self::command_word`] spells it (`None`: the text's own start). The
+    /// two an operator runs without the wrapper stay as they are.
     fn respell(&self, text: &str, after: &[Option<char>]) -> String {
         let word = self.command_word();
         if word == "tapectl" {
@@ -347,7 +355,11 @@ impl Startup {
             // followed it, so only the text's own start has nothing before.
             let prev = rest[..at].chars().next_back();
             out.push_str(&rest[..at]);
-            if after.contains(&prev) {
+            let operators_own = self.on_system_config
+                && ["tapectl setup --system", "tapectl rehearse"]
+                    .iter()
+                    .any(|own| rest[at..].starts_with(own));
+            if after.contains(&prev) && !operators_own {
                 out.push_str(&word);
             } else {
                 out.push_str("tapectl");
@@ -3815,8 +3827,18 @@ mod tests {
                 fx.state().display()
             )
         );
-        // Found again without a flag, like the pointer's home.
-        assert_eq!(r.command_word(), "tapectl");
+        // An operator reaches it by the wrapper, and so is told, however the
+        // command that prints named it: the wrapper itself gives `--config`.
+        let named = resolve_from_host(None, Some(&file), None, Some(&op), None, Some(&sys));
+        for by in [&r, &named.unwrap()] {
+            assert_eq!(by.command_word(), "tapectl-op");
+            assert_eq!(
+                by.commands_for_this_home(
+                    "tapectl audit\n  tapectl setup --system\n  tapectl rehearse --device D\n"
+                ),
+                "tapectl-op audit\n  tapectl setup --system\n  tapectl rehearse --device D\n"
+            );
+        }
 
         let m = not_initialized_message(&r);
         assert!(
