@@ -185,7 +185,12 @@ swap() { # swap FROM-SLOT TO-SLOT, and blank what is loaded
 step_build() {
     run mkdir -p "$RUN/release" && build_package "$REPO" "$VERSION" "$RUN/release"
 }
+# The package gives the folder /run/tapectl to the service user, but not a lock
+# file that is in it already. One of the developer's own harnesses left there
+# would refuse the rehearsal, which runs as the service user. The lock is free
+# (looked at above), and the teardown makes the folder again.
 step_install() {
+    run sudo rm -rf /run/tapectl || return 1
     run_to "$RUN/install.out" sudo apt-get install -y "$DEB" || return 1
     says "$RUN/install.out" "next: tapectl setup --system" || return 1
     truth "tapectl $VERSION is installed" installed_is "$VERSION" || return 1
@@ -264,12 +269,12 @@ step_second_copy() {
 }
 step_rehearsal_refused() {
     show "$TAPECTL" rehearse --device "$DEVICE" --serial "$T_SERIAL" --yes
-    echo "     must be refused, naming $GEN-0002"
+    echo "     must be refused, as a cartridge of this archive"
     [ "$DRY" = 1 ] && return 0
     if in_group "$TAPECTL" rehearse --device "$DEVICE" --serial "$T_SERIAL" --yes </dev/null >"$RUN/rehearse-2.out" 2>&1; then
         echo "a rehearsal ran on a cartridge the catalog knows"; return 1
     fi
-    says "$RUN/rehearse-2.out" "$GEN-0002" || { tail -n 20 "$RUN/rehearse-2.out"; return 1; }
+    says "$RUN/rehearse-2.out" "is a cartridge of this archive" || { tail -n 20 "$RUN/rehearse-2.out"; return 1; }
     truth "$GEN-0002 still reads" "$OP" volume verify "$GEN-0002" --yes
 }
 

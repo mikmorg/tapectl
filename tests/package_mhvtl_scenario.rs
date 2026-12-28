@@ -170,6 +170,8 @@ fn a_dry_run_prints_the_plan_and_touches_nothing() {
     // second script, which the first one runs.
     for part in [
         "[build]",
+        // Before the package: a lock file of the developer's would stay his.
+        "sudo rm -rf /run/tapectl",
         "sudo apt-get install -y",
         "[setup_stops_at_the_escrow_question]",
         "[setup_goes_on_to_the_end]",
@@ -210,6 +212,16 @@ fn every_tapectl_line_of_the_plan_is_one_this_build_takes() {
         if let Err(e) = tapectl::cli::try_parse_from(&argv) {
             panic!("tapectl {}: {e}", args.join(" "));
         }
+    }
+}
+
+/// The refusal the scenario looks for is the program's own words.
+#[test]
+fn the_refusal_of_a_known_cartridge_is_spelled_as_the_scenario_reads_it() {
+    let words = "is a cartridge of this archive";
+    for file in [PACKAGE, "src/rehearse.rs"] {
+        let text = std::fs::read_to_string(repo().join(file)).unwrap();
+        assert!(text.contains(words), "{file}");
     }
 }
 
