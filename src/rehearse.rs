@@ -137,10 +137,13 @@ pub enum RehearseError {
         config: PathBuf,
     },
 
-    /// The home is an older install's service home.
+    /// The host's archive is an older install's service home. Refused whatever
+    /// names this account's own: another catalog knows none of its cartridges.
     #[error(
-        "this home is the service home an older install set up, named by {}: `tapectl setup \
-         --system` moves this host to the packaged setup, and `tapectl rehearse` runs after it",
+        "this host's archive is the service home an older install set up, named by {}, and a \
+         cartridge is not checked against it before the host is moved: `tapectl setup --system` \
+         moves it to the packaged setup, and `tapectl rehearse` runs after that. Nothing was \
+         erased",
         pointer.display()
     )]
     OlderServiceHome {

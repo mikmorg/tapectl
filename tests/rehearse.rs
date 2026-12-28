@@ -441,6 +441,11 @@ fn a_second_signal_kills_a_suite_that_will_not_stop() {
 /// Run the real program in `world` as an account whose home is `<root>/me`;
 /// its exit status and what it said on stderr.
 fn tapectl(world: &World, args: &[&str]) -> (Option<i32>, String) {
+    tapectl_with(world, args, &[])
+}
+
+/// [`tapectl`] with the variables `env` as well.
+fn tapectl_with(world: &World, args: &[&str], env: &[(&str, &str)]) -> (Option<i32>, String) {
     std::fs::create_dir_all(world.at("me")).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_tapectl"))
         .args(args)
@@ -453,6 +458,7 @@ fn tapectl(world: &World, args: &[&str]) -> (Option<i32>, String) {
         .env("TAPECTL_SYSTEM_ROOT", world.0.path())
         .env("TAPECTL_SYSTEM_CONFIG", world.at("etc/tapectl/config.toml"))
         .env("TAPECTL_HOME_POINTER", world.at("etc/tapectl/home"))
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -511,6 +517,55 @@ fn a_home_of_ones_own_never_stands_for_the_system_archive() {
         "{said}"
     );
 
+    assert!(world.calls().is_empty(), "sudo was never run");
+}
+
+/// The same mistake on a host an older install set up, whose service home is
+/// named by the pointer alone: whatever names the archive of this account, the
+/// host's own cartridges are in another.
+#[test]
+fn a_home_of_ones_own_never_stands_for_an_older_service_home() {
+    if nix::unistd::geteuid().is_root() {
+        eprintln!("skipped: as root the command refuses first");
+        return;
+    }
+    let world = World::new();
+    let service_home = world.at("home").display().to_string();
+    std::fs::write(world.at("etc/tapectl/home"), format!("{service_home}\n")).unwrap();
+    let elsewhere = world.at("elsewhere").display().to_string();
+    std::fs::create_dir(&elsewhere).unwrap();
+    let config = format!("{elsewhere}/config.toml");
+    std::fs::write(&config, "").unwrap();
+
+    let refused = |how: &str, flags: &[&str], env: &[(&str, &str)]| {
+        let args: Vec<&str> = flags.iter().chain(&UNATTENDED).copied().collect();
+        let (status, said) = tapectl_with(&world, &args, env);
+        assert_eq!(status, Some(2), "{how}: {said}");
+        assert!(
+            said.contains("the service home an older install set up"),
+            "{how}: {said}"
+        );
+    };
+    refused("the pointer", &[], &[]);
+    refused("--home", &["--home", &elsewhere], &[]);
+    refused("--config", &["--config", &config], &[]);
+    refused("TAPECTL_HOME", &[], &[("TAPECTL_HOME", &elsewhere)]);
+    refused(
+        "a pointer switched off by hand",
+        &["--home", &elsewhere],
+        &[("TAPECTL_HOME_POINTER", "/nonexistent/home")],
+    );
+    std::fs::create_dir_all(world.at("me/.tapectl")).unwrap();
+    drop(tapectl::db::open(&world.at("me/.tapectl/tapectl.db")).unwrap());
+    refused("an own ~/.tapectl", &[], &[]);
+
+    // A pointer that cannot be told, its folder being closed, is refused too.
+    let closed = world.at("etc/tapectl");
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let (status, said) = tapectl(&world, &UNATTENDED);
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(status, Some(2), "{said}");
+    assert!(!said.contains("the rehearsal suite is not in"), "{said}");
     assert!(world.calls().is_empty(), "sudo was never run");
 }
 

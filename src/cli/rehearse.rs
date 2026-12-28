@@ -146,6 +146,18 @@ fn has_system_archive(startup: &Startup, host: &dyn Host) -> bool {
         || !matches!(host.stat(&host.places().config_file()), Ok(None))
 }
 
+/// The pointer to the service home an older install set up, when this host has
+/// one: that home's catalog is the one that knows the host's cartridges,
+/// whatever named this account's archive. A pointer that cannot be told counts.
+fn older_service_home(startup: &Startup, host: &dyn Host) -> Option<PathBuf> {
+    if let Some(pointer) = &startup.pointer_file {
+        return Some(pointer.clone());
+    }
+    // The standard place too, when TAPECTL_HOME_POINTER names another.
+    let pointer = host.places().old_pointer();
+    (!matches!(host.stat(&pointer), Ok(None))).then_some(pointer)
+}
+
 /// Refuse a home named on the command line or in the environment on a host
 /// that has a system archive: the cartridge is checked against that one.
 fn refuse_another_home(startup: &Startup, places: &SystemPlaces) -> Result<(), RehearseError> {
@@ -220,11 +232,8 @@ pub fn run(startup: &Startup, args: &RehearseArgs, globals: Globals) -> anyhow::
         }
         return Ok(operate(&mut host, &request, &mut answers, &transcript)?);
     }
-    if let HomeSource::Pointer(pointer) = &startup.source {
-        return Err(RehearseError::OlderServiceHome {
-            pointer: pointer.clone(),
-        }
-        .into());
+    if let Some(pointer) = older_service_home(startup, &host) {
+        return Err(RehearseError::OlderServiceHome { pointer }.into());
     }
     startup.require_layout()?;
     let home = std::env::var_os("HOME")
