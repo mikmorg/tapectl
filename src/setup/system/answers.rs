@@ -2797,6 +2797,39 @@ name = "file-rack"
         assert_eq!(r.operator_sudo, None);
     }
 
+    /// Setup makes a folder's last part only (plan 5.2 step 3), so a folder
+    /// whose parent is neither a mount point nor the package's has to be
+    /// prepared by hand, and the file says how.
+    #[test]
+    fn home2s_file_says_how_to_make_each_parent_setup_will_not() {
+        let text = include_str!("../../../contrib/hosts/home2.toml");
+        let (_, r) = host_file("home2.toml");
+        let mut by_hand = BTreeSet::new();
+        for answer in [
+            &r.state,
+            &r.logs,
+            &r.staging,
+            &r.backup_dir,
+            &r.rehearse_work,
+        ] {
+            let parent = answer.value.as_path().parent().unwrap();
+            if !r.requires_mounts.iter().any(|m| m.as_path() == parent) {
+                by_hand.insert(parent.to_str().unwrap().to_string());
+            }
+        }
+        assert_eq!(
+            by_hand.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["/srv/acache/tapectl"]
+        );
+        for parent in by_hand {
+            assert!(
+                text.lines()
+                    .any(|l| l.contains("sudo install -d") && l.ends_with(&format!(" {parent}"))),
+                "{parent}"
+            );
+        }
+    }
+
     #[test]
     fn the_dev_vms_answers_parse_and_name_its_rehearsal() {
         let (answers, r) = host_file("vm-desk1-mhvtl.toml");

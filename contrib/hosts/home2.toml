@@ -57,6 +57,11 @@ requires-mount = ["/srv/archive_meta", "/srv/acache", "/srv/local_backup"]
 # (ADR-0012 item 198). /srv/acache is root:root 0710: the service user reaches
 # its folder through a u:tapectl:x ACL, which step 3 offers when it is missing
 # (item 199).
+#
+# /srv/acache/tapectl, the one folder tapectl has on this disk, must be there
+# first: setup makes a folder's last part only, and refuses one whose parent is
+# missing as an unmounted filesystem. With /srv/acache mounted, once, by hand:
+#   sudo install -d -m 0755 -o root -g root /srv/acache/tapectl
 staging = "/srv/acache/tapectl/staging"
 
 # No /scratch on this host: the rehearsal's throwaway homes go beside staging.
