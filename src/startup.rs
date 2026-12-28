@@ -587,6 +587,16 @@ fn place(single: TapectlPaths, system: bool) -> Placed {
     };
     let layout = match PathsConfig::peek(&single.config_file) {
         Ok(Some(layout)) => layout,
+        // The rung is there because something is at the path. A link to a
+        // file that is not (one on an unmounted filesystem, say) is no
+        // config, and "beside it" would be the guess this never makes.
+        Ok(None) if system && !single.config_file.exists() => {
+            let fault = LayoutRefusal::ConfigUnreadable {
+                config_file: single.config_file.clone(),
+                why: "it is a link to a file that is not there".to_string(),
+            };
+            return unplaced(single, Some(fault));
+        }
         Ok(None) => return unplaced(single, None),
         Err(LayoutRefusal::ConfigUnreadable { .. }) if !system => return unplaced(single, None),
         Err(fault) => return unplaced(single, Some(fault)),
@@ -3076,6 +3086,39 @@ mod tests {
             }
         }
         assert_eq!(seen, (1, 6));
+    }
+
+    /// A system config that is a link to nothing is there, and cannot say
+    /// where the archive is: a fault, never the single folder beside the
+    /// link. Positive control: the same link once its target is there.
+    #[test]
+    fn a_system_config_that_links_to_nothing_is_a_fault() {
+        let fx = System::new();
+        let op = fx.op();
+        let target = fx.path("not-mounted.toml");
+        std::os::unix::fs::symlink(&target, fx.config()).unwrap();
+        let sys = SystemConfigFile {
+            path: fx.config(),
+            euid: fx.operator(),
+        };
+        let resolve = || resolve_from_host(None, None, None, Some(&op), None, Some(&sys)).unwrap();
+        let r = resolve();
+        assert_eq!(r.source, HomeSource::SystemConfig(fx.config()));
+        assert!(
+            matches!(
+                &r.layout_fault,
+                Some(LayoutRefusal::ConfigUnreadable { config_file, .. })
+                    if config_file == &fx.config()
+            ),
+            "{:?}",
+            r.layout_fault
+        );
+        assert!(r.require_layout().is_err());
+
+        std::fs::write(&target, fx.split()).unwrap();
+        let r = resolve();
+        assert_eq!(r.layout_fault, None);
+        assert_eq!(r.paths.home, fx.state());
     }
 
     /// Plan 3.3: a `[paths] state` folder that is missing is "is its
