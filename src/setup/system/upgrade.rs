@@ -304,7 +304,8 @@ fn spelled((x, y, z): Version) -> String {
 struct Mark {
     from: Option<Version>,
     to: Option<Version>,
-    /// When it was written, in seconds since 1970.
+    /// When the first upgrade of those not finished since `from` was
+    /// installed, in seconds since 1970.
     at: Option<i64>,
 }
 
@@ -1012,8 +1013,10 @@ impl Finish<'_> {
         if let (None, CatalogState::Older { schema, .. }) =
             (self.record.schema_before, &cx.state.catalog)
         {
-            // Kept before the open that changes it.
-            self.record.schema_before = Some(*schema);
+            // Kept before the open that changes it. An upgrade that was not
+            // finished may have changed it once already.
+            let earlier = schema_before(&self.mark, &self.record, &cx.state);
+            self.record.schema_before = Some(earlier.map_or(*schema, |e| e.min(*schema)));
         }
         self.done(NOTES, cx)
     }
@@ -1145,7 +1148,7 @@ impl Finish<'_> {
             .collect();
         if !earlier.is_empty() {
             cx.say(&format!(
-                "  copies from before earlier upgrades, which setup never deletes: {}",
+                "  other copies of the catalog, which setup never deletes: {}",
                 earlier.join(", ")
             ));
         }
@@ -1833,7 +1836,7 @@ mod tests {
             "    set a key\n",
             "2.6.0: its notes have no part about upgrading",
             "The copy from before, at schema 38: /var/lib/tapectl/tapectl.db.before-schema-38",
-            "earlier upgrades, which setup never deletes: \
+            "other copies of the catalog, which setup never deletes: \
              /var/lib/tapectl/tapectl.db.before-schema-31",
             "    1 violation\n",
             "a copy was written into /var/backups/tapectl",
@@ -2149,6 +2152,45 @@ mod tests {
             .bench
             .said()
             .contains("tapectl-op db import /var/lib/tapectl/tapectl.db.before-schema-38"));
+    }
+
+    /// An upgrade that was not finished changed the schema to 39, and this
+    /// one changes it again: the way back is to the version of before both.
+    #[test]
+    fn a_schema_changed_twice_since_the_mark_goes_back_to_the_first() {
+        let copies = |schemas: &[i64]| {
+            schemas
+                .iter()
+                .map(|schema| SchemaCopy {
+                    schema: *schema,
+                    written_at: JUST_NOW,
+                })
+                .collect()
+        };
+        let mut up = Upgrade::new();
+        up.bench.state = ArchiveState {
+            schema_copies: copies(&[38]),
+            ..found(CatalogState::Older {
+                schema: 39,
+                latest: 40,
+            })
+        };
+        let after = ArchiveState {
+            schema_copies: copies(&[38, 39]),
+            ..found(CatalogState::Current { schema: 40 })
+        };
+        up.bench.host = Upgrade::host_answering(&up, &after);
+        assert!(up.finish().unwrap());
+        assert_eq!(up.record().schema_before, Some(38));
+        let said = up.bench.said();
+        assert!(
+            said.contains(
+                "    tapectl-op db import /var/lib/tapectl/tapectl.db.before-schema-38\n"
+            ),
+            "{said}"
+        );
+        let keep = format!("{SERVICE} {}", KEEP.join(" "));
+        assert!(up.lines().contains(&keep), "the older copy is kept too");
     }
 
     /// A copy that is not there is not named as the way back.
