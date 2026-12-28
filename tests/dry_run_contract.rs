@@ -283,6 +283,24 @@ const TABLE: &[(&[&str], Verdict)] = &[
     // ADR-0012 item 227: each step says what it would do and the whole
     // tree is unchanged, proven in `tests/setup.rs` (a_dry_run_writes_nothing).
     (&["setup"], Verdict::Honours),
+    // 2.6.0: the hidden half of `setup --system`, whose dry run runs none of
+    // its changing actions. `probe-tar` makes and removes a temporary file.
+    (
+        &["setup-service", "escrow-mark"],
+        Verdict::Refuses {
+            probe_args: &["set"],
+        },
+    ),
+    (
+        &["setup-service", "log"],
+        Verdict::Refuses { probe_args: &[] },
+    ),
+    (&["setup-service", "probe-device"], Verdict::ReadOnly),
+    (&["setup-service", "probe-dir"], Verdict::ReadOnly),
+    (&["setup-service", "probe-kit"], Verdict::ReadOnly),
+    (&["setup-service", "probe-tar"], Verdict::ReadOnly),
+    (&["setup-service", "sessions"], Verdict::ReadOnly),
+    (&["setup-service", "state"], Verdict::ReadOnly),
     (
         &["snapshot", "create"],
         Verdict::Refuses {
