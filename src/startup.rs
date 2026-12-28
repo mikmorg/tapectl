@@ -1053,7 +1053,7 @@ fn archive_remains(paths: &TapectlPaths) -> Option<(String, bool)> {
 
 /// Whether the keys folder holds anything; one this account may not list
 /// counts as one that does.
-fn holds_keys(paths: &TapectlPaths) -> bool {
+pub(crate) fn holds_keys(paths: &TapectlPaths) -> bool {
     match std::fs::read_dir(&paths.keys_dir) {
         Ok(mut entries) => entries.next().is_some(),
         Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,

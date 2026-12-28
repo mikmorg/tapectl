@@ -15,7 +15,8 @@
 //!   reported by its schema version ([`CatalogState::Older`]).
 //! - **It always answers.** A host with no config, no catalog or a broken
 //!   one is a document that says so, never an error.
-//! - **It holds no secret.** Of a key it says only whether there is one.
+//! - **It holds no secret.** Of a key it says only whether there is one, and
+//!   of the escrow key its public half.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -80,6 +81,10 @@ pub struct ArchiveState {
     pub state_dir_exists: bool,
     /// The catalog's file: absent, unreadable, or its schema.
     pub catalog: CatalogState,
+    /// Whether the keys folder holds anything while [`ArchiveState::catalog`]
+    /// is absent: an archive whose catalog is lost, not a new one, by the rule
+    /// `init` refuses by ([`crate::startup::refuse_a_lost_catalog`]).
+    pub keys_without_catalog: bool,
     /// What the catalog holds; `None` when there is none to read (absent,
     /// unreadable, or newer than this program).
     pub archive: Option<CatalogFacts>,
@@ -242,6 +247,9 @@ pub struct CatalogFacts {
     pub operator: Option<String>,
     /// Whether an escrow key is registered.
     pub escrow_key: bool,
+    /// Its public key; `None` when there is none, and from a program that
+    /// does not report it.
+    pub escrow_public_key: Option<String>,
     /// The places cartridges are kept, by name.
     pub locations: Vec<LocationFacts>,
     /// The tenants that are not deleted, the operator's included, by name.
@@ -368,6 +376,7 @@ pub struct Surroundings {
 pub fn collect(paths: &TapectlPaths, around: &Surroundings) -> ArchiveState {
     let (catalog, archive) = read_catalog(&paths.db_file);
     ArchiveState {
+        keys_without_catalog: catalog == CatalogState::Absent && crate::startup::holds_keys(paths),
         program_version: around.version.clone(),
         config: read_config(&paths.config_file),
         paths: read_paths_table(&paths.config_file),
@@ -553,6 +562,7 @@ fn catalog_facts(conn: &Connection) -> crate::error::Result<CatalogFacts> {
     Ok(CatalogFacts {
         operator: queries::get_operator_tenant(conn)?.map(|tenant| tenant.name),
         escrow_key: queries::escrow_key_exists(conn)?,
+        escrow_public_key: queries::escrow_public_key(conn)?,
         locations,
         tenants,
         volumes: volumes.unsigned_abs(),
@@ -719,6 +729,22 @@ mod tests {
         assert_eq!(state.paths, None, "one folder, no [paths] table");
     }
 
+    /// The rule is `init`'s: any file in `keys/`, and one that may not be
+    /// listed.
+    #[test]
+    fn keys_with_no_catalog_are_a_lost_catalog() {
+        let world = World::new();
+        world.init();
+        let paths = world.paths();
+        std::fs::remove_file(&paths.db_file).unwrap();
+        std::fs::create_dir_all(&paths.keys_dir).unwrap();
+        assert!(!world.collect().keys_without_catalog, "an empty keys/");
+        std::fs::write(paths.keys_dir.join("op-primary.age.key"), "").unwrap();
+        let state = world.collect();
+        assert_eq!(state.catalog, CatalogState::Absent);
+        assert!(state.keys_without_catalog);
+    }
+
     #[test]
     fn a_home_in_use_names_its_tenants_places_drives_and_collections() {
         let world = World::new();
@@ -761,6 +787,8 @@ tenant = "family"
         let archive = state.archive.as_ref().unwrap();
         assert_eq!(archive.operator.as_deref(), Some("mikmorg"));
         assert!(archive.escrow_key);
+        assert_eq!(archive.escrow_public_key.as_deref(), Some("age1pq1x"));
+        assert!(!state.keys_without_catalog, "it has its catalog");
         assert_eq!(archive.tenants, ["family", "mikmorg"]);
         let places: Vec<(&str, &str)> = archive
             .locations
