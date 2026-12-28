@@ -7,21 +7,28 @@ use std::collections::VecDeque;
 use super::*;
 use crate::setup::system::host::{Account, FakeHost, FileStat, Output};
 
-/// Put the script `text` at `path`, 0755. A child process writes it: a file
-/// this process has open for writing while another test starts a program
-/// cannot be run ("Text file busy"). `tests/common/stub.rs` does the same for
-/// the suites; the source scans follow no `mod` out of `src/`.
-fn executable(path: &Path, text: &str) {
-    let mut child = Command::new("/bin/sh")
-        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
-        .arg(path)
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(text.as_bytes()).unwrap();
-    drop(stdin);
-    assert!(child.wait().unwrap().success());
+use stub::executable;
+
+#[cfg(test)]
+mod stub {
+    use super::*;
+
+    /// Put the script `text` at `path`, 0755. A child process writes it: a file
+    /// this process has open for writing while another test starts a program
+    /// cannot be run ("Text file busy"). `tests/common/stub.rs` does the same for
+    /// the suites; the source scans follow no `mod` out of `src/`.
+    pub(super) fn executable(path: &Path, text: &str) {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(text.as_bytes()).unwrap();
+        drop(stdin);
+        assert!(child.wait().unwrap().success());
+    }
 }
 
 const SERIAL: &str = "TESTSERIAL1";
