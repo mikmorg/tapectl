@@ -212,23 +212,28 @@ fn the_system_setup_never_repeats_a_secret() {
     let answers = host.p("answers.toml");
     std::fs::write(&answers, format!("adopt-keys-from = {secret:?}\n")).unwrap();
     let answers = answers.to_str().unwrap();
-    for flags in [
-        ["--escrow-public-key", secret],
-        ["--adopt-keys-from", secret],
-        ["--answers", secret],
-        ["--answers", answers],
-        ["--through", secret],
-        ["--state", secret],
-    ] {
+    // Every flag that takes a value, as clap has them, and the file.
+    let cli = <tapectl::cli::Cli as clap::CommandFactory>::command();
+    let mut flags: Vec<(String, &str)> = cli
+        .find_subcommand("setup")
+        .unwrap()
+        .get_arguments()
+        .filter(|arg| arg.get_action().takes_values())
+        .map(|arg| (format!("--{}", arg.get_long().unwrap()), secret))
+        .collect();
+    assert!(flags.len() > 25, "{flags:?}");
+    flags.push(("--answers".to_string(), answers));
+    let body = secret.rsplit("PQ-1").next().unwrap().to_ascii_uppercase();
+    for (flag, value) in &flags {
         for mode in ["--dry-run", "--yes"] {
-            let refused = host.run(&[&["setup", "--system", mode][..], &flags].concat());
+            let refused = host.run(&["setup", "--system", mode, flag, value]);
             let (printed, said) = out(&refused);
-            assert_eq!(refused.status.code(), Some(2), "{}: {said}", flags[0]);
             let all = format!("{printed}{said}").to_ascii_uppercase();
-            let body = secret.rsplit("PQ-1").next().unwrap().to_ascii_uppercase();
-            assert!(!all.contains(&body), "{} repeats it", flags[0]);
+            assert!(!all.contains(&body), "{flag} {mode} repeats it");
+            assert_eq!(refused.status.code(), Some(2), "{flag} {mode}: {said}");
         }
     }
+    assert!(!host.p("sudo-was-called").exists());
 }
 
 /// Run as anyone but the owner of `/etc/tapectl`, or on a host without the

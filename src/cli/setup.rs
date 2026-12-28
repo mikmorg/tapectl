@@ -139,6 +139,10 @@ pub struct SetupArgs {
 
 /// The flags of `setup --system` alone. Each is refused by name without
 /// `--system` ([`SetupFlagError::NeedsSystem`]).
+///
+/// All are text here, the numbers too: clap repeats a value it refuses, and a
+/// secret key pasted at the wrong flag must be in no output (the guarantees
+/// ledger's G5).
 #[derive(Args, Debug, Clone, Default)]
 #[command(next_help_heading = "With --system")]
 pub struct SystemOnlyArgs {
@@ -197,12 +201,12 @@ pub struct SystemOnlyArgs {
     pub post_warning_bytes: Option<String>,
 
     /// How many units are staged at once ([staging] jobs)
-    #[arg(long, value_name = "N", allow_negative_numbers = true)]
-    pub staging_jobs: Option<i64>,
+    #[arg(long, value_name = "N", allow_hyphen_values = true)]
+    pub staging_jobs: Option<String>,
 
     /// Days after which a tape is due a verify
-    #[arg(long, value_name = "N", allow_negative_numbers = true)]
-    pub verify_interval_days: Option<i64>,
+    #[arg(long, value_name = "N", allow_hyphen_values = true)]
+    pub verify_interval_days: Option<String>,
 
     /// A program that must not run beside a tape write; repeat for more
     #[arg(long, value_name = "NAME")]
@@ -228,8 +232,8 @@ pub struct SystemOnlyArgs {
     pub rehearse_work: Option<String>,
 
     /// How many daily catalog copies are kept (default: 14)
-    #[arg(long, value_name = "N", allow_negative_numbers = true)]
-    pub backup_keep: Option<i64>,
+    #[arg(long, value_name = "N", allow_hyphen_values = true)]
+    pub backup_keep: Option<String>,
 
     /// Make the archive with no escrow key
     ///
@@ -255,6 +259,14 @@ pub enum SetupFlagError {
          --system, or leave {flag} out"
     )]
     NeedsSystem {
+        /// The flag, as typed.
+        flag: &'static str,
+    },
+
+    /// A flag that takes a number was given something else. What was given
+    /// is not repeated: it may be a secret pasted at the wrong flag.
+    #[error("{flag} takes a whole number, such as 14")]
+    NotANumber {
         /// The flag, as typed.
         flag: &'static str,
     },
@@ -325,7 +337,7 @@ impl SetupArgs {
     /// single-user setup has a meaning there and is carried over. Both
     /// structs are taken apart field by field, so a new flag of either has to
     /// be put here to compile.
-    pub fn system_flags(&self) -> SystemFlags {
+    pub fn system_flags(&self) -> std::result::Result<SystemFlags, SetupFlagError> {
         let SetupArgs {
             system: _,
             staging,
@@ -364,7 +376,13 @@ impl SetupArgs {
             no_escrow,
             through,
         } = system_only;
-        SystemFlags {
+        let number = |flag: &'static str, given: Option<String>| {
+            given
+                .map(|text| text.trim().parse::<i64>())
+                .transpose()
+                .map_err(|_| SetupFlagError::NotANumber { flag })
+        };
+        Ok(SystemFlags {
             answers,
             operator_login,
             state,
@@ -378,14 +396,14 @@ impl SetupArgs {
             tape_nice,
             tape_ionice,
             post_warning_bytes,
-            staging_jobs,
-            verify_interval_days,
+            staging_jobs: number("--staging-jobs", staging_jobs)?,
+            verify_interval_days: number("--verify-interval-days", verify_interval_days)?,
             contender_process,
             tar,
             kit_out,
             rehearse_serial,
             rehearse_work,
-            backup_keep,
+            backup_keep: number("--backup-keep", backup_keep)?,
             no_escrow,
             through,
             staging,
@@ -400,7 +418,7 @@ impl SetupArgs {
             tenant,
             backup_dir,
             no_timers,
-        }
+        })
     }
 
     /// Refuse a flag of the other mode, and `--json` under `--system`.
@@ -469,7 +487,7 @@ pub fn run_system(args: &SetupArgs, named: &HomeSource, globals: Globals) -> any
         .map(|word| word.to_string_lossy().into_owned())
         .collect();
     system::run(
-        &args.system_flags(),
+        &args.system_flags()?,
         Invocation {
             arguments: &arguments,
             cwd: &std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
@@ -685,12 +703,12 @@ mod tests {
     /// single-user setup too, leaves its own mark on the answers.
     #[test]
     fn every_flag_reaches_the_system_answers() {
-        let none = parse(&["--system"]).unwrap().system_flags();
+        let none = parse(&["--system"]).unwrap().system_flags().unwrap();
         assert_eq!(none, SystemFlags::default());
         let mut seen: Vec<SystemFlags> = vec![none];
         for (flag, value) in every_flag() {
             let word = words(&flag, value);
-            let flags = parse(&["--system", &word]).unwrap().system_flags();
+            let flags = parse(&["--system", &word]).unwrap().system_flags().unwrap();
             assert!(!seen.contains(&flags), "{word} is lost, or is another's");
             seen.push(flags);
         }
@@ -718,7 +736,8 @@ mod tests {
             "-1",
         ])
         .unwrap()
-        .system_flags();
+        .system_flags()
+        .unwrap();
         assert_eq!(flags.tape_nice.as_deref(), Some("-10"));
         assert_eq!(flags.tape_ionice.as_deref(), Some("-c2 -n0"));
         assert_eq!(flags.contender_process, ["dd", "mbuffer"]);
@@ -727,9 +746,24 @@ mod tests {
         assert_eq!(flags.staging_jobs, Some(-1), "the answers refuse it");
         let never = parse(&["--system", "--tape-nice", "", "--operator-sudo"])
             .unwrap()
-            .system_flags();
+            .system_flags()
+            .unwrap();
         assert_eq!(never.tape_nice.as_deref(), Some(""));
         assert_eq!(never.operator_sudo, Some(true));
+    }
+
+    #[test]
+    fn a_number_that_is_none_is_refused_and_not_repeated() {
+        for flag in ["--staging-jobs", "--verify-interval-days", "--backup-keep"] {
+            for given in ["AGE-SECRET-KEY-1ABC", "many", "", "1.5"] {
+                let refused = parse(&["--system", &format!("{flag}={given}")])
+                    .unwrap()
+                    .system_flags()
+                    .unwrap_err();
+                assert_eq!(refused, SetupFlagError::NotANumber { flag });
+                assert!(!refused.to_string().contains("SECRET"));
+            }
+        }
     }
 
     #[test]

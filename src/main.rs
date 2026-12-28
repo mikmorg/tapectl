@@ -422,7 +422,8 @@ fn run(
         let cfg = if paths.config_file.exists() {
             Some(
                 Config::load_tolerating_backend_ambiguity(&paths.config_file)
-                    .context("failed to load config")?,
+                    .context("failed to load config")?
+                    .for_archive(&paths),
             )
         } else {
             None
