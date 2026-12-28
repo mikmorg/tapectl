@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 
 use super::super::places::SERVICE_USER;
 use super::super::service::DeviceProbe;
-use super::super::state::{DriveFacts, NotTheDocument};
+use super::super::state::{CatalogState, DriveFacts, NotTheDocument};
 use super::super::values::{ArgumentPath, CheckedPath, Generation, Size, Word};
 use super::super::{ServiceSide, SetupError};
 use super::{Cx, Step, StepError, StepState};
@@ -111,8 +111,14 @@ pub enum DriveRefusal {
     /// The drive has another `post_warning_bytes` (ADR-0012 item 200).
     #[error(
         "the drive {drive} has post_warning_bytes = {has}, and {asked} was given: setup never \
-         replaces it. Give {has} to keep it (`--post-warning-bytes {has}`), or, for the new one, \
-         `tapectl-op config set 'backends.lto[{drive}].post_warning_bytes' {asked}`"
+         replaces it. Give {has} to keep it (`--post-warning-bytes {has}`){} \
+         `tapectl-op config set 'backends.lto[{drive}].post_warning_bytes' {asked}`",
+        if *archive {
+            ", or, for the new one,"
+        } else {
+            " and go on: there is no archive yet, and the command that changes it needs one. Once \
+             setup is done, before a tape is written:"
+        }
     )]
     RoomIsSet {
         /// The drive's name.
@@ -121,6 +127,19 @@ pub enum DriveRefusal {
         has: String,
         /// What was given.
         asked: String,
+        /// Whether the host has an archive: `config set` needs one.
+        archive: bool,
+    },
+
+    /// The node that was named rewinds the tape, and the drive's other one
+    /// is not listed.
+    #[error(
+        "{device} rewinds the tape each time it is closed, so tapectl does not use it: name the \
+         same drive's node of /dev/tape/by-id that ends in -nst with --device"
+    )]
+    Rewinds {
+        /// The node.
+        device: String,
     },
 }
 
@@ -168,7 +187,46 @@ fn same_node(a: &str, b: &str) -> bool {
     crate::config::device_matches(a, b)
 }
 
+/// The st driver's number when `node` is one of a drive's nodes that rewind
+/// at each close: `/dev/st0`, and `st0l`, `st0m`, `st0a` beside it.
+fn rewinding_number(node: &Path) -> Option<u32> {
+    let name = node.file_name()?.to_str()?.strip_prefix("st")?;
+    name.strip_suffix(['l', 'm', 'a'])
+        .unwrap_or(name)
+        .parse()
+        .ok()
+}
+
+/// When the drive was named by a node that rewinds, take its other one.
+fn leave_the_rewinding_node(cx: &mut Cx) -> Result<(), StepError> {
+    let Some(named) = cx.answers.device.as_ref().map(|d| d.value.clone()) else {
+        return Ok(());
+    };
+    let Some((node, number)) = std::fs::canonicalize(named.as_path())
+        .ok()
+        .and_then(|node| rewinding_number(&node).map(|number| (node, number)))
+    else {
+        return Ok(());
+    };
+    let other = node.with_file_name(format!("nst{number}"));
+    let link = list_drives(&cx.facts.by_id_dir)
+        .into_iter()
+        .find(|d| d.node.as_ref() == Some(&other));
+    let Some(link) = link else {
+        return Err(StepError::refused(DriveRefusal::Rewinds {
+            device: named.to_string(),
+        }));
+    };
+    let device = node_of(&link)?;
+    cx.say(&format!(
+        "  note: {named} rewinds the tape each time it is closed; the same drive is taken by its \
+         other node, {device}."
+    ));
+    known_as(cx, device.as_str())
+}
+
 fn which(cx: &mut Cx) -> Result<Which, StepError> {
+    leave_the_rewinding_node(cx)?;
     let configured = cx
         .state
         .config
@@ -350,6 +408,7 @@ fn room_to_set(cx: &Cx, drive: &DriveFacts) -> Result<Option<Size>, StepError> {
             drive: drive.name.clone(),
             has: has.clone(),
             asked: asked.to_string(),
+            archive: cx.state.catalog != CatalogState::Absent,
         })),
     }
 }
@@ -432,8 +491,13 @@ fn others(cx: &Cx, names: &[String]) -> Result<String, StepError> {
         }
         return Ok(format!("config has the drives {has}"));
     };
+    let later = if cx.state.catalog == CatalogState::Absent {
+        "once setup is done, "
+    } else {
+        ""
+    };
     Ok(format!(
-        "config has {has}, and not {}, which is left out: `tapectl-op drive add --name NAME \
+        "config has {has}, and not {}, which is left out: {later}`tapectl-op drive add --name NAME \
          --device-tape {}` adds it beside",
         device.value, device.value
     ))
@@ -1005,19 +1069,27 @@ mod tests {
 
     #[test]
     fn another_room_is_refused_naming_both() {
-        let mut world = World::configured(Some("99008M"), DeviceProbe::Usable);
-        world.flags.post_warning_bytes = Some("90G".into());
-        let refusal = world.refused();
-        assert_eq!(
-            refusal,
-            DriveRefusal::RoomIsSet {
-                drive: "lto6".into(),
-                has: "99008M".into(),
-                asked: "90G".into()
+        for archive in [true, false] {
+            let mut world = World::configured(Some("99008M"), DeviceProbe::Usable);
+            world.flags.post_warning_bytes = Some("90G".into());
+            if archive {
+                world.state.catalog = CatalogState::Current { schema: 3 };
             }
-        );
-        let said = refusal.to_string();
-        assert!(said.contains("99008M") && said.contains("90G"), "{said}");
+            let refusal = world.refused();
+            assert_eq!(
+                refusal,
+                DriveRefusal::RoomIsSet {
+                    drive: "lto6".into(),
+                    has: "99008M".into(),
+                    asked: "90G".into(),
+                    archive,
+                }
+            );
+            let said = refusal.to_string();
+            assert!(said.contains("99008M") && said.contains("90G"), "{said}");
+            // `config set` refuses to run before `init` has.
+            assert_eq!(said.contains("Once setup is done"), !archive, "{said}");
+        }
         // More than one drive: whose is it?
         let mut world = World::configured(None, DeviceProbe::Usable);
         world.has(&[("a", "/dev/a", None), ("b", "/dev/b", None)]);
@@ -1211,5 +1283,50 @@ mod tests {
         world.run().unwrap();
         assert_eq!(world.changes(), Vec::<String>::new());
         assert!(world.says("--device-tape /dev/tape/by-id/scsi-OTHER-nst"));
+        assert!(world.says("once setup is done, `tapectl-op drive add"));
+    }
+
+    #[test]
+    fn a_node_that_rewinds_is_taken_by_the_drives_other_one() {
+        // No host has a drive of this number for sysfs to know.
+        let links = [("scsi-HU-nst", "nst987"), ("scsi-HU", "st987")];
+        for named in ["by-id/scsi-HU", "st987"] {
+            let world = || {
+                let mut world = World::new(&links);
+                let path = world.tmp.path().join(named);
+                world.flags.device = Some(path.to_str().unwrap().into());
+                world.flags.generation = Some("LTO-6".into());
+                world.mode = Mode::Yes;
+                world
+            };
+            let mut fresh = world();
+            let node = fresh.by_id("scsi-HU-nst");
+            fresh.probes(&node, &[DeviceProbe::Usable]);
+            fresh.adds(&node, None);
+            fresh.run().unwrap();
+            assert_eq!(fresh.changes(), [fresh.add_line("")], "{named}");
+            assert_eq!(fresh.said.text().matches("rewinds the tape").count(), 1);
+            // Config has it: it is that drive, not one beside it.
+            let mut again = world();
+            let node = again.by_id("scsi-HU-nst");
+            again.probes(&node, &[DeviceProbe::Usable]);
+            again.has(&[("lto6", &node, None)]);
+            again.run().unwrap();
+            assert!(again.says("already done: config has the drive lto6 ("));
+        }
+        // The other node is not listed.
+        let mut world = World::new(&[("scsi-HU", "st987")]);
+        let device = world.by_id("scsi-HU");
+        world.flags.device = Some(device.clone());
+        assert_eq!(world.refused(), DriveRefusal::Rewinds { device });
+        for (node, number) in [
+            ("/dev/st0", Some(0)),
+            ("/dev/st12a", Some(12)),
+            ("/dev/nst0", None),
+            ("/dev/st", None),
+            ("/dev/stderr", None),
+        ] {
+            assert_eq!(rewinding_number(Path::new(node)), number, "{node}");
+        }
     }
 }
