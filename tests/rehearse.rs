@@ -424,3 +424,107 @@ fn a_second_signal_kills_a_suite_that_will_not_stop() {
     assert!(is_gone(group));
     assert!(!world.at("home/rehearsals").exists());
 }
+
+// ── Which archive a cartridge is checked against ─────────────────────────
+
+/// Run the real program in `world` as an account whose home is `<root>/me`;
+/// its exit status and what it said on stderr.
+fn tapectl(world: &World, args: &[&str]) -> (Option<i32>, String) {
+    std::fs::create_dir_all(world.at("me")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_tapectl"))
+        .args(args)
+        .env_clear()
+        .env("HOME", world.at("me"))
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", world.at("tools").display()),
+        )
+        .env("TAPECTL_SYSTEM_ROOT", world.0.path())
+        .env("TAPECTL_SYSTEM_CONFIG", world.at("etc/tapectl/config.toml"))
+        .env("TAPECTL_HOME_POINTER", world.at("etc/tapectl/home"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+const UNATTENDED: [&str; 6] = ["rehearse", "--yes", "--device", DEVICE, "--serial", SERIAL];
+
+/// The one mistake that would erase a production tape: an account with an
+/// archive of its own, on a host with the system one, checked against its own
+/// catalog, which knows none of the host's cartridges.
+#[test]
+fn a_home_of_ones_own_never_stands_for_the_system_archive() {
+    if nix::unistd::geteuid().is_root() {
+        eprintln!("skipped: as root the command refuses first");
+        return;
+    }
+    let world = World::new();
+    std::fs::write(world.at("etc/tapectl/config.toml"), "").unwrap();
+    std::fs::create_dir_all(world.at("me/.tapectl")).unwrap();
+    drop(tapectl::db::open(&world.at("me/.tapectl/tapectl.db")).unwrap());
+
+    // The service user's side is asked for, and this host has none.
+    let (status, said) = tapectl(&world, &UNATTENDED);
+    assert_eq!(status, Some(2), "{said}");
+    assert!(
+        said.contains("run `tapectl setup --system` first"),
+        "{said}"
+    );
+
+    // Naming one's own is refused.
+    let own = world.at("me/.tapectl").display().to_string();
+    let mut named = vec!["--home", own.as_str()];
+    named.extend(UNATTENDED);
+    let (status, said) = tapectl(&world, &named);
+    assert_eq!(status, Some(2), "{said}");
+    assert!(said.contains("--home names another"), "{said}");
+
+    // A config folder this account may not look into is a system archive.
+    let closed = world.at("etc/tapectl");
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let (status, said) = tapectl(&world, &UNATTENDED);
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(status, Some(2), "{said}");
+    assert!(
+        said.contains("run `tapectl setup --system` first"),
+        "{said}"
+    );
+
+    assert!(world.calls().is_empty(), "sudo was never run");
+}
+
+#[test]
+fn what_the_command_line_lacks_is_refused_by_name() {
+    if nix::unistd::geteuid().is_root() {
+        eprintln!("skipped: as root the command refuses first");
+        return;
+    }
+    let world = World::new();
+    for (args, says) in [
+        (
+            &["rehearse", "--yes", "--device", DEVICE][..],
+            "pass --serial SERIAL",
+        ),
+        (&["rehearse", "--device", DEVICE], "not a terminal"),
+        (
+            &["--json", "rehearse", "--dry-run", "--device", DEVICE],
+            "no --json form",
+        ),
+        (
+            &["rehearse", "--yes", "--device", "nst0", "--serial", SERIAL],
+            "absolute path",
+        ),
+        // A home of one's own, with no catalog in it: the suite comes first.
+        (&UNATTENDED, "the rehearsal suite is not in"),
+    ] {
+        let (status, said) = tapectl(&world, args);
+        assert_eq!(status, Some(2), "{args:?}: {said}");
+        assert!(said.contains(says), "{args:?}: {said}");
+    }
+    assert!(world.calls().is_empty());
+    assert!(!world.at("me/.tapectl").exists() && !world.at("me/.cache").exists());
+}

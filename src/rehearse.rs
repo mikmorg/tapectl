@@ -479,7 +479,7 @@ fn judge_chip(mut read: impl FnMut() -> std::io::Result<ChipRead>) -> Chip {
         .collect::<Vec<_>>()
         .join("; ");
     if answer.status == 0 {
-        return match parse_mam(&answer.text).medium_serial {
+        return match parse_mam(&answer.text).serial {
             Some(serial) if !serial.trim().is_empty() => Chip::Serial {
                 serial: serial.trim().to_string(),
             },
