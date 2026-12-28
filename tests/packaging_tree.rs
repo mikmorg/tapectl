@@ -13,6 +13,8 @@
 
 #[path = "common/stub.rs"]
 mod stub;
+#[path = "common/suite_files.rs"]
+mod suite_files;
 
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
@@ -518,8 +520,15 @@ fn an_age_that_is_not_the_pin_is_refused_however_it_came() {
 fn the_rehearsal_suite_stands_alone() {
     let Some(b) = built() else { return };
     let dir = b.deb_tree().join("usr/lib/tapectl/rehearsal");
+    // The list the suite's own header states is the folder, no more and no less.
+    let stated = suite_files::stated();
+    let packed: BTreeSet<String> = expected()
+        .into_iter()
+        .filter_map(|(f, _)| Some(f.strip_prefix("usr/lib/tapectl/rehearsal/")?.to_owned()))
+        .collect();
+    assert_eq!(packed, stated);
     let mut found = 0;
-    for f in ["lifecycle-suite.sh", "mhvtl-device.sh", "lib/tape-lock.sh"] {
+    for f in &stated {
         let source = std::fs::read_to_string(dir.join(f)).unwrap();
         for l in source.lines().filter(|l| !l.trim_start().starts_with('#')) {
             for start in ["$(dirname \"$0\")/", "$(dirname \"${BASH_SOURCE[0]}\")/"] {
