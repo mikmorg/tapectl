@@ -747,7 +747,11 @@ fn the_same_version_again_leaves_no_mark_and_the_timers_running() {
     assert_eq!(h.upgrade("2.6.0", "2.6.0").code, 0);
     assert_eq!(h.pending(), None);
     let r = h.script("postinst", &["configure", "2.6.0"]);
-    assert_eq!((r.code, r.out.as_str()), (0, ""), "{r:?}");
+    assert_eq!(
+        (r.code, r.out.as_str()),
+        (0, "next: tapectl setup --system\n"),
+        "{r:?}"
+    );
     assert_eq!(h.active_timers(), TIMERS[1..]);
     assert_eq!(h.snapshot(), before);
     // A running job still refuses it.
@@ -799,6 +803,38 @@ fn an_unfinished_upgrade_is_carried_on_and_comes_back_after_an_abort() {
     assert!(h.pending().unwrap().starts_with("2.6.1 2.6.0 "));
     h.script("postinst", &["configure", "2.6.1"]);
     assert!(!h.root("etc/tapectl/upgrade-pending.previous").exists());
+}
+
+/// The unfinished version put back again: refused or aborted, the mark that
+/// holds the timers stays.
+#[test]
+fn an_aborted_reinstall_keeps_an_unfinished_upgrades_mark() {
+    let h = Host::installed();
+    assert_eq!(h.upgrade("2.6.0", "2.6.1").code, 0);
+    let mark = h.pending();
+    h.state("pids", "5\n");
+    assert_eq!(h.upgrade("2.6.1", "2.6.1").code, 1);
+    assert_eq!(h.pending(), mark);
+    h.state("pids", "");
+    assert_eq!(h.upgrade("2.6.1", "2.6.1").code, 0);
+    h.abort("2.6.1", "2.6.1");
+    assert_eq!(h.pending(), mark);
+    assert!(h.active_timers().is_empty());
+}
+
+/// `prerm remove` disabled the timers, so an install after it says what turns
+/// them on again.
+#[test]
+fn an_install_after_a_remove_names_the_setup() {
+    let h = Host::installed();
+    assert_eq!(h.script("prerm", &["remove"]).code, 0);
+    assert_eq!(h.script("preinst", &["install", "2.6.0", "2.6.1"]).code, 0);
+    let r = h.script("postinst", &["configure", "2.6.0"]);
+    assert_eq!(
+        (r.code, r.out.as_str()),
+        (0, "next: tapectl setup --system\n")
+    );
+    assert!(h.active_timers().is_empty());
 }
 
 /// The config folder is the service user's: root's write follows no link.

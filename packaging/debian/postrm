@@ -103,7 +103,11 @@ LINES
 case ${1:-} in
 remove) reload ;;
 purge) purge ;;
-abort-upgrade) withdraw_pending "${3:-}" ;;
+abort-upgrade)
+	# The same version again wrote no mark: one that is there is an earlier
+	# upgrade's, still unfinished, and it holds the timers.
+	[ "${2:-}" = "${3:-}" ] || withdraw_pending "${3:-}"
+	;;
 upgrade | failed-upgrade | disappear | abort-install) ;;
 *)
 	echo "tapectl: postrm called with an argument it does not know: ${1:-none}" >&2

@@ -73,7 +73,8 @@ configure)
 	start_enabled_timers
 	if [ -e "$PENDING" ]; then
 		echo "upgrade not finished: run tapectl setup --system"
-	elif [ -z "${2:-}" ] || [ ! -e "$ETC/config.toml" ]; then
+	else
+		# After a remove too: the timers were disabled, and setup enables them.
 		echo "next: tapectl setup --system"
 	fi
 	;;
