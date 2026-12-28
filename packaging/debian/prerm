@@ -1,0 +1,56 @@
+#!/bin/sh
+# prerm: the timers stop before the package's files change or go. A running job
+# is never stopped (docs/design/v2.6-install-plan.md 4.2).
+#
+# TAPECTL_PKG_ROOT goes in front of every path, for a test or a staged install.
+set -eu
+
+ROOT=${TAPECTL_PKG_ROOT:-}
+TIMERS='tapectl-audit.timer tapectl-backup.timer tapectl-drive-poll.timer'
+SERVICES='tapectl-audit.service tapectl-backup.service tapectl-drive-poll.service'
+
+# The state in words; is-active's own status is non-zero for an idle unit.
+state_of() { systemctl is-active "$1" 2>/dev/null || :; }
+
+stop_timers() {
+	for t in $TIMERS; do
+		case $(state_of "$t") in
+		active | activating | reloading) systemctl stop "$t" ;;
+		esac
+	done
+}
+
+refuse_while_a_service_runs() {
+	for s in $SERVICES; do
+		state=$(state_of "$s")
+		case $state in
+		active | activating | deactivating | reloading)
+			echo "tapectl: $s is running now ($state). Wait for it to finish (systemctl status $s), then remove the package again" >&2
+			exit 1
+			;;
+		esac
+	done
+}
+
+case ${1:-} in
+upgrade | failed-upgrade | deconfigure)
+	[ -d "$ROOT/run/systemd/system" ] || exit 0
+	stop_timers
+	;;
+remove)
+	[ -d "$ROOT/run/systemd/system" ] || exit 0
+	refuse_while_a_service_runs
+	stop_timers
+	# A timer may have fired in between. A refusal here is put right by
+	# `postinst abort-remove`: nothing is disabled yet.
+	refuse_while_a_service_runs
+	for t in $TIMERS; do
+		if systemctl is-enabled --quiet "$t" 2>/dev/null; then systemctl disable "$t"; fi
+	done
+	;;
+*)
+	echo "tapectl: prerm called with an argument it does not know: ${1:-none}" >&2
+	exit 1
+	;;
+esac
+exit 0
