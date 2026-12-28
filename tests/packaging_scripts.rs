@@ -878,6 +878,39 @@ fn an_unfinished_upgrade_is_carried_on_and_comes_back_after_an_abort() {
     assert!(!h.root("etc/tapectl/upgrade-pending.previous").exists());
 }
 
+/// The time carried on with the first version is the first upgrade's: the
+/// finish knows the catalog copies of the whole chain by it.
+#[test]
+fn an_unfinished_upgrade_keeps_the_time_it_began() {
+    let since = "2026-01-02T03:04:05Z";
+    let mark = |begun: &str, new: &str| {
+        let h = Host::installed();
+        h.put("etc/tapectl/upgrade-pending", begun);
+        h.put("etc/tapectl/allow-downgrade", "");
+        assert_eq!(h.script("preinst", &["upgrade", "2.6.1", new]).code, 0);
+        h.pending().unwrap()
+    };
+    let begun = format!("2.6.0 2.6.1 {since}\n");
+    assert_eq!(mark(&begun, "2.6.2"), format!("2.6.0 2.6.2 {since}\n"));
+    // A way back is an upgrade of its own, and so is one after a mark that
+    // names another version. A time that is none is not carried on.
+    for (begun, new, versions) in [
+        (begun.as_str(), "2.6.0", "2.6.1 2.6.0 "),
+        (
+            "2.5.0 2.6.0 2026-01-02T03:04:05Z\n",
+            "2.6.2",
+            "2.6.1 2.6.2 ",
+        ),
+        ("2.6.0 2.6.1\n", "2.6.2", "2.6.0 2.6.2 "),
+        ("2.6.0 2.6.1 a b\n", "2.6.2", "2.6.0 2.6.2 "),
+    ] {
+        let mark = mark(begun, new);
+        let time = mark.strip_prefix(versions).expect(&mark).trim_end();
+        assert_eq!(time.len(), since.len(), "{mark}");
+        assert_ne!(time, since, "{mark}");
+    }
+}
+
 /// The unfinished version put back again: refused or aborted, the mark that
 /// holds the timers stays.
 #[test]
