@@ -1,7 +1,8 @@
 # contrib/hosts/home2.toml: the answers of `tapectl setup --system` for home2,
 # the production host (Debian 10, kernel 4.19, the HP LTO-6 on the PERC's SAS
-# port). It replaces contrib/hosts/home2.profile; the package carries it as
-# /usr/share/doc/tapectl/examples/hosts/home2.toml.
+# port). The package carries it as
+# /usr/share/doc/tapectl/examples/hosts/home2.toml, and docs/handoff.md is the
+# run it is written for.
 #
 #   tapectl setup --system --answers /usr/share/doc/tapectl/examples/hosts/home2.toml
 #
@@ -25,15 +26,12 @@
 #       Whether members of tapectl-ops may run tapectl as the service user
 #       without a password. Asked; under --yes it must be given.
 #
-# What the profile set and this file does not, and why:
-#   LABEL (L6-0001)        the first tape is not setup's: `volume init --label`
-#   KIT_OUT                the Heir Kit goes to /var/cache/tapectl/heir-kit, the
-#                          service user's; setup says to copy it out
-#   ADOPT_KEYS_FROM        unset there too: the fresh start mints every key (item 41)
-#   CONTENDER_UNITS=()     no flag; config's own default is the empty list
-#   OPS_GROUP              always tapectl-ops, the package's group
-#   SVC_HOME_WANT          the account is the package's; the state folder is `state`
-#   COLLECTIONS            none: a fresh install configures no collection (item 204)
+# What this file leaves out, and why:
+#   kit-out                the Heir Kit goes to the default,
+#                          /var/cache/tapectl/heir-kit; setup says to copy it out
+#   adopt-keys-from        the fresh start mints every key (item 41)
+#   collection             a fresh install configures no collection (item 204)
+#   the first tape         it is not setup's: `collection run` writes it
 
 # Decided with the operator on 2026-09-28; the reason for each is beside it.
 
@@ -45,7 +43,7 @@ operator = "mikmorg"
 # user's alone and the operators' group reads the logs.
 #
 # The state folder is the service user's home of the older installs too, moved
-# there with the mode it had (home2-prep.sh, part 3), which may be 0755. Step 3
+# there with the mode it had, which may be 0755. Step 3
 # wants tapectl:tapectl 0700 and refuses another mode, so before the setup:
 #   sudo stat -c '%U:%G %a' /srv/archive_meta/tapectl
 #   sudo chmod 0700 /srv/archive_meta/tapectl      (when it is not 700)

@@ -273,7 +273,7 @@ done already.
 units are there, and names what is missing. It never makes an account; that is
 the package's work. It adds your login to `tapectl-ops`. That counts from your
 next login; this run goes on without it. Then it asks whether operators may run
-tapectl as the service user without a password. Enter is no. On yes it installs
+tapectl as the service user without a password ("Let them?"). Enter is no. On yes it installs
 `/etc/sudoers.d/tapectl-ops` (§7).
 
 It also names what an older install left behind, and asks about each by itself:
@@ -307,8 +307,8 @@ named: the rehearsal alone needs them.
 - Flags: `--tar PATH`, for a tar that is not the first on `PATH`.
 - Done when: all of it is there. It is looked at on every run.
 
-**Step 3, places.** Asks for the state, logs, staging and backup folders. For
-each one:
+**Step 3, places.** Asks for the state, logs, staging and backup folders, each one
+that no flag, answers file or config names yet. For each one:
 
 - a folder whose **parent** is missing is refused: the parent may be a
   filesystem that is not mounted, and making the whole path would put the
@@ -424,8 +424,9 @@ jobs' ping URLs are not among them: they stay your own drop-ins (§7).
   (default 14).
 - Done when: they are set as asked.
 
-**Step 7, locations.** Asks for the two places cartridges are kept and adds
-them, by default `home` and `offsite`. When this run added them and `config.toml` names no
+**Step 7, locations.** Asks for the two places cartridges are kept, unless a flag
+or the answers file names them, and adds them. The defaults are `home` and
+`offsite`. When this run added them and `config.toml` names no
 `[defaults] copies_at`, it writes one copy at each of the first two, so `audit`
 holds every unit to both places.
 
