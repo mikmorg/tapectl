@@ -122,8 +122,8 @@ pub enum StepError {
     #[error(transparent)]
     Question(#[from] TapectlError),
 
-    /// The archive's state could not be read again in the middle of a step
-    /// ([`Cx::read_state`]).
+    /// The archive's state could not be read again, in the middle of a step
+    /// ([`Cx::read_state`]) or after it.
     #[error(transparent)]
     State(Box<SetupError>),
 
@@ -661,7 +661,8 @@ fn settle(
 /// For each: `step N of 13: <name>`; one that is done is skipped with its
 /// note; in a dry run a step's lines are printed and nothing is run; else
 /// the step runs and the archive's state is read again. The first error
-/// stops the run ([`SetupError::Step`]).
+/// stops the run ([`SetupError::Step`]), a state that cannot be read again
+/// after a step included.
 pub fn drive(
     steps: &[Box<dyn Step>],
     cx: &mut Cx,
@@ -690,7 +691,9 @@ pub fn drive(
             }
             StepState::Todo(_) => {
                 step.run(cx).map_err(stopped)?;
-                cx.read_state()?;
+                // A state that cannot be read now is this step's doing, or
+                // was found by it: it is named as where the run stopped.
+                cx.read_state().map_err(|e| stopped(StepError::from(e)))?;
             }
         }
         if through == Some(step.name()) {
@@ -990,6 +993,38 @@ mod tests {
             logged[1].contains("the volume is not mounted"),
             "{logged:?}"
         );
+    }
+
+    #[test]
+    fn a_state_that_cannot_be_read_after_a_step_names_that_step() {
+        let broken = ArchiveState {
+            config: ConfigState::DoesNotLoad {
+                why: "unknown field `stagin`".into(),
+            },
+            ..ArchiveState::default()
+        };
+        let mut world = World::new(&[nothing(), nothing(), broken]);
+        let steps = [
+            world.step("one", never, |_| Ok(())),
+            world.step("two", never, |_| Ok(())),
+            world.step("three", never, |_| panic!("the run stopped at two")),
+        ];
+        let err = world.run(&steps).unwrap_err();
+        let said = err.to_string();
+        assert!(said.contains("step 2 of 3, two"), "{said}");
+        assert!(said.contains("unknown field `stagin`"), "{said}");
+        assert!(
+            said.contains("What the steps before it did is kept"),
+            "{said}"
+        );
+        let SetupError::Step {
+            source: StepError::State(source),
+            ..
+        } = err
+        else {
+            panic!("{err:?}");
+        };
+        assert!(matches!(*source, SetupError::ConfigDoesNotLoad { .. }));
     }
 
     #[test]
