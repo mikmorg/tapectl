@@ -412,13 +412,17 @@ impl KeptSudo {
         KeptSudo { stop: None }
     }
 
-    /// Call `renew` every `every` on a thread of its own.
-    fn renewing(every: std::time::Duration, renew: impl Fn() + Send + 'static) -> KeptSudo {
+    /// Call `renew` every `every` on a thread of its own, until it says it
+    /// could not: a sudo that has forgotten the password is not asked again
+    /// and again (each refusal is a line in the host's log).
+    fn renewing(every: std::time::Duration, renew: impl Fn() -> bool + Send + 'static) -> KeptSudo {
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
         std::thread::spawn(move || {
             while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(every)
             {
-                renew();
+                if !renew() {
+                    break;
+                }
             }
         });
         KeptSudo { stop: Some(stop) }
@@ -930,9 +934,7 @@ impl Host for SudoHost {
             return KeptSudo::none();
         }
         let renew = root_argv(true, &["-v"]);
-        KeptSudo::renewing(SUDO_RENEWAL, move || {
-            runs_quietly(&renew);
-        })
+        KeptSudo::renewing(SUDO_RENEWAL, move || runs_quietly(&renew))
     }
 
     fn root_at_exit(&self, argv: &[&str]) -> Box<dyn FnOnce() -> bool + Send> {
@@ -1570,6 +1572,7 @@ mod tests {
         let counted = times.clone();
         let kept = KeptSudo::renewing(std::time::Duration::from_millis(5), move || {
             counted.fetch_add(1, Ordering::SeqCst);
+            true
         });
         let started = std::time::Instant::now();
         while times.load(Ordering::SeqCst) < 2 {
@@ -1583,6 +1586,18 @@ mod tests {
             assert!(started.elapsed().as_secs() < 30, "never stopped");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+
+        // One that failed is the last.
+        let refused = times.clone();
+        let _kept = KeptSudo::renewing(std::time::Duration::from_millis(5), move || {
+            refused.fetch_add(100, Ordering::SeqCst);
+            false
+        });
+        while Arc::strong_count(&times) > 1 {
+            assert!(started.elapsed().as_secs() < 30, "never stopped");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(times.load(Ordering::SeqCst) / 100, 1);
     }
 
     fn host_places() -> SystemPlaces {
