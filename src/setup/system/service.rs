@@ -1,12 +1,13 @@
 //! The actions of the hidden command `tapectl setup-service`, as library
 //! functions (`docs/design/v2.6-install-plan.md` 5.1 and 6.1): `state`,
-//! `probe-dir`, `probe-device`, `escrow-mark set|clear` and `log`.
+//! `probe-dir`, `probe-device`, `probe-tar`, `escrow-mark set|clear` and
+//! `log`.
 //!
 //! **Side: the service user's.** The operator's process never calls these: it
 //! asks for them through [`super::host::Host::service`], since "can the
 //! service user reach this folder" has only one account that can answer it,
-//! and reads the answer back ([`DirProbe`] and [`DeviceProbe`] are JSON, as
-//! [`super::state::ArchiveState`] is).
+//! and reads the answer back ([`DirProbe`], [`DeviceProbe`] and [`TarProbe`]
+//! are JSON, as [`super::state::ArchiveState`] is).
 //!
 //! Each needs no archive to exist. The command refuses unless it runs as the
 //! owner of the config's folder ([`require_config_owner`]).
@@ -21,6 +22,8 @@ use serde::{Deserialize, Serialize};
 use super::places::SystemPlaces;
 use super::state::{collect, escrow_mark_file, Surroundings};
 use crate::config::TapectlPaths;
+use crate::error::TapectlError;
+use crate::tar::AclSupport;
 
 /// Why an action was refused or failed.
 #[derive(Debug, thiserror::Error)]
@@ -241,6 +244,106 @@ pub fn probe_device(node: &Path) -> DeviceProbe {
         gid: meta.gid(),
         mode: meta.mode() & 0o7777,
     }
+}
+
+// ── probe-tar ────────────────────────────────────────────────────────────
+
+/// What `probe-tar` found, asked as the account that runs it: the account
+/// that stages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", tag = "is")]
+pub enum TarProbe {
+    /// It is not there: no such file, or no such name on this account's
+    /// `PATH`.
+    Missing,
+    /// It is there and could not be run.
+    CannotRun {
+        /// Why.
+        why: String,
+    },
+    /// It ran.
+    Found(TarFacts),
+}
+
+/// A tar that ran, held to the writer's floor (ADR-0012 item 274).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TarFacts {
+    /// The file that was run.
+    pub path: PathBuf,
+    /// The first line of its `--version`.
+    pub first_line: String,
+    /// The version that line gives, when it gives one.
+    pub version: Option<String>,
+    /// Whether it is GNU tar at or above the floor.
+    pub meets_floor: bool,
+    /// Whether it stores an ACL by number, found by archiving a file with one
+    /// and reading the member back.
+    pub acl: AclFacts,
+    /// Why `stage create` would refuse it, in the words it uses; `None` when
+    /// it would not. An ACL that could not be proven ([`AclFacts::Unknown`])
+    /// is no refusal there, so it is to be asked of [`TarFacts::acl`].
+    pub refusal: Option<String>,
+}
+
+/// The ACL proof's outcome.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", tag = "is")]
+pub enum AclFacts {
+    /// It stores one.
+    Yes,
+    /// It does not (a tar built without ACL support prints the same version).
+    No {
+        /// What was seen.
+        why: String,
+    },
+    /// It could not be told: the filesystem of the temporary folder refuses
+    /// ACLs, or this is no GNU tar.
+    Unknown {
+        /// What stood in the way.
+        why: String,
+    },
+}
+
+impl TarProbe {
+    /// The answer as the command prints it.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("plain data is JSON")
+    }
+}
+
+/// `probe-tar PATH-or-NAME`: the tar `binary` held to the writer's floor by
+/// `stage create`'s own probe ([`crate::tar::probe`]): its version, and a real
+/// ACL written and read back (plan 4.3). `binary` is a bare name, looked for
+/// on this account's `PATH`, or an absolute path ([`ServiceError::NotAbsolute`]
+/// otherwise), as `[tar] binary` takes it.
+///
+/// The proof needs a file with an ACL: it is made in a folder of its own
+/// inside `scratch` (the command gives the temporary folder) and is gone when
+/// this returns. Nothing else is written.
+pub fn probe_tar(binary: &str, scratch: &Path) -> Result<TarProbe, ServiceError> {
+    if binary.is_empty() || (binary.contains('/') && !binary.starts_with('/')) {
+        return Err(ServiceError::NotAbsolute {
+            path: PathBuf::from(binary),
+        });
+    }
+    let check = match crate::tar::probe(binary, scratch) {
+        Ok(check) => check,
+        Err(TapectlError::TarNotFound(_)) => return Ok(TarProbe::Missing),
+        Err(e) => return Ok(TarProbe::CannotRun { why: e.to_string() }),
+    };
+    let refusal = check.refusal();
+    Ok(TarProbe::Found(TarFacts {
+        path: check.path,
+        first_line: check.first_line,
+        version: check.version.map(|v| v.to_string()),
+        meets_floor: check.meets_floor,
+        acl: match check.acl {
+            AclSupport::Yes => AclFacts::Yes,
+            AclSupport::No(why) => AclFacts::No { why },
+            AclSupport::Unknown(why) => AclFacts::Unknown { why },
+        },
+        refusal,
+    }))
 }
 
 // ── escrow-mark ──────────────────────────────────────────────────────────
@@ -556,5 +659,66 @@ mod tests {
         let text = state(&paths, &around);
         let read = super::super::state::ArchiveState::from_json(&text).unwrap();
         assert_eq!(read, collect(&paths, &around));
+    }
+
+    /// An executable file that does what `body` says.
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let file = dir.join(name);
+        std::fs::write(&file, format!("#!/bin/sh\n{body}\n")).unwrap();
+        chmod(&file, 0o755);
+        file
+    }
+
+    #[test]
+    fn a_tar_is_held_to_the_floor_and_the_acl_proof_and_nothing_is_left() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let scratch = tmp.path().join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        let probe = |binary: &str| {
+            let probe = probe_tar(binary, &scratch).unwrap();
+            assert_eq!(
+                serde_json::from_str::<TarProbe>(&probe.to_json()).unwrap(),
+                probe
+            );
+            assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+            probe
+        };
+
+        // The suite's own GNU tar, by its bare name, as a service would.
+        let TarProbe::Found(facts) = probe("tar") else {
+            panic!("the suite needs GNU tar on PATH");
+        };
+        assert!(facts.path.is_absolute());
+        assert!(facts.meets_floor, "{facts:?}");
+        assert_eq!(facts.refusal, None, "{facts:?}");
+        assert!(!matches!(facts.acl, AclFacts::No { .. }), "{facts:?}");
+
+        // A tar below the floor, by its path, as home2's own is.
+        let old = script(tmp.path(), "old-tar", "echo 'tar (GNU tar) 1.30'");
+        let TarProbe::Found(facts) = probe(old.to_str().unwrap()) else {
+            panic!("it runs");
+        };
+        assert_eq!(facts.path, old);
+        assert_eq!(facts.version.as_deref(), Some("1.30"));
+        assert!(!facts.meets_floor);
+        assert!(facts.refusal.unwrap().contains("below"));
+
+        // The right version, and no proof that it stores an ACL: the step
+        // sees that apart from a refusal.
+        let mute = script(tmp.path(), "mute-tar", "echo 'tar (GNU tar) 1.35'");
+        let TarProbe::Found(facts) = probe(mute.to_str().unwrap()) else {
+            panic!("it runs");
+        };
+        assert!(facts.meets_floor);
+        assert!(!matches!(facts.acl, AclFacts::Yes), "{facts:?}");
+
+        assert_eq!(probe("/nonexistent/tar"), TarProbe::Missing);
+        assert_eq!(probe("no-such-tar-tapectl-test"), TarProbe::Missing);
+        for relative in ["", "bin/tar", "./tar"] {
+            assert!(matches!(
+                probe_tar(relative, &scratch),
+                Err(ServiceError::NotAbsolute { .. })
+            ));
+        }
     }
 }

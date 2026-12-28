@@ -24,7 +24,9 @@
 //!   [`Host::service_terminal`] returns an exit status and nothing else: its
 //!   command's stdout and stderr are the terminal's, never a pipe's.
 //! - **This file is the only one under `src/setup/system/` that starts a
-//!   process** (held by `only_the_host_starts_a_process`).
+//!   process of its own** (held by `only_the_host_starts_a_process`). The
+//!   service user's side runs the tar it is asked to judge through
+//!   [`crate::tar::probe`] ([`super::service::probe_tar`]).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
@@ -408,14 +410,19 @@ pub fn install_argv(
 }
 
 /// Whether tapectl run with `args` changes nothing, so that a dry run may
-/// run it: `setup-service state`, `probe-dir` and `probe-device`, and
+/// run it: `setup-service state`, `probe-dir`, `probe-device` and
+/// `probe-tar` (which makes and removes a temporary file of its own), and
 /// `--version`. (A public command that opens the catalog may migrate it, so
 /// none is one, `status` included.)
 pub fn only_reads(args: &[&str]) -> bool {
     matches!(
         args,
         ["setup-service", "state"]
-            | ["setup-service", "probe-dir" | "probe-device", ..]
+            | [
+                "setup-service",
+                "probe-dir" | "probe-device" | "probe-tar",
+                ..
+            ]
             | ["--version"]
     )
 }
@@ -1708,6 +1715,7 @@ mod tests {
             &["setup-service", "state"][..],
             &["setup-service", "probe-dir", "/srv"],
             &["setup-service", "probe-device", "/dev/nst0"],
+            &["setup-service", "probe-tar", "/usr/local/bin/tar"],
             &["--version"],
         ] {
             assert!(only_reads(reads), "{reads:?}");
