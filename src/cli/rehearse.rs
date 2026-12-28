@@ -47,7 +47,7 @@ pub struct RehearseArgs {
     #[arg(long, value_name = "SERIAL")]
     pub serial: Option<String>,
 
-    /// The folder for the throwaway homes: some gigabytes for some hours
+    /// The folder for the throwaway homes, on a disk with room for them
     ///
     /// Made when only its last part is missing. Default: the
     /// TAPECTL_REHEARSE_WORK of /etc/default/tapectl, else

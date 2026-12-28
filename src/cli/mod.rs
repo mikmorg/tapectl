@@ -490,10 +490,10 @@ pub enum Commands {
     ///
     /// Runs the rehearsal suite with this very program: a year of writing,
     /// verifying and restoring in throwaway homes, on one cartridge that is
-    /// erased. It takes some hours. The cartridge is named by its serial,
-    /// which you type and its own chip must report; one that this host's
-    /// archive has ever used is refused, and so is every cartridge while the
-    /// archive's catalog cannot be read.
+    /// erased. The cartridge is named by its serial, which you type and its
+    /// own chip must report; one that this host's archive has ever used is
+    /// refused, and so is every cartridge while the archive's catalog cannot
+    /// be read.
     ///
     /// On a host with the system archive you run it as yourself, never as
     /// root: the drive poll's timer is stopped through sudo and started again

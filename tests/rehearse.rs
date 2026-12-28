@@ -420,7 +420,13 @@ fn a_second_signal_kills_a_suite_that_will_not_stop() {
     std::thread::sleep(Duration::from_millis(300));
     assert!(!is_gone(group), "the drive is still held for it");
     send(pid, libc::SIGINT);
-    assert_eq!(end_of(child), tapectl::signal::EXIT_SIGNALLED_TWICE);
+    // The second signal's own status, or the killed suite's when the waiting
+    // thread saw its end first.
+    let status = end_of(child);
+    assert!(
+        [tapectl::signal::EXIT_SIGNALLED_TWICE, 128 + libc::SIGKILL].contains(&status),
+        "{status}"
+    );
     assert!(is_gone(group));
     assert!(!world.at("home/rehearsals").exists());
 }
@@ -463,7 +469,13 @@ fn a_home_of_ones_own_never_stands_for_the_system_archive() {
         return;
     }
     let world = World::new();
-    std::fs::write(world.at("etc/tapectl/config.toml"), "").unwrap();
+    // A state folder of another account's, as on a real host: this one's own
+    // would make it the service user, which is refused before this.
+    std::fs::write(
+        world.at("etc/tapectl/config.toml"),
+        "[paths]\nstate = \"/usr\"\n",
+    )
+    .unwrap();
     std::fs::create_dir_all(world.at("me/.tapectl")).unwrap();
     drop(tapectl::db::open(&world.at("me/.tapectl/tapectl.db")).unwrap());
 

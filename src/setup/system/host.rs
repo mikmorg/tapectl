@@ -342,8 +342,8 @@ pub trait Host {
 
     /// Keep sudo from asking for the password again until what this returns
     /// drops: `sudo -n -v` once a minute, which runs nothing as root. For a
-    /// command that outlasts sudo's own memory of the password (a rehearsal
-    /// takes hours) and has a root command to run after it. It cannot give
+    /// command that may outlast sudo's own memory of the password (a rehearsal
+    /// is one) and has a root command to run after it. It cannot give
     /// back a password sudo has forgotten, nor one sudo is set never to keep.
     /// A host that runs nothing has nothing to keep.
     fn keep_sudo(&mut self) -> KeptSudo {

@@ -7,8 +7,22 @@ use std::collections::VecDeque;
 use super::*;
 use crate::setup::system::host::{Account, FakeHost, FileStat, Output};
 
-#[path = "../../tests/common/stub.rs"]
-mod stub;
+/// Put the script `text` at `path`, 0755. A child process writes it: a file
+/// this process has open for writing while another test starts a program
+/// cannot be run ("Text file busy"). `tests/common/stub.rs` does the same for
+/// the suites; the source scans follow no `mod` out of `src/`.
+fn executable(path: &Path, text: &str) {
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(text.as_bytes()).unwrap();
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
 
 const SERIAL: &str = "TESTSERIAL1";
 const DEVICE: &str = "/dev/tape/by-id/scsi-TEST-nst";
@@ -30,7 +44,7 @@ impl World {
         }
         drop(crate::db::open(&at("home/tapectl.db")).unwrap());
         for (tool, _) in TOOLS {
-            stub::executable(&at("tools").join(tool), "#!/bin/sh\nexit 0\n");
+            executable(&at("tools").join(tool), "#!/bin/sh\nexit 0\n");
         }
         std::fs::remove_file(at("tools/bash")).unwrap();
         std::os::unix::fs::symlink("/bin/bash", at("tools/bash")).unwrap();
@@ -62,7 +76,7 @@ impl World {
     /// `sg_read_attr` prints `text` and exits `status`.
     fn chip(&self, status: i32, text: &str) {
         std::fs::write(self.at("chip"), text).unwrap();
-        stub::executable(
+        executable(
             &self.at("tools/sg_read_attr"),
             &format!(
                 "#!/bin/sh\ncat '{}'\nexit {status}\n",
@@ -166,7 +180,7 @@ fn the_suite_is_given_the_programs_checked_and_nothing_of_this_process() {
     let world = World::new();
     let mut side = world.side.clone();
     side.tar = world.at("tools/gtar").display().to_string();
-    stub::executable(&world.at("tools/gtar"), "#!/bin/sh\necho the named tar\n");
+    executable(&world.at("tools/gtar"), "#!/bin/sh\necho the named tar\n");
     world.suite("tar > \"$(dirname \"$TAPECTL_BIN\")/tar-said\"");
     side.run(DEVICE, SERIAL, &world.at("work"), None).unwrap();
     assert_eq!(
