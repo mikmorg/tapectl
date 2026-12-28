@@ -56,7 +56,9 @@
 //! the others, not a fall-through to a fresh `~/.tapectl`. And an account
 //! that has a `~/.tapectl` AND owns the state folder the system config
 //! places is refused by name, unless the two are the same folder: two
-//! archives would answer for the service user.
+//! archives would answer for the service user. Where that folder cannot be
+//! asked (a config at fault, a filesystem not mounted), the owner of the
+//! config is the one refused.
 //!
 //! The **system home pointer** (issue #437, ADR-0012 2026-10-15 item 62) is
 //! `/etc/tapectl/home`: one absolute path, the service user's tapectl home,
@@ -554,22 +556,25 @@ pub fn resolve_from_host(
     let own_home = config::default_home_from(home_env).filter(|d| exists(d));
     if let Some(system) = system_config.filter(|s| s.euid != 0) {
         if system_config_file.is_some() {
+            // The file as given, not `<its folder>/config.toml`: unlike
+            // `--config` alone, this rung is told the file.
+            let mut paths = TapectlPaths::new(config::folder_of(&system.path));
+            paths.config_file = system.path.clone();
+            let by_system = startup(paths, false, HomeSource::SystemConfig(system.path.clone()));
             match &own_home {
-                Some(own_home) => {
-                    if let Some(refusal) = two_archives(own_home, system) {
-                        return Err(TapectlError::Layout(refusal));
+                None => return Ok(by_system),
+                // The host's archive cannot be found, and it is this
+                // account's: its `~/.tapectl` is not to answer in its place.
+                // The fault is what is refused, and `config check` names it.
+                Some(_) if by_system.layout_fault.is_some() => {
+                    if owns_config(system) {
+                        return Ok(by_system);
                     }
                 }
-                None => {
-                    // The file as given, not `<its folder>/config.toml`:
-                    // unlike `--config` alone, this rung is told the file.
-                    let mut paths = TapectlPaths::new(config::folder_of(&system.path));
-                    paths.config_file = system.path.clone();
-                    return Ok(startup(
-                        paths,
-                        false,
-                        HomeSource::SystemConfig(system.path.clone()),
-                    ));
+                Some(own_home) => {
+                    if let Some(refusal) = two_archives(own_home, system, &by_system.paths.home) {
+                        return Err(TapectlError::Layout(refusal));
+                    }
                 }
             }
         }
@@ -688,7 +693,7 @@ fn state_fault(config_file: &Path, state: &Path) -> Option<LayoutRefusal> {
 }
 
 /// The refusal for an account that has a `~/.tapectl` (`own_home`) on a host
-/// whose system config places a state folder this same account owns: two
+/// whose system config places a state folder (`state`) this same account owns: two
 /// archives answer for it (the service user with a stray or an old
 /// `~/.tapectl`), and which one a plain command reached would turn on a
 /// folder's mere existence. `None` when the two are one folder, and for
@@ -696,26 +701,38 @@ fn state_fault(config_file: &Path, state: &Path) -> Option<LayoutRefusal> {
 /// developer's own `~/.tapectl` is theirs, and outranks the system config
 /// as it outranks the pointer.
 ///
-/// A system config that cannot say where its archive is claims nobody: what
-/// outranks it is not broken by it. The same for a state folder that is
-/// not there to be owned.
-fn two_archives(own_home: &Path, system: &SystemConfigFile) -> Option<LayoutRefusal> {
+/// A state folder that cannot say whose archive it is, one this account
+/// cannot reach or root's (an empty mount point: root has no archive), leaves
+/// it to the config ([`owns_config`]).
+fn two_archives(own_home: &Path, system: &SystemConfigFile, state: &Path) -> Option<LayoutRefusal> {
     use std::os::unix::fs::MetadataExt;
-    let layout = PathsConfig::peek(&system.path).ok()?.unwrap_or_default();
-    let state = layout
-        .state
-        .unwrap_or_else(|| config::folder_of(&system.path));
-    let state_meta = std::fs::metadata(&state).ok()?;
-    if state_meta.uid() != system.euid {
+    let state_meta = std::fs::metadata(state).ok();
+    let owned = match state_meta.as_ref().map(|m| m.uid()) {
+        None | Some(0) => owns_config(system),
+        Some(uid) => uid == system.euid,
+    };
+    if !owned {
         return None;
     }
-    let same_folder = std::fs::metadata(own_home)
-        .is_ok_and(|own| own.dev() == state_meta.dev() && own.ino() == state_meta.ino());
+    let same_folder = match (std::fs::metadata(own_home), state_meta) {
+        (Ok(own), Some(state)) => own.dev() == state.dev() && own.ino() == state.ino(),
+        _ => own_home == state,
+    };
     (!same_folder).then(|| LayoutRefusal::TwoArchives {
         own_home: own_home.to_path_buf(),
         system_config: system.path.clone(),
-        state,
+        state: state.to_path_buf(),
     })
+}
+
+/// Whether the asking account owns the system config or its folder, as the
+/// service user owns both on a host the package installed: whose archive it
+/// is when the state folder cannot say.
+fn owns_config(system: &SystemConfigFile) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    [system.path.clone(), config::folder_of(&system.path)]
+        .iter()
+        .any(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.uid() == system.euid))
 }
 
 /// The refusal for root on a host with a home pointer (ADR-0012 item 213,
@@ -3335,13 +3352,18 @@ mod tests {
             &fx.system(&paths_table(Some(&link), None), own_owner),
             "the state folder is a link to this account's ~/.tapectl",
         );
-        // What outranks the system config is not broken by it.
+        // What outranks the system config is not broken by it, for an
+        // account it does not belong to (whose it does is refused:
+        // `a_system_config_at_fault_does_not_send_its_owner_to_a_stray_home`).
         own(
-            &fx.system("[paths\n", service),
+            &fx.system("[paths\n", fx.operator()),
             "a system config that does not parse",
         );
         own(
-            &fx.system(&paths_table(Some(&fx.path("not-mounted")), None), service),
+            &fx.system(
+                &paths_table(Some(&fx.path("not-mounted")), None),
+                fx.operator(),
+            ),
             "a state folder that is not there to be owned",
         );
         own(
@@ -3356,6 +3378,70 @@ mod tests {
         let named = resolve_from_host(Some("/mnt/flag"), None, None, Some(&dev), None, Some(&sys))
             .expect("--home names one archive");
         assert_eq!(named.paths.home, PathBuf::from("/mnt/flag"));
+    }
+
+    /// Plan 3.3: each rule is a refusal that names the file, never a
+    /// fall-through. A system config that cannot say where its archive is,
+    /// or whose state folder is not there to be owned, still belongs to the
+    /// account that owns the config or its folder (the service user), and
+    /// that account's plain command is not sent to a stray `~/.tapectl`.
+    /// Another account keeps its own home, as before.
+    #[test]
+    fn a_system_config_at_fault_does_not_send_its_owner_to_a_stray_home() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mut cases = vec![
+            ("not TOML", "[paths\n".to_string()),
+            ("a typo", "[paths]\nstat = \"/s\"\n".to_string()),
+            (
+                "not mounted",
+                paths_table(Some(Path::new("/nonexistent/state")), None),
+            ),
+            ("a link to nothing", String::new()),
+        ];
+        // An empty mount point is root's, and there: not the service user's.
+        if std::fs::metadata("/usr").is_ok_and(|m| m.uid() == 0) {
+            cases.push((
+                "an empty mount point",
+                paths_table(Some(Path::new("/usr")), None),
+            ));
+        }
+        if !nix::unistd::geteuid().is_root() {
+            cases.push(("closed", String::new()));
+        }
+        for (case, body) in cases {
+            let fx = System::new();
+            let dev = fx.dev();
+            let owner = fx.owner_of(&fx.path("etc"));
+            let as_uid = |euid| SystemConfigFile {
+                path: fx.config(),
+                euid,
+            };
+            if case == "a link to nothing" {
+                std::os::unix::fs::symlink(fx.path("gone.toml"), fx.config()).unwrap();
+            } else {
+                std::fs::write(fx.config(), &body).unwrap();
+            }
+            if case == "closed" {
+                std::fs::set_permissions(fx.config(), std::fs::Permissions::from_mode(0o000))
+                    .unwrap();
+            }
+            let resolve =
+                |euid| resolve_from_host(None, None, None, Some(&dev), None, Some(&as_uid(euid)));
+            let refused = resolve(owner).and_then(|r| r.require_layout());
+            match refused {
+                Err(TapectlError::Layout(fault)) => assert!(
+                    fault
+                        .to_string()
+                        .contains(&fx.config().display().to_string()),
+                    "{case}: {fault}"
+                ),
+                other => panic!("{case}: expected a typed refusal, got {other:?}"),
+            }
+            let r = resolve(owner + 1).unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(r.source, HomeSource::OwnHome, "{case}: another account");
+            assert_eq!(r.paths.home, fx.own_home(), "{case}");
+            assert_eq!(r.layout_fault, None, "{case}");
+        }
     }
 
     /// ADR-0012 items 62 and 213, for the file that takes the pointer's

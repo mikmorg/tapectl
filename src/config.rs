@@ -242,8 +242,9 @@ pub enum LayoutRefusal {
         config_file: PathBuf,
         state: PathBuf,
     },
-    /// This account has a `~/.tapectl` and also owns the state folder the
-    /// system config places: two archives answer for it.
+    /// This account has a `~/.tapectl` and the archive the system config
+    /// places is its too (it owns the state folder, or the config where that
+    /// folder cannot say): two archives answer for it.
     TwoArchives {
         own_home: PathBuf,
         system_config: PathBuf,
@@ -342,7 +343,7 @@ impl std::fmt::Display for LayoutRefusal {
             } => write!(
                 f,
                 "two archives answer for this account: its own {}, and this host's, which the \
-                 system config {} places in {}, a folder this account owns. tapectl will not \
+                 system config {} places in {}; this account owns both. tapectl will not \
                  choose between them. Name the one you mean, `tapectl --config {} <command>` \
                  for this host's or `tapectl --home {} <command>` for the other, and move the \
                  one that should not be there out of the way.",
