@@ -501,3 +501,60 @@ fn a_system_config_named_by_the_flag_and_not_readable_is_refused_too() {
         }
     }
 }
+
+/// `--config` on the system config's path with no file there (the package
+/// installed and setup not run, or the config lost): every command that
+/// would work on an archive is refused and sent to `setup --system`, and the
+/// config's folder is neither filled nor closed. `host check` opens none.
+/// Positive control: a `--config` anywhere else still makes an archive.
+#[test]
+fn a_system_config_that_is_not_there_is_refused_by_name() {
+    use std::os::unix::fs::PermissionsExt;
+    let host = Host::new();
+    let config = host.config.to_str().unwrap();
+    let etc = host.config.parent().unwrap();
+    let copy = etc.with_file_name("copy.db");
+    std::fs::copy(host.state.join("tapectl.db"), &copy).unwrap();
+    std::fs::remove_file(&host.config).unwrap();
+    std::fs::set_permissions(etc, std::fs::Permissions::from_mode(0o750)).unwrap();
+    for args in [
+        &["init", "--operator", "op", "--no-escrow"][..],
+        &["init", "--operator", "op", "--no-escrow", "--dry-run"],
+        &["db", "import", copy.to_str().unwrap(), "--yes"],
+        &["status"],
+        &["unit", "list"],
+        &["config", "check"],
+    ] {
+        let args = [&["--config", config][..], args].concat();
+        let out = host.run(&host.config, &args);
+        let said = stderr(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {said}");
+        for needed in [config, "is not there", "tapectl setup --system"] {
+            assert!(said.contains(needed), "{args:?}: {needed:?} in {said}");
+        }
+        assert!(names(etc).is_empty(), "{args:?}: nothing is made");
+        let mode = std::fs::metadata(etc).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o750, "{args:?}: the folder keeps its mode");
+    }
+    let quiet = host.run(&host.config, &["--config", config, "host", "check"]);
+    assert!(
+        !stderr(&quiet).contains("setup --system"),
+        "{}",
+        stderr(&quiet)
+    );
+
+    let elsewhere = etc.with_file_name("elsewhere").join("config.toml");
+    let made = host.run(
+        &host.config,
+        &[
+            "--config",
+            elsewhere.to_str().unwrap(),
+            "init",
+            "--operator",
+            "op",
+            "--no-escrow",
+        ],
+    );
+    assert!(made.status.success(), "{}", stderr(&made));
+    assert!(elsewhere.with_file_name("tapectl.db").is_file());
+}

@@ -36,7 +36,8 @@
 //!
 //! Reading the table is the one thing here that can go wrong after a rung
 //! has won, and a wrong answer is a different archive. So it is never a
-//! guess: a config that is not TOML, a `[paths]` that is not the table it
+//! guess: a config that is not TOML, a system config that is named and is
+//! not there or cannot be read, a `[paths]` that is not the table it
 //! must be, and a `state` folder that is not there (an unmounted
 //! filesystem; never created) each leave [`Startup::layout_fault`] set, and
 //! [`Startup::require_layout`] turns it into the typed refusal. It is a fact
@@ -631,6 +632,15 @@ fn place(single: TapectlPaths, system: bool) -> Placed {
             let fault = LayoutRefusal::ConfigUnreadable {
                 config_file: single.config_file.clone(),
                 why: "it is a link to a file that is not there".to_string(),
+            };
+            return unplaced(single, Some(fault));
+        }
+        // Named by `--config` or `--home` (the rung needs the file): an
+        // archive made beside it would be a second one, in the folder the
+        // package made for the config alone.
+        Ok(None) if system && !single.config_file.exists() => {
+            let fault = LayoutRefusal::SystemConfigMissing {
+                system_config: single.config_file.clone(),
             };
             return unplaced(single, Some(fault));
         }

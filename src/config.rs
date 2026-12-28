@@ -217,6 +217,9 @@ pub enum LayoutRefusal {
     /// The config file is there and this account cannot read it, so its
     /// `[paths]` is unknown.
     ConfigUnreadable { config_file: PathBuf, why: String },
+    /// This host's system config was named and is not there: the package is
+    /// installed and `setup --system` has not run, or the file is lost.
+    SystemConfigMissing { system_config: PathBuf },
     /// The config file is not TOML at all, so its `[paths]` is unknown.
     ConfigNotToml { config_file: PathBuf, why: String },
     /// The file is TOML and its `[paths]` is not a table of `state` and
@@ -282,6 +285,14 @@ impl std::fmt::Display for LayoutRefusal {
                  account the archive belongs to (`tapectl-op <command>` runs it as the service \
                  user), or name an archive of your own with --home <dir>.",
                 config_file.display()
+            ),
+            LayoutRefusal::SystemConfigMissing { system_config } => write!(
+                f,
+                "this host's system config {} is not there, {UNKNOWN}. If this host has not \
+                 been set up, `tapectl setup --system` writes it. If it has, the file is lost: \
+                 put it back from a copy, with the `[paths]` it had. For an archive of your \
+                 own, name its folder: --home <dir>.",
+                system_config.display()
             ),
             LayoutRefusal::ConfigNotToml { config_file, why } => write!(
                 f,
