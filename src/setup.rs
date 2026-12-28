@@ -30,6 +30,8 @@ use crate::config::{Config, TapectlPaths};
 use crate::error::{Result, TapectlError};
 use crate::startup::{HomeSource, Startup};
 
+pub mod system;
+
 /// The unit files setup writes, in the user unit directory.
 pub const UNIT_FILES: [&str; 4] = [
     "tapectl-backup.service",
@@ -488,14 +490,14 @@ fn tar_floor(paths: &TapectlPaths) -> Result<()> {
 }
 
 /// The questions, answered from stdin, by default, or (dry run) not at all.
-struct Ask<'a> {
-    mode: Mode,
-    input: &'a mut dyn BufRead,
+pub(crate) struct Ask<'a> {
+    pub(crate) mode: Mode,
+    pub(crate) input: &'a mut dyn BufRead,
 }
 
 impl Ask<'_> {
     /// One line of text. `None` only in a dry run with no default.
-    fn text(
+    pub(crate) fn text(
         &mut self,
         question: &str,
         default: Option<&str>,
@@ -525,7 +527,7 @@ impl Ask<'_> {
     }
 
     /// Yes or no; Enter (and `--yes`, and a dry run) takes `default`.
-    fn confirm(&mut self, question: &str, default: bool) -> Result<bool> {
+    pub(crate) fn confirm(&mut self, question: &str, default: bool) -> Result<bool> {
         if self.mode != Mode::Ask {
             return Ok(default);
         }
