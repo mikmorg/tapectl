@@ -348,7 +348,7 @@ pub(crate) fn copy_before_schema_change(
         }
     }
 
-    match write_schema_copy(conn, &file, from) {
+    match write_schema_copy(conn, &file, from, to) {
         Ok(true) => Ok(Some(format!(
             "{changes}: it was copied first, to {shown} (checked){}",
             if there.is_some() {
@@ -394,9 +394,9 @@ fn schema_copy_fault(file: &Path, from: i64) -> Option<String> {
 }
 
 /// Write [`copy_before_schema_change`]'s copy to `file`. `false`, with
-/// nothing written there, when another command has brought the catalog past
-/// `from`.
-fn write_schema_copy(conn: &Connection, file: &Path, from: i64) -> Result<bool> {
+/// nothing written there, when another command has brought the catalog to
+/// `to` already, so no migration is left to run.
+fn write_schema_copy(conn: &Connection, file: &Path, from: i64, to: i64) -> Result<bool> {
     let dir = match file.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -422,7 +422,7 @@ fn write_schema_copy(conn: &Connection, file: &Path, from: i64) -> Result<bool> 
         if let Some(why) = schema_copy_fault(&partial, from) {
             // The copy is of whatever the catalog was when it was read: two
             // commands can be the first to open it after an upgrade.
-            if crate::db::schema_version(conn)? > from {
+            if crate::db::schema_version(conn)? >= to {
                 return Ok(false);
             }
             return Err(TapectlError::Other(why));
