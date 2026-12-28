@@ -2797,14 +2797,14 @@ name = "file-rack"
         assert_eq!(r.operator_sudo, None);
     }
 
-    /// Setup makes a folder's last part only (plan 5.2 step 3), so a folder
-    /// whose parent is neither a mount point nor the package's has to be
-    /// prepared by hand, and the file says how.
+    /// Step 3 makes a missing folder on the way to one of home2's only under
+    /// a mount the file requires (plan 15), so each folder is under one, and
+    /// nothing is left to make by hand.
     #[test]
-    fn home2s_file_says_how_to_make_each_parent_setup_will_not() {
+    fn home2s_folders_are_each_under_a_mount_it_requires() {
         let text = include_str!("../../../contrib/hosts/home2.toml");
+        assert!(!text.contains("install -d"));
         let (_, r) = host_file("home2.toml");
-        let mut by_hand = BTreeSet::new();
         for answer in [
             &r.state,
             &r.logs,
@@ -2812,20 +2812,12 @@ name = "file-rack"
             &r.backup_dir,
             &r.rehearse_work,
         ] {
-            let parent = answer.value.as_path().parent().unwrap();
-            if !r.requires_mounts.iter().any(|m| m.as_path() == parent) {
-                by_hand.insert(parent.to_str().unwrap().to_string());
-            }
-        }
-        assert_eq!(
-            by_hand.iter().map(String::as_str).collect::<Vec<_>>(),
-            ["/srv/acache/tapectl"]
-        );
-        for parent in by_hand {
+            let folder = &answer.value;
             assert!(
-                text.lines()
-                    .any(|l| l.contains("sudo install -d") && l.ends_with(&format!(" {parent}"))),
-                "{parent}"
+                r.requires_mounts
+                    .iter()
+                    .any(|mount| folder.is_inside(mount) && folder != mount),
+                "{folder}"
             );
         }
     }

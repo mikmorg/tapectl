@@ -40,15 +40,23 @@
 operator = "mikmorg"
 
 # The state folder (the catalog and the keys) is on /srv/archive_meta (sda,
-# LUKS), not /var, which is 95% full. Session logs are beside it, outside it:
-# the state folder is the service user's alone and the operators' group reads
-# the logs.
+# LUKS), not /var: the only private keys and the catalog stay on the encrypted
+# disk. Session logs are beside it, outside it: the state folder is the service
+# user's alone and the operators' group reads the logs.
+#
+# The state folder is the service user's home of the older installs too, moved
+# there with the mode it had (home2-prep.sh, part 3), which may be 0755. Step 3
+# wants tapectl:tapectl 0700 and refuses another mode, so before the setup:
+#   sudo stat -c '%U:%G %a' /srv/archive_meta/tapectl
+#   sudo chmod 0700 /srv/archive_meta/tapectl      (when it is not 700)
 state = "/srv/archive_meta/tapectl"
 logs = "/srv/archive_meta/tapectl-logs"
 
 # Setup makes no folder while one of these is not mounted: each is a filesystem
-# of its own, and its bare mount point is an empty folder on /. (The one key
-# here that is no flag's name.)
+# of its own, and its bare mount point is an empty folder on /. With them
+# mounted, it makes a missing folder between one of these and a folder below
+# (/srv/acache/tapectl) as root's, 0755. (The one key here that is no flag's
+# name.)
 requires-mount = ["/srv/archive_meta", "/srv/acache", "/srv/local_backup"]
 
 # Staging holds one tape's encrypted slices: /srv/acache, an unencrypted md
@@ -57,11 +65,6 @@ requires-mount = ["/srv/archive_meta", "/srv/acache", "/srv/local_backup"]
 # (ADR-0012 item 198). /srv/acache is root:root 0710: the service user reaches
 # its folder through a u:tapectl:x ACL, which step 3 offers when it is missing
 # (item 199).
-#
-# /srv/acache/tapectl, the one folder tapectl has on this disk, must be there
-# first: setup makes a folder's last part only, and refuses one whose parent is
-# missing as an unmounted filesystem. With /srv/acache mounted, once, by hand:
-#   sudo install -d -m 0755 -o root -g root /srv/acache/tapectl
 staging = "/srv/acache/tapectl/staging"
 
 # No /scratch on this host: the rehearsal's throwaway homes go beside staging.
@@ -112,9 +115,11 @@ contender-process = ["cargo", "rustc", "docker", "Runner.Worker", "java"]
 # tasks in its own cgroup, and vm-desk1's vCPU threads are in another; ionice
 # changes nothing under mq-deadline on this kernel; libvirt's cpu_shares and
 # blkiotune write a cgroup that holds none of those threads. The lever that
-# does work is CPU affinity: virsh vcpupin and emulatorpin for vm-desk1, and
-# taskset for tapectl. Whether to pin, and which cores, is this host's owner's
-# decision; setup never does it.
+# does work is CPU affinity: virsh vcpupin and emulatorpin for vm-desk1 (the
+# cpuset controller places its threads correctly), and taskset for tapectl.
+# Whether to pin, and which cores, is this host's decision, between its owner
+# and homorg's founder, whose work runs in vm-desk1, and it waits for #488's
+# measurements; setup never does it.
 tape-nice = -10
 tape-ionice = "-c2 -n0"
 
