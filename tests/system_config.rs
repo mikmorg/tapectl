@@ -558,3 +558,33 @@ fn a_system_config_that_is_not_there_is_refused_by_name() {
     assert!(made.status.success(), "{}", stderr(&made));
     assert!(elsewhere.with_file_name("tapectl.db").is_file());
 }
+
+/// The same refusal for the system config named with `--config`, which is
+/// how `tapectl-op setup` arrives: with the file there, broken, and gone.
+/// Nothing is made in the state folder or beside the config.
+#[test]
+fn plain_setup_refuses_the_system_config_named_by_the_flag() {
+    let host = Host::new();
+    let config = host.config.to_str().unwrap();
+    let etc = host.config.parent().unwrap();
+    for case in ["as it is", "broken", "gone"] {
+        match case {
+            "broken" => std::fs::write(&host.config, "[paths\n").unwrap(),
+            "gone" => std::fs::remove_file(&host.config).unwrap(),
+            _ => {}
+        }
+        let before = (names(etc), names(&host.state));
+        for args in [["setup", "--yes"], ["setup", "--dry-run"]] {
+            let out = host.run(&host.config, &[&["--config", config], &args[..]].concat());
+            let said = stderr(&out);
+            assert_eq!(out.status.code(), Some(2), "{case}, {args:?}: {said}");
+            for needed in ["tapectl setup --system", "tapectl --home DIR setup", config] {
+                assert!(
+                    said.contains(needed),
+                    "{case}, {args:?}: {needed:?} in {said}"
+                );
+            }
+            assert_eq!((names(etc), names(&host.state)), before, "{case}, {args:?}");
+        }
+    }
+}
