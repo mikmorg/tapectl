@@ -2,7 +2,8 @@
 //! lines that give it.
 //!
 //! **Side: the operator's process.** The shape is `first-run.sh`'s
-//! `grant_collection`, and [`crate::collection::access`] prints the same one:
+//! `grant_collection`, and `collection add` prints the same lines for a person
+//! ([`tree_grants`] is where both have them):
 //! read on the tree and by default on what is added to it later, write on
 //! each unit folder alone, for its `.tapectl-unit.toml`, and traverse on each
 //! folder above the root that keeps the service user out. They are POSIX ACL
@@ -23,6 +24,7 @@ use super::super::super::values::ArgumentPath;
 use super::super::locations::probe_dir;
 use super::super::{Cx, StepError};
 use super::TenantsRefusal;
+use crate::collection::access::tree_grants;
 use crate::setup::Mode;
 
 /// A collection's root, as the grants need it.
@@ -346,39 +348,12 @@ pub(super) fn examine(cx: &mut Cx, source: &Source) -> Result<Grants, StepError>
             what: reopened.list(),
         }));
     }
-    let read = format!("u:{SERVICE_USER}:rX");
-    // What is in the root and not the root: `-P` passes over a link that is
-    // named to it, as `-R` does over one it meets.
-    let inside = ["find", &root, "-mindepth", "1", "-maxdepth", "1", "-exec"];
-    let mut contents = words(&inside);
-    contents.extend(words(&["setfacl", "-R", "-P", "-m", &read, "{}", "+"]));
-    let mut commands = vec![contents];
-    commands.push(words(&["setfacl", "-R", "-d", "-m", &read, &root]));
-    let mut units = Vec::new();
-    if source.dotfiles {
-        let depth = source.depth.to_string();
-        units = unit_folders(cx, &root, &depth)?;
-        // find hands setfacl as many folders as one command line holds, and
-        // begins another, however many there are.
-        let write = format!("u:{SERVICE_USER}:rwX");
-        commands.push(words(&[
-            "find",
-            &root,
-            "-mindepth",
-            &depth,
-            "-maxdepth",
-            &depth,
-            "-type",
-            "d",
-            "-exec",
-            "setfacl",
-            "-m",
-            &write,
-            "{}",
-            "+",
-        ]));
-    }
-    commands.push(words(&["setfacl", "-m", &read, &root]));
+    let write_at = source.dotfiles.then_some(source.depth);
+    let mut commands = tree_grants(SERVICE_USER, &root, write_at);
+    let units = match write_at {
+        Some(depth) => unit_folders(cx, &root, &depth.to_string())?,
+        None => Vec::new(),
+    };
     commands.extend(way_in);
     Ok(Grants {
         source: source.clone(),

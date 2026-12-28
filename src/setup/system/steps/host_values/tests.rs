@@ -490,8 +490,9 @@ fn the_rehearsals_folder_is_made_once_where_the_service_user_could_not() {
     };
     let host = || {
         let mut world = home2_set();
-        world.root_ok(&["mkdir", "-m", "0700", WORK]);
-        world.root_ok(&["chown", "tapectl:tapectl", WORK]);
+        world.root_ok(&[
+            "install", "-d", "-m", "0700", "-o", "tapectl", "-g", "tapectl", WORK,
+        ]);
         world.mode = Mode::Ask;
         world
             .host
@@ -500,10 +501,7 @@ fn the_rehearsals_folder_is_made_once_where_the_service_user_could_not() {
         world
     };
     let above = "/srv/acache/tapectl";
-    let made = [
-        "root mkdir -m 0700 /srv/acache/tapectl/rehearsal",
-        "root chown tapectl:tapectl /srv/acache/tapectl/rehearsal",
-    ];
+    let made = ["root install -d -m 0700 -o tapectl -g tapectl /srv/acache/tapectl/rehearsal"];
 
     let mut world = host();
     probes(&mut world, above, DirProbe::ReadOnly(facts(0, 0o755)));
@@ -524,6 +522,22 @@ fn the_rehearsals_folder_is_made_once_where_the_service_user_could_not() {
     probes(&mut world, above, DirProbe::Writable(facts(990, 0o700)));
     assert_eq!(world.done(&HostValues), "the values are as asked");
 
+    // It appeared, or the filesystem above it went, while the person was
+    // asked: `install -d` would take the one and make the others.
+    for now in [
+        DirProbe::ReadOnly(facts(0, 0o700)),
+        missing("/srv/acache/tapectl"),
+    ] {
+        let mut world = host();
+        probes(&mut world, WORK, now);
+        probes(&mut world, above, DirProbe::ReadOnly(facts(0, 0o755)));
+        let before = world.changes().len();
+        world.input = "y\n".into();
+        world.run(&HostValues).unwrap();
+        assert_eq!(world.changes()[before..], [""; 0]);
+        assert!(world.said().contains("was not made"), "{}", world.said());
+    }
+
     // Never a folder above it: that one may be another filesystem's.
     let mut world = host();
     world
@@ -532,4 +546,36 @@ fn the_rehearsals_folder_is_made_once_where_the_service_user_could_not() {
     probes(&mut world, WORK, missing(above));
     let note = world.done(&HostValues);
     assert!(note.contains("/srv/acache/tapectl is not there"), "{note}");
+}
+
+/// Plan section 16: a folder that is there is never taken, whoever's it is
+/// and though it is empty. That the host names it proves nothing: the run
+/// that left it alone wrote that name.
+#[test]
+fn a_rehearsals_folder_that_is_there_is_never_given_to_the_service_user() {
+    for mode in [Mode::Yes, Mode::Ask] {
+        for (uid, bits) in [(0, 0o700), (0, 0o2700), (0, 0o755), (1000, 0o700)] {
+            let mut world = after_step_3();
+            world.host.script_look(
+                &NEED_RELOAD,
+                Output::ok("NeedDaemonReload=no\n".to_string()),
+            );
+            world.flags.rehearse_work = Some(WORK.into());
+            probes(&mut world, WORK, DirProbe::ReadOnly(facts(uid, bits)));
+            world.mode = mode;
+            let way_out = format!("`sudo chown tapectl:tapectl {WORK}`");
+            world.run(&HostValues).unwrap();
+            assert!(world.said().contains(&way_out), "{}", world.said());
+            // The host names it now, and the next run leaves it all the same.
+            let named = world.host.installed()[Path::new("/etc/default/tapectl")]
+                .content
+                .clone();
+            assert!(named.contains(WORK), "{named}");
+            let note = world.done(&HostValues);
+            assert!(note.contains(&way_out), "{note}");
+            world.run(&HostValues).unwrap();
+            let changes = world.changes();
+            assert!(!changes.iter().any(|c| c.contains(WORK)), "{changes:?}");
+        }
+    }
 }

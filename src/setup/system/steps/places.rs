@@ -635,6 +635,87 @@ fn check_required_mounts(cx: &Cx, mounts: &[Mount]) -> Result<(), PlaceRefusal> 
     }
 }
 
+/// `filesystem` or `disk (NAME)`, when `a` and `b`, as they are written, are
+/// on one: what loses the one then loses the other. Every link is followed
+/// here. Told from the mount table, since this account may not be able to
+/// reach either.
+pub(in crate::setup::system) fn shared_by(
+    cx: &mut Cx,
+    a: &Path,
+    b: &Path,
+) -> Result<Option<String>, StepError> {
+    let mounts = mounts(cx)?;
+    let (a, b) = (followed(cx, a)?, followed(cx, b)?);
+    shared_mount(cx, &mounts, &a, &b)
+}
+
+/// `dir` with every link on the way followed, by root where this account is
+/// stopped; what is not there yet stays as it is written.
+fn followed(cx: &mut Cx, dir: &Path) -> Result<PathBuf, StepError> {
+    let mut there = PathBuf::from("/");
+    let (mut linked, mut hidden) = (false, false);
+    for part in above(dir).into_iter().chain([dir.to_path_buf()]) {
+        match cx.host.stat(&part) {
+            Ok(Some(stat)) => {
+                linked |= stat.symlink;
+                there = part;
+            }
+            Ok(None) => {}
+            Err(_) => hidden = true,
+        }
+    }
+    if !hidden {
+        if !linked {
+            return Ok(dir.to_path_buf());
+        }
+        if let Some(real) = follow_links(cx, dir, &there)? {
+            return Ok(real);
+        }
+    }
+    let name = dir.display().to_string();
+    let argv = ["readlink", "-m", &name];
+    let out = cx.host.root_look(&argv, "which disk this folder is on")?;
+    let real = out.stdout.trim_end_matches('\n');
+    if !out.success() || !real.starts_with('/') {
+        return Err(StepError::CommandFailed {
+            line: cx.host.root_line(&argv),
+            status: out.status,
+        });
+    }
+    Ok(real.into())
+}
+
+/// `dir` by the real path of `there`, the part of it that is there; `None`
+/// when this account cannot follow a link on the way.
+fn follow_links(cx: &mut Cx, dir: &Path, there: &Path) -> Result<Option<PathBuf>, StepError> {
+    let name = there.display().to_string();
+    let out = cx.host.look(&["readlink", "-e", &name])?;
+    let real = out.stdout.trim_end_matches('\n');
+    if !out.success() || !real.starts_with('/') {
+        return Ok(None);
+    }
+    let rest = dir.strip_prefix(there).unwrap_or(Path::new(""));
+    // Joining nothing would leave a slash at the end.
+    Ok(Some(Path::new(real).join(rest).components().collect()))
+}
+
+/// [`shared_by`] of real paths, from a table that was read.
+fn shared_mount(
+    cx: &mut Cx,
+    mounts: &[Mount],
+    a: &Path,
+    b: &Path,
+) -> Result<Option<String>, StepError> {
+    let (a, b) = (mount_of(mounts, a), mount_of(mounts, b));
+    if a.device == b.device {
+        return Ok(Some("filesystem".to_string()));
+    }
+    let disks = disks_of(cx, a)?;
+    let others = disks_of(cx, b)?;
+    let one = others.intersection(&disks).next();
+    Ok(one.map(|disk| format!("disk ({disk})")))
+}
+
 /// The disks under `mount`, by name.
 fn disks_of(cx: &mut Cx, mount: &Mount) -> Result<BTreeSet<String>, StepError> {
     // btrfs puts the subvolume in brackets behind the device.
@@ -1008,13 +1089,8 @@ fn real_path(
             Seen::Missing { first } => first.parent().unwrap_or(first),
             _ => dir,
         };
-        let name = there.display().to_string();
-        let out = cx.host.look(&["readlink", "-e", &name])?;
-        let real = out.stdout.trim_end_matches('\n');
-        if out.success() && real.starts_with('/') {
-            let rest = dir.strip_prefix(there).unwrap_or(Path::new(""));
-            // Joining nothing would leave a slash at the end.
-            return Ok(Path::new(real).join(rest).components().collect());
+        if let Some(real) = follow_links(cx, dir, there)? {
+            return Ok(real);
         }
     }
     if named {
@@ -1686,16 +1762,9 @@ fn warn_about_the_backup(
     if had.get(Role::Backup) == Some(backup.as_str()) {
         return Ok(());
     }
-    let a = mount_of(mounts, &folders[Role::State as usize].real);
-    let b = mount_of(mounts, &folders[Role::Backup as usize].real);
-    let shared = if a.device == b.device {
-        "filesystem".to_string()
-    } else {
-        let disks = disks_of(cx, a)?;
-        match disks_of(cx, b)?.intersection(&disks).next() {
-            Some(disk) => format!("disk ({disk})"),
-            None => return Ok(()),
-        }
+    let real = |role: Role| &folders[role as usize].real;
+    let Some(shared) = shared_mount(cx, mounts, real(Role::State), real(Role::Backup))? else {
+        return Ok(());
     };
     plan.questions.push(Question {
         words: vec![format!(

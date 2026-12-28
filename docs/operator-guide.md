@@ -1061,10 +1061,11 @@ service user, under `tapectl-op`), that it can read the whole tree and write a
 prints the lines that grant it, to run as root:
 
 ```text
-error: user tapectl cannot read everything and write each unit folder's .tapectl-unit.toml under /media/movies, and tapectl cannot grant that itself. Grant it as root (POSIX ACLs: owners and modes stay as they are):
-  sudo setfacl -R -m u:tapectl:rX /media/movies
+error: user tapectl cannot read everything and write each unit folder's .tapectl-unit.toml under /media/movies, and tapectl cannot grant that itself. Grant it as root, in this order (POSIX ACL entries: no owner or group is changed, and a mode only in its group bits, which then show the entries' mask; an entry of someone else that a mode held back takes effect again):
+  sudo find /media/movies -mindepth 1 -maxdepth 1 -exec setfacl -R -P -m u:tapectl:rX {} +
   sudo setfacl -R -d -m u:tapectl:rX /media/movies
   sudo find /media/movies -mindepth 1 -maxdepth 1 -type d -exec setfacl -m u:tapectl:rwX {} +
+  sudo setfacl -m u:tapectl:rX /media/movies
 then run `tapectl collection add` again. For a source tapectl must not write, add it with --no-dotfiles instead: each unit is then known by its path. What failed:
   cannot read /media/movies/Alien.1979
   cannot write /media/movies/Heat.1995

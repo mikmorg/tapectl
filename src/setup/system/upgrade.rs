@@ -41,6 +41,7 @@ use super::state::{
 };
 use super::steps::check::{config_check, db_fsck, shown, CheckRefusal};
 use super::steps::next::setup_again;
+use super::steps::places::shared_by;
 use super::steps::timers::{survey, TimerState};
 use super::transcript::Transcript;
 use super::values::TapePriority;
@@ -780,58 +781,6 @@ fn say_what_the_backup_folder_costs(cx: &mut Cx, change: &Change) -> Result<(), 
         ));
     }
     Ok(())
-}
-
-/// "filesystem" or "disk (NAME)", when `a` and `b` are on one. Told from the
-/// whole mount table, as this account may not be able to reach either.
-fn shared_by(cx: &mut Cx, a: &Path, b: &Path) -> Result<Option<String>, StepError> {
-    const FINDMNT: [&str; 5] = ["findmnt", "-n", "-r", "-o", "TARGET,SOURCE,MAJ:MIN"];
-    let table = cx.host.look(&FINDMNT)?;
-    // The deepest mount above a folder, and of several at one place the
-    // last, which hides the others.
-    let mount = |dir: &Path| {
-        let lines = table.stdout.lines();
-        let mounts = lines.filter_map(|line| {
-            let words: Vec<&str> = line.split(' ').collect();
-            let [target, source, device] = words[..] else {
-                return None;
-            };
-            Some((Path::new(target), source, device))
-        });
-        mounts
-            .filter(|(target, _, _)| dir.starts_with(target))
-            .max_by_key(|(target, _, _)| target.components().count())
-    };
-    let (Some((_, source_a, device_a)), Some((_, source_b, device_b))) = (mount(a), mount(b))
-    else {
-        return Err(StepError::CommandFailed {
-            line: FINDMNT.join(" "),
-            status: table.status,
-        });
-    };
-    if device_a == device_b {
-        return Ok(Some("filesystem".to_string()));
-    }
-    let disks = disks_under(cx, source_a)?;
-    let mut others = disks_under(cx, source_b)?.into_iter();
-    let one = others.find(|disk| disks.contains(disk));
-    Ok(one.map(|disk| format!("disk ({disk})")))
-}
-
-/// The disks under a mount's source, by name; none for what is no device.
-fn disks_under(cx: &mut Cx, source: &str) -> Result<Vec<String>, StepError> {
-    // btrfs puts the subvolume in brackets behind the device.
-    let device = source.split('[').next().unwrap_or_default();
-    if !device.starts_with("/dev/") {
-        return Ok(Vec::new());
-    }
-    let argv = ["lsblk", "-s", "-n", "-r", "-o", "NAME,TYPE", device];
-    let out = cx.host.look(&argv)?;
-    let disks = out
-        .stdout
-        .lines()
-        .filter_map(|line| line.strip_suffix(" disk"));
-    Ok(disks.map(str::to_string).collect())
 }
 
 /// What the new program did to the catalog's schema, as far as going back
@@ -2654,6 +2603,55 @@ mod tests {
                 "{said}"
             );
             assert!(!said.contains(OLD) && !said.contains(SHARED), "{said}");
+        }
+    }
+
+    /// JOIN-2: the disk is that of where a link leads, not of where it is.
+    #[test]
+    fn a_backup_folder_behind_a_link_is_judged_by_where_it_is() {
+        const TO: &str = "/srv/backup/tapectl";
+        let said = |at: &str, real: &str, hidden: bool| {
+            let mut up = Upgrade::new();
+            up.bench = up.bench.yes();
+            let host = &mut up.bench.host;
+            for args in [
+                &["setup-service", "probe-dir", TO][..],
+                &["db", "backup", TO],
+                &["setup-service", "keep-schema-copy", "38", TO],
+            ] {
+                let probe = args[1] == "probe-dir";
+                let out = if probe { writable() } else { String::new() };
+                host.script_service(args, Output::ok(out));
+            }
+            let mut link = crate::setup::system::host::FileStat::dir(0, 0, 0o755);
+            link.symlink = true;
+            host.with_stat(at, link);
+            let real = Output::ok(format!("{real}\n"));
+            if hidden {
+                host.close_dir("/srv/backup");
+                host.script_root_look(&["readlink", "-m", TO], real);
+            } else {
+                host.script_look(&["readlink", "-e", at], real);
+            }
+            up.bench.flags.backup_dir = Some(TO.into());
+            assert!(up.finish().unwrap());
+            up.bench.said()
+        };
+        let warning = "the backup folder /srv/backup/tapectl is on the same filesystem as the \
+                       state folder /var/lib/tapectl";
+        // The folder itself, a folder above it, and one out of sight.
+        for (at, real, hidden) in [
+            (TO, "/opt/copies", false),
+            ("/srv/backup", "/opt", false),
+            (TO, "/opt/copies", true),
+        ] {
+            let said = said(at, real, hidden);
+            assert!(said.contains(warning), "{said}");
+        }
+        // A link to a disk of its own.
+        for hidden in [false, true] {
+            let said = said(TO, "/var/backups/copies", hidden);
+            assert!(!said.contains("is on the same"), "{said}");
         }
     }
 

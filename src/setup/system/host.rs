@@ -596,12 +596,12 @@ pub fn only_reads(args: &[&str]) -> bool {
 const FIND_ACTIONS: [&str; 5] = ["-delete", "-exec", "-ok", "-fprint", "-fls"];
 
 /// Whether `argv`, run as root, changes nothing, so that a dry run and a
-/// step's state may run it ([`Host::root_look`]): `cat`, `stat`, `ls` and
-/// `getfacl`, and `find` with none of its actions that delete, run or write.
+/// step's state may run it ([`Host::root_look`]): `cat`, `stat`, `ls`,
+/// `getfacl` and `readlink`, and `find` with none of its actions that delete, run or write.
 /// The program is named without a folder: sudo finds it on its own path.
 pub fn only_looks(argv: &[&str]) -> bool {
     match argv {
-        ["cat" | "stat" | "ls" | "getfacl", ..] => true,
+        ["cat" | "stat" | "ls" | "getfacl" | "readlink", ..] => true,
         ["find", rest @ ..] => !rest
             .iter()
             .any(|word| FIND_ACTIONS.iter().any(|action| word.starts_with(action))),
@@ -723,6 +723,24 @@ impl SudoHost {
     pub fn dry_run(mut self) -> SudoHost {
         self.dry_run = true;
         self
+    }
+
+    /// Under a folder that stands in for `/` (the test seam of
+    /// [`SystemPlaces::from_env`]), `name`'s line of that folder's
+    /// `/etc/FILE`, in its fields: the accounts of the machine a test runs on
+    /// are not that host's. The outer `None` is a real host, which asks the
+    /// system, so an account of LDAP's is one.
+    fn entry_under_the_root(&self, file: &str, name: &str) -> Option<Option<Vec<String>>> {
+        let root = self.places.root();
+        if root == Path::new("/") {
+            return None;
+        }
+        let text = std::fs::read_to_string(root.join("etc").join(file)).unwrap_or_default();
+        let entry = text
+            .lines()
+            .map(|line| line.split(':').map(String::from).collect::<Vec<_>>())
+            .find(|fields| fields[0] == name);
+        Some(entry)
     }
 
     /// In a dry run, print `argv`'s line as one that is not run.
@@ -1075,6 +1093,16 @@ impl Host for SudoHost {
     }
 
     fn user(&self, name: &str) -> Option<Account> {
+        if let Some(entry) = self.entry_under_the_root("passwd", name) {
+            let [name, _, uid, gid, _, home, shell] = entry?.try_into().ok()?;
+            return Some(Account {
+                name,
+                uid: uid.parse().ok()?,
+                gid: gid.parse().ok()?,
+                home: home.into(),
+                shell: shell.into(),
+            });
+        }
         let user = nix::unistd::User::from_name(name).ok().flatten()?;
         Some(Account {
             name: user.name,
@@ -1086,6 +1114,18 @@ impl Host for SudoHost {
     }
 
     fn group(&self, name: &str) -> Option<GroupEntry> {
+        if let Some(entry) = self.entry_under_the_root("group", name) {
+            let [name, _, gid, members] = entry?.try_into().ok()?;
+            return Some(GroupEntry {
+                name,
+                gid: gid.parse().ok()?,
+                members: members
+                    .split(',')
+                    .filter(|m| !m.is_empty())
+                    .map(String::from)
+                    .collect(),
+            });
+        }
         let group = nix::unistd::Group::from_name(name).ok().flatten()?;
         Some(GroupEntry {
             name: group.name,
@@ -1950,6 +1990,20 @@ mod tests {
             host.same_filesystem(&dir, &tmp.path().join("not/made/yet")),
             Some(true)
         );
+        // Under a folder that stands in for `/`, that folder's accounts.
+        assert_eq!((host.user("root"), host.group("root")), (None, None));
+        let etc = tmp.path().join("etc");
+        std::fs::create_dir(&etc).unwrap();
+        let root = "root:x:7:8:the root:/r:/bin/sh\n";
+        std::fs::write(etc.join("passwd"), format!("rooted:x:1:1::/:/x\n{root}")).unwrap();
+        std::fs::write(etc.join("group"), "root:x:8:a,b\nnone:x:9:\n").unwrap();
+        let found = host.user("root").unwrap();
+        assert_eq!((found.uid, found.gid, found.home), (7, 8, "/r".into()));
+        assert_eq!(host.group("root").unwrap().members, ["a", "b"]);
+        assert!(host.group("none").unwrap().members.is_empty());
+        // On a host, the system's.
+        let host = SudoHost::new(host_places(), false, OsString::new(), Transcript::new());
+        assert_eq!(host.user("root").unwrap().uid, 0);
         assert_eq!(host.user("no-such-account-tapectl-test"), None);
         assert_eq!(host.group("no-such-group-tapectl-test"), None);
         if let Ok(Some(me)) = nix::unistd::User::from_uid(nix::unistd::geteuid()) {
@@ -2432,6 +2486,7 @@ mod tests {
             &["stat", "-c", "%U", "/srv"],
             &["ls", "-la", "/srv"],
             &["getfacl", "-p", "/srv"],
+            &["readlink", "-m", "/srv/backup"],
             &[
                 "find",
                 "/srv/photos",

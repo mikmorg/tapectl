@@ -39,7 +39,9 @@ logs = "/scratch/fr-logs"
 staging = "/scratch/fr-staging"
 backup-dir = "/scratch/fr-backups"
 kit-out = "/scratch/fr-kit"
-rehearse-work = "/scratch/fr-work"
+# Setup makes it: it is to be the service user's, or not there yet. (The
+# profile's /scratch/fr-work is another account's on that VM.)
+rehearse-work = "/scratch/fr-rehearsal"
 
 # An mhvtl drive by id (scsi-XYZZY_A*; scsi-HUJ808A5L4 is the real one). A1 is
 # an LTO-8 emulation.

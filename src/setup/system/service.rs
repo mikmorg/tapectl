@@ -232,20 +232,12 @@ pub fn surroundings(places: &SystemPlaces) -> Surroundings {
     Surroundings {
         program: std::env::current_exe().unwrap_or_else(|_| places.program()),
         version: crate::build_info::PKG_VERSION.to_string(),
-        host: host_name(),
+        host: crate::rehearse::host_name(),
         path_var: std::env::var_os("PATH").unwrap_or_default(),
         heir_kit_dir: places.heir_kit_dir(),
         upgrade_pending: places.upgrade_pending(),
         old_pointer: places.old_pointer(),
     }
-}
-
-/// This host's name as the kernel has it: what a rehearsal's record names.
-/// Empty when it cannot be read, which is no record's host.
-pub fn host_name() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .map(|name| name.trim().to_string())
-        .unwrap_or_default()
 }
 
 /// Refuse unless the config says where the archive is and its state folder

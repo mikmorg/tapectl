@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
+use super::steps::tools::TOOLS;
 use crate::config::{Config, TapectlPaths};
 
 /// The mark in the state folder that says an escrow secret was, or was about
@@ -33,31 +34,6 @@ pub const ESCROW_MARK: &str = "escrow-not-confirmed";
 
 /// The folder of rehearsal records in the state folder (plan 8).
 pub const REHEARSALS_DIR: &str = "rehearsals";
-
-/// The tools looked for on the service user's `PATH`
-/// ([`ArchiveState::tools`]). Whether one that is missing matters is the
-/// tools step's to say. Every tool `first-run.sh`'s step 2 looked for is here
-/// (ADR-0012 items 341 and 364).
-pub const SERVICE_TOOLS: [&str; 18] = [
-    "tar",
-    "gzip",
-    "xz",
-    "zstd",
-    "mt",
-    "mtx",
-    "sg_raw",
-    "sg_read_attr",
-    "sg_logs",
-    "sg_inq",
-    "sg_modes",
-    "sg_wr_mode",
-    "setfacl",
-    "getfacl",
-    "setfattr",
-    "getfattr",
-    "lsscsi",
-    "python3",
-];
 
 /// Everything the operator's process knows about the archive. Every part is
 /// optional or empty: [`ArchiveState::default`] is a host with nothing on it.
@@ -112,7 +88,7 @@ pub struct ArchiveState {
     /// The text of `/etc/tapectl/home`, the pointer an older install left
     /// (plan 5.2 step 1), told as [`ArchiveState::upgrade_pending`] is.
     pub old_pointer: Option<String>,
-    /// Where each of [`SERVICE_TOOLS`] is on the service user's `PATH`; a
+    /// Where each of [`TOOLS`] is on the service user's `PATH`; a
     /// tool that is not there has no entry.
     pub tools: BTreeMap<String, PathBuf>,
 }
@@ -435,11 +411,11 @@ pub fn collect(paths: &TapectlPaths, around: &Surroundings) -> ArchiveState {
         schema_copies: read_schema_copies(&paths.home),
         upgrade_pending: read_mark(&around.upgrade_pending),
         old_pointer: read_mark(&around.old_pointer),
-        tools: SERVICE_TOOLS
+        tools: TOOLS
             .iter()
             .filter_map(|tool| {
-                let at = crate::crypto::heir_age::find_on_path(tool, Some(&around.path_var))?;
-                Some((tool.to_string(), at))
+                let at = crate::crypto::heir_age::find_on_path(tool.name, Some(&around.path_var))?;
+                Some((tool.name.to_string(), at))
             })
             .collect(),
     }
@@ -1296,7 +1272,7 @@ tenant = "family"
                      setfattr getfattr gzip xz zstd python3 lsscsi tar"
             .split_whitespace()
         {
-            assert!(SERVICE_TOOLS.contains(&tool), "{tool}");
+            assert!(TOOLS.iter().any(|t| t.name == tool), "{tool}");
         }
     }
 }

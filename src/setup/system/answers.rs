@@ -68,8 +68,8 @@ const CONSENT_KEYS: [(&str, &str); 3] = [
     ),
     (
         "no-escrow",
-        "an archive made with no escrow key can never be given one, so going without is said \
-         on the command line, by the person at it: pass --no-escrow",
+        "with no escrow key nothing is staged or written until one is registered, so going \
+         without for now is said on the command line, by the person at it: pass --no-escrow",
     ),
     (
         "rehearse-serial",
@@ -465,7 +465,8 @@ pub enum AnswersError {
     /// Two of: an escrow public key to adopt, `--mint-escrow`, `--no-escrow`.
     #[error(
         "{one} and {other} disagree about the escrow key: an archive adopts one, mints one, or \
-         has none, for its whole life. Drop one of the two"
+         goes without until one is registered, and one that is registered is never replaced. \
+         Drop one of the two"
     )]
     EscrowAnswersDisagree {
         /// The first of the two answers, as its flag or the file's key.
@@ -2830,7 +2831,7 @@ name = "file-rack"
         assert_eq!(r.staging.value.as_str(), "/scratch/fr-staging");
         assert_eq!(r.backup_dir.value.as_str(), "/scratch/fr-backups");
         assert_eq!(r.kit_out.value.as_str(), "/scratch/fr-kit");
-        assert_eq!(r.rehearse_work.value.as_str(), "/scratch/fr-work");
+        assert_eq!(r.rehearse_work.value.as_str(), "/scratch/fr-rehearsal");
         // An mhvtl drive, never the real one.
         assert_eq!(
             r.device.unwrap().value.as_str(),

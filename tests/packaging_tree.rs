@@ -345,6 +345,38 @@ fn the_control_fields_are_the_plans_and_the_compression_is_xz() {
     }
 }
 
+/// The guarantees ledger's G26: the package brings every tool of the program's
+/// one table, and one setup stops without is a `Depends`. What setup itself
+/// runs as root is not in the table: no step looks for it.
+#[test]
+fn the_control_file_names_the_packages_of_the_programs_table() {
+    use tapectl::setup::system::steps::tools::{Need, TOOLS};
+    let control = std::fs::read_to_string(repo().join("packaging/debian/control.in")).unwrap();
+    let field = |name: &str| -> BTreeSet<&str> {
+        let line = control.lines().find_map(|l| l.strip_prefix(name)).unwrap();
+        line.split([',', '|']).map(str::trim).collect()
+    };
+    let (depends, recommends) = (field("Depends: "), field("Recommends: "));
+    // What no Debian or Ubuntu host is without: `Essential: yes`, or
+    // base-files' own dependency on an awk.
+    let base = ["bash", "coreutils", "mawk"];
+    for tool in TOOLS {
+        let (needed, package) = (tool.need != Need::Rehearsal, tool.package);
+        assert!(
+            depends.contains(package)
+                || (!needed && (recommends.contains(package) || base.contains(&package))),
+            "{tool:?}"
+        );
+    }
+    let setups_own = ["sudo", "sudo-rs", "systemd", "passwd"];
+    for package in depends.union(&recommends) {
+        assert!(
+            TOOLS.iter().any(|tool| tool.package == *package) || setups_own.contains(package),
+            "no tool of the table is in {package}"
+        );
+    }
+}
+
 /// Ledger row 32: each tool Layout 3's tests need comes with the package.
 #[test]
 fn every_tool_of_layout_3_is_a_dependency() {

@@ -33,9 +33,9 @@ use crate::setup::system::state::CatalogState;
 use crate::setup::system::values::{ArgumentPath, EscrowKey, TenantName};
 use crate::setup::system::{ServiceSide, SetupError};
 use crate::setup::{
-    set_aside_line, EscrowRefusal, Mode, Unconfirmed, ABOUT_THE_ESCROW, ADOPT_QUESTION,
-    CLEAR_THE_SCREEN, MINT_QUESTION, ON_PAPER, ON_PAPER_EARLIER, SECRET_IN_A_FILE, SHOWN_EARLIER,
-    WHICH_KEY, WRITTEN,
+    other_key_way_out, set_aside_line, EscrowRefusal, Mode, Unconfirmed, ABOUT_THE_ESCROW,
+    ADOPT_QUESTION, CLEAR_THE_SCREEN, MINT_QUESTION, ON_PAPER, ON_PAPER_EARLIER, SECRET_IN_A_FILE,
+    SHOWN_EARLIER, WHICH_KEY, WRITTEN,
 };
 
 /// The step's name, and `--through`'s word for it.
@@ -111,7 +111,7 @@ pub enum KeysRefusal {
          FINGERPRINT {registered}, and the one given has {given}. No command replaces an escrow \
          identity. To go on with the archive's own, leave {ESCROW_FLAG} out (or \
          `escrow-public-key` in the answers file). {}",
-        other_key_way_out(state, *volumes)
+        other_key_way_out(state, *volumes, true)
     )]
     OtherEscrowKey {
         /// The FINGERPRINT of the archive's.
@@ -223,23 +223,6 @@ fn init_refused(line: &str, status: i32, unreadable: &[String]) -> String {
         );
     }
     text + &format!(" Put that right, then run `{SETUP}` again")
-}
-
-/// How an archive comes to have the escrow key that was given.
-fn other_key_way_out(state: &std::path::Path, volumes: u64) -> String {
-    let anew = format!(
-        "Only a new archive can have the one given: set this one aside with `{}`, delete the \
-         .tapectl-unit.toml of each unit it has registered, then run `{SETUP}` again",
-        set_aside_line(state, true, false)
-    );
-    match volumes {
-        0 => anew,
-        n => format!(
-            "The catalog records {n} volume{}, sealed to the archive's own key: keep that key's \
-             paper, and the folder this archive is set aside in, as long as those tapes. {anew}",
-            if n == 1 { "" } else { "s" }
-        ),
-    }
 }
 
 /// What becomes of the escrow identity.
@@ -656,8 +639,8 @@ fn init(cx: &mut Cx) -> Result<(), StepError> {
     cx.say(&format!("  the operator is \"{operator}\""));
     if escrow == Escrow::Without {
         cx.say(
-            "  no escrow identity, as --no-escrow asks: if this archive's keys are lost, nothing \
-             reads its tapes",
+            "  no escrow identity, as --no-escrow asks: nothing is staged or written until one is \
+             registered",
         );
     }
     Ok(())
@@ -1138,7 +1121,9 @@ mod tests {
                 STATE.to_string()
             ]
         );
-        assert!(world.said().contains("nothing reads its tapes"));
+        assert!(world
+            .said()
+            .contains("nothing is staged or written until one"));
 
         let mut world = World::new(&[made(false)]).mode(Mode::Yes);
         world.flags.no_escrow = true;

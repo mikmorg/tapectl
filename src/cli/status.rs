@@ -283,7 +283,8 @@ fn read_sessions_of(
     for entry in entries {
         let entry = entry.map_err(|e| unreadable(&e))?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".log") {
+        // `setup --system` keeps its own record there, `setup.log`: no session.
+        if name.ends_with(".log") && name.starts_with(|c: char| c.is_ascii_digit()) {
             names.push(name);
         }
     }
