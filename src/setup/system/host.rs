@@ -202,6 +202,18 @@ pub enum HostError {
         status: i32,
     },
 
+    /// The check of [`Host::root_install_checked`] refused the file: it was
+    /// not put in place, and what was at its place is as it was.
+    #[error("`{line}` exited {status}, so {} was not put in place", dest.display())]
+    CheckFailed {
+        /// The file that was to be installed.
+        dest: PathBuf,
+        /// The check's command line.
+        line: String,
+        /// Its exit status.
+        status: i32,
+    },
+
     /// What a path is could not be told: a folder on the way to it is closed
     /// to this account, or the filesystem gave an error. Never "it is not
     /// there".
@@ -260,6 +272,21 @@ pub trait Host {
         mode: u32,
         owner: &str,
         group: &str,
+    ) -> Result<(), HostError>;
+
+    /// [`Host::root_install`], after a check of the temporary file:
+    /// `sudo [-n] CHECK TMP`, and the install only when that exits 0
+    /// ([`HostError::CheckFailed`] otherwise). For a sudoers file (`CHECK` is
+    /// `visudo -cf`, plan 3.4): a wrong one that is live can stop the sudo
+    /// that would remove it, so it is judged before it is in place.
+    fn root_install_checked(
+        &mut self,
+        content: &str,
+        dest: &Path,
+        mode: u32,
+        owner: &str,
+        group: &str,
+        check: &[&str],
     ) -> Result<(), HostError>;
 
     /// Run tapectl as the service user: `sudo [-n] -u tapectl -H
@@ -341,6 +368,13 @@ pub trait Host {
             display_line(&argv),
             display_word(&dest)
         )
+    }
+
+    /// The line [`Host::root_install_checked`] would print for its check,
+    /// without the `+`, with [`TEMPORARY_FILE`] as in
+    /// [`Host::install_line`].
+    fn check_line(&self, check: &[&str]) -> String {
+        format!("{} {TEMPORARY_FILE}", self.root_line(check))
     }
 }
 
@@ -570,6 +604,26 @@ impl SudoHost {
         self.dry_run
     }
 
+    /// `sudo install` the file `tmp` at `dest`.
+    fn install(
+        &self,
+        tmp: &Path,
+        dest: &Path,
+        mode: u32,
+        owner: &str,
+        group: &str,
+    ) -> Result<(), HostError> {
+        let argv = install_argv(self.non_interactive, mode, owner, group, tmp, dest);
+        let out = self.run(&argv, None)?;
+        if !out.success() {
+            return Err(HostError::InstallFailed {
+                line: display_line(&argv),
+                status: out.status,
+            });
+        }
+        Ok(())
+    }
+
     /// Print `+ line`, run `argv` with stdout captured, and give its status
     /// and stdout. stderr is the terminal's; under `-n` it also passes
     /// through here, line for line as it comes, so that a refusal for want
@@ -624,6 +678,20 @@ impl SudoHost {
             stdout: String::from_utf8_lossy(&out).into_owned(),
         })
     }
+}
+
+/// `content` in a private temporary file: the tempfile crate makes it 0600,
+/// with a name no one can guess, in the temporary folder. It is removed when
+/// what this returns drops.
+fn private_file(content: &str, dest: &Path) -> Result<tempfile::NamedTempFile, HostError> {
+    let temp_error = |source| HostError::TempFile {
+        dest: dest.to_path_buf(),
+        source,
+    };
+    let mut tmp = tempfile::NamedTempFile::new().map_err(temp_error)?;
+    tmp.write_all(content.as_bytes()).map_err(temp_error)?;
+    tmp.flush().map_err(temp_error)?;
+    Ok(tmp)
 }
 
 /// Copy a command's stderr to this process's as it comes, and give back its
@@ -722,24 +790,37 @@ impl Host for SudoHost {
                 .say(&format!("+ {line}   (dry run: not run)"));
             return Ok(());
         }
-        let temp_error = |source| HostError::TempFile {
-            dest: dest.to_path_buf(),
-            source,
-        };
-        // Private: the tempfile crate makes it 0600, with a name no one can
-        // guess, in the temporary folder. It is removed when `tmp` drops.
-        let mut tmp = tempfile::NamedTempFile::new().map_err(temp_error)?;
-        tmp.write_all(content.as_bytes()).map_err(temp_error)?;
-        tmp.flush().map_err(temp_error)?;
-        let argv = install_argv(self.non_interactive, mode, owner, group, tmp.path(), dest);
+        let tmp = private_file(content, dest)?;
+        self.install(tmp.path(), dest, mode, owner, group)
+    }
+
+    fn root_install_checked(
+        &mut self,
+        content: &str,
+        dest: &Path,
+        mode: u32,
+        owner: &str,
+        group: &str,
+        check: &[&str],
+    ) -> Result<(), HostError> {
+        if self.dry_run {
+            let line = self.check_line(check);
+            self.transcript
+                .say(&format!("+ {line}   (dry run: not run)"));
+            return self.root_install(content, dest, mode, owner, group);
+        }
+        let tmp = private_file(content, dest)?;
+        let mut argv = root_argv(self.non_interactive, check);
+        argv.push(tmp.path().to_string_lossy().into_owned());
         let out = self.run(&argv, None)?;
         if !out.success() {
-            return Err(HostError::InstallFailed {
+            return Err(HostError::CheckFailed {
+                dest: dest.to_path_buf(),
                 line: display_line(&argv),
                 status: out.status,
             });
         }
-        Ok(())
+        self.install(tmp.path(), dest, mode, owner, group)
     }
 
     fn service(&mut self, args: &[&str]) -> Result<Output, HostError> {
@@ -881,6 +962,14 @@ pub enum Call {
         /// The reason the step gave.
         why: String,
     },
+    /// The check of [`Host::root_install_checked`]; when it passes, a
+    /// [`Call::RootInstall`] follows.
+    InstallCheck {
+        /// The command, without `sudo` and the temporary file.
+        check: Vec<String>,
+        /// The file it is a check for.
+        dest: PathBuf,
+    },
     /// [`Host::root_install`].
     RootInstall {
         /// The file's whole text.
@@ -964,7 +1053,8 @@ fn words(args: &[&str]) -> Vec<String> {
 ///   otherwise.
 /// - `root_install` puts the file in the fake's own file map: it is then
 ///   there for [`Host::read`] and [`Host::stat`], and in
-///   [`FakeHost::installed`].
+///   [`FakeHost::installed`]. `root_install_checked` records its check
+///   first, which passes unless [`FakeHost::fail_install_check`] was called.
 /// - `stat`, `read`, `user`, `group`, `which` and `same_filesystem` answer
 ///   from maps the test fills (`with_*`); what was not put there is absent.
 pub struct FakeHost {
@@ -981,6 +1071,7 @@ pub struct FakeHost {
     input_answers: Answers<Output>,
     terminal_answers: Answers<i32>,
     installed: BTreeMap<PathBuf, InstalledFile>,
+    failing_checks: BTreeMap<PathBuf, i32>,
     stats: BTreeMap<PathBuf, FileStat>,
     files: BTreeMap<PathBuf, String>,
     users: BTreeMap<String, Account>,
@@ -1007,6 +1098,7 @@ impl FakeHost {
             input_answers: Answers::new(),
             terminal_answers: Answers::new(),
             installed: BTreeMap::new(),
+            failing_checks: BTreeMap::new(),
             stats: BTreeMap::new(),
             files: BTreeMap::new(),
             users: BTreeMap::new(),
@@ -1059,6 +1151,11 @@ impl FakeHost {
             .entry(words(argv))
             .or_default()
             .push_back(output);
+    }
+
+    /// Make the check of a `root_install_checked` to `dest` exit `status`.
+    pub fn fail_install_check(&mut self, dest: impl Into<PathBuf>, status: i32) {
+        self.failing_checks.insert(dest.into(), status);
     }
 
     /// Answer `service(args)` with `output`. Several answers for one `args`
@@ -1168,6 +1265,7 @@ impl FakeHost {
         }
         match call {
             Call::Root { argv, .. } | Call::RootLook { argv, .. } => self.root_line(&strs(argv)),
+            Call::InstallCheck { check, .. } => self.check_line(&strs(check)),
             Call::RootInstall {
                 dest,
                 mode,
@@ -1281,6 +1379,29 @@ impl Host for FakeHost {
             },
         );
         Ok(())
+    }
+
+    fn root_install_checked(
+        &mut self,
+        content: &str,
+        dest: &Path,
+        mode: u32,
+        owner: &str,
+        group: &str,
+        check: &[&str],
+    ) -> Result<(), HostError> {
+        self.record(Call::InstallCheck {
+            check: words(check),
+            dest: dest.to_path_buf(),
+        })?;
+        if let Some(status) = self.failing_checks.get(dest) {
+            return Err(HostError::CheckFailed {
+                dest: dest.to_path_buf(),
+                line: self.check_line(check),
+                status: *status,
+            });
+        }
+        self.root_install(content, dest, mode, owner, group)
     }
 
     fn service(&mut self, args: &[&str]) -> Result<Output, HostError> {
@@ -1723,6 +1844,15 @@ mod tests {
         assert_eq!(host.root(&[program], "why").unwrap(), nothing);
         host.root_install("x", &places.sudoers_file(), 0o440, "root", "root")
             .unwrap();
+        host.root_install_checked(
+            "x",
+            &places.sudoers_file(),
+            0o440,
+            "root",
+            "root",
+            &["visudo", "-cf"],
+        )
+        .unwrap();
         assert_eq!(host.service(&["location", "add", "x"]).unwrap(), nothing);
         assert_eq!(
             host.service_input(&["setup-service", "log"], "x").unwrap(),
@@ -1730,7 +1860,8 @@ mod tests {
         );
         assert_eq!(host.service_terminal(&["init"]).unwrap(), 0);
         let lines = transcript.lines();
-        assert_eq!(lines.len(), 5);
+        assert_eq!(lines.len(), 7);
+        assert!(lines[2].starts_with("+ sudo -n visudo -cf <temporary file> "));
         for line in &lines {
             assert!(line.starts_with("+ sudo -n "), "{line}");
             assert!(line.ends_with("(dry run: not run)"), "{line}");
@@ -2187,5 +2318,38 @@ mod tests {
             host.same_filesystem(&closed.join("f"), tmp.path()),
             Some(true)
         );
+    }
+
+    /// Plan 3.4: a sudoers file is judged before it is live.
+    #[test]
+    fn a_checked_file_is_put_in_place_only_after_its_check_passes() {
+        let dest = host_places().sudoers_file();
+        let visudo = ["visudo", "-cf"];
+        let mut host = fake();
+        host.root_install_checked("a rule\n", &dest, 0o440, "root", "root", &visudo)
+            .unwrap();
+        assert_eq!(
+            host.lines(),
+            [
+                "sudo visudo -cf <temporary file>",
+                "sudo install -m 0440 -o root -g root <temporary file> /etc/sudoers.d/tapectl-ops"
+            ]
+        );
+        assert_eq!(host.read(&dest).as_deref(), Some("a rule\n"));
+
+        let mut host = fake();
+        host.with_file(&dest, "the rule before\n");
+        host.fail_install_check(&dest, 1);
+        let err = host
+            .root_install_checked("not a rule\n", &dest, 0o440, "root", "root", &visudo)
+            .unwrap_err();
+        assert!(err.to_string().contains("was not put in place"), "{err}");
+        assert!(matches!(
+            err,
+            HostError::CheckFailed { status: 1, dest: d, .. } if d == dest
+        ));
+        assert_eq!(host.lines(), ["sudo visudo -cf <temporary file>"]);
+        assert!(host.installed().is_empty());
+        assert_eq!(host.read(&dest).as_deref(), Some("the rule before\n"));
     }
 }
