@@ -585,6 +585,7 @@ pub fn known_in_catalog(db_file: &Path, serial: &str) -> Result<Option<String>, 
                 .to_string(),
         ));
     }
+    use rusqlite::OptionalExtension;
     let look = || -> crate::error::Result<Result<Option<String>, String>> {
         let conn = open_leaving_no_trace(db_file)?;
         let pragma = |name: &str| -> rusqlite::Result<i64> {
@@ -607,9 +608,11 @@ pub fn known_in_catalog(db_file: &Path, serial: &str) -> Result<Option<String>, 
             if !there && place.optional {
                 continue;
             }
-            let mut query = conn.prepare(place.query)?;
-            if let Some(row) = query.query([&wanted])?.next()? {
-                return Ok(Ok(Some(row.get(0)?)));
+            let known: Option<String> = conn
+                .query_row(place.query, [&wanted], |r| r.get(0))
+                .optional()?;
+            if known.is_some() {
+                return Ok(Ok(known));
             }
         }
         Ok(Ok(None))
