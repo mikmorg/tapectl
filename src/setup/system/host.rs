@@ -484,14 +484,23 @@ pub fn display_line(argv: &[String]) -> String {
 
 /// Whether a `sudo -n` that exited `status` with `stderr` stopped because a
 /// password was needed. sudo has no exit status of its own for this: it
-/// exits 1 and says `sudo: a password is required`, in the C locale's words,
-/// which is what this reads. Under another locale's words the run still
-/// stops, as a command that exited 1, with sudo's own line on the terminal.
+/// exits 1 and says so, `sudo: a password is required` from sudo in the C
+/// locale's words, `sudo: interactive authentication is required` from
+/// sudo-rs (0.2.13; the default sudo from Ubuntu 25.10 on, and one the
+/// package accepts), which is what this reads. Under another locale's words
+/// the run still stops, as a command that exited 1, with sudo's own line on
+/// the terminal.
 pub fn sudo_needs_password(status: i32, stderr: &str) -> bool {
     status == 1
-        && stderr
-            .lines()
-            .any(|line| line.starts_with("sudo:") && line.contains("a password is required"))
+        && stderr.lines().any(|line| {
+            line.starts_with("sudo:")
+                && [
+                    "a password is required",
+                    "interactive authentication is required",
+                ]
+                .iter()
+                .any(|words| line.contains(words))
+        })
 }
 
 /// The command that runs `argv`, its first word the program, without a
@@ -1470,6 +1479,15 @@ mod tests {
             1,
             "some notice\nsudo: a password is required\n"
         ));
+        // sudo-rs's words for it.
+        let rs = "sudo: interactive authentication is required\n";
+        assert!(sudo_needs_password(1, rs));
+        assert!(!sudo_needs_password(0, rs));
+        assert!(!sudo_needs_password(
+            1,
+            "polkit: interactive authentication is required\n"
+        ));
+        assert!(!sudo_needs_password(1, "sudo: user 'tapectl' not found\n"));
         // The neighbours: the same words from a command that ran, another
         // status, and another failure of sudo's.
         assert!(!sudo_needs_password(0, "sudo: a password is required\n"));
