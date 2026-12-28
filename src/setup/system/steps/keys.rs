@@ -49,6 +49,10 @@ const MARK_CLEAR: [&str; 3] = ["setup-service", "escrow-mark", "clear"];
 /// What a yes at the escrow question would be on the command line.
 const ESCROW_FLAG: &str = "--escrow-public-key";
 
+/// Said when the mark of a run that minted nothing is taken away.
+const NOTHING_SHOWN: &str =
+    "An earlier run stopped before it made an escrow identity: no secret was shown.";
+
 /// Step 5, `keys`.
 pub struct Keys;
 
@@ -226,8 +230,16 @@ fn found(cx: &Cx) -> Result<Found, StepError> {
     }
 }
 
-/// Whether the mark is about an escrow secret that was shown. Only a catalog
-/// that was read and has no escrow key says it was not.
+/// Whether the mark is there and the catalog can say what it is about. A
+/// catalog that is not there says nothing: it may be lost, with the keys
+/// still there and the secret on no paper. `init --dry-run` tells that from a
+/// run that stopped early, and the mark stays until it has ([`init`]).
+fn marked(cx: &Cx) -> bool {
+    cx.state.escrow_not_confirmed && cx.state.catalog != CatalogState::Absent
+}
+
+/// Whether the archive may have an escrow identity, whose secret was then
+/// shown. Asked of an absent catalog only once `init --dry-run` has passed.
 fn shown(cx: &Cx) -> bool {
     match (&cx.state.catalog, &cx.state.archive) {
         (CatalogState::Absent, _) => false,
@@ -263,7 +275,7 @@ pub(in crate::setup::system) fn before_the_steps(
         step: NAME,
         source,
     };
-    if cx.state.escrow_not_confirmed {
+    if marked(cx) {
         if cx.mode == Mode::DryRun {
             cx.say(&format!("before the first step, would: {}", would_ask(cx)));
         } else {
@@ -296,7 +308,7 @@ fn would_ask(cx: &Cx) -> &'static str {
 /// stopped before it made one, and is taken away.
 fn ask_first(cx: &mut Cx) -> Result<(), StepError> {
     if !shown(cx) {
-        cx.say("An earlier run stopped before it made an escrow identity: no secret was shown.");
+        cx.say(NOTHING_SHOWN);
         cx.service_ok(&MARK_CLEAR)?;
     } else if cx.mode == Mode::Yes {
         return Err(StepError::refused(EscrowRefusal::CannotAsk(unconfirmed(
@@ -490,6 +502,12 @@ fn init(cx: &mut Cx) -> Result<(), StepError> {
             unreadable,
         }));
     }
+    if cx.state.escrow_not_confirmed && !(escrow == Escrow::Mint && cx.mode == Mode::Ask) {
+        // `init` found no archive here, lost or not: the mark is a stopped
+        // run's. (Minting with someone to ask sets it again.)
+        cx.say(NOTHING_SHOWN);
+        cx.service_ok(&MARK_CLEAR)?;
+    }
     make(cx, &args, &escrow)?;
     cx.say(&format!("  the operator is \"{operator}\""));
     if escrow == Escrow::Without {
@@ -531,7 +549,7 @@ impl Step for Keys {
                     .to_string(),
             ]));
         }
-        if cx.state.escrow_not_confirmed {
+        if marked(cx) {
             return Ok(StepState::Todo(vec![would_ask(cx).to_string()]));
         }
         let mut lines = Vec::new();
@@ -552,7 +570,14 @@ impl Step for Keys {
             Found::Operator { .. } => {}
             Found::Nothing => {
                 let name = cx.answers.operator.value.clone();
-                lines.push(match operator_key(cx, &name)? {
+                // A name still to be asked may be another, whose key is there.
+                let settled = cx.answers.operator.chosen() || cx.mode != Mode::Ask;
+                let key = if settled {
+                    operator_key(cx, &name)?
+                } else {
+                    None
+                };
+                lines.push(match key {
                     Some(file) => format!(
                         "make the operator \"{name}\", with the key in {}",
                         file.as_str()
@@ -574,7 +599,7 @@ impl Step for Keys {
     }
 
     fn run(&self, cx: &mut Cx) -> Result<(), StepError> {
-        if cx.state.escrow_not_confirmed {
+        if marked(cx) {
             ask_first(cx)?;
             // The rest of the step may be done already.
             if let StepState::Done(_) = self.state(cx)? {
@@ -627,7 +652,7 @@ mod tests {
         }
     }
 
-    fn marked(state: ArchiveState) -> ArchiveState {
+    fn with_mark(state: ArchiveState) -> ArchiveState {
         ArchiveState {
             escrow_not_confirmed: true,
             ..state
@@ -793,7 +818,7 @@ mod tests {
     fn a_fresh_host_marks_before_it_mints_and_waits_for_the_word() {
         // The operator's name, yes to paper, a slip, then the word.
         let mut world =
-            World::new(&[fresh(), marked(made(true)), made(true)]).typed("\ny\nyes\nwritten\n");
+            World::new(&[fresh(), with_mark(made(true)), made(true)]).typed("\ny\nyes\nwritten\n");
         world.run().unwrap();
         assert_eq!(
             world.calls(),
@@ -808,7 +833,7 @@ mod tests {
     #[test]
     fn what_is_typed_at_the_word_is_never_kept() {
         let row = "QPZRY9X8GF2TVDW0";
-        let mut world = World::new(&[fresh(), marked(made(true)), made(true)])
+        let mut world = World::new(&[fresh(), with_mark(made(true)), made(true)])
             .typed(&format!("\ny\n{row}\nwritten\n"));
         world.run().unwrap();
         assert!(!world.said().contains(row));
@@ -816,7 +841,7 @@ mod tests {
         assert!(world.said().contains("The operator's name: op"));
 
         // Nor when the run stops there.
-        let mut world = World::new(&[fresh(), marked(made(true))])
+        let mut world = World::new(&[fresh(), with_mark(made(true))])
             .typed(&format!("\ny\n{}", format!("{row}\n").repeat(5)));
         let error = world.stop();
         assert!(!format!("{error} {error:?}").contains(row));
@@ -948,7 +973,7 @@ mod tests {
 
     #[test]
     fn a_mark_is_asked_about_before_anything_else() {
-        let mut world = World::new(&[marked(made(true)), made(true)]).typed("written\n");
+        let mut world = World::new(&[with_mark(made(true)), made(true)]).typed("written\n");
         world.run().unwrap();
         assert_eq!(world.calls(), [STATE, CLEAR, STATE]);
         let said = world.said();
@@ -957,7 +982,7 @@ mod tests {
             "{said}"
         );
         // A closed stdin (a second crash) leaves the mark.
-        let mut world = World::new(&[marked(made(true))]);
+        let mut world = World::new(&[with_mark(made(true))]);
         assert!(matches!(world.stop(), StepError::Question(_)));
         assert_eq!(world.calls(), [STATE]);
         assert!(world.reached().is_empty());
@@ -966,7 +991,7 @@ mod tests {
     #[test]
     fn five_wrong_words_stop_with_the_mark_and_a_way_on_by_the_volumes() {
         let refusal = |state: ArchiveState| {
-            let mut world = World::new(&[marked(state)]).typed("\nno\ny\nwrote\nn\nwritten\n");
+            let mut world = World::new(&[with_mark(state)]).typed("\nno\ny\nwrote\nn\nwritten\n");
             let error = world.stop();
             assert_eq!(world.calls(), [STATE], "the mark stays");
             assert!(world.reached().is_empty());
@@ -1002,7 +1027,7 @@ mod tests {
 
     #[test]
     fn yes_cannot_answer_for_the_paper() {
-        let mut world = World::new(&[marked(made(true))]).mode(Mode::Yes);
+        let mut world = World::new(&[with_mark(made(true))]).mode(Mode::Yes);
         world.flags.mint_escrow = true;
         assert!(matches!(
             world.stop().refusal(),
@@ -1014,14 +1039,73 @@ mod tests {
 
     #[test]
     fn a_mark_with_no_escrow_key_is_taken_away_and_the_step_goes_on() {
-        let mut world = World::new(&[marked(fresh()), fresh(), marked(made(true)), made(true)])
-            .typed("\ny\nwritten\n");
+        let mut world = World::new(&[
+            with_mark(made(false)),
+            made(false),
+            with_mark(made(true)),
+            made(true),
+        ])
+        .typed("y\nwritten\n");
         world.run().unwrap();
         assert_eq!(
             world.calls(),
-            [STATE, CLEAR, STATE, DRY, SET, INIT, STATE, CLEAR, STATE]
+            [
+                STATE,
+                CLEAR,
+                STATE,
+                SET,
+                "terminal: tapectl key generate --escrow",
+                STATE,
+                CLEAR,
+                STATE
+            ]
         );
-        assert!(world.said().contains("no secret was shown"));
+        assert!(world.said().contains(NOTHING_SHOWN));
+    }
+
+    /// A mark beside no catalog: a run that stopped before `init`, or a lost
+    /// catalog whose secret may be on no paper. `init --dry-run` tells.
+    #[test]
+    fn a_mark_beside_no_catalog_stays_until_init_finds_nothing_lost() {
+        let mut world =
+            World::with_dry_run(&[with_mark(fresh())], Output::exited(2, "")).typed("\ny\n");
+        assert!(matches!(
+            world.stop().refusal(),
+            Some(KeysRefusal::InitRefused { .. })
+        ));
+        assert_eq!(world.calls(), [STATE, DRY]);
+        assert!(!world.said().contains(NOTHING_SHOWN));
+
+        let states = [with_mark(fresh()), with_mark(made(true)), made(true)];
+        let mut world = World::new(&states).typed("\ny\nwritten\n");
+        world.run().unwrap();
+        assert_eq!(world.calls(), [STATE, DRY, SET, INIT, STATE, CLEAR, STATE]);
+
+        let mut world = World::new(&[with_mark(fresh()), made(true)]).mode(Mode::Yes);
+        world.flags.mint_escrow = true;
+        world.run().unwrap();
+        assert_eq!(world.calls(), [STATE, DRY, CLEAR, INIT, STATE]);
+        assert!(world.said().contains(NOTHING_SHOWN));
+    }
+
+    #[test]
+    fn the_operators_key_is_looked_for_under_the_name_that_is_typed() {
+        let mut world = World::new(&[fresh(), made(true)]).typed("archivist\n");
+        world.flags.adopt_keys_from = Some("/srv/keys".into());
+        world.flags.no_escrow = true;
+        world.host.with_file("/srv/keys/archivist.key", "");
+        let dry = [
+            "init",
+            "--operator",
+            "archivist",
+            "--no-escrow",
+            "--operator-key",
+            "/srv/keys/archivist.key",
+            "--dry-run",
+        ];
+        world.host.script_service(&dry, Output::ok(""));
+        world.run().unwrap();
+        assert_eq!(world.calls()[1], format!("tapectl {}", dry.join(" ")));
     }
 
     #[test]
@@ -1061,7 +1145,7 @@ mod tests {
             },
             places,
             facts: &facts,
-            state: marked(made(true)),
+            state: with_mark(made(true)),
             service_side: ServiceSide::Ready,
             transcript,
             version: "2.6.0".into(),
@@ -1084,9 +1168,9 @@ mod tests {
     #[test]
     fn an_init_that_fails_keeps_the_mark_only_when_a_secret_may_have_been_shown() {
         for (after, minted, clears) in [
-            (marked(made(false)), AfterFailure::NothingMinted, true),
-            (marked(fresh()), AfterFailure::NothingMinted, true),
-            (marked(made(true)), AfterFailure::MayBeMinted, false),
+            (with_mark(made(false)), AfterFailure::NothingMinted, true),
+            (with_mark(fresh()), AfterFailure::NothingMinted, true),
+            (with_mark(made(true)), AfterFailure::MayBeMinted, false),
         ] {
             let mut world = World::new(&[fresh(), after]).typed("\ny\n");
             world
@@ -1111,7 +1195,7 @@ mod tests {
     #[test]
     fn an_archive_without_an_escrow_key_gets_one_alone() {
         let mut world =
-            World::new(&[made(false), marked(made(true)), made(true)]).typed("y\nwritten\n");
+            World::new(&[made(false), with_mark(made(true)), made(true)]).typed("y\nwritten\n");
         world.run().unwrap();
         assert_eq!(
             world.calls(),
@@ -1243,7 +1327,7 @@ mod tests {
         assert!(text.contains("would: ask whether to make"), "{text}");
         let text = said(fresh(), |flags| flags.mint_escrow = true);
         assert!(text.contains("would: make a new escrow identity"), "{text}");
-        let text = said(marked(made(true)), |_| {});
+        let text = said(with_mark(made(true)), |_| {});
         assert!(
             text.contains("before the first step, would: ask whether the escrow secret"),
             "{text}"
