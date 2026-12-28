@@ -104,6 +104,26 @@ pub enum KeysRefusal {
         why: String,
     },
 
+    /// The archive has an escrow key, and it is not the one given. Tapes
+    /// would go on being sealed to the first.
+    #[error(
+        "this archive's escrow key is not the one given: the archive has the key with the \
+         FINGERPRINT {registered}, and the one given has {given}. No command replaces an escrow \
+         identity. To go on with the archive's own, leave {ESCROW_FLAG} out (or \
+         `escrow-public-key` in the answers file). {}",
+        other_key_way_out(state, *volumes)
+    )]
+    OtherEscrowKey {
+        /// The FINGERPRINT of the archive's.
+        registered: String,
+        /// The FINGERPRINT of the one given.
+        given: String,
+        /// The state folder.
+        state: std::path::PathBuf,
+        /// How many volumes the catalog records.
+        volumes: u64,
+    },
+
     /// `init --dry-run` refused, so `init` was not run.
     #[error("{}", init_refused(line, *status, unreadable))]
     InitRefused {
@@ -203,6 +223,23 @@ fn init_refused(line: &str, status: i32, unreadable: &[String]) -> String {
         );
     }
     text + &format!(" Put that right, then run `{SETUP}` again")
+}
+
+/// How an archive comes to have the escrow key that was given.
+fn other_key_way_out(state: &std::path::Path, volumes: u64) -> String {
+    let anew = format!(
+        "Only a new archive can have the one given: set this one aside with `{}`, delete the \
+         .tapectl-unit.toml of each unit it has registered, then run `{SETUP}` again",
+        set_aside_line(state, true, false)
+    );
+    match volumes {
+        0 => anew,
+        n => format!(
+            "The catalog records {n} volume{}, sealed to the archive's own key: keep that key's \
+             paper, and the folder this archive is set aside in, as long as those tapes. {anew}",
+            if n == 1 { "" } else { "s" }
+        ),
+    }
 }
 
 /// What becomes of the escrow identity.
@@ -428,6 +465,56 @@ fn adopt(key: &EscrowKey) -> Result<Escrow, StepError> {
     }
 }
 
+/// What there is to say of answers about the escrow key an archive already
+/// has. A key given that is another one is refused.
+fn escrow_key_there(cx: &Cx) -> Result<Vec<String>, StepError> {
+    let mut notes = Vec::new();
+    if cx.answers.mint_escrow {
+        notes.push("--mint-escrow made none, since an archive has one for good".to_string());
+    }
+    let Some(key) = &cx.answers.escrow_public_key else {
+        return Ok(notes);
+    };
+    let Some(archive) = &cx.state.archive else {
+        return Ok(notes);
+    };
+    match (adopt(&key.value)?, &archive.escrow_public_key) {
+        (Escrow::Adopt(given), Some(registered)) if !given.starts_with('/') => {
+            if given != *registered {
+                use crate::crypto::escrow_kit::fingerprint;
+                return Err(StepError::refused(KeysRefusal::OtherEscrowKey {
+                    registered: fingerprint(registered),
+                    given: fingerprint(&given),
+                    state: cx.answers.state.value.as_path().to_path_buf(),
+                    volumes: archive.volumes,
+                }));
+            }
+        }
+        _ => notes.push(format!(
+            "{} was not compared with it: it cannot be read from here",
+            key.value.as_str()
+        )),
+    }
+    Ok(notes)
+}
+
+/// What there is to say when a name was given and the operator has another.
+fn operator_there(cx: &Cx, name: &str) -> Option<String> {
+    let given = &cx.answers.operator;
+    (given.chosen() && given.value.as_str() != name)
+        .then(|| format!("not \"{}\": an operator keeps its name", given.value))
+}
+
+/// `notes` after what a line says.
+fn noted(line: String, notes: impl IntoIterator<Item = String>) -> String {
+    let notes: Vec<String> = notes.into_iter().collect();
+    if notes.is_empty() {
+        line
+    } else {
+        format!("{line} ({})", notes.join("; "))
+    }
+}
+
 /// The question, as `tapectl setup` has it: Enter mints nothing, then adopts
 /// nothing, and the run stops with nothing made.
 fn ask_escrow(cx: &mut Cx) -> Result<Escrow, StepError> {
@@ -612,16 +699,25 @@ impl Step for Keys {
                 name,
                 escrow_key: true,
             } => {
-                return Ok(StepState::Done(format!(
-                    "the operator \"{name}\" and an escrow key are there"
-                )))
+                let mut notes = escrow_key_there(cx)?;
+                notes.extend(operator_there(cx, &name));
+                return Ok(StepState::Done(noted(
+                    format!("the operator \"{name}\" and an escrow key are there"),
+                    notes,
+                )));
             }
             Found::Operator { name, .. } if cx.answers.no_escrow => {
-                return Ok(StepState::Done(format!(
-                    "the operator \"{name}\" is there, and no escrow key, as --no-escrow asks"
+                return Ok(StepState::Done(noted(
+                    format!(
+                        "the operator \"{name}\" is there, and no escrow key, as --no-escrow asks"
+                    ),
+                    operator_there(cx, &name),
                 )))
             }
-            Found::Operator { .. } => {}
+            Found::Operator { name, .. } => lines.extend(
+                operator_there(cx, &name)
+                    .map(|note| noted(format!("keep the operator \"{name}\""), [note])),
+            ),
             Found::Nothing => {
                 let name = cx.answers.operator.value.clone();
                 // A name still to be asked may be another, whose key is there.
@@ -662,7 +758,12 @@ impl Step for Keys {
         }
         match found(cx)? {
             Found::Nothing => init(cx),
-            Found::Operator { .. } => escrow_alone(cx),
+            Found::Operator { name, .. } => {
+                if let Some(note) = operator_there(cx, &name) {
+                    cx.say(&noted(format!("  the operator is \"{name}\""), [note]));
+                }
+                escrow_alone(cx)
+            }
         }
     }
 }
@@ -1295,6 +1396,71 @@ mod tests {
             }
             assert_eq!(world.calls(), expected);
         }
+    }
+
+    /// What was given and is not what the archive has is never passed over.
+    #[test]
+    fn an_answer_the_archive_does_not_agree_with_is_named() {
+        let [ours, other] = [(); 2].map(|()| crate::crypto::keys::generate_keypair().public_key);
+        let with_key = |volumes| {
+            let mut state = with_volumes(made(true), volumes);
+            state.archive.as_mut().unwrap().escrow_public_key = Some(ours.clone());
+            state
+        };
+        for mode in [Mode::Ask, Mode::Yes, Mode::DryRun] {
+            for volumes in [0, 2] {
+                let mut world = World::new(&[with_key(volumes)]).mode(mode);
+                world.flags.escrow_public_key = Some(other.clone());
+                let error = world.stop();
+                let Some(KeysRefusal::OtherEscrowKey {
+                    registered, given, ..
+                }) = error.refusal()
+                else {
+                    panic!("{error:?}");
+                };
+                use crate::crypto::escrow_kit::fingerprint;
+                assert_eq!(*registered, fingerprint(&ours));
+                assert_eq!(*given, fingerprint(&other));
+                let text = error.to_string();
+                assert!(text.contains(registered) && text.contains(given), "{text}");
+                assert!(text.contains("set-aside-"), "{text}");
+                assert_eq!(text.contains("records 2 volumes"), volumes == 2, "{text}");
+                assert_eq!(world.calls(), [STATE]);
+                assert_eq!(world.reached(), ["before"]);
+            }
+        }
+
+        let done = |state: ArchiveState, set: &dyn Fn(&mut SystemFlags)| {
+            let mut world = World::new(&[state]).mode(Mode::Yes);
+            set(&mut world.flags);
+            world.run().unwrap();
+            assert_eq!(world.calls(), [STATE]);
+            world.said()
+        };
+        // The same key is the same answer.
+        let said = done(with_key(0), &|flags| {
+            flags.escrow_public_key = Some(ours.clone())
+        });
+        assert!(said.contains("an escrow key are there\n"), "{said}");
+        let said = done(with_key(0), &|flags| flags.mint_escrow = true);
+        assert!(said.contains("--mint-escrow made none"), "{said}");
+        // A program that does not say which key it is.
+        let said = done(made(true), &|flags| {
+            flags.escrow_public_key = Some(ours.clone())
+        });
+        assert!(said.contains("was not compared"), "{said}");
+        for (state, no_escrow) in [(with_key(0), false), (made(false), true)] {
+            let said = done(state, &|flags| {
+                flags.operator = Some("archivist".into());
+                flags.no_escrow = no_escrow;
+            });
+            assert!(said.contains("not \"archivist\""), "{said}");
+        }
+        let mut world =
+            World::new(&[made(false), with_mark(made(true)), made(true)]).typed("y\nwritten\n");
+        world.flags.operator = Some("archivist".into());
+        world.run().unwrap();
+        assert!(world.said().contains("not \"archivist\""));
     }
 
     #[test]
