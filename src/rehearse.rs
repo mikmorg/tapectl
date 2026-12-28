@@ -1160,11 +1160,15 @@ impl Side {
             .map_err(|e| not_run(format!("{}: {e}", shell.display())))?;
         let mut asked_to_stop = false;
         let status = loop {
-            if let Some(status) = child
-                .try_wait()
-                .map_err(|e| not_run(format!("waiting for it: {e}")))?
-            {
-                break exit_status(status);
+            match child.try_wait() {
+                Ok(Some(status)) => break exit_status(status),
+                Ok(None) => {}
+                // The second signal's hook killed it and collected it first
+                // ([`SuiteGroup::kill_and_wait`]).
+                Err(e) if e.raw_os_error() == Some(nix::libc::ECHILD) && interrupted() => {
+                    break 128 + nix::libc::SIGKILL;
+                }
+                Err(e) => return Err(not_run(format!("waiting for it: {e}"))),
             }
             if interrupted() && !asked_to_stop {
                 asked_to_stop = true;
