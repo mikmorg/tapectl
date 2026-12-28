@@ -704,6 +704,14 @@ pub enum Commands {
     /// and at most three next commands: an interrupted write to resume,
     /// pending units, staged or under-copied units, a volume to verify.
     ///
+    /// Under the home it says what `setup` or an upgrade left to finish: an
+    /// upgrade by package that is not finished, an escrow secret no one has
+    /// said is on paper, and, on a host with the system config, a build that
+    /// has not passed `tapectl rehearse` there. In JSON these are
+    /// `upgrade_pending` (`null`, or its `from` and `to`),
+    /// `escrow_not_confirmed` and `rehearsed`, each `null` where it is not
+    /// known or does not apply.
+    ///
     /// An account in the home's `[ops] group` reads the session logs but not
     /// the catalog: it is shown the home and the sessions, and is told that
     /// the overview needs the service user (`tapectl-op status`).
@@ -1361,6 +1369,28 @@ mod tests {
             }
             _ => unreachable!("only bash, zsh and fish are checked"),
         }
+    }
+
+    /// 2.6.0 T3.4: a command that prints the escrow secret opens no session
+    /// log, so there is none its tracing could be copied to.
+    #[test]
+    fn a_command_that_shows_the_escrow_secret_has_no_session_log() {
+        let name = |args: &[&str]| {
+            let args = std::iter::once("tapectl").chain(args.iter().copied());
+            progress_session_name(&Cli::try_parse_from(args).unwrap().command)
+        };
+        for args in [
+            &["init"][..],
+            &["key", "generate", "--escrow"],
+            &["setup"],
+            &["setup", "--system"],
+        ] {
+            assert_eq!(name(args), None, "{args:?}");
+        }
+        assert_eq!(
+            name(&["stage", "create", "photos"]).as_deref(),
+            Some("stage create photos")
+        );
     }
 
     /// One command of the tree is hidden, `setup --system`'s own half
