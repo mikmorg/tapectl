@@ -2995,7 +2995,7 @@ mod tests {
     /// Stdin a line at a time, noting before each whether the mark was
     /// there: what a crash at that question would leave.
     struct Typed<'a> {
-        lines: std::vec::IntoIter<&'static str>,
+        lines: std::slice::Iter<'a, &'static str>,
         mark: PathBuf,
         seen: &'a std::cell::RefCell<Vec<bool>>,
     }
@@ -3058,7 +3058,7 @@ mod tests {
             };
             self.seen.borrow_mut().clear();
             let mut input = std::io::BufReader::new(Typed {
-                lines: lines.to_vec().into_iter(),
+                lines: lines.iter(),
                 mark: self.mark(),
                 seen: &self.seen,
             });
