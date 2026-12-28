@@ -593,7 +593,8 @@ fn run(
                 .context("failed to load config")?
         }
         Err(e) => return Err(e).context("failed to load config"),
-    };
+    }
+    .for_archive(&paths);
     // Issue #172: a real, generically useful DEBUG-level log line — proof,
     // observable from `logging.level = "debug"` alone with no tape/write
     // path involved, that the wired keys actually reach the subscriber

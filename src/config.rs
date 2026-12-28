@@ -237,6 +237,14 @@ pub enum LayoutRefusal {
         system_config: PathBuf,
         state: PathBuf,
     },
+    /// `--home` named one folder and the `[paths] state` of the file
+    /// `--config` named placed the archive in another: two archives were
+    /// named by one command (the plan's section 15).
+    HomeAndConfigDisagree {
+        home: PathBuf,
+        config_file: PathBuf,
+        state: PathBuf,
+    },
     /// Root, on a host with a system config, with no home named (ADR-0012
     /// items 62 and 213). `state` is the folder the config places, when it
     /// could be read.
@@ -331,6 +339,22 @@ impl std::fmt::Display for LayoutRefusal {
                 state.display(),
                 crate::unit::shell_word(&system_config.display().to_string()),
                 crate::unit::shell_word(&own_home.display().to_string())
+            ),
+            LayoutRefusal::HomeAndConfigDisagree {
+                home,
+                config_file,
+                state,
+            } => write!(
+                f,
+                "this command names two archives: --home names {}, and `[paths] state` in {}, \
+                 the file --config names, is {}. Give one of them: `tapectl --config {} \
+                 <command>` works on the one in {}, `tapectl --home {} <command>` on the other.",
+                home.display(),
+                config_file.display(),
+                state.display(),
+                crate::unit::shell_word(&config_file.display().to_string()),
+                state.display(),
+                crate::unit::shell_word(&home.display().to_string())
             ),
             LayoutRefusal::RootBesideSystemConfig {
                 system_config,
@@ -460,6 +484,12 @@ pub struct Config {
     /// so neither read nor written.
     #[serde(skip)]
     pub source_file: Option<PathBuf>,
+
+    /// Whether the file this was read from leaves `[staging] directory` out,
+    /// so that `staging.directory` is a default ([`Config::for_archive`]).
+    /// Never in the file.
+    #[serde(skip)]
+    pub staging_is_default: bool,
 }
 
 /// `[health]` (issue #421, ADR-0012 2026-10-06 item 12). Advisory: a finding
@@ -1968,13 +1998,14 @@ impl Config {
     /// (`docs/research/2026-12-27-install/03-program-paths.md`, risks 11
     /// and 12). The state folder is `[paths] state`, or the config's own
     /// folder: `--home DIR --config FILE` is the one case where that is not
-    /// the home, and `init` writes the key there as everywhere.
+    /// the home, and there [`Config::for_archive`] puts it right.
     fn place_default_staging(&mut self, content: &str, path: &Path) {
         let written = content
             .parse::<toml::Table>()
             .ok()
             .and_then(|doc| doc.get("staging")?.get("directory").map(|_| ()))
             .is_some();
+        self.staging_is_default = !written;
         if !written {
             let layout = self.paths.clone().unwrap_or_default();
             self.staging.directory = TapectlPaths::with_layout(path.to_path_buf(), &layout)
@@ -1982,6 +2013,19 @@ impl Config {
                 .to_string_lossy()
                 .into_owned();
         }
+    }
+
+    /// This config, as the config of the archive at `paths`: a staging folder
+    /// the file does not name is that archive's own default
+    /// ([`TapectlPaths::default_staging_dir`]). It is what the loader gave
+    /// already but for `--home DIR --config FILE` with no `[paths] state` in
+    /// the file, where the loader, which knows only the file, took the
+    /// file's folder: there it is `DIR/staging` (the plan's section 15).
+    pub fn for_archive(mut self, paths: &TapectlPaths) -> Self {
+        if self.staging_is_default {
+            self.staging.directory = paths.default_staging_dir().to_string_lossy().into_owned();
+        }
+        self
     }
 
     /// Reject unparseable size strings (issue #59) at config-load time,
@@ -6265,6 +6309,42 @@ mod tests {
         let cfg = Config::from_text("", &in_default_home).unwrap();
         assert_eq!(cfg.staging.directory, home_default);
         assert_eq!(Config::default().staging.directory, home_default);
+    }
+
+    /// `--home DIR --config FILE` (the plan's section 15): a staging folder
+    /// the file does not name is DIR's, not the file's folder's. A written
+    /// one wins, and everywhere else the archive's own default is what the
+    /// loader gave.
+    #[test]
+    fn the_staging_default_is_the_named_home_s_under_home_and_config() {
+        let tmp = TempDir::new().unwrap();
+        let etc = tmp.path().join("etc");
+        let home = tmp.path().join("home");
+        let mut named = TapectlPaths::new(home.clone());
+        named.config_file = etc.join("config.toml");
+
+        for body in ["", "[paths]\nlogs = \"/var/log/tapectl\"\n"] {
+            let cfg = load_at_etc(&tmp, body).unwrap();
+            assert_eq!(cfg.staging.directory, etc.join("staging").to_str().unwrap());
+            let cfg = cfg.for_archive(&named);
+            assert_eq!(
+                cfg.staging.directory,
+                home.join("staging").to_str().unwrap()
+            );
+        }
+        let cfg = load_at_etc(&tmp, "[staging]\ndirectory = \"/srv/staging\"\n").unwrap();
+        assert_eq!(
+            cfg.for_archive(&named).staging.directory,
+            "/srv/staging",
+            "a key that is written wins"
+        );
+        let cfg = load_at_etc(&tmp, "[paths]\nstate = \"/var/lib/tapectl\"\n").unwrap();
+        let layout = cfg.paths.clone().unwrap();
+        let split = TapectlPaths::with_layout(etc.join("config.toml"), &layout);
+        assert_eq!(
+            cfg.for_archive(&split).staging.directory,
+            "/var/lib/tapectl/staging"
+        );
     }
 
     /// R3 risk 4: the directory work acts on the state folder, its children

@@ -934,7 +934,7 @@ pub fn overview(startup: &Startup) -> Overview {
     // `status` never reaches a drive, so a backend collision does not stop
     // it (the #261 reasoning `report` follows).
     let config = match Config::load_tolerating_backend_ambiguity(&paths.config_file) {
-        Ok(c) => c,
+        Ok(c) => c.for_archive(paths),
         Err(e) => return Overview::Unreadable(format!("failed to load config: {e}")),
     };
     let conn = match crate::db::open(&paths.db_file) {
