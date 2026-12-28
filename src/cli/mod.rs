@@ -13,6 +13,7 @@ pub mod export;
 pub mod host;
 pub mod key;
 pub mod location;
+pub mod rehearse;
 /// Test support for remedy strings (#468): a message that tells the operator
 /// to run a command is only right if the CLI's own definition accepts that
 /// command line, and a substring pin cannot say so.
@@ -258,6 +259,7 @@ pub const HELP_GROUPS: &[(&str, &[&str])] = &[
             "archive-set",
             "config",
             "host",
+            "rehearse",
         ],
     ),
     ("Sources", &["collection", "unit", "snapshot"]),
@@ -483,6 +485,23 @@ pub enum Commands {
     /// --dry-run.
     #[command(after_long_help = setup::SETUP_AFTER_LONG_HELP)]
     Setup(setup::SetupArgs),
+
+    /// Prove this build on a test cartridge, which it ERASES
+    ///
+    /// Runs the rehearsal suite with this very program: a year of writing,
+    /// verifying and restoring in throwaway homes, on one cartridge that is
+    /// erased. It takes some hours. The cartridge is named by its serial,
+    /// which you type and its own chip must report; one that this host's
+    /// archive has ever used is refused, and so is every cartridge while the
+    /// archive's catalog cannot be read.
+    ///
+    /// On a host with the system archive you run it as yourself, never as
+    /// root: the drive poll's timer is stopped through sudo and started again
+    /// however the rehearsal ends, and the suite runs as the service user. A
+    /// pass is recorded for this build on this host. The throwaway homes are
+    /// removed after a pass and kept, and named, after a failure.
+    #[command(after_long_help = rehearse::REHEARSE_AFTER_LONG_HELP)]
+    Rehearse(rehearse::RehearseArgs),
 
     /// Make a new archive: catalog, config, operator tenant, keys, escrow
     ///

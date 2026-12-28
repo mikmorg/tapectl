@@ -345,6 +345,14 @@ fn run(
         return Ok(());
     }
 
+    // 2.6.0, plan section 8: an operator who runs `rehearse` opens no archive
+    // (the service user's half does), so it is before the gates below, as
+    // `setup` is. In a home of one's own it asks for the layout itself.
+    if let Commands::Rehearse(ref args) = cli.command {
+        exit_if_nonzero(cli::rehearse::run(&home, args, globals)?);
+        return Ok(());
+    }
+
     // 2.6.0, plan 3.3: where this archive is must be settled before a
     // command acts on it. A `[paths]` that cannot be read, or a state folder
     // that is not there, is refused by name here, before anything is made.
@@ -735,6 +743,7 @@ fn run(
         }
         Commands::Init { .. }
         | Commands::Setup(_)
+        | Commands::Rehearse(_)
         | Commands::Completions { .. }
         | Commands::Host { .. }
         | Commands::Drive { .. }
