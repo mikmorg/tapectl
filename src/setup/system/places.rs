@@ -316,10 +316,16 @@ impl SystemPlaces {
         self.at("usr/share/doc/tapectl")
     }
 
-    /// `/usr/share/doc/tapectl/releases`: each release's notes, whose
+    /// `/usr/share/tapectl`: what the program and its printed commands need.
+    /// Not under `share/doc`, which a minimal Ubuntu does not install.
+    pub fn share_dir(&self) -> PathBuf {
+        self.at("usr/share/tapectl")
+    }
+
+    /// `/usr/share/tapectl/releases`: each release's notes, whose
     /// "Upgrading" sections an upgrade shows (plan 7.1).
     pub fn release_notes_dir(&self) -> PathBuf {
-        self.at("usr/share/doc/tapectl/releases")
+        self.at("usr/share/tapectl/releases")
     }
 
     // ── /run ─────────────────────────────────────────────────────────────
@@ -385,7 +391,8 @@ mod tests {
             ),
             (p.tmpfiles_conf(), "/usr/lib/tmpfiles.d/tapectl.conf"),
             (p.doc_dir(), "/usr/share/doc/tapectl"),
-            (p.release_notes_dir(), "/usr/share/doc/tapectl/releases"),
+            (p.share_dir(), "/usr/share/tapectl"),
+            (p.release_notes_dir(), "/usr/share/tapectl/releases"),
             (p.run_dir(), "/run/tapectl"),
         ]
     }

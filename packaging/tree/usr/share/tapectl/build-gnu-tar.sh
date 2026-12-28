@@ -29,7 +29,7 @@
 # tapectl uses once its config names it (the last lines this script prints).
 # A /usr/local/bin/tar that already passes is left as it is.
 #
-# Usage: bash /usr/share/doc/tapectl/build-gnu-tar.sh [--yes]
+# Usage: bash /usr/share/tapectl/build-gnu-tar.sh [--yes]
 set -euo pipefail
 
 TAR_VER=1.35

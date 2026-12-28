@@ -4154,7 +4154,7 @@ The log of every run is `/var/log/tapectl/setup.log`.
 - **Step 1 under `--yes`: the sudo question.** `--yes` does not decide who may run tapectl
   as the service user without a password: pass `--operator-sudo` or `--no-operator-sudo`.
 - **Step 2: the tar is below the writer's floor,** or was built without ACL
-  support. The step names `/usr/share/doc/tapectl/build-gnu-tar.sh`, which
+  support. The step names `/usr/share/tapectl/build-gnu-tar.sh`, which
   builds GNU tar 1.35 into `/usr/local`; give the setup `--tar
   /usr/local/bin/tar` ([install.md](install.md#the-writers-tar)).
 - **Step 3: "Is its filesystem mounted?"** A folder's parent is missing, or a folder

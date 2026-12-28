@@ -55,7 +55,7 @@ const FILES: [(&str, bool); 31] = [
     ("usr/share/bash-completion/completions/tapectl", false),
     ("usr/share/bash-completion/completions/tapectl-op", false),
     ("usr/share/doc/tapectl/LICENSE", false),
-    ("usr/share/doc/tapectl/build-gnu-tar.sh", true),
+    ("usr/share/tapectl/build-gnu-tar.sh", true),
     ("usr/share/doc/tapectl/configuration.md", false),
     ("usr/share/doc/tapectl/install.md", false),
     ("usr/share/doc/tapectl/keys-and-recovery.md", false),
@@ -65,8 +65,8 @@ const FILES: [(&str, bool); 31] = [
     ("usr/share/man/man1/tapectl.1.gz", false),
     ("usr/share/man/man1/tapectl-volume-write.1.gz", false),
     ("usr/share/man/man1/tapectl-status.1.gz", false),
-    ("usr/share/doc/tapectl/releases/2.0.0.md", false),
-    ("usr/share/doc/tapectl/releases/2.5.0.md", false),
+    ("usr/share/tapectl/releases/2.0.0.md", false),
+    ("usr/share/tapectl/releases/2.5.0.md", false),
 ];
 
 fn repo() -> PathBuf {
@@ -221,10 +221,10 @@ fn expected() -> BTreeSet<(String, bool)> {
         want.insert((format!("usr/share/man/man1/{f}.gz"), false));
     }
     for f in sources("docs/releases", ".md") {
-        want.insert((format!("usr/share/doc/tapectl/releases/{f}"), false));
+        want.insert((format!("usr/share/tapectl/releases/{f}"), false));
     }
     for f in sources("contrib/hosts", ".toml") {
-        want.insert((format!("usr/share/doc/tapectl/examples/hosts/{f}"), false));
+        want.insert((format!("usr/share/tapectl/hosts/{f}"), false));
     }
     want
 }

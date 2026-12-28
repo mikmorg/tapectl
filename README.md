@@ -179,7 +179,7 @@ and offers a rehearsal on a test cartridge. It shows every root command before i
 it, and a run that stopped is finished by running it again. The first tape is then an
 ordinary command, `tapectl-op collection run`. A host that always gives the same answers
 keeps them in a file, `tapectl setup --system --answers FILE` (the package carries
-examples in `/usr/share/doc/tapectl/examples/hosts/`).
+examples in `/usr/share/tapectl/hosts/`).
 
 [docs/install.md](docs/install.md) is the runbook: how to check the download, what the
 package and each step make and how to remove it, and how to reinstall, upgrade, move to

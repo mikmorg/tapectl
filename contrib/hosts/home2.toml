@@ -1,10 +1,10 @@
 # contrib/hosts/home2.toml: the answers of `tapectl setup --system` for home2,
 # the production host (Debian 10, kernel 4.19, the HP LTO-6 on the PERC's SAS
 # port). The package carries it as
-# /usr/share/doc/tapectl/examples/hosts/home2.toml, and docs/handoff.md is the
+# /usr/share/tapectl/hosts/home2.toml, and docs/handoff.md is the
 # run it is written for.
 #
-#   tapectl setup --system --answers /usr/share/doc/tapectl/examples/hosts/home2.toml
+#   tapectl setup --system --answers /usr/share/tapectl/hosts/home2.toml
 #
 # A flag on the command line wins over a key here. Every key is a flag's name;
 # a key that is not one is refused by name.

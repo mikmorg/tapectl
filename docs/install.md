@@ -783,7 +783,7 @@ file where it will stay.
 tapectl setup --system --answers none
 ```
 
-The package carries two examples in `/usr/share/doc/tapectl/examples/hosts/`
+The package carries two examples in `/usr/share/tapectl/hosts/`
 (`contrib/hosts/` in the repository): `home2.toml`, the production host, and
 `vm-desk1-mhvtl.toml`, a rehearsal against a virtual tape library.
 
@@ -814,9 +814,9 @@ step 2's proofs fail, it names the script that does the build. Run it as
 yourself, not as root:
 
 ```bash
-less /usr/share/doc/tapectl/build-gnu-tar.sh     # read it first: it says what it will do
+less /usr/share/tapectl/build-gnu-tar.sh     # read it first: it says what it will do
 sudo apt-get install build-essential libacl1-dev libattr1-dev xz-utils acl curl ca-certificates
-bash /usr/share/doc/tapectl/build-gnu-tar.sh
+bash /usr/share/tapectl/build-gnu-tar.sh
 ```
 
 It installs no package: when one is missing it stops and prints the line above. It
@@ -886,7 +886,8 @@ either: those rows say "by hand", and §11 has the lines.
 | `/usr/lib/tapectl/` | the three scheduled wrappers, the rehearsal suite (`rehearsal/`), the pinned `age` and `age-keygen` with their licence; on a tarball host also `VERSION` and `INSTALLED-FILES`, the record its `uninstall.sh` reads | root | package | `apt remove` |
 | `/usr/lib/systemd/system/tapectl-audit.{service,timer}`, `tapectl-backup.{service,timer}`, `tapectl-drive-poll.{service,timer}` | the three scheduled jobs (§7) | root 0644 | package | `apt remove` |
 | `/usr/lib/tmpfiles.d/tapectl.conf` | the rule that makes `/run/tapectl` at every boot | root 0644 | package | `apt remove` |
-| `/usr/share/man/man1/`, `/usr/share/bash-completion/completions/`, `/usr/share/doc/tapectl/` | the man pages, completion for `tapectl` and `tapectl-op`, these docs, the release notes, `build-gnu-tar.sh`, the example answers files (`examples/hosts/`) | root | package | `apt remove` |
+| `/usr/share/man/man1/`, `/usr/share/bash-completion/completions/`, `/usr/share/doc/tapectl/` | the man pages, completion for `tapectl` and `tapectl-op`, these docs (a minimal Ubuntu leaves the man pages and the docs out) | root | package | `apt remove` |
+| `/usr/share/tapectl/` | the release notes (`releases/`), `build-gnu-tar.sh`, the example answers files (`hosts/`) | root | package | `apt remove` |
 | the user and group `tapectl`, the group `tapectl-ops` | the service user (no login shell, home `/var/lib/tapectl`; one that was there keeps its own) and the operators' group | — | package | by hand: `userdel`, `groupdel` |
 | `/run/tapectl/` | the tape lock every tape script takes | tapectl 0700 | package | `apt purge` |
 | `/var/cache/tapectl/` | the Heir Kit's files (`heir-kit/`), the rehearsal's throwaway homes (`rehearsal/`) | tapectl:tapectl-ops 2750 | package | `apt purge` |
@@ -1543,7 +1544,7 @@ on paper is asked about before the first part.
 
 | Part | What it does |
 |---|---|
-| 1 | Shows the "Upgrading" section of every release after `<old>` up to `<new>`, from `/usr/share/doc/tapectl/releases/`: what only that release asks (a config key, a tool), done by you. It asks whether that is done; Enter goes on |
+| 1 | Shows the "Upgrading" section of every release after `<old>` up to `<new>`, from `/usr/share/tapectl/releases/`: what only that release asks (a config key, a tool), done by you. It asks whether that is done; Enter goes on |
 | 2 | The first open, on purpose: `config check`, then `db fsck`. The schema must be this release's, and the copy from before the schema change is named. A config key this version refuses stops the run here, with the notes named: fix the key and run the setup again |
 | 3 | Writes the drop-ins and `/etc/default/tapectl` again for this host's values. A value it would change is named first (#502) |
 | 4 | Look: `status`, `audit`, `report failed-stages` |

@@ -36,7 +36,7 @@ const TREE: &str = "packaging/tree";
 const UNIT_DIR: &str = "packaging/tree/usr/lib/systemd/system";
 const UNIT_REL: &str = "usr/lib/systemd/system/";
 const WRAPPER_DIR: &str = "packaging/tree/usr/lib/tapectl";
-const TAR_BUILD: &str = "packaging/tree/usr/share/doc/tapectl/build-gnu-tar.sh";
+const TAR_BUILD: &str = "packaging/tree/usr/share/tapectl/build-gnu-tar.sh";
 
 const SERVICES: [&str; 3] = ["tapectl-audit", "tapectl-backup", "tapectl-drive-poll"];
 
@@ -172,7 +172,7 @@ fn the_tree_holds_the_files_of_the_layout_with_their_modes() {
         ("usr/lib/tapectl/tapectl-scheduled-backup.sh", true),
         ("usr/lib/tapectl/tapectl-scheduled-drive-poll.sh", true),
         ("usr/lib/tmpfiles.d/tapectl.conf", false),
-        ("usr/share/doc/tapectl/build-gnu-tar.sh", true),
+        ("usr/share/tapectl/build-gnu-tar.sh", true),
     ];
     let have = tree_files();
     // The package installs under /usr alone: a path under /lib, /bin or /sbin
@@ -259,7 +259,7 @@ fn no_placeholder_and_no_host_is_left_in_the_tree() {
         for h in hosts {
             assert!(!text.contains(h), "{f} names {h}");
         }
-        if f != "usr/share/doc/tapectl/build-gnu-tar.sh" {
+        if f != "usr/share/tapectl/build-gnu-tar.sh" {
             assert!(!text.contains("/usr/local"), "{f} names /usr/local");
         }
         for old in ["install-systemd.sh", "first-run.sh", "/etc/tapectl/home\n"] {

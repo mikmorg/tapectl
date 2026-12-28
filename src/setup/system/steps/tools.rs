@@ -265,13 +265,13 @@ fn check_tar(cx: &mut Cx, checked: &mut Checked) -> Result<(), StepError> {
     };
     checked.faults.push(ToolFault::Tar {
         why,
-        script: build_script(&cx.places.doc_dir()),
+        script: build_script(&cx.places.share_dir()),
     });
     Ok(())
 }
 
-fn build_script(doc_dir: &Path) -> PathBuf {
-    doc_dir.join("build-gnu-tar.sh")
+fn build_script(share_dir: &Path) -> PathBuf {
+    share_dir.join("build-gnu-tar.sh")
 }
 
 fn check(cx: &mut Cx) -> Result<Checked, StepError> {
@@ -569,12 +569,12 @@ mod tests {
                 faults,
                 [ToolFault::Tar {
                     why: why.into(),
-                    script: "/usr/share/doc/tapectl/build-gnu-tar.sh".into()
+                    script: "/usr/share/tapectl/build-gnu-tar.sh".into()
                 }]
             );
             let said = faults[0].to_string();
             for way_out in [
-                "/usr/share/doc/tapectl/build-gnu-tar.sh",
+                "/usr/share/tapectl/build-gnu-tar.sh",
                 "--tar /usr/local/bin/tar",
                 "[tar] binary",
             ] {

@@ -1583,7 +1583,7 @@ mod tests {
     const JUST_NOW: i64 = 1798419605;
     const LONG_AGO: i64 = 1766883605;
     const RECORD: &str = "/var/lib/tapectl/upgrade-2.6.0";
-    const NOTES_DIR: &str = "/usr/share/doc/tapectl/releases";
+    const NOTES_DIR: &str = "/usr/share/tapectl/releases";
     const KEEP: [&str; 4] = [
         "setup-service",
         "keep-schema-copy",

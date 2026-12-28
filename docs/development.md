@@ -135,7 +135,7 @@ program is in `packaging/`:
 - `packaging/tree/` holds the files as they are installed: the three services and timers
   under `usr/lib/systemd/system/`, the scheduled wrappers under `usr/lib/tapectl/`,
   `usr/bin/tapectl-op`, `usr/lib/tmpfiles.d/tapectl.conf` and
-  `usr/share/doc/tapectl/build-gnu-tar.sh`. The units are generic: fixed paths,
+  `usr/share/tapectl/build-gnu-tar.sh`. The units are generic: fixed paths,
   `--config /etc/tapectl/config.toml`, `EnvironmentFile=-/etc/default/tapectl`, and no
   host's values. `tests/packaging_units.rs` and `packaging_wrapper.rs` hold them.
 - `packaging/debian/` holds the control file and the maintainer scripts (`preinst`,

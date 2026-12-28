@@ -485,9 +485,10 @@ pub enum SetupError {
 
     /// A step stopped.
     #[error(
-        "setup stopped at step {number} of {of}, {step}: {source}. What the steps before it did \
-         is kept: once that is put right, run it again to go on (`tapectl setup --system`, with \
-         the same flags)"
+        "setup stopped at step {number} of {of}, {step}: {}. What the steps before it did is kept: \
+         once that is put right, run it again to go on (`tapectl setup --system`, with the same \
+         flags)",
+        source.to_string().trim_end_matches('.')
     )]
     Step {
         /// The step's number, from 1.

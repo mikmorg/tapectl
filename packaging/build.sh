@@ -113,11 +113,15 @@ for f in install.md operator-guide.md keys-and-recovery.md configuration.md; do
 	put 0644 "$REPO/docs/$f" "$DOC/$f"
 done
 put 0644 "$REPO/LICENSE" "$DOC/LICENSE"
-for f in "$REPO"/docs/releases/*.md; do put 0644 "$f" "$DOC/releases/${f##*/}"; done
+# What a program or a printed command reads is not under share/doc: a minimal
+# Ubuntu installs nothing there (dpkg's path-exclude), and an upgrade's finish
+# needs the notes.
+SHARE=usr/share/tapectl
+for f in "$REPO"/docs/releases/*.md; do put 0644 "$f" "$SHARE/releases/${f##*/}"; done
 examples=0
 for f in "$REPO"/contrib/hosts/*.toml; do
 	[ -f "$f" ] || continue
-	put 0644 "$f" "$DOC/examples/hosts/${f##*/}"
+	put 0644 "$f" "$SHARE/hosts/${f##*/}"
 	examples=1
 done
 [ "$examples" = 1 ] || echo "build.sh: note: contrib/hosts/ holds no answers file, so the package has no example of one" >&2

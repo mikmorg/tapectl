@@ -71,9 +71,8 @@ if [ -f "$RECORD" ]; then
 	rm -f "$RECORD" "$LIB/VERSION"
 	# tapectl's own folders, the deepest first, and only when empty.
 	for d in "$LIB/rehearsal/lib" "$LIB/rehearsal" "$LIB" \
-		"$ROOT/usr/share/doc/tapectl/examples/hosts" \
-		"$ROOT/usr/share/doc/tapectl/examples" \
-		"$ROOT/usr/share/doc/tapectl/releases" "$ROOT/usr/share/doc/tapectl"; do
+		"$ROOT/usr/share/tapectl/hosts" "$ROOT/usr/share/tapectl/releases" \
+		"$ROOT/usr/share/tapectl" "$ROOT/usr/share/doc/tapectl"; do
 		if [ -d "$d" ]; then rmdir "$d" 2>/dev/null || echo "uninstall.sh: $d is not empty, and stays" >&2; fi
 	done
 	"$HERE/maintainer/postrm" remove

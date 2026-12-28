@@ -109,7 +109,7 @@ Whether the candidate is first proven on home2's real drive, as item 371 Q2 did 
 ## Before you start
 
 - **Work inside tmux, on home2.** Everything comes from the release page: the package carries
-  the program and home2's answers file, `/usr/share/doc/tapectl/examples/hosts/home2.toml`.
+  the program and home2's answers file, `/usr/share/tapectl/hosts/home2.toml`.
   No checkout is needed on home2.
 - **A new escrow paper.** The old escrow identity is X25519, and 2.2.0 and later write to none
   (item 336): step 5 of the setup mints a NEW post-quantum escrow, because you pass
@@ -267,7 +267,7 @@ tmux new -s tapectl
 6. **Set the host up.** As yourself, never as root, with the paper ready:
 
    ```bash
-   tapectl setup --system --answers /usr/share/doc/tapectl/examples/hosts/home2.toml --mint-escrow
+   tapectl setup --system --answers /usr/share/tapectl/hosts/home2.toml --mint-escrow
    ```
 
    To see first what it would do, run the same line with `--dry-run` at its end: it changes
@@ -677,7 +677,7 @@ step 5 excepted) for the run record.
 | Hardware facts from the first LTO-6 session | `docs/lto6-session-journal-2026-09-10.md` |
 | The forensics record: every contact sweeps and journals verbatim | ADR-0013 and its amendments |
 | The install procedure | [install.md](install.md); its design, `docs/design/v2.6-install-plan.md` |
-| home2's answers for the setup | `/usr/share/doc/tapectl/examples/hosts/home2.toml` on the host; `contrib/hosts/home2.toml` in the repository |
+| home2's answers for the setup | `/usr/share/tapectl/hosts/home2.toml` on the host; `contrib/hosts/home2.toml` in the repository |
 | What each 1.x run did on home2 | `docs/runs/` |
 
 ## Hazards to keep in mind
