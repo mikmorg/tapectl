@@ -64,6 +64,15 @@ roots_word() {
 		refuse "$1 is there but root did not make it, so it allows nothing. Remove it, and make it again with sudo touch"
 }
 
+# install.sh records its version, and calls `preinst install` only where there
+# is none. So a record here means dpkg is calling, on a host whose program it
+# does not know: it would replace it with none of an upgrade's checks.
+refuse_over_the_tarballs_install() {
+	record=$ROOT/usr/lib/tapectl/VERSION
+	[ -e "$record" ] || return 0
+	refuse "tapectl $(head -n 1 "$record") was installed here from the tarball ($record), and this package's checks for an upgrade would not run over it. Nothing was installed. Finish any interrupted write session (tapectl-op status names it), take the tarball's files off with its own sudo ./uninstall.sh, which leaves the archive and its settings, then install again"
+}
+
 refuse_a_downgrade() {
 	older "$NEW" "$OLD" || return 0
 	if roots_word "$ALLOW"; then return 0; fi
@@ -194,6 +203,7 @@ case ${1:-} in
 install)
 	# Also `install OLD NEW`: removed earlier, its settings kept.
 	refuse_beside_a_script_made_install
+	refuse_over_the_tarballs_install
 	;;
 upgrade)
 	OLD=${2:-} NEW=${3:-}

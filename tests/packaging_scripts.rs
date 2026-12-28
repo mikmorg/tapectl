@@ -481,6 +481,26 @@ fn an_install_is_refused_beside_a_script_made_install() {
     assert_eq!(h.script("preinst", &["install"]).code, 0);
 }
 
+/// The tarball's install is on the host and dpkg does not know it: to dpkg
+/// this is a first install, and every check of an upgrade would be skipped.
+#[test]
+fn the_package_is_refused_over_the_tarballs_install() {
+    let h = Host::installed();
+    h.put("usr/lib/tapectl/VERSION", "2.6.0\n");
+    h.put("usr/lib/tapectl/INSTALLED-FILES", "usr/bin/tapectl\n");
+    let before = h.snapshot();
+    for args in [vec!["install"], vec!["install", "2.6.0", "2.6.1"]] {
+        let r = h.script("preinst", &args);
+        assert_eq!(r.code, 1, "{r:?}");
+        assert!(r.err.contains("2.6.0"), "{r:?}");
+        assert!(r.err.contains("uninstall.sh"), "{r:?}");
+        assert_eq!(r.err.lines().count(), 1, "{r:?}");
+    }
+    assert_eq!(h.snapshot(), before);
+    // The tarball's own upgrade has that file too, and goes on.
+    assert_eq!(h.script("preinst", &["upgrade", "2.6.0", "2.6.1"]).code, 0);
+}
+
 // ---- preinst upgrade ----
 
 #[test]
