@@ -209,6 +209,10 @@ const NAMES: [&str; 15] = [
 ];
 const LOOKS: [&str; 5] = ["stat", "cat", "ls", "readlink", "find"];
 
+/// `friend`'s own group: not `tapectl-ops`, so setup adds the account to that,
+/// and what needs the group goes through a new login.
+const FRIENDS: u32 = 4242;
+
 /// A host with the package installed and `friend` at its keyboard.
 struct Real {
     root: PathBuf,
@@ -233,17 +237,18 @@ impl Real {
             std::fs::set_permissions(path, mode).unwrap();
         }
         let (uid, gid) = (nix::unistd::geteuid(), nix::unistd::getegid());
-        let account = |name: &str, home: &str| {
+        let account = |name: &str, gid: u32, home: &str| {
             let home = root.join(home);
             format!("{name}:x:{uid}:{gid}::{}:/bin/bash\n", home.display())
         };
         let passwd = format!(
             "root:x:0:0::/root:/bin/bash\n{}",
-            account("tapectl", "var/lib/tapectl")
-        ) + &account("friend", "home/op");
+            account("tapectl", gid.as_raw(), "var/lib/tapectl")
+        ) + &account("friend", FRIENDS, "home/op");
         std::fs::write(root.join("etc/passwd"), passwd).unwrap();
         // The folders' group is the test's own, which is `tapectl-ops`.
-        let groups = format!("root:x:0:\ntapectl-ops:x:{gid}:\ntapectl:x:{gid}:\ntape:x:26:\n");
+        let groups = format!("root:x:0:\ntapectl-ops:x:{gid}:\ntapectl:x:{gid}:\ntape:x:26:\n")
+            + &format!("friend:x:{FRIENDS}:\n");
         std::fs::write(root.join("etc/group"), groups).unwrap();
         std::fs::create_dir(root.join("tmp")).unwrap();
         std::fs::create_dir_all(root.join("srv/photos/2024")).unwrap();
@@ -291,7 +296,7 @@ impl Real {
                 "TAPECTL_TEST_SETUP_BY_ID_DIR",
                 self.root.join("dev/tape/by-id"),
             )
-            .env("TAPECTL_TEST_SETUP_GROUPS", "tapectl-ops")
+            .env("TAPECTL_TEST_SETUP_GROUPS", "friend")
             .current_dir(self.root.join("home/op"))
             .stdin(Stdio::null())
             .args(args)
@@ -370,6 +375,15 @@ fn the_program_sets_a_host_up_and_again_changes_nothing() {
 
     let said = host.setup(&flags);
     assert!(said.contains("step 13 of 13"), "{said}");
+    // `status` takes setup's own record for no session.
+    assert!(said.contains("running: nothing"), "control: {said}");
+    assert!(!said.contains("no end line"), "{said}");
+    let ops = std::fs::read_to_string(host.root.join("etc/group")).unwrap();
+    assert!(ops
+        .lines()
+        .any(|l| l.starts_with("tapectl-ops:") && l.ends_with(":friend")));
+    let as_friend = |line: &String| line.starts_with("friend: ") && line.ends_with(" status");
+    assert!(host.notes("tapectl").iter().any(as_friend), "{said}");
     let (whole, changes) = (host.whole(), host.notes("changes"));
     let state = host.root.join("var/lib/tapectl");
     assert!(state.join("tapectl.db").is_file());

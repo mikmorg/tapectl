@@ -2802,7 +2802,12 @@ mod tests {
         std::fs::create_dir(&etc).unwrap();
         let (config, state) = (etc.join("config.toml"), tmp.path().join("state"));
         std::fs::create_dir(&state).unwrap();
-        let text = format!("[paths]\nstate = \"{}\"\n", state.display());
+        let logs = tmp.path().join("logs");
+        let text = format!(
+            "[paths]\nstate = \"{}\"\nlogs = \"{}\"\n",
+            state.display(),
+            logs.display()
+        );
         std::fs::write(&config, text).unwrap();
         let given = Some(config.to_str().unwrap());
         let startup = crate::startup::resolve_from(None, given, None, None, None).unwrap();
@@ -2823,6 +2828,21 @@ mod tests {
         let again = crate::startup::resolve_from(None, given, home, None, None).unwrap();
         assert_eq!(again.paths.home, startup.paths.home);
         assert_eq!(again.paths.config_file, startup.paths.config_file);
+        assert_eq!(
+            (&again.paths.logs_dir, again.paths.is_split()),
+            (&logs, true)
+        );
+        // One that places the logs alone is found by its home.
+        std::fs::write(&config, format!("[paths]\nlogs = \"{}\"\n", logs.display())).unwrap();
+        let beside = crate::startup::resolve_from(None, given, None, None, None).unwrap();
+        let named = UnitArchive::of(&beside.paths, Path::new("/home/me/.tapectl"));
+        assert_eq!(named, at_home(etc.to_str().unwrap()));
+        let by_home =
+            crate::startup::resolve_from(None, None, Some(etc.as_os_str()), None, None).unwrap();
+        for paths in [&beside.paths, &by_home.paths] {
+            assert_eq!((&paths.home, &paths.logs_dir), (&etc, &logs));
+            assert_eq!(paths.is_split(), beside.paths.is_split());
+        }
 
         // They are known as its own on the next run, and no other's.
         let dir = tmp.path().join("units");

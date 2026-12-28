@@ -28,6 +28,15 @@ const LOOKS_BY_COMMANDS: [&str; 3] = [
     "operator: tapectl status",
 ];
 
+/// The service user's half refuses root, whoever's folder it is.
+fn is_root() -> bool {
+    let root = nix::unistd::geteuid().is_root();
+    if root {
+        eprintln!("skipped: setup-service refuses root");
+    }
+    root
+}
+
 /// A host, in a folder that goes with it.
 struct World {
     host: SimHost,
@@ -162,14 +171,30 @@ fn words(line: &str) -> Vec<String> {
     words
 }
 
+/// The notes of every release, as the package has them: name and text.
+fn release_notes() -> Vec<(String, String)> {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/releases");
+    let all = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
+    all.filter(|p| p.extension().is_some_and(|e| e == "md"))
+        .map(|p| {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            (name, std::fs::read_to_string(&p).unwrap())
+        })
+        .collect()
+}
+
 /// Each `tapectl` and `tapectl-op` command a run printed for a person, in
 /// backticks or on a line of its own, is one the program takes. A release's
 /// notes, which an upgrade shows, are not setup's words: they name commands
 /// in passing.
 fn printed_commands_parse(said: &[String]) {
-    let notes = include_str!("../docs/releases/2.5.0.md");
+    let notes = release_notes();
+    let of_the_notes = |line: &str| {
+        let mut lines = notes.iter().flat_map(|(_, text)| text.lines());
+        lines.any(|l| l.trim() == line.trim())
+    };
     for line in said {
-        if notes.contains(line.trim()) {
+        if of_the_notes(line) {
             continue;
         }
         let spans = line.split('`').skip(1).step_by(2);
@@ -237,6 +262,9 @@ fn key() -> String {
 
 #[test]
 fn a_stock_host_under_yes_is_set_up_and_a_second_run_changes_nothing() {
+    if is_root() {
+        return;
+    }
     let mut world = stock_world();
     let args = stock(&world, &key());
     world.run(&strs(&args)).ok();
@@ -303,6 +331,9 @@ fn home2_args<'a>(file: &'a str, key: &'a str) -> Vec<&'a str> {
 
 #[test]
 fn home2s_answers_file_sets_it_up_and_a_second_run_changes_nothing() {
+    if is_root() {
+        return;
+    }
     let (mut world, file) = home2_world();
     let key = key();
     let mut args = home2_args(&file, &key);
@@ -323,6 +354,9 @@ fn home2s_answers_file_sets_it_up_and_a_second_run_changes_nothing() {
 
 #[test]
 fn home2_under_a_persons_answers() {
+    if is_root() {
+        return;
+    }
     let (mut world, file) = home2_world();
     let key = key();
     let args = home2_args(&file, &key);
@@ -336,6 +370,9 @@ fn home2_under_a_persons_answers() {
 
 #[test]
 fn a_dry_run_changes_nothing_on_the_empty_host_and_on_the_finished_one() {
+    if is_root() {
+        return;
+    }
     let (mut world, file) = home2_world();
     let key = key();
     let mut args = home2_args(&file, &key);
@@ -385,6 +422,9 @@ fn alike(world: &World) -> Vec<String> {
 
 #[test]
 fn a_run_stopped_after_each_step_ends_in_the_same_host() {
+    if is_root() {
+        return;
+    }
     let key = key();
     let mut whole = stock_world();
     let args = stock(&whole, &key);
@@ -405,6 +445,9 @@ fn a_run_stopped_after_each_step_ends_in_the_same_host() {
 
 #[test]
 fn a_run_stopped_after_each_change_ends_in_the_same_host() {
+    if is_root() {
+        return;
+    }
     let key = key();
     let (mut whole, file) = home2_world();
     let mut args = home2_args(&file, &key);
@@ -447,9 +490,11 @@ fn upgraded(args: &[String], world: &mut World) {
     let mark = format!("2.4.0 {version} 2026-12-27T10:00:00Z\n");
     let place = world.host.places.upgrade_pending();
     world.host.put(place, Node::new(0, 0, 0o644), Some(&mark));
-    let notes = world.host.places.release_notes_dir().join("2.5.0.md");
-    let text = include_str!("../docs/releases/2.5.0.md");
-    world.host.put(notes, Node::new(0, 0, 0o644), Some(text));
+    let dir = world.host.places.release_notes_dir();
+    for (name, text) in release_notes() {
+        let node = Node::new(0, 0, 0o644);
+        world.host.put(dir.join(name), node, Some(&text));
+    }
     // The kit is the old program's.
     let kit = world.host.places.heir_kit_dir();
     if kit.exists() {
@@ -476,6 +521,9 @@ const PARTS: [&str; 3] = [
 
 #[test]
 fn an_upgrade_is_finished_with_the_real_steps() {
+    if is_root() {
+        return;
+    }
     let mut world = stock_world();
     let args = stock(&world, &key());
     upgraded(&args, &mut world);
@@ -490,6 +538,9 @@ fn an_upgrade_is_finished_with_the_real_steps() {
 
 #[test]
 fn an_upgrade_of_an_archive_with_no_escrow_key_is_finished_too() {
+    if is_root() {
+        return;
+    }
     let mut world = stock_world();
     let mut args = stock(&world, "");
     let at = args
@@ -512,6 +563,9 @@ fn an_upgrade_of_an_archive_with_no_escrow_key_is_finished_too() {
 /// drop-in: a value given for one of them is written once and stays.
 #[test]
 fn a_changed_priority_is_written_once() {
+    if is_root() {
+        return;
+    }
     let mut world = stock_world();
     let args = stock(&world, &key());
     let args = strs(&args);
@@ -541,6 +595,9 @@ fn a_changed_priority_is_written_once() {
 /// what the archive is before step 1 has put that right.
 #[test]
 fn a_host_an_older_install_left_is_put_right_and_set_up() {
+    if is_root() {
+        return;
+    }
     let mut world = stock_world();
     let folder = world.host.places.config_dir();
     world.host.put(&folder, Node::new(0, 0, 0o755), None);
@@ -573,6 +630,9 @@ fn a_host_an_older_install_left_is_put_right_and_set_up() {
 /// run are what the next one finds.
 #[test]
 fn a_person_with_no_flags_is_asked() {
+    if is_root() {
+        return;
+    }
     let mut world = stock_world();
     let answers = "\n".repeat(9) + "LTO-6\n\n\n\ny\n" + &key() + &"\n".repeat(80);
     world.run_with(&[], &answers).ok();
