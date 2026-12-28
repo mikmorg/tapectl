@@ -22,6 +22,8 @@
 # Every command is given --config /etc/tapectl/config.toml, so which archive it
 # works on never depends on the service user's $HOME or on a stray ~/.tapectl
 # there: the file's [paths] table says where the catalog and the logs are.
+# Only a command that names an archive itself (--home or --config) is not: it
+# works on that one, and the host's config beside it would name this host's.
 # TAPECTL_HOME outranks --config, so the caller's is dropped here, before a sudo
 # rule that keeps it (env_keep) could hand it on. The raised form drops it once
 # more beside the program. The plain form does not: sudo's command there must be
@@ -80,9 +82,23 @@ case "$first" in
     ;;
 esac
 
-# The command the service user runs. Set only after the scan above, which reads
-# the operator's own words.
-set -- "$TAPECTL" --config "$CONFIG" "$@"
+# Does the operator name an archive? A global option may stand anywhere, so
+# every word is read, up to a `--`.
+named=0
+for a in "$@"; do
+  case "$a" in
+    --) break ;;
+    --home | --home=* | --config | --config=*) named=1; break ;;
+  esac
+done
+
+# The command the service user runs. Set only after the two scans above, which
+# read the operator's own words.
+if [ "$named" = 1 ]; then
+  set -- "$TAPECTL" "$@"
+else
+  set -- "$TAPECTL" --config "$CONFIG" "$@"
+fi
 
 # refuse WORDS...: a value in the host's file that cannot be used, with the
 # reason. It reaches no command line. The command still runs, at normal

@@ -16,7 +16,8 @@
 //!   byte, while that file exists, and each pair of the table is a command
 //!   the program really has;
 //! - `--config /etc/tapectl/config.toml` is given on every route, with the
-//!   operator's words after it unchanged;
+//!   operator's words after it unchanged, and is not given beside a `--home`
+//!   or `--config` of the operator's own, which names the archive alone;
 //! - the two priority values come from the host's file (a missing file is the
 //!   defaults), read as text; a value that breaks a rule of
 //!   `scripts/lib/install-values.sh` is refused by name and reaches no
@@ -39,7 +40,8 @@ use tempfile::TempDir;
 const OP: &str = "packaging/tree/usr/bin/tapectl-op";
 const OLD: &str = "contrib/systemd/tapectl-op.in";
 
-/// What the service user is started with, before the operator's words.
+/// What the service user is started with, before the operator's words, unless
+/// they name an archive themselves.
 const AS_SERVICE: [&str; 3] = ["/usr/bin/tapectl", "--config", "/etc/tapectl/config.toml"];
 
 /// The tape commands (ADR-0012 item 58, extended by item 196): the first two
@@ -277,9 +279,20 @@ fn words(line: &str) -> Vec<&str> {
     line.split_whitespace().collect()
 }
 
+/// Whether the operator's `words` name an archive: a `--home` or `--config`
+/// before any `--`.
+fn names_an_archive(words: &[&str]) -> bool {
+    words.iter().take_while(|w| **w != "--").any(|w| {
+        ["--home", "--config"]
+            .iter()
+            .any(|o| w == o || w.starts_with(&format!("{o}=")))
+    })
+}
+
 /// The service user's command for the operator's `words`.
 fn service_command<'a>(words: &[&'a str]) -> Vec<&'a str> {
-    AS_SERVICE
+    let given = if names_an_archive(words) { 1 } else { 3 };
+    AS_SERVICE[..given]
         .iter()
         .copied()
         .chain(words.iter().copied())
@@ -528,7 +541,18 @@ fn the_table_and_the_scan_fit_the_command_line_this_build_parses() {
 /// space or a pattern character arrives whole and unexpanded.
 #[test]
 fn the_config_is_given_on_every_route_and_the_words_are_unchanged() {
-    let odd = ["--note", "two words", "*", "$HOME", "a'b", "--config=x"];
+    // Behind `--` a word is no option, whatever it is spelled like.
+    let odd = [
+        "--note",
+        "two words",
+        "*",
+        "$HOME",
+        "a'b",
+        "--configs=x",
+        "--",
+        "--config=x",
+        "--home",
+    ];
     let tape: Vec<&str> = ["volume", "write", "L1"].into_iter().chain(odd).collect();
     let other: Vec<&str> = ["unit", "add"].into_iter().chain(odd).collect();
 
@@ -554,12 +578,72 @@ fn the_config_is_given_on_every_route_and_the_words_are_unchanged() {
         "CONFIG=/etc/tapectl/config.toml",
         "set -- \"$TAPECTL\" --config \"$CONFIG\" \"$@\"",
     ] {
-        assert_eq!(text.lines().filter(|l| *l == line).count(), 1, "{line}");
+        assert_eq!(
+            text.lines().filter(|l| l.trim_start() == line).count(),
+            1,
+            "{line}"
+        );
     }
     assert!(
         !text.contains("TAPECTL_HOME="),
         "no home is baked or passed"
     );
+}
+
+/// An operator who names an archive gets that one: the host's config is not
+/// given beside a `--home` (its `[paths]` would put the production archive in
+/// that home's place) nor beside a `--config` (the program takes one). Held on
+/// each route, and by the program itself, which is asked which home it chose.
+#[test]
+fn an_archive_the_operator_names_is_the_one_worked_on() {
+    let dir = TempDir::new().unwrap();
+    let old = dir.path().join("old");
+    std::fs::create_dir(&old).unwrap();
+    let home = old.to_str().unwrap();
+    let config = old.join("config.toml");
+    let config = config.to_str().unwrap();
+    let (home_is, config_is) = (format!("--home={home}"), format!("--config={config}"));
+    for named in [
+        vec!["--home", home],
+        vec![home_is.as_str()],
+        vec!["--config", config],
+        vec![config_is.as_str()],
+    ] {
+        for root in [Root::Open, Root::Closed] {
+            let rig = Rig::new(root);
+            for command in [&["volume", "retire", "L1"][..], &["volume", "verify", "L1"]] {
+                for w in [
+                    [&named[..], command].concat(),
+                    [command, &named[..]].concat(),
+                ] {
+                    let r = rig.run(&w);
+                    let ran = r.calls.last().unwrap();
+                    assert!(
+                        !ran.iter().any(|a| a == AS_SERVICE[2]),
+                        "the host's archive beside {named:?}: {r:?}"
+                    );
+                    assert!(ran.ends_with(&w.iter().map(|a| a.to_string()).collect::<Vec<_>>()));
+                }
+            }
+        }
+        // The command it ran, by the real program.
+        let w = [&named[..], &["status", "--json"]].concat();
+        let r = Rig::new(Root::Open).run(&w);
+        let sudo = r.sudo();
+        assert_eq!(sudo, plain(&w));
+        assert!(!sudo[0].contains(&AS_SERVICE[2]), "{sudo:?}");
+        let o = Command::new(env!("CARGO_BIN_EXE_tapectl"))
+            .args(&sudo[0][4..])
+            .env_remove("TAPECTL_HOME")
+            .env("HOME", dir.path())
+            .env("TAPECTL_HOME_POINTER", dir.path().join("none"))
+            .env("TAPECTL_SYSTEM_CONFIG", dir.path().join("none"))
+            .output()
+            .unwrap();
+        let said: serde_json::Value =
+            serde_json::from_slice(&o.stdout).unwrap_or_else(|e| panic!("{e}: {o:?}"));
+        assert_eq!(said["home"], home, "{named:?}");
+    }
 }
 
 /// tapectl's exit status is the wrapper's, raised or plain (`exec`): 75 is
