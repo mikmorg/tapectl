@@ -865,6 +865,46 @@ fn a_real_install_wants_root_and_no_dpkg_package() {
     assert!(s.calls().is_empty());
 }
 
+/// uninstall.sh takes off what install.sh put on, and never the settings of an
+/// install that is somebody else's. The maintainer scripts are stand-ins here:
+/// without `--root` the real ones would act on this host.
+#[test]
+fn an_uninstall_leaves_an_install_it_did_not_make() {
+    let Some(b) = built() else { return };
+    let s = Staged::new(b);
+    for script in ["preinst", "postinst", "prerm", "postrm"] {
+        stub::executable(
+            &s.at("new/maintainer").join(script),
+            &format!(
+                "#!/bin/sh\necho \"{script} $*\" >>'{}'\n",
+                s.at("calls").display()
+            ),
+        );
+    }
+    stub::executable(&s.at("bin/id"), "#!/bin/sh\necho 0\n");
+    stub::executable(&s.at("bin/dpkg-query"), "#!/bin/sh\nprintf installed\n");
+    for args in [&["--purge"][..], &[]] {
+        let o = s.run("uninstall.sh", args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}: {o:?}");
+        assert!(text(&o.stderr).contains("apt purge tapectl"), "{o:?}");
+        assert!(s.calls().is_empty(), "{args:?}");
+    }
+
+    // Below a root dpkg is not asked: a program with no record says enough.
+    std::fs::create_dir_all(s.at("root/usr/bin")).unwrap();
+    s.put("root/usr/bin/tapectl", "somebody's");
+    let o = s.staged("uninstall.sh", &["--purge"]);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert!(text(&o.stderr).contains("usr/bin/tapectl"), "{o:?}");
+    assert!(s.calls().is_empty());
+
+    // The purge after an earlier uninstall: no program, no record.
+    std::fs::remove_file(s.at("root/usr/bin/tapectl")).unwrap();
+    let o = s.staged("uninstall.sh", &["--purge"]);
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(s.calls(), ["postrm purge"]);
+}
+
 #[test]
 fn lint_the_build_and_the_installers() {
     for (f, shell) in [
