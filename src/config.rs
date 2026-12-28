@@ -227,6 +227,13 @@ pub enum LayoutRefusal {
         system_config: PathBuf,
         state: Option<PathBuf>,
     },
+    /// Plain `tapectl setup` where the system config chose the archive: that
+    /// one is the host's, and `setup --system` sets it up (the guarantees
+    /// ledger's G18, `docs/design/v2.6-guarantees.md`).
+    SetupOfSystemArchive {
+        system_config: PathBuf,
+        state: PathBuf,
+    },
     /// The config writer could not make its new file in the config's
     /// folder (T1.4). Nothing was changed.
     ConfigFolderNotWritable {
@@ -323,6 +330,18 @@ impl std::fmt::Display for LayoutRefusal {
                     .as_ref()
                     .map(|s| format!(" ({})", s.display()))
                     .unwrap_or_default()
+            ),
+            LayoutRefusal::SetupOfSystemArchive {
+                system_config,
+                state,
+            } => write!(
+                f,
+                "`tapectl setup` refuses this archive, {}: it was named by the system config {}, \
+                 so it is this host's own, set up and upgraded by `tapectl setup --system` and \
+                 used through `tapectl-op <command>`. For an archive of your own, name its \
+                 folder: `tapectl --home DIR setup`",
+                state.display(),
+                system_config.display()
             ),
             LayoutRefusal::ConfigFolderNotWritable {
                 config_file,

@@ -350,6 +350,16 @@ fn refuse_who_and_where(startup: &Startup, json_output: bool, facts: &Facts) -> 
             pointer.display()
         )));
     }
+    // 2.6.0 G18: the same for the archive the system config chose, whose
+    // setup is `setup --system`.
+    if let HomeSource::SystemConfig(file) = &startup.source {
+        return Err(TapectlError::Layout(
+            crate::config::LayoutRefusal::SetupOfSystemArchive {
+                system_config: file.clone(),
+                state: startup.paths.home.clone(),
+            },
+        ));
+    }
     Ok(())
 }
 

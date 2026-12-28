@@ -196,6 +196,60 @@ fn without_a_system_config_file_nothing_changes() {
     assert!(host.own_home().join("tapectl.db").exists());
 }
 
+/// G18 of `docs/design/v2.6-guarantees.md`: plain `setup` is for an account's
+/// own archive, and refuses the one the system config chose, before anything
+/// is made, naming the three ways on. A system config that does not parse
+/// gets the same answer: it is still the host's. Positive control: the same
+/// account with `--home` is past that refusal.
+#[test]
+fn plain_setup_refuses_the_archive_the_system_config_chose() {
+    if is_root() {
+        eprintln!("skipped: as root beside a system config tapectl refuses (see the root test)");
+        return;
+    }
+    let host = Host::new();
+    let listing = |dir: &Path| {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let broken = host.config.with_file_name("broken.toml");
+    std::fs::write(&broken, "[paths\n").unwrap();
+    let before = listing(&host.state);
+    for system_config in [&host.config, &broken] {
+        for args in [&["setup", "--yes"][..], &["setup", "--dry-run"]] {
+            let out = host.run(system_config, args);
+            let said = stderr(&out);
+            assert_eq!(out.status.code(), Some(2), "{args:?}: {said}");
+            for needed in [
+                "named by the system config",
+                "tapectl setup --system",
+                "tapectl-op",
+                "tapectl --home DIR setup",
+                &system_config.display().to_string(),
+            ] {
+                assert!(said.contains(needed), "{args:?}: {needed:?} in {said}");
+            }
+        }
+    }
+    assert_eq!(listing(&host.state), before, "nothing was made there");
+    assert!(!host.own_home().exists(), "nor in the account's own home");
+
+    let own = host.own_home();
+    let out = host.run(
+        &host.config,
+        &["--home", own.to_str().unwrap(), "setup", "--dry-run"],
+    );
+    assert!(
+        !stderr(&out).contains("named by the system config"),
+        "{}",
+        stderr(&out)
+    );
+}
+
 /// The account that owns the state folder and also has a `~/.tapectl` has
 /// two archives: a plain command is refused by name, and each archive is
 /// still reached by naming it. (Every folder here is this test's own, so
