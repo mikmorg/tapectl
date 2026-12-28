@@ -2606,6 +2606,55 @@ mod tests {
         }
     }
 
+    /// JOIN-2: the disk is that of where a link leads, not of where it is.
+    #[test]
+    fn a_backup_folder_behind_a_link_is_judged_by_where_it_is() {
+        const TO: &str = "/srv/backup/tapectl";
+        let said = |at: &str, real: &str, hidden: bool| {
+            let mut up = Upgrade::new();
+            up.bench = up.bench.yes();
+            let host = &mut up.bench.host;
+            for args in [
+                &["setup-service", "probe-dir", TO][..],
+                &["db", "backup", TO],
+                &["setup-service", "keep-schema-copy", "38", TO],
+            ] {
+                let probe = args[1] == "probe-dir";
+                let out = if probe { writable() } else { String::new() };
+                host.script_service(args, Output::ok(out));
+            }
+            let mut link = crate::setup::system::host::FileStat::dir(0, 0, 0o755);
+            link.symlink = true;
+            host.with_stat(at, link);
+            let real = Output::ok(format!("{real}\n"));
+            if hidden {
+                host.close_dir("/srv/backup");
+                host.script_root_look(&["readlink", "-m", TO], real);
+            } else {
+                host.script_look(&["readlink", "-e", at], real);
+            }
+            up.bench.flags.backup_dir = Some(TO.into());
+            assert!(up.finish().unwrap());
+            up.bench.said()
+        };
+        let warning = "the backup folder /srv/backup/tapectl is on the same filesystem as the \
+                       state folder /var/lib/tapectl";
+        // The folder itself, a folder above it, and one out of sight.
+        for (at, real, hidden) in [
+            (TO, "/opt/copies", false),
+            ("/srv/backup", "/opt", false),
+            (TO, "/opt/copies", true),
+        ] {
+            let said = said(at, real, hidden);
+            assert!(said.contains(warning), "{said}");
+        }
+        // A link to a disk of its own.
+        for hidden in [false, true] {
+            let said = said(TO, "/var/backups/copies", hidden);
+            assert!(!said.contains("is on the same"), "{said}");
+        }
+    }
+
     #[test]
     fn a_backup_folder_the_service_user_cannot_write_is_refused_before_any_change() {
         // Named by this run, and the one the host has had.

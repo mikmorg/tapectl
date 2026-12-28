@@ -635,19 +635,71 @@ fn check_required_mounts(cx: &Cx, mounts: &[Mount]) -> Result<(), PlaceRefusal> 
     }
 }
 
-/// `filesystem` or `disk (NAME)`, when `a` and `b`, with every link followed,
-/// are on one: what loses the one then loses the other. Told from the mount
-/// table, since this account may not be able to reach either.
+/// `filesystem` or `disk (NAME)`, when `a` and `b`, as they are written, are
+/// on one: what loses the one then loses the other. Every link is followed
+/// here. Told from the mount table, since this account may not be able to
+/// reach either.
 pub(in crate::setup::system) fn shared_by(
     cx: &mut Cx,
     a: &Path,
     b: &Path,
 ) -> Result<Option<String>, StepError> {
     let mounts = mounts(cx)?;
-    shared_mount(cx, &mounts, a, b)
+    let (a, b) = (followed(cx, a)?, followed(cx, b)?);
+    shared_mount(cx, &mounts, &a, &b)
 }
 
-/// [`shared_by`], from a table that was read.
+/// `dir` with every link on the way followed, by root where this account is
+/// stopped; what is not there yet stays as it is written.
+fn followed(cx: &mut Cx, dir: &Path) -> Result<PathBuf, StepError> {
+    let mut there = PathBuf::from("/");
+    let (mut linked, mut hidden) = (false, false);
+    for part in above(dir).into_iter().chain([dir.to_path_buf()]) {
+        match cx.host.stat(&part) {
+            Ok(Some(stat)) => {
+                linked |= stat.symlink;
+                there = part;
+            }
+            Ok(None) => {}
+            Err(_) => hidden = true,
+        }
+    }
+    if !hidden {
+        if !linked {
+            return Ok(dir.to_path_buf());
+        }
+        if let Some(real) = follow_links(cx, dir, &there)? {
+            return Ok(real);
+        }
+    }
+    let name = dir.display().to_string();
+    let argv = ["readlink", "-m", &name];
+    let out = cx.host.root_look(&argv, "which disk this folder is on")?;
+    let real = out.stdout.trim_end_matches('\n');
+    if !out.success() || !real.starts_with('/') {
+        return Err(StepError::CommandFailed {
+            line: cx.host.root_line(&argv),
+            status: out.status,
+        });
+    }
+    Ok(real.into())
+}
+
+/// `dir` by the real path of `there`, the part of it that is there; `None`
+/// when this account cannot follow a link on the way.
+fn follow_links(cx: &mut Cx, dir: &Path, there: &Path) -> Result<Option<PathBuf>, StepError> {
+    let name = there.display().to_string();
+    let out = cx.host.look(&["readlink", "-e", &name])?;
+    let real = out.stdout.trim_end_matches('\n');
+    if !out.success() || !real.starts_with('/') {
+        return Ok(None);
+    }
+    let rest = dir.strip_prefix(there).unwrap_or(Path::new(""));
+    // Joining nothing would leave a slash at the end.
+    Ok(Some(Path::new(real).join(rest).components().collect()))
+}
+
+/// [`shared_by`] of real paths, from a table that was read.
 fn shared_mount(
     cx: &mut Cx,
     mounts: &[Mount],
@@ -1037,13 +1089,8 @@ fn real_path(
             Seen::Missing { first } => first.parent().unwrap_or(first),
             _ => dir,
         };
-        let name = there.display().to_string();
-        let out = cx.host.look(&["readlink", "-e", &name])?;
-        let real = out.stdout.trim_end_matches('\n');
-        if out.success() && real.starts_with('/') {
-            let rest = dir.strip_prefix(there).unwrap_or(Path::new(""));
-            // Joining nothing would leave a slash at the end.
-            return Ok(Path::new(real).join(rest).components().collect());
+        if let Some(real) = follow_links(cx, dir, there)? {
+            return Ok(real);
         }
     }
     if named {
