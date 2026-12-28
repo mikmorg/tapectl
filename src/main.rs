@@ -597,6 +597,7 @@ fn run(
         }
         Err(e) => return Err(e).context("failed to load config"),
     };
+    let cfg = cfg.settle_on(&paths);
     // Issue #172: a real, generically useful DEBUG-level log line — proof,
     // observable from `logging.level = "debug"` alone with no tape/write
     // path involved, that the wired keys actually reach the subscriber

@@ -533,6 +533,16 @@ pub struct Config {
     /// so neither read nor written.
     #[serde(skip)]
     pub source_file: Option<PathBuf>,
+
+    /// Whether `[staging] directory` is the default because the file does
+    /// not write it, so that [`Config::settle_on`] may place it. `serde(skip)`.
+    #[serde(skip)]
+    pub staging_defaulted: bool,
+
+    /// Whether the archive's layout is split, as the paths this command
+    /// resolved say ([`Config::settle_on`]); `None` until then. `serde(skip)`.
+    #[serde(skip)]
+    pub settled_split: Option<bool>,
 }
 
 /// `[health]` (issue #421, ADR-0012 2026-10-06 item 12). Advisory: a finding
@@ -2004,9 +2014,22 @@ impl Config {
     /// memory.
     pub fn split_file(&self) -> Option<&Path> {
         let (file, layout) = (self.source_file.as_deref()?, self.paths.as_ref()?);
-        TapectlPaths::with_layout(file.to_path_buf(), layout)
-            .is_split()
+        self.settled_split
+            .unwrap_or_else(|| TapectlPaths::with_layout(file.to_path_buf(), layout).is_split())
             .then_some(file)
+    }
+
+    /// Take the layout this command resolved. The file alone cannot say it:
+    /// under `--home DIR --config FILE` the home is `DIR`, not `FILE`'s
+    /// folder, and the default staging folder is `DIR/staging`
+    /// ([`TapectlPaths::default_staging_dir`]). Every command that uses or
+    /// shows a loaded config asks this once, right after the load.
+    pub fn settle_on(mut self, paths: &TapectlPaths) -> Self {
+        if self.staging_defaulted {
+            self.staging.directory = paths.default_staging_dir().to_string_lossy().into_owned();
+        }
+        self.settled_split = Some(paths.is_split());
+        self
     }
 
     /// Refuse a `[paths]` value that is not an absolute path, by its typed
@@ -2041,13 +2064,14 @@ impl Config {
     /// (`docs/research/2026-12-27-install/03-program-paths.md`, risks 11
     /// and 12). The state folder is `[paths] state`, or the config's own
     /// folder: `--home DIR --config FILE` is the one case where that is not
-    /// the home, and `init` writes the key there as everywhere.
+    /// the home, and [`Config::settle_on`] puts it right.
     pub(crate) fn place_default_staging(&mut self, content: &str, path: &Path) {
         let written = content
             .parse::<toml::Table>()
             .ok()
             .and_then(|doc| doc.get("staging")?.get("directory").map(|_| ()))
             .is_some();
+        self.staging_defaulted = !written;
         if !written {
             let layout = self.paths.clone().unwrap_or_default();
             self.staging.directory = TapectlPaths::with_layout(path.to_path_buf(), &layout)

@@ -391,3 +391,54 @@ fn a_broken_config_without_paths_still_takes_an_import() {
     host.ok(&["db", "import", copy.to_str().unwrap(), "--yes"]);
     assert!(etc.join("tapectl.db").is_file());
 }
+
+/// `--home DIR --config FILE`, the one shape where the home is not the
+/// config's folder: a file that does not name a staging folder gets
+/// `DIR/staging`, from the loaded config as from the paths, and so does the
+/// file `config check` reads when it does not load. A file that names one
+/// keeps it.
+#[test]
+fn the_staging_default_is_the_homes_wherever_the_config_is() {
+    let host = Host::new("");
+    let home = host.path("d");
+    let run = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tapectl"));
+        cmd.env("HOME", host.path("user"))
+            .env_remove("TAPECTL_HOME")
+            .env("TAPECTL_HOME_POINTER", host.path("no-such-file"))
+            .env("TAPECTL_SYSTEM_CONFIG", host.path("no-such-file"))
+            .arg("--home")
+            .arg(&home)
+            .arg("--config")
+            .arg(&host.config)
+            .args(args);
+        cmd.output().unwrap()
+    };
+    let out_of = |out: &Output| String::from_utf8_lossy(&out.stdout).into_owned();
+    std::fs::write(&host.config, "").unwrap();
+    let made = run(&["init", "--operator", "op", "--no-escrow"]);
+    assert!(made.status.success(), "{}", stderr(&made));
+    let (homes, beside) = (home.join("staging"), host.path("etc/staging"));
+
+    let got = run(&["config", "get", "staging.directory"]);
+    assert!(
+        out_of(&got).contains(homes.to_str().unwrap()),
+        "{}{}",
+        out_of(&got),
+        stderr(&got)
+    );
+    for body in ["", "[defaults]\nbogus = 1\n"] {
+        std::fs::write(&host.config, body).unwrap();
+        let said = out_of(&run(&["config", "check"]));
+        assert!(said.contains(homes.to_str().unwrap()), "{body:?}: {said}");
+        assert!(!said.contains(beside.to_str().unwrap()), "{body:?}: {said}");
+    }
+    let named = host.path("staging");
+    std::fs::write(
+        &host.config,
+        format!("[staging]\ndirectory = {:?}\n", named.to_str().unwrap()),
+    )
+    .unwrap();
+    let got = out_of(&run(&["config", "get", "staging.directory"]));
+    assert!(got.contains(named.to_str().unwrap()), "{got}");
+}

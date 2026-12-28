@@ -197,7 +197,7 @@ pub fn existing_config(paths: &TapectlPaths) -> Result<Option<Config>> {
         return Ok(None);
     }
     Config::load_tolerating_backend_ambiguity(&paths.config_file)
-        .map(Some)
+        .map(|config| Some(config.settle_on(paths)))
         .map_err(|e| {
             let file = paths.config_file.display();
             // Review 15 #22 (G5-3): a new default config.toml is written only
@@ -1126,7 +1126,9 @@ impl Setup<'_> {
         if !self.paths.config_file.exists() {
             return Ok(None);
         }
-        Ok(Some(Config::load(&self.paths.config_file)?))
+        Ok(Some(
+            Config::load(&self.paths.config_file)?.settle_on(self.paths),
+        ))
     }
 
     fn operator(&mut self) -> Result<Option<String>> {
