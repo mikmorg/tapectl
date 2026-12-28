@@ -375,7 +375,8 @@ fn the_preinst_is_told_of_an_unfinished_write() {
 }
 
 /// The hidden command is in no help, no man page, no page of the CLI
-/// reference and no completion script. The control: `setup` is in each.
+/// reference and no completion script. The control: `setup` is in each, but
+/// for `-h`, which lists only the commands of every session.
 #[test]
 fn the_hidden_command_is_in_nothing_a_person_reads() {
     let host = Host::new();
@@ -401,7 +402,8 @@ fn the_hidden_command_is_in_nothing_a_person_reads() {
     }
     for (what, text) in texts {
         let plain = text.replace('\\', "");
-        assert!(plain.contains("setup"), "control: {what}");
+        let control = if what == "-h" { "status" } else { "setup" };
+        assert!(plain.contains(control), "control: {what}");
         assert!(!plain.contains("setup-service"), "{what}");
     }
 }

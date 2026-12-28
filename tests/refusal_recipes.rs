@@ -73,6 +73,8 @@ fn index_tree() -> HashMap<Vec<String>, Node> {
     let global_flags: HashSet<String> = root
         .get_arguments()
         .filter_map(|a| a.get_long().map(str::to_string))
+        // clap gives every command `--help` when it parses, not before.
+        .chain(["help".to_string()])
         .collect();
 
     let mut out = HashMap::new();
@@ -444,6 +446,7 @@ fn the_scan_flags_a_removed_spelling() {
         "`tapectl drive add` first",
         "see `tapectl status`",
         "`tapectl unit export u --to d`",
+        "`tapectl setup --help` lists the flags",
     ] {
         let mentions = find_mentions(text, &index);
         assert_eq!(mentions.len(), 1, "{text}");
