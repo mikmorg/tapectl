@@ -618,7 +618,7 @@ mod tests {
     fn parse(args: &[&str]) -> std::result::Result<SetupArgs, clap::Error> {
         let line = ["tapectl", "setup"].iter().chain(args);
         crate::cli::Cli::try_parse_from(line).map(|cli| match cli.command {
-            crate::cli::Commands::Setup(args) => args,
+            crate::cli::Commands::Setup(args) => *args,
             other => panic!("{other:?}"),
         })
     }

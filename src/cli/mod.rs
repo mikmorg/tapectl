@@ -504,7 +504,7 @@ pub enum Commands {
     /// asks, and runs it with sudo. --answers FILE answers the questions from
     /// a file, and a flag given beside it wins.
     #[command(after_long_help = setup::SETUP_AFTER_LONG_HELP)]
-    Setup(setup::SetupArgs),
+    Setup(Box<setup::SetupArgs>),
 
     /// The service user's half of `setup --system`: not for a person to type
     #[command(hide = true)]
