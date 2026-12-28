@@ -667,11 +667,10 @@ fn collect_findings_in(
                     // unclassified failure.
                     action: match &e {
                         crate::error::TapectlError::PolicyUnresolvable { layer, .. } => {
-                            layer.remedy(unit.current_path.as_deref())
+                            layer.remedy(unit.current_path.as_deref(), config.split_file())
                         }
-                        _ => {
-                            crate::error::PolicyLayer::Dotfile.remedy(unit.current_path.as_deref())
-                        }
+                        _ => crate::error::PolicyLayer::Dotfile
+                            .remedy(unit.current_path.as_deref(), None),
                     },
                 });
                 continue;
@@ -2241,7 +2240,7 @@ fn unreadable_scan_remedy(error: &str, unit_path: Option<&str>) -> String {
             unit_path.unwrap_or("<unit path>")
         )
     } else {
-        crate::error::PolicyLayer::Dotfile.remedy(unit_path)
+        crate::error::PolicyLayer::Dotfile.remedy(unit_path, None)
     }
 }
 
@@ -3040,7 +3039,11 @@ fn check_key_files(ctx: &Ctx<'_>) -> Result<Findings> {
     let mut out = Findings::default();
     let sealed_to =
         |key: &str| crate::policy::tenancy::a_tape_may_be_sealed_to(ctx.written_sets, key);
-    for f in crate::crypto::keys::key_file_findings(ctx.conn, keys_dir, &sealed_to)? {
+    let shown = match ctx.config.split_file() {
+        Some(_) => keys_dir.display().to_string(),
+        None => "keys".to_string(),
+    };
+    for f in crate::crypto::keys::key_file_findings(ctx.conn, keys_dir, &shown, &sealed_to)? {
         let list = if f.wrong {
             &mut out.violations
         } else {

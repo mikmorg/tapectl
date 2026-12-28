@@ -1307,7 +1307,7 @@ fn stage_create_inner(
     // list this stage encrypts to is read again as its row is inserted.
     // With them, each key's file on this host: one that is another key's is
     // refused here, before a byte of the source is read.
-    crate::crypto::keys::secrets_here(&sealed_to(conn, &unit)?.keys, &paths.keys_dir)?;
+    crate::crypto::keys::secrets_here(&sealed_to(conn, &unit)?.keys, paths)?;
 
     // Where this stage reads the unit's files: the recorded folder, or its
     // counterpart in the run's snapshot of the collection root (ADR-0012
@@ -1486,7 +1486,7 @@ fn stage_create_inner(
     let record = || {
         let insert_tx = busy::immediate_tx(conn)?;
         let SealedTo { recipients, keys } = sealed_to(&insert_tx, &unit)?;
-        let secrets = crate::crypto::keys::secrets_here(&keys, &paths.keys_dir)?;
+        let secrets = crate::crypto::keys::secrets_here(&keys, paths)?;
         let stage_set_id = insert_stage_set(
             &insert_tx,
             snapshot_id,
