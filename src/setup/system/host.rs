@@ -725,6 +725,24 @@ impl SudoHost {
         self
     }
 
+    /// Under a folder that stands in for `/` (the test seam of
+    /// [`SystemPlaces::from_env`]), `name`'s line of that folder's
+    /// `/etc/FILE`, in its fields: the accounts of the machine a test runs on
+    /// are not that host's. The outer `None` is a real host, which asks the
+    /// system, so an account of LDAP's is one.
+    fn entry_under_the_root(&self, file: &str, name: &str) -> Option<Option<Vec<String>>> {
+        let root = self.places.root();
+        if root == Path::new("/") {
+            return None;
+        }
+        let text = std::fs::read_to_string(root.join("etc").join(file)).unwrap_or_default();
+        let entry = text
+            .lines()
+            .map(|line| line.split(':').map(String::from).collect::<Vec<_>>())
+            .find(|fields| fields[0] == name);
+        Some(entry)
+    }
+
     /// In a dry run, print `argv`'s line as one that is not run.
     fn held_back(&self, argv: &[String]) -> bool {
         if self.dry_run {
@@ -1075,6 +1093,16 @@ impl Host for SudoHost {
     }
 
     fn user(&self, name: &str) -> Option<Account> {
+        if let Some(entry) = self.entry_under_the_root("passwd", name) {
+            let [name, _, uid, gid, _, home, shell] = entry?.try_into().ok()?;
+            return Some(Account {
+                name,
+                uid: uid.parse().ok()?,
+                gid: gid.parse().ok()?,
+                home: home.into(),
+                shell: shell.into(),
+            });
+        }
         let user = nix::unistd::User::from_name(name).ok().flatten()?;
         Some(Account {
             name: user.name,
@@ -1086,6 +1114,18 @@ impl Host for SudoHost {
     }
 
     fn group(&self, name: &str) -> Option<GroupEntry> {
+        if let Some(entry) = self.entry_under_the_root("group", name) {
+            let [name, _, gid, members] = entry?.try_into().ok()?;
+            return Some(GroupEntry {
+                name,
+                gid: gid.parse().ok()?,
+                members: members
+                    .split(',')
+                    .filter(|m| !m.is_empty())
+                    .map(String::from)
+                    .collect(),
+            });
+        }
         let group = nix::unistd::Group::from_name(name).ok().flatten()?;
         Some(GroupEntry {
             name: group.name,
