@@ -107,7 +107,7 @@ pub fn run_edit(paths: &TapectlPaths, command: &ConfigCommands, globals: Globals
 /// comes from, through [`crate::config_edit::get`]. Reads only.
 fn run_get(paths: &TapectlPaths, key: &str, json_output: bool) -> Result<()> {
     let original = std::fs::read_to_string(&paths.config_file)?;
-    let effective = crate::config::Config::load(&paths.config_file)?;
+    let effective = crate::config::Config::load(&paths.config_file)?.settle_on(paths);
     let got = crate::config_edit::get(&original, &effective, key)?;
     if json_output {
         crate::render::print_json(&serde_json::json!({
@@ -228,6 +228,9 @@ fn run_check(
     home: Option<&crate::startup::Startup>,
     json_output: bool,
 ) -> Result<i32> {
+    // A catalog where a layout at fault only guesses at the archive is not
+    // this archive's to ask, and `conn` is not on it.
+    let has_catalog = paths.db_file.exists() && home.is_none_or(|h| h.require_layout().is_ok());
     let toml_str = std::fs::read_to_string(&paths.config_file)?;
     let mut report = crate::policy::lenient_config::check(&toml_str, &paths.config_file);
     // A best-effort `Config`, present whenever the lenient parse could
@@ -242,14 +245,14 @@ fn run_check(
     // already; the lenient parse of one that does not never was, so it is
     // done here (idempotent) and the checks below read the same thing every
     // other command would.
-    let mut best_effort = report.best_effort.clone();
+    let mut best_effort = report.best_effort.take().map(|cfg| cfg.settle_on(paths));
     if let Some(cfg) = best_effort.as_mut() {
         cfg.fill_derived_sg_nodes();
     }
     let loaded = best_effort.as_ref();
     // Review 15 SC3-2: the catalog's archive sets are held to the slice cap
     // as the file's tables are; `stage create` resolves the row.
-    if let (Some(cfg), true) = (loaded, paths.db_file.exists()) {
+    if let (Some(cfg), true) = (loaded, has_catalog) {
         report
             .slice_cap_problems
             .extend(row_slice_cap_problems(conn, cfg)?);
@@ -262,7 +265,7 @@ fn run_check(
     // archive_set's policy fields (Recast of v4.0 §2.2,
     // docs/design-errata.md, issue #92). Needs only the database, not a
     // loaded Config, so it always runs.
-    let shadowing_hits = if paths.db_file.exists() {
+    let shadowing_hits = if has_catalog {
         crate::policy::shadowing::scan(conn)
     } else {
         Vec::new()
@@ -273,7 +276,7 @@ fn run_check(
     // `stage create` and `unit info` — so `config check`, the command run
     // precisely to find bad configuration, must not be the one place that
     // stays silent about it. Advisory: reported, never an exit-code change.
-    let unreadable_dotfiles = if paths.db_file.exists() {
+    let unreadable_dotfiles = if has_catalog {
         crate::policy::shadowing::scan_unreadable(conn)
     } else {
         Vec::new()
@@ -292,7 +295,7 @@ fn run_check(
     // Decorative-key advisory (issue #62, #92/#50 precedent; populated by
     // issue #347). Reads the `archive_sets` table too.
     let decorative_hits = match loaded {
-        Some(cfg) if paths.db_file.exists() => crate::policy::decorative::scan(cfg, conn),
+        Some(cfg) if has_catalog => crate::policy::decorative::scan(cfg, conn),
         Some(cfg) => crate::policy::decorative::scan(cfg, &rusqlite::Connection::open_in_memory()?),
         None => Vec::new(),
     };
@@ -300,7 +303,7 @@ fn run_check(
     // Advisory scan (issue #97): an archive_sets row whose compression is
     // not one of the algorithms tapectl carries.
     let unsupported_compression_hits = match loaded {
-        Some(_) if paths.db_file.exists() => crate::policy::compression_capability::scan(conn),
+        Some(_) if has_catalog => crate::policy::compression_capability::scan(conn),
         _ => Vec::new(),
     };
 
@@ -369,7 +372,7 @@ fn run_check(
     // exit 0 — a missing drive, a drive without its measured post-warning
     // room, a collection that cannot run.
     let notes = loaded
-        .map(|cfg| check_notes(paths.db_file.exists().then_some(conn), cfg))
+        .map(|cfg| check_notes(has_catalog.then_some(conn), cfg))
         .unwrap_or_default();
 
     // #571 / ADR-0012 item 298: the memory a restore of what this config
@@ -1083,12 +1086,26 @@ fn layout_folders(paths: &TapectlPaths) -> Vec<(&'static str, std::path::PathBuf
         .collect()
 }
 
+/// Whether the config says nothing sure of where its archive is: the paths
+/// at hand are then a guess, and no layout is reported.
+fn layout_is_unknown(startup: &crate::startup::Startup) -> bool {
+    use crate::config::LayoutRefusal::{StateMissing, StateNotAFolder};
+    startup.require_layout().is_err()
+        && !matches!(
+            startup.layout_fault,
+            Some(StateMissing { .. } | StateNotAFolder { .. })
+        )
+}
+
 /// `config check`'s lines on where the archive is (2.6.0): one folder, or
 /// the folders of the config, the state and the logs, each with its mode;
 /// then a state folder that is not there. What is wrong with the file itself
 /// is in the verdict's own list.
 pub(crate) fn layout_lines(startup: &crate::startup::Startup) -> Vec<String> {
     use crate::config::LayoutRefusal;
+    if layout_is_unknown(startup) {
+        return vec!["layout: unknown until the config is mended".to_string()];
+    }
     let mode = |mode: Option<u32>| match mode {
         Some(mode) => format!("mode {mode:04o}"),
         None => "not there, or closed to this account".to_string(),
@@ -1114,13 +1131,21 @@ pub(crate) fn layout_lines(startup: &crate::startup::Startup) -> Vec<String> {
     lines
 }
 
-/// [`layout_lines`] for `--json`: `kind` (`single` or `split`), each folder's
-/// path and mode, and `problem`, why the layout could not be settled.
+/// [`layout_lines`] for `--json`: `kind` (`single`, `split`, or `null` when
+/// it is not known), each folder's path and mode, and `problem`, why the layout could not be settled.
 fn layout_json(startup: &crate::startup::Startup) -> serde_json::Value {
+    let kind = match startup.paths.is_split() {
+        _ if layout_is_unknown(startup) => None,
+        true => Some("split"),
+        false => Some("single"),
+    };
     let mut doc = serde_json::json!({
-        "kind": if startup.paths.is_split() { "split" } else { "single" },
+        "kind": kind,
         "problem": startup.layout_fault.as_ref().map(|f| f.to_string()),
     });
+    if kind.is_none() {
+        return doc;
+    }
     for (what, dir, mode) in layout_folders(&startup.paths) {
         doc[what] = serde_json::json!({
             "path": dir.display().to_string(),

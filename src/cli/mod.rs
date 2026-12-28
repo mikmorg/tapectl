@@ -76,7 +76,8 @@ pub struct Cli {
 
     /// No live progress on stderr
     ///
-    /// Long operations still write their session log under <home>/logs/:
+    /// Long operations still write their session log under <home>/logs/, or
+    /// the folder that `[paths] logs` in config.toml names:
     /// stage create, stage for-location, collection run, volume init, write,
     /// resume, verify, read-slices, compact-read, restore (not a dry run),
     /// and cartridge erase.
@@ -100,22 +101,27 @@ pub struct Cli {
     /// That is how every test harness gets an isolated home, so it still
     /// works, but it is surprising enough that it now warns. Use --home
     /// when you mean "operate on a different archive", and --config only
-    /// to point at a config file inside that home.
+    /// to point at a config file inside that home. A config file with a
+    /// [paths] table names its own archive: nothing is relocated.
     #[arg(long, global = true, help_heading = GLOBAL_OPTIONS)]
     pub config: Option<String>,
 
     /// tapectl home directory: database, keys, catalogs, stage-reports, logs
     ///
     /// The home is the first of: --home; TAPECTL_HOME; the directory of
-    /// --config; this account's ~/.tapectl, when it exists; the home named by
-    /// the home pointer /etc/tapectl/home (TAPECTL_HOME_POINTER names another
-    /// file), when the account has no ~/.tapectl of its own; else
+    /// --config; this account's ~/.tapectl, when it exists; when the account
+    /// has none of its own, the archive of the system config
+    /// /etc/tapectl/config.toml (TAPECTL_SYSTEM_CONFIG names another file),
+    /// then the home named by the home pointer /etc/tapectl/home
+    /// (TAPECTL_HOME_POINTER names another file); else
     /// ~/.tapectl, where `tapectl init` makes a new one. The config file is
-    /// <home>/config.toml unless --config names another. `tapectl status`
+    /// <home>/config.toml unless --config names another. A `[paths]` table in
+    /// it puts the database, keys and stage reports in the folder `state`
+    /// names, and the logs in the one `logs` names. `tapectl status`
     /// and `tapectl config check` name the home in use and the rule that
     /// chose it.
     ///
-    /// As root the home pointer is never read, and on a host that has one
+    /// As root neither of those two files is read, and on a host that has one
     /// tapectl refuses unless --home or TAPECTL_HOME names the home: the
     /// service user's commands run through `tapectl-op`.
     #[arg(long, global = true, help_heading = GLOBAL_OPTIONS)]

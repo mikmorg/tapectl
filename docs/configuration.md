@@ -1312,6 +1312,7 @@ home with no drive configured yet:
 $ tapectl config check
 config: valid
 home: /srv/tapectl (named by TAPECTL_HOME)
+layout: one folder (mode 0700)
 tar: tar (GNU tar) 1.35 at '/usr/bin/tar' (meets the writer's floor, GNU tar 1.35 with ACL support)
 staging: '/srv/staging' exists and is writable
 host check (defaults, no [host_check] table): units none; processes cargo, rustc, docker, Runner.Worker; max load 1.00/CPU; min available 2048 MiB; max memory pressure 10.00%; max I/O pressure 10.00% — `tapectl host check` runs it
@@ -1324,6 +1325,7 @@ How to read it:
 | Line | Meaning |
 |---|---|
 | `config: valid` / `config: INVALID` followed by `- …` lines | Whether every other command can load the file. With the slice cap's `error:` line below, it is what sets the exit code: **0** when valid, **2** when invalid. |
+| `layout: one folder (…)`, or `layout: split by [paths]` and the folders of the config, the state and the logs | Where the archive's files are, and each folder's mode (2.6.0). `layout: unknown …` when the config cannot say. |
 | `error: … defaults.slice_size = … is too large for backends.lto["…"].post_warning_bytes = …` (after `config: valid`) | The file loads and every command runs, but a `slice_size` cannot be sealed after the drive's early warning (ADR-0012 item 100); `config check` exits non-zero. The line names the largest `slice_size` that fits (`Set slice_size = N`: a multiple of 512 that the check itself accepts; with a `compression` set, the check holds the slice to its packed bound, and `config check` applies the same bound as `stage create`); lower it (`config set defaults.slice_size 512M`) or correct a mis-measured `post_warning_bytes`. `stage create` and `config set` refuse the same value. |
 | `home: … (…)` | The home this checked, and the rule that chose it ([which archive a command works on](#which-archive-a-command-works-on)). With a [`[paths]`](#paths) table the report names the layout too: the config file, the state folder and the logs folder, each with its mode. |
 | `tar: …` | The tar `stage create` would run was found and meets the writer's floor (GNU tar 1.35 with ACL support). Otherwise `warning: stage create would refuse this tar: …` names what was found and the floor. |
@@ -1345,10 +1347,11 @@ How to read it:
 <!-- 2.6.0-check: the lines `config check` prints for a host with a [paths] table (the `home:` line's words for the system config, the layout and each folder's mode), and the `--json` keys they add -->
 
 Everything after the first line is advice (the `note:` lines are new in 1.9.0). It
-never changes the exit code, and
+never changes the exit code, except an `error:` line (the slice cap's, and from 2.6.0 a
+state folder that is not there), and
 `config check` never edits your files or touches a tape. `--json` gives the same
 report as one object, with fields such as `valid`, `problems`, `home`,
-`home_source`, `layout` (from 2.6.0: `kind`, `single` or `split`; each folder's `path` and
+`home_source`, `layout` (from 2.6.0: `kind`, `single`, `split`, or `null` when it is not known; each folder's `path` and
 `mode`; and `problem`, why the archive could not be found, else `null`), `notes`, `tar`, `staging`, `staging_space`, `tape_devices` (each
 row names its drive as `drive`), `shadowing_dotfiles`, `unreadable_dotfiles` (one row per unit dotfile that cannot be
 read, with `unit`, `dotfile_path` and `reason`; `[]` when none), `unknown_keys`,

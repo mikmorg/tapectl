@@ -96,8 +96,17 @@ pub(crate) fn folder_of(file: &Path) -> PathBuf {
 
 /// `path` with its links followed, or as given where it cannot be: for
 /// asking whether two paths are one folder.
-fn real_path(path: &Path) -> PathBuf {
+pub(crate) fn real_path(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Whether `a` and `b` are one file. Asked of a file that may not be there,
+/// or may be a link to nothing, where no real path tells: the same name in
+/// the same real folder is the same file too.
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
+    a == b
+        || real_path(a) == real_path(b)
+        || (a.file_name() == b.file_name() && real_path(&folder_of(a)) == real_path(&folder_of(b)))
 }
 
 /// `[paths]`: where the rest of an archive is when it is not all beside its
@@ -197,6 +206,32 @@ impl PathsConfig {
         paths.validate(file)?;
         Ok(Some(paths))
     }
+
+    /// Whether the file at `file`, which is not TOML, may hold a `[paths]`
+    /// table all the same: a line that begins with the word, as a header
+    /// (whole or cut short), a dotted key or a key. Then the archive may be
+    /// elsewhere; without one it is beside the file, as before 2.6.0. In
+    /// doubt it may: a file that cannot be read again, or holds NUL bytes
+    /// (UTF-16 text), says nothing either way.
+    pub fn may_be_in(file: &Path) -> bool {
+        let Ok(bytes) = std::fs::read(file) else {
+            return true;
+        };
+        if bytes.contains(&0) {
+            return true;
+        }
+        String::from_utf8_lossy(&bytes)
+            .split(['\n', '\r'])
+            .any(|line| {
+                line.trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, '[' | '"' | '\'' | '\u{feff}')
+                })
+                .strip_prefix("paths")
+                .is_some_and(|rest| {
+                    !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                })
+            })
+    }
 }
 
 /// A refusal about where an archive's files are (2.6.0, ADR-0012 item 372):
@@ -208,6 +243,9 @@ pub enum LayoutRefusal {
     /// The config file is there and this account cannot read it, so its
     /// `[paths]` is unknown.
     ConfigUnreadable { config_file: PathBuf, why: String },
+    /// This host's system config was named and is not there: the package is
+    /// installed and `setup --system` has not run, or the file is lost.
+    SystemConfigMissing { system_config: PathBuf },
     /// The config file is not TOML at all, so its `[paths]` is unknown.
     ConfigNotToml { config_file: PathBuf, why: String },
     /// The file is TOML and its `[paths]` is not a table of `state` and
@@ -230,8 +268,9 @@ pub enum LayoutRefusal {
         config_file: PathBuf,
         state: PathBuf,
     },
-    /// This account has a `~/.tapectl` and also owns the state folder the
-    /// system config places: two archives answer for it.
+    /// This account has a `~/.tapectl` and the archive the system config
+    /// places is its too (it owns the state folder, or the config where that
+    /// folder cannot say): two archives answer for it.
     TwoArchives {
         own_home: PathBuf,
         system_config: PathBuf,
@@ -243,6 +282,15 @@ pub enum LayoutRefusal {
     RootBesideSystemConfig {
         system_config: PathBuf,
         state: Option<PathBuf>,
+    },
+    /// Root, beside a system config, where `--home` or `TAPECTL_HOME` named
+    /// one folder (`named`) and the config's `[paths] state` places the
+    /// archive in another: the name is not the home acted on, so it is no
+    /// leave to act there as root (ADR-0012 items 62 and 213).
+    RootNamedAnotherHome {
+        config_file: PathBuf,
+        state: PathBuf,
+        named: PathBuf,
     },
     /// Plain `tapectl setup` where the system config chose the archive: that
     /// one is the host's, and `setup --system` sets it up (the guarantees
@@ -273,6 +321,14 @@ impl std::fmt::Display for LayoutRefusal {
                  account the archive belongs to (`tapectl-op <command>` runs it as the service \
                  user), or name an archive of your own with --home <dir>.",
                 config_file.display()
+            ),
+            LayoutRefusal::SystemConfigMissing { system_config } => write!(
+                f,
+                "this host's system config {} is not there, {UNKNOWN}. If this host has not \
+                 been set up, `tapectl setup --system` writes it. If it has, the file is lost: \
+                 put it back from a copy, with the `[paths]` it had. For an archive of your \
+                 own, name its folder: --home <dir>.",
+                system_config.display()
             ),
             LayoutRefusal::ConfigNotToml { config_file, why } => write!(
                 f,
@@ -322,7 +378,7 @@ impl std::fmt::Display for LayoutRefusal {
             } => write!(
                 f,
                 "two archives answer for this account: its own {}, and this host's, which the \
-                 system config {} places in {}, a folder this account owns. tapectl will not \
+                 system config {} places in {}; this account owns both. tapectl will not \
                  choose between them. Name the one you mean, `tapectl --config {} <command>` \
                  for this host's or `tapectl --home {} <command>` for the other, and move the \
                  one that should not be there out of the way.",
@@ -347,6 +403,23 @@ impl std::fmt::Display for LayoutRefusal {
                     .as_ref()
                     .map(|s| format!(" ({})", s.display()))
                     .unwrap_or_default()
+            ),
+            LayoutRefusal::RootNamedAnotherHome {
+                config_file,
+                state,
+                named,
+            } => write!(
+                f,
+                "refusing to run as root: {} was named as the home, but `[paths] state` in {} \
+                 places the archive in {}, and root working there would leave files its owner \
+                 cannot use. Run this host's archive as the service user: tapectl-op \
+                 <command>. To act on that archive as root on purpose, name its own folder: \
+                 `tapectl --home {} --config {} <command>`.",
+                named.display(),
+                config_file.display(),
+                state.display(),
+                crate::unit::shell_word(&state.display().to_string()),
+                crate::unit::shell_word(&config_file.display().to_string())
             ),
             LayoutRefusal::SetupOfSystemArchive {
                 system_config,
@@ -460,6 +533,16 @@ pub struct Config {
     /// so neither read nor written.
     #[serde(skip)]
     pub source_file: Option<PathBuf>,
+
+    /// Whether `[staging] directory` is the default because the file does
+    /// not write it, so that [`Config::settle_on`] may place it. `serde(skip)`.
+    #[serde(skip)]
+    pub staging_defaulted: bool,
+
+    /// Whether the archive's layout is split, as the paths this command
+    /// resolved say ([`Config::settle_on`]); `None` until then. `serde(skip)`.
+    #[serde(skip)]
+    pub settled_split: Option<bool>,
 }
 
 /// `[health]` (issue #421, ADR-0012 2026-10-06 item 12). Advisory: a finding
@@ -1931,9 +2014,22 @@ impl Config {
     /// memory.
     pub fn split_file(&self) -> Option<&Path> {
         let (file, layout) = (self.source_file.as_deref()?, self.paths.as_ref()?);
-        TapectlPaths::with_layout(file.to_path_buf(), layout)
-            .is_split()
+        self.settled_split
+            .unwrap_or_else(|| TapectlPaths::with_layout(file.to_path_buf(), layout).is_split())
             .then_some(file)
+    }
+
+    /// Take the layout this command resolved. The file alone cannot say it:
+    /// under `--home DIR --config FILE` the home is `DIR`, not `FILE`'s
+    /// folder, and the default staging folder is `DIR/staging`
+    /// ([`TapectlPaths::default_staging_dir`]). Every command that uses or
+    /// shows a loaded config asks this once, right after the load.
+    pub fn settle_on(mut self, paths: &TapectlPaths) -> Self {
+        if self.staging_defaulted {
+            self.staging.directory = paths.default_staging_dir().to_string_lossy().into_owned();
+        }
+        self.settled_split = Some(paths.is_split());
+        self
     }
 
     /// Refuse a `[paths]` value that is not an absolute path, by its typed
@@ -1968,13 +2064,14 @@ impl Config {
     /// (`docs/research/2026-12-27-install/03-program-paths.md`, risks 11
     /// and 12). The state folder is `[paths] state`, or the config's own
     /// folder: `--home DIR --config FILE` is the one case where that is not
-    /// the home, and `init` writes the key there as everywhere.
-    fn place_default_staging(&mut self, content: &str, path: &Path) {
+    /// the home, and [`Config::settle_on`] puts it right.
+    pub(crate) fn place_default_staging(&mut self, content: &str, path: &Path) {
         let written = content
             .parse::<toml::Table>()
             .ok()
             .and_then(|doc| doc.get("staging")?.get("directory").map(|_| ()))
             .is_some();
+        self.staging_defaulted = !written;
         if !written {
             let layout = self.paths.clone().unwrap_or_default();
             self.staging.directory = TapectlPaths::with_layout(path.to_path_buf(), &layout)
@@ -3198,18 +3295,23 @@ impl TapectlPaths {
     /// not there or is not a folder. It is never made: an empty mount point
     /// would get a second archive (plan 3.3). `Ok` for a single folder.
     pub fn require_state_folder(&self) -> Result<()> {
-        if !self.split || self.home.is_dir() {
+        if !self.split {
             return Ok(());
         }
         let (config_file, state) = (self.config_file.clone(), self.home.clone());
-        Err(match self.home.symlink_metadata() {
-            // A link to nothing is a folder that is not there, too.
-            Ok(m) if !m.file_type().is_symlink() => {
-                LayoutRefusal::StateNotAFolder { config_file, state }
+        Err(match std::fs::metadata(&self.home) {
+            Ok(m) if m.is_dir() => return Ok(()),
+            Ok(_) => LayoutRefusal::StateNotAFolder { config_file, state }.into(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                LayoutRefusal::StateMissing { config_file, state }.into()
             }
-            _ => LayoutRefusal::StateMissing { config_file, state },
-        }
-        .into())
+            Err(e) => TapectlError::Other(format!(
+                "the state folder {} cannot be reached: {e} (`[paths]` in {} names it). Run \
+                 the command as the account the archive belongs to",
+                state.display(),
+                config_file.display()
+            )),
+        })
     }
 
     /// Whether the session logs are inside the state folder, which a split

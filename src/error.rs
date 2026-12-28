@@ -418,6 +418,16 @@ pub enum TapectlError {
     )]
     DatabaseNeedsRepair(String),
 
+    /// 2.6.0 (`docs/design/v2.6-install-plan.md` 7.1, T1.5): the copy
+    /// `db::open` makes of an existing catalog before it changes its schema
+    /// could not be written, or failed its check, so no migration ran. A
+    /// busy catalog is not this: it stays a busy error, exit 75.
+    #[error(
+        "the catalog was not changed: this tapectl brings its schema from {from} to {to}, \
+         makes a copy of it first, and could not: {why}"
+    )]
+    CatalogNotCopied { from: i64, to: i64, why: String },
+
     // Configuration
     #[error("configuration error: {0}")]
     Config(String),

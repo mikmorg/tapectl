@@ -257,6 +257,10 @@ fn a_config_that_cannot_place_the_archive_stops_everything_but_config_check() {
         assert_eq!(out.status.code(), Some(2), "{bad:?}");
         let said = String::from_utf8_lossy(&out.stdout).into_owned();
         assert!(said.starts_with("config: INVALID"), "{bad:?}: {said}");
+        assert!(said.contains("\nlayout: unknown"), "{bad:?}: {said}");
+        let layout = &host.json(&["config", "check"])["layout"];
+        assert_eq!(layout["kind"], serde_json::Value::Null, "{layout}");
+        assert!(layout["problem"].is_string(), "{layout}");
         host.nothing_strayed();
     }
 }
@@ -319,4 +323,122 @@ fn an_ops_group_gets_the_logs_folder_and_not_the_state() {
     let lines = ops(&host);
     assert!(lines[1].contains("in the state folder"), "{lines:?}");
     assert_eq!(mode(&host.state), 0o700);
+}
+
+/// A config that breaks after its archive was moved out from beside it: the
+/// old catalog and keys still there are not this archive, whatever they look
+/// like. Every command is refused, `config check` names the fault, and the
+/// old folder is left exactly as it is.
+#[test]
+fn an_old_catalog_beside_a_broken_split_config_is_not_used() {
+    let host = Host::new("");
+    host.init();
+    host.ok(&["db", "backup", host.path("backup").to_str().unwrap()]);
+    let copy = host.path("backup").join(&names(&host.path("backup"))[0]);
+    let old = host.path("etc/tapectl.db");
+    std::fs::copy(host.state.join("tapectl.db"), &old).unwrap();
+    std::fs::create_dir(host.path("etc/keys")).unwrap();
+    std::fs::write(host.path("etc/keys/op-primary.age.key"), "x").unwrap();
+    let good = std::fs::read_to_string(&host.config).unwrap();
+    let etc = names(&host.path("etc"));
+    let bytes = std::fs::read(&old).unwrap();
+    for bad in [
+        format!("{good}x = [\n"),
+        "[paths\nstate = \"/q\"\n".to_string(),
+        "x = [\n  [ \"paths\" ]\n".to_string(),
+        "paths.state = /q\n".to_string(),
+        "paths = {\n".to_string(),
+        "[paths]\nstat = \"/q\"\n".to_string(),
+    ] {
+        std::fs::write(&host.config, &bad).unwrap();
+        for args in [
+            &["status"][..],
+            &["db", "import", copy.to_str().unwrap(), "--yes"],
+            &["db", "import", copy.to_str().unwrap(), "--dry-run"],
+            &["unit", "list"],
+        ] {
+            let out = host.run(args);
+            let said = stderr(&out);
+            assert_eq!(out.status.code(), Some(2), "{bad:?} {args:?}: {said}");
+            assert!(
+                said.contains("cannot tell where this archive is"),
+                "{bad:?} {args:?}: {said}"
+            );
+        }
+        let out = host.run(&["config", "check"]);
+        assert_eq!(out.status.code(), Some(2), "{bad:?}: {}", stderr(&out));
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(said.starts_with("config: INVALID"), "{bad:?}: {said}");
+        assert!(said.contains("\nlayout: unknown"), "{bad:?}: {said}");
+        assert_eq!(names(&host.path("etc")), etc, "{bad:?}: nothing is made");
+        assert_eq!(std::fs::read(&old).unwrap(), bytes, "{bad:?}");
+    }
+}
+
+/// A broken config that says nothing of `[paths]` is a single folder's, as
+/// before 2.6.0, with nothing beside it too: `db import` puts the catalog
+/// back there, since it needs no config.
+#[test]
+fn a_broken_config_without_paths_still_takes_an_import() {
+    let host = Host::new("");
+    host.init();
+    host.ok(&["db", "backup", host.path("backup").to_str().unwrap()]);
+    let copy = host.path("backup").join(&names(&host.path("backup"))[0]);
+    let etc = host.path("etc");
+    std::fs::write(&host.config, "# [paths] is not used here\nx = [\n").unwrap();
+    let said = stderr(&host.run(&["unit", "list"]));
+    assert!(said.contains("not initialized"), "{said}");
+    host.ok(&["db", "import", copy.to_str().unwrap(), "--yes"]);
+    assert!(etc.join("tapectl.db").is_file());
+}
+
+/// `--home DIR --config FILE`, the one shape where the home is not the
+/// config's folder: a file that does not name a staging folder gets
+/// `DIR/staging`, from the loaded config as from the paths, and so does the
+/// file `config check` reads when it does not load. A file that names one
+/// keeps it.
+#[test]
+fn the_staging_default_is_the_homes_wherever_the_config_is() {
+    let host = Host::new("");
+    let home = host.path("d");
+    let run = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tapectl"));
+        cmd.env("HOME", host.path("user"))
+            .env_remove("TAPECTL_HOME")
+            .env("TAPECTL_HOME_POINTER", host.path("no-such-file"))
+            .env("TAPECTL_SYSTEM_CONFIG", host.path("no-such-file"))
+            .arg("--home")
+            .arg(&home)
+            .arg("--config")
+            .arg(&host.config)
+            .args(args);
+        cmd.output().unwrap()
+    };
+    let out_of = |out: &Output| String::from_utf8_lossy(&out.stdout).into_owned();
+    std::fs::write(&host.config, "").unwrap();
+    let made = run(&["init", "--operator", "op", "--no-escrow"]);
+    assert!(made.status.success(), "{}", stderr(&made));
+    let (homes, beside) = (home.join("staging"), host.path("etc/staging"));
+
+    let got = run(&["config", "get", "staging.directory"]);
+    assert!(
+        out_of(&got).contains(homes.to_str().unwrap()),
+        "{}{}",
+        out_of(&got),
+        stderr(&got)
+    );
+    for body in ["", "[defaults]\nbogus = 1\n"] {
+        std::fs::write(&host.config, body).unwrap();
+        let said = out_of(&run(&["config", "check"]));
+        assert!(said.contains(homes.to_str().unwrap()), "{body:?}: {said}");
+        assert!(!said.contains(beside.to_str().unwrap()), "{body:?}: {said}");
+    }
+    let named = host.path("staging");
+    std::fs::write(
+        &host.config,
+        format!("[staging]\ndirectory = {:?}\n", named.to_str().unwrap()),
+    )
+    .unwrap();
+    let got = out_of(&run(&["config", "get", "staging.directory"]));
+    assert!(got.contains(named.to_str().unwrap()), "{got}");
 }

@@ -959,6 +959,16 @@ fn issue_233_db_fsck_repair_can_fix_a_database_ordinary_commands_refuse_to_open(
         String::from_utf8_lossy(&refused.stderr)
     );
 
+    // 2.6.0 (install plan 7.1): the catalog was copied before the migration
+    // was tried, and the command said where.
+    let copy = home.path().join(".tapectl/tapectl.db.before-schema-2");
+    assert!(copy.is_file());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains(copy.to_str().unwrap()),
+        "stderr={}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+
     // What the refusal says to run first opens the same catalog, names the
     // row, and changes nothing.
     let looked = behind(&["db", "fsck"]);

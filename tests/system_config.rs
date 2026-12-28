@@ -250,6 +250,45 @@ fn plain_setup_refuses_the_archive_the_system_config_chose() {
     );
 }
 
+/// A system config that cannot be read at all leaves `config check` nothing
+/// to check: the refusal that names the file, not a bare I/O error. And one
+/// that is not TOML, named by `--config` as the wrapper names it, is refused
+/// to `init` too, with no word of moving this host's config aside.
+#[test]
+fn a_system_config_nobody_can_read_is_refused_by_name() {
+    if is_root() {
+        eprintln!("skipped: as root beside a system config tapectl refuses (see the root test)");
+        return;
+    }
+    let host = Host::new();
+    let link = host.config.with_file_name("link.toml");
+    std::os::unix::fs::symlink(host.absent(), &link).unwrap();
+    let closed = host.config.with_file_name("closed.toml");
+    std::fs::write(&closed, "").unwrap();
+    std::fs::set_permissions(&closed, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+    for file in [&link, &closed] {
+        for args in [&["config", "check"][..], &["status"], &["init"]] {
+            let out = host.run(file, args);
+            let said = stderr(&out);
+            assert_eq!(out.status.code(), Some(2), "{args:?}: {said}");
+            let named = format!("the config file {} cannot be read", file.display());
+            assert!(said.contains(&named), "{args:?}: {said}");
+        }
+    }
+
+    std::fs::write(&host.config, "[paths\n").unwrap();
+    let config = host.config.to_str().unwrap();
+    let out = host.run(
+        &host.config,
+        &["--config", config, "init", "--operator", "x"],
+    );
+    let said = stderr(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(said.contains("is not valid TOML"), "{said}");
+    assert!(!said.contains("move it aside"), "{said}");
+    assert!(!host.own_home().exists());
+}
+
 /// The account that owns the state folder and also has a `~/.tapectl` has
 /// two archives: a plain command is refused by name, and each archive is
 /// still reached by naming it. (Every folder here is this test's own, so
@@ -375,4 +414,177 @@ fn the_suite_runs_with_the_system_config_switched_off() {
         !std::path::Path::new(&p).exists(),
         "TAPECTL_SYSTEM_CONFIG names {p:?}, which exists: the suite could read a real archive"
     );
+}
+
+/// The names in `dir`, sorted.
+fn names(dir: &Path) -> Vec<std::ffi::OsString> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The wrapper and the units name the system config with `--config`, so the
+/// rung's own rule holds there too: a file nobody can read, or a link to
+/// nothing, is refused by name, and nothing is made beside it. The same for
+/// another spelling of the path and for `--home` on the config's folder.
+/// Positive control: the file as it was, by the same words.
+#[test]
+fn a_system_config_named_by_the_flag_and_not_readable_is_refused_too() {
+    if is_root() {
+        eprintln!("skipped: root reads a file of any mode");
+        return;
+    }
+    let host = Host::new();
+    let config = host.config.to_str().unwrap();
+    let etc = host.config.parent().unwrap();
+    let backups = etc.with_file_name("backups");
+    std::fs::create_dir(&backups).unwrap();
+    let made = host.run(
+        &host.config,
+        &[
+            "--config",
+            config,
+            "db",
+            "backup",
+            backups.to_str().unwrap(),
+        ],
+    );
+    assert!(made.status.success(), "{}", stderr(&made));
+    let copy = backups.join(&names(&backups)[0]);
+    let copy = copy.to_str().unwrap();
+    let other_spelling = etc.join("../etc/config.toml");
+    let commands = [
+        &["status"][..],
+        &["unit", "list"],
+        &["init", "--operator", "x", "--no-escrow"],
+        &["db", "import", copy, "--yes"],
+        &["config", "check"],
+    ];
+    let status = host.run(&host.config, &["--config", config, "status"]);
+    assert!(status.status.success(), "{}", stderr(&status));
+
+    let kept = host.config.with_file_name("kept.toml");
+    std::fs::rename(&host.config, &kept).unwrap();
+    for case in ["a link to nothing", "mode 000"] {
+        if case == "mode 000" {
+            std::fs::remove_file(&host.config).unwrap();
+            std::fs::copy(&kept, &host.config).unwrap();
+            std::fs::set_permissions(
+                &host.config,
+                std::os::unix::fs::PermissionsExt::from_mode(0o000),
+            )
+            .unwrap();
+        } else {
+            std::os::unix::fs::symlink(host.absent(), &host.config).unwrap();
+        }
+        let before = (names(etc), names(&host.state));
+        for named in [
+            ["--config", config],
+            ["--config", other_spelling.to_str().unwrap()],
+            ["--home", etc.to_str().unwrap()],
+        ] {
+            for args in commands {
+                let args = [&named[..], args].concat();
+                let out = host.run(&host.config, &args);
+                let said = stderr(&out);
+                assert_eq!(out.status.code(), Some(2), "{case}, {args:?}: {said}");
+                assert!(said.contains("cannot be read"), "{case}, {args:?}: {said}");
+                assert_eq!(
+                    (names(etc), names(&host.state)),
+                    before,
+                    "{case}, {args:?}: nothing is made"
+                );
+            }
+        }
+    }
+}
+
+/// `--config` on the system config's path with no file there (the package
+/// installed and setup not run, or the config lost): every command that
+/// would work on an archive is refused and sent to `setup --system`, and the
+/// config's folder is neither filled nor closed. `host check` opens none.
+/// Positive control: a `--config` anywhere else still makes an archive.
+#[test]
+fn a_system_config_that_is_not_there_is_refused_by_name() {
+    use std::os::unix::fs::PermissionsExt;
+    let host = Host::new();
+    let config = host.config.to_str().unwrap();
+    let etc = host.config.parent().unwrap();
+    let copy = etc.with_file_name("copy.db");
+    std::fs::copy(host.state.join("tapectl.db"), &copy).unwrap();
+    std::fs::remove_file(&host.config).unwrap();
+    std::fs::set_permissions(etc, std::fs::Permissions::from_mode(0o750)).unwrap();
+    for args in [
+        &["init", "--operator", "op", "--no-escrow"][..],
+        &["init", "--operator", "op", "--no-escrow", "--dry-run"],
+        &["db", "import", copy.to_str().unwrap(), "--yes"],
+        &["status"],
+        &["unit", "list"],
+        &["config", "check"],
+    ] {
+        let args = [&["--config", config][..], args].concat();
+        let out = host.run(&host.config, &args);
+        let said = stderr(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {said}");
+        for needed in [config, "is not there", "tapectl setup --system"] {
+            assert!(said.contains(needed), "{args:?}: {needed:?} in {said}");
+        }
+        assert!(names(etc).is_empty(), "{args:?}: nothing is made");
+        let mode = std::fs::metadata(etc).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o750, "{args:?}: the folder keeps its mode");
+    }
+    let quiet = host.run(&host.config, &["--config", config, "host", "check"]);
+    assert!(
+        !stderr(&quiet).contains("setup --system"),
+        "{}",
+        stderr(&quiet)
+    );
+
+    let elsewhere = etc.with_file_name("elsewhere").join("config.toml");
+    let made = host.run(
+        &host.config,
+        &[
+            "--config",
+            elsewhere.to_str().unwrap(),
+            "init",
+            "--operator",
+            "op",
+            "--no-escrow",
+        ],
+    );
+    assert!(made.status.success(), "{}", stderr(&made));
+    assert!(elsewhere.with_file_name("tapectl.db").is_file());
+}
+
+/// The same refusal for the system config named with `--config`, which is
+/// how `tapectl-op setup` arrives: with the file there, broken, and gone.
+/// Nothing is made in the state folder or beside the config.
+#[test]
+fn plain_setup_refuses_the_system_config_named_by_the_flag() {
+    let host = Host::new();
+    let config = host.config.to_str().unwrap();
+    let etc = host.config.parent().unwrap();
+    for case in ["as it is", "broken", "gone"] {
+        match case {
+            "broken" => std::fs::write(&host.config, "[paths\n").unwrap(),
+            "gone" => std::fs::remove_file(&host.config).unwrap(),
+            _ => {}
+        }
+        let before = (names(etc), names(&host.state));
+        for args in [["setup", "--yes"], ["setup", "--dry-run"]] {
+            let out = host.run(&host.config, &[&["--config", config], &args[..]].concat());
+            let said = stderr(&out);
+            assert_eq!(out.status.code(), Some(2), "{case}, {args:?}: {said}");
+            for needed in ["tapectl setup --system", "tapectl --home DIR setup", config] {
+                assert!(
+                    said.contains(needed),
+                    "{case}, {args:?}: {needed:?} in {said}"
+                );
+            }
+            assert_eq!((names(etc), names(&host.state)), before, "{case}, {args:?}");
+        }
+    }
 }

@@ -143,7 +143,10 @@ fn strip_and_collect(content: &str, path: &Path, problems: &mut Vec<String>) -> 
     let mut text = content.to_string();
     for _ in 0..MAX_STRIP_ITERATIONS {
         match toml::from_str::<Config>(&text) {
-            Ok(cfg) => {
+            Ok(mut cfg) => {
+                // What the loaded file would use, as `Config::load` gives
+                // it, not the serde default's `$HOME/.tapectl/staging`.
+                cfg.place_default_staging(&text, path);
                 problems.extend(cfg.semantic_problems(path));
                 return Some(cfg);
             }
@@ -307,6 +310,37 @@ mod tests {
         let path = tmp.path().join("config.toml");
         std::fs::write(&path, text).unwrap();
         (tmp, path)
+    }
+
+    /// 2.6.0 T1.1: what `config check` says of staging on a file that does
+    /// not load is what the loaded file would use, `<state>/staging`, never
+    /// `$HOME/.tapectl/staging`. A folder the file does name is kept.
+    #[test]
+    fn a_config_that_does_not_load_gets_its_own_staging_default() {
+        for (paths, bad, want) in [
+            ("", "[defaults]\nbogus = 1\n", None),
+            (
+                "[paths]\nstate = \"/srv/state\"\n",
+                "[defaults]\nslice_size = \"no\"\n",
+                Some("/srv/state/staging"),
+            ),
+            (
+                "[staging]\ndirectory = \"/srv/st\"\n",
+                "[defaults]\nbogus = 1\n",
+                Some("/srv/st"),
+            ),
+        ] {
+            let content = format!("{paths}{bad}");
+            let (tmp, path) = write_config(&content);
+            let report = check(&content, &path);
+            assert!(!report.valid, "{content}");
+            let beside = tmp.path().join("staging");
+            assert_eq!(
+                Path::new(&report.best_effort.unwrap().staging.directory),
+                want.map_or(beside.as_path(), Path::new),
+                "{content}"
+            );
+        }
     }
 
     // ---- Review round 9 T1/T2 (ADR-0012 item 359) ----
