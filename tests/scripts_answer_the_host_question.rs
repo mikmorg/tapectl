@@ -7,7 +7,7 @@
 //! (the gate's own note above `step_vol_write`).
 //!
 //! A source scan: a line that is not a comment, in which a tapectl invoker
-//! (`TCTL`, `tctl`, or `op`, the installed `tapectl-op`), after any global flags, runs
+//! (`TCTL`, `tctl`, or `"$OP"`, the installed `tapectl-op`), after any global flags, runs
 //! `volume write` or `volume resume`. Prose and `PLAN:` echoes name no invoker
 //! and are not counted. The positive control is the count of what it found,
 //! and the named invocations the item 346 change made decline.
@@ -40,7 +40,7 @@ struct Invocation {
 }
 
 fn invocations() -> Vec<Invocation> {
-    const INVOKERS: [&str; 3] = ["TCTL", "tctl", "op"];
+    const INVOKERS: [&str; 3] = ["TCTL", "tctl", "\"$OP\""];
     let mut files = Vec::new();
     scripts(&repo().join("scripts"), &mut files);
     files.sort();
@@ -98,6 +98,15 @@ fn every_scripted_volume_write_and_resume_answers_the_host_question_with_yes() {
         resumes("scripts/mhvtl-verify-gate.sh"),
         4,
         "the gate's four resume legs"
+    );
+    // The package's scenario writes through the installed wrapper, once.
+    assert_eq!(
+        found
+            .iter()
+            .filter(|i| i.script == "scripts/package-mhvtl.sh" && i.verb == "write")
+            .count(),
+        1,
+        "the scenario's second copy"
     );
     assert!(
         found.iter().filter(|i| i.verb == "write").count() >= 20,
