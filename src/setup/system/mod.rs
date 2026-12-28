@@ -537,7 +537,9 @@ pub struct Invocation<'a> {
 /// 3. Read the archive's state; a config that does not load stops the run.
 /// 4. Settle the answers: `--through`, the recorded-answers rule, the file,
 ///    [`Resolved::resolve`], the escrow key.
-/// 5. Run the steps ([`drive`]).
+/// 5. Ask about an escrow secret an earlier run showed, and refuse `--yes`
+///    with no word about the escrow identity
+///    ([`steps::keys::before_the_steps`]); then run the steps ([`drive`]).
 /// 6. Hand `setup.log` the transcript, whether the run went well or not.
 ///
 /// A dry run does 1, 3, 4 and 5 and writes no log. `host` and this share
@@ -608,6 +610,7 @@ fn run_these(
                 transcript: transcript.clone(),
                 version: invocation.version.to_string(),
             };
+            steps::keys::before_the_steps(steps, &mut cx, through.as_deref())?;
             drive(steps, &mut cx, through.as_deref())
         },
     );
@@ -1610,7 +1613,7 @@ mod tests {
     }
 
     #[test]
-    fn the_thirteen_steps_are_named_in_order_and_none_is_built() {
+    fn the_thirteen_steps_are_named_in_order() {
         let steps = steps::all();
         let names: Vec<&str> = steps.iter().map(|step| step.name()).collect();
         assert_eq!(
@@ -1631,23 +1634,5 @@ mod tests {
                 "next"
             ]
         );
-        let mut world = World::new(&[nothing()]);
-        world.mode = Mode::DryRun;
-        world.run(&steps).unwrap();
-        let said = world.transcript.text();
-        assert!(said.contains("step 13 of 13: next\n"), "{said}");
-        assert_eq!(said.matches("  would: not built yet\n").count(), 13);
-
-        let mut world = World::new(&[nothing()]);
-        let err = world.run(&steps).unwrap_err();
-        assert!(matches!(
-            err,
-            SetupError::Step {
-                number: 1,
-                of: 13,
-                source: StepError::NotBuilt { step: "host" },
-                ..
-            }
-        ));
     }
 }

@@ -591,7 +591,8 @@ fn kit_program_version(name: &str) -> Option<[u64; 3]> {
 
 /// This build's record, when this host made it. The program is hashed only
 /// when there is a record to look for: the state is read after every step.
-fn read_rehearsal(state_dir: &Path, around: &Surroundings) -> Option<RehearsalRecord> {
+/// `status` asks too, of the host it runs on.
+pub(crate) fn read_rehearsal(state_dir: &Path, around: &Surroundings) -> Option<RehearsalRecord> {
     std::fs::read_dir(state_dir.join(REHEARSALS_DIR))
         .ok()?
         .next()?

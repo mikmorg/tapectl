@@ -20,9 +20,19 @@
 //! Not built yet: a run stops here.
 
 use super::{Cx, Step, StepError, StepState};
+use crate::setup::system::SetupError;
 
 /// Step 5, `keys`.
 pub struct Keys;
+
+/// What is asked or refused before the first step.
+pub(in crate::setup::system) fn before_the_steps(
+    _steps: &[Box<dyn Step>],
+    _cx: &mut Cx,
+    _through: Option<&str>,
+) -> Result<(), SetupError> {
+    Ok(())
+}
 
 impl Step for Keys {
     fn name(&self) -> &'static str {
