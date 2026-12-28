@@ -1,7 +1,7 @@
 # LTO-6 Drive Passthrough (home2 → vm-desk1)
 
 > **2026-09-28:** production moved to home2 (ADR-0012), and the drive's hostdev is
-> detached from `vm-desk1` by `contrib/hosts/home2-prep.sh`. This page is how to lend it
+> detached from `vm-desk1` (the `detach-device` line below). This page is how to lend it
 > back for a real-drive session; the hostdev fragment is `contrib/hosts/home2-lto6-hostdev.xml`.
 > The controller stays attached. Detach the drive again before any production contact.
 

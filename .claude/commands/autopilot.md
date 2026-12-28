@@ -420,8 +420,8 @@ the normative design set named in the Policy block below.
   4. **No config migration.** The strict-keys work (#171/#172/#173) invalidates
      any config in the field, and that was already ruled acceptable. Whichever of
      the three lands last owns two things instead: the load error names the
-     offending key and says to re-run `tapectl init`, and `first-run.sh` detects
-     an unloadable config and offers to regenerate it.
+     offending key and says to re-run `tapectl init`, and the installer (then
+     `first-run.sh`, retired in 2.6.0) names an unloadable config.
   5. **The home2 real-drive rehearsal runs EARLY and independently of this
      queue** — whenever the CTO's week allows, not after the queue drains. It
      measures hardware facts (ENOSPC, the #182 MAM unit), which no queued defect
@@ -673,8 +673,8 @@ the normative design set named in the Policy block below.
      #145 (`volume calibrate`) is closed as rejected. **#182** — the MAM
      MiB-vs-MB question — is `needs:cto`, not queue work: it is settled by the
      operator's real-drive rehearsal, and the code fix follows the measurement.
-  6. **Docs are in scope**, and so are `scripts/` (first-run.sh and the
-     harnesses). The coordinator edits those and the normative docs itself
+  6. **Docs are in scope**, and so are `scripts/` (the
+     harnesses) and `packaging/`. The coordinator edits those and the normative docs itself
      (`docs/design/`, `docs/adr/`, `CONTEXT.md`, `docs/design-errata.md`,
      `docs/operator-guide.md`, `README.md`, `CLAUDE.md`); workers still never do.
      When a clap definition changes, `cargo run --example gen_man` and commit
@@ -839,7 +839,7 @@ the normative design set named in the Policy block below.
   **Asserting a destructive effect in a file nothing executes is not coverage** — the #259 fix
   would have been worthless without it.
   **Standing trap, third instance (#270):** `--json` captured with `2>&1` merges stderr into
-  the file that is then parsed. #226 hit it, #265's `first-run.sh` needed `run_capture_json`
+  the file that is then parsed. #226 hit it, #265's `first-run.sh` (retired in 2.6.0) needed `run_capture_json`
   for it, and 38 sites in `scripts/lifecycle-suite.sh` still do it. tapectl writes progress to
   stderr ON PURPOSE so `--json` stdout stays parseable. Never copy the suite's `2>&1` idiom for
   a capture you intend to parse.
@@ -1187,7 +1187,7 @@ the normative design set named in the Policy block below.
 - **Phase-3 queue, re-triaged 2026-07-31 against shipped code. Take in
   this order — the ordering is a dependency, not a preference:**
   1. ~~**#70**~~ — **LANDED 2f62aad, closed 2026-07-31, CI green.**
-     `contrib/systemd/` (wrapper + service + timer) plus an operator-guide
+     `contrib/systemd/` (wrapper + service + timer; in `packaging/tree/` since 2.6.0) plus an operator-guide
      section; no Rust change. Three decisions worth not re-litigating:
      `report verify-status` KEEPS exit 0 (the verification-age check with
      real exit codes is already one of `audit`'s six §2.20 checks — do not
