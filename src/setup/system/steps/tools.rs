@@ -13,10 +13,12 @@
 //! > Was: 2
 //!
 //! [`TOOLS`] is the program's one table of the tools a host needs and the
-//! packages they come in (the guarantees ledger's G26). The step names what
-//! is missing and installs nothing. `mtx` and `python3` are the rehearsal's
-//! alone and only recommended by the package: without them the step says so
-//! and passes.
+//! packages they come in (the guarantees ledger's G26): `tapectl rehearse`
+//! checks its part of it too, and `tests/packaging_tree.rs` holds the
+//! package's control file to it. The step names what is missing and installs
+//! nothing. What the rehearsal alone needs (`mtx` and `python3`, which the
+//! package only recommends, are of that kind) stops nothing here: the step
+//! says so and passes.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -51,36 +53,44 @@ pub struct Tool {
     pub package: &'static str,
     /// Who needs it.
     pub need: Need,
+    /// Whether the rehearsal's suite, or the tapectl it runs, runs it.
+    pub suite: bool,
 }
 
-const fn tool(name: &'static str, package: &'static str, need: Need) -> Tool {
+const fn tool(name: &'static str, package: &'static str, need: Need, suite: bool) -> Tool {
     Tool {
         name,
         package,
         need,
+        suite,
     }
 }
 
-/// Every tool a host needs, each with its package.
-pub const TOOLS: [Tool; 18] = [
-    tool("tar", "tar", Need::Writer),
-    tool("gzip", "gzip", Need::Always),
-    tool("xz", "xz-utils", Need::Always),
-    tool("zstd", "zstd", Need::Always),
-    tool("mt", "mt-st", Need::Always),
-    tool("sg_raw", "sg3-utils", Need::Always),
-    tool("sg_read_attr", "sg3-utils", Need::Always),
-    tool("sg_logs", "sg3-utils", Need::Always),
-    tool("sg_inq", "sg3-utils", Need::Always),
-    tool("sg_modes", "sg3-utils", Need::Always),
-    tool("sg_wr_mode", "sg3-utils", Need::Always),
-    tool("setfacl", "acl", Need::Always),
-    tool("getfacl", "acl", Need::Always),
-    tool("setfattr", "attr", Need::Always),
-    tool("getfattr", "attr", Need::Always),
-    tool("lsscsi", "lsscsi", Need::Always),
-    tool("mtx", "mtx", Need::Rehearsal),
-    tool("python3", "python3", Need::Rehearsal),
+/// Every tool a host needs, each with its package. The `age` a tape is read
+/// with is not one: it comes with this package and is held to its pin.
+pub const TOOLS: [Tool; 22] = [
+    tool("tar", "tar", Need::Writer, true),
+    tool("gzip", "gzip", Need::Always, false),
+    tool("xz", "xz-utils", Need::Always, false),
+    tool("zstd", "zstd", Need::Always, false),
+    tool("mt", "mt-st", Need::Always, true),
+    tool("sg_raw", "sg3-utils", Need::Always, true),
+    tool("sg_read_attr", "sg3-utils", Need::Always, true),
+    tool("sg_logs", "sg3-utils", Need::Always, true),
+    tool("sg_inq", "sg3-utils", Need::Always, true),
+    tool("sg_modes", "sg3-utils", Need::Always, true),
+    tool("sg_wr_mode", "sg3-utils", Need::Always, true),
+    tool("setfacl", "acl", Need::Always, false),
+    tool("getfacl", "acl", Need::Always, false),
+    tool("setfattr", "attr", Need::Always, false),
+    tool("getfattr", "attr", Need::Always, false),
+    tool("lsscsi", "lsscsi", Need::Always, true),
+    tool("mtx", "mtx", Need::Rehearsal, true),
+    tool("python3", "python3", Need::Rehearsal, true),
+    tool("bash", "bash", Need::Rehearsal, true),
+    tool("flock", "util-linux", Need::Rehearsal, true),
+    tool("sha256sum", "coreutils", Need::Rehearsal, true),
+    tool("awk", "mawk", Need::Rehearsal, true),
 ];
 
 /// The tools of `need` that are not in `found`
@@ -345,7 +355,7 @@ mod tests {
     use super::super::super::host::{Account, FakeHost, FileStat, Output};
     use super::super::super::places::SystemPlaces;
     use super::super::super::service::TarFacts;
-    use super::super::super::state::{ArchiveState, ConfigFacts, ConfigState, SERVICE_TOOLS};
+    use super::super::super::state::{ArchiveState, ConfigFacts, ConfigState};
     use super::super::super::transcript::Transcript;
     use super::super::super::{drive, STATE_ARGS};
     use super::*;
@@ -401,9 +411,9 @@ mod tests {
             host.with_stat("/etc/tapectl", FileStat::dir(990, 989, 0o2750));
             host.script_look(&SUMS, age);
             let state = ArchiveState {
-                tools: SERVICE_TOOLS
+                tools: TOOLS
                     .iter()
-                    .map(|tool| (tool.to_string(), PathBuf::from("/usr/bin").join(tool)))
+                    .map(|tool| (tool.name.into(), PathBuf::from("/usr/bin").join(tool.name)))
                     .collect(),
                 ..ArchiveState::default()
             };
@@ -663,30 +673,11 @@ mod tests {
     }
 
     #[test]
-    fn the_table_is_what_the_service_user_looks_for() {
+    fn no_tool_is_in_the_table_twice() {
         let table: BTreeSet<&str> = TOOLS.iter().map(|tool| tool.name).collect();
         assert_eq!(table.len(), TOOLS.len());
-        assert_eq!(table, SERVICE_TOOLS.into_iter().collect());
-    }
-
-    /// The guarantees ledger's G26 (b): the package brings every tool of the
-    /// table, and one setup stops without is a `Depends`.
-    #[test]
-    fn the_packages_control_file_names_every_package_of_the_table() {
-        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/debian/control.in");
-        let control = std::fs::read_to_string(file).unwrap();
-        let field = |name: &str| -> BTreeSet<&str> {
-            let line = control.lines().find_map(|l| l.strip_prefix(name)).unwrap();
-            line.split([',', '|']).map(str::trim).collect()
-        };
-        let depends = field("Depends: ");
-        let recommends = field("Recommends: ");
         for tool in TOOLS {
-            let named = match tool.need {
-                Need::Writer | Need::Always => &depends,
-                Need::Rehearsal => &recommends,
-            };
-            assert!(named.contains(tool.package), "{tool:?}");
+            assert!(tool.suite || tool.need != Need::Rehearsal, "{tool:?}");
         }
     }
 }

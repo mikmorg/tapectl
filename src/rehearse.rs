@@ -44,6 +44,7 @@ use crate::setup::system::host::{display_line, Host, HostError};
 use crate::setup::system::places::{SystemPlaces, Unit};
 use crate::setup::system::service::{probe_dir, DirProbe};
 use crate::setup::system::state::{open_leaving_no_trace, rehearsal_record_file, RehearsalRecord};
+use crate::setup::system::steps::tools::TOOLS;
 use crate::setup::system::transcript::Transcript;
 use crate::setup::system::values::{CheckedPath, ValueError, Word};
 use crate::setup::system::{service_side, ServiceSide};
@@ -69,26 +70,9 @@ const RUN_PREFIX: &str = "rehearsal-";
 /// The file in a run's folder that its process holds locked while it runs.
 const RUN_LOCK: &str = "running";
 
-/// The programs the suite and the tapectl it runs need, each with the Debian
-/// package that has it (the suite's own header lists them).
-const TOOLS: [(&str, &str); 16] = [
-    ("bash", "bash"),
-    ("tar", "tar"),
-    ("age", "tapectl"),
-    ("mt", "mt-st"),
-    (MAM_TOOL, "sg3-utils"),
-    ("sg_raw", "sg3-utils"),
-    ("sg_inq", "sg3-utils"),
-    ("sg_logs", "sg3-utils"),
-    ("sg_modes", "sg3-utils"),
-    ("sg_wr_mode", "sg3-utils"),
-    ("lsscsi", "lsscsi"),
-    ("mtx", "mtx"),
-    ("python3", "python3"),
-    ("flock", "util-linux"),
-    ("sha256sum", "coreutils"),
-    ("awk", "mawk or gawk"),
-];
+/// The package that has the `age` the suite is given: this one. Every other
+/// program it needs is in [`TOOLS`].
+const AGE_PACKAGE: &str = "tapectl";
 
 /// What is said of a work folder whose own folder is missing.
 const NO_PARENT: &str = "the folder it would be made in is not there; is its filesystem mounted?";
@@ -857,13 +841,14 @@ impl Side {
             found.unwrap_or_default()
         };
         let (mut bash, mut tar, mut chip_reader) = <(PathBuf, PathBuf, PathBuf)>::default();
-        for (tool, package) in TOOLS {
-            match tool {
-                "bash" => bash = find(tool, package),
-                "tar" => tar = find(&self.tar, package),
-                MAM_TOOL => chip_reader = find(tool, package),
+        find("age", AGE_PACKAGE);
+        for tool in TOOLS.iter().filter(|tool| tool.suite) {
+            match tool.name {
+                "bash" => bash = find(tool.name, tool.package),
+                "tar" => tar = find(&self.tar, tool.package),
+                MAM_TOOL => chip_reader = find(tool.name, tool.package),
                 _ => {
-                    find(tool, package);
+                    find(tool.name, tool.package);
                 }
             }
         }

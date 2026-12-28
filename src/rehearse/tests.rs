@@ -55,8 +55,8 @@ impl World {
             make_private_dir(&at(dir)).unwrap();
         }
         drop(crate::db::open(&at("home/tapectl.db")).unwrap());
-        for (tool, _) in TOOLS {
-            executable(&at("tools").join(tool), "#!/bin/sh\nexit 0\n");
+        for tool in TOOLS {
+            executable(&at("tools").join(tool.name), "#!/bin/sh\nexit 0\n");
         }
         executable(&at("tools/tar"), &says_its_version("tar (GNU tar) 1.35"));
         executable(&at("tools/age"), &says_its_version("v1.3.2"));
@@ -557,7 +557,8 @@ fn the_check_names_what_is_missing_before_anything_else() {
         }
         other => panic!("{other:?}"),
     }
-    let tools: Vec<&str> = TOOLS.iter().map(|(tool, _)| *tool).collect();
+    let suite = TOOLS.iter().filter(|tool| tool.suite);
+    let tools: Vec<&str> = suite.map(|tool| tool.name).collect();
     assert!(tools.contains(&"python3") && tools.contains(&"mtx"));
 
     assert!(matches!(
@@ -569,31 +570,6 @@ fn the_check_names_what_is_missing_before_anything_else() {
         world.refused(),
         RehearseError::NoLockFolder { .. }
     ));
-}
-
-/// The guarantees ledger's G26: a program named here comes with the package.
-#[test]
-fn every_program_it_needs_comes_with_the_package() {
-    let control = include_str!("../../packaging/debian/control.in");
-    let packages: Vec<&str> = control
-        .lines()
-        .filter_map(|line| {
-            line.strip_prefix("Depends: ")
-                .or_else(|| line.strip_prefix("Recommends: "))
-        })
-        .flat_map(|line| line.split([',', '|']))
-        .map(str::trim)
-        .collect();
-    assert!(packages.contains(&"mtx"), "the control: {packages:?}");
-    // This package itself, and what no Debian or Ubuntu host is without
-    // (`Essential: yes`, or base-files' own dependency on an awk).
-    let exempt = ["tapectl", "bash", "coreutils", "mawk or gawk"];
-    for (tool, package) in TOOLS {
-        assert!(
-            packages.contains(&package) || exempt.contains(&package),
-            "{tool} is in {package}, which the package neither depends on nor recommends"
-        );
-    }
 }
 
 /// Found by the suite they would be found on an erased cartridge.

@@ -31,7 +31,8 @@ use tapectl::setup::system::host::{
 };
 use tapectl::setup::system::places::{SystemPlaces, Unit};
 use tapectl::setup::system::service::{DeviceProbe, DirFacts, DirProbe};
-use tapectl::setup::system::state::{rehearsal_record_file, RehearsalRecord, SERVICE_TOOLS};
+use tapectl::setup::system::state::{rehearsal_record_file, RehearsalRecord};
+use tapectl::setup::system::steps::tools::TOOLS;
 use tapectl::setup::system::transcript::Transcript;
 use tapectl::setup::system::values::Login;
 
@@ -257,7 +258,7 @@ impl SimHost {
         self.nodes.insert(path.to_path_buf(), node);
     }
 
-    fn folders_above(&mut self, path: &Path) {
+    pub fn folders_above(&mut self, path: &Path) {
         let mut above: Vec<PathBuf> = path
             .ancestors()
             .skip(1)
@@ -330,7 +331,7 @@ impl SimHost {
         let bin = self.root.join("bin");
         self.put(&bin, Node::new(0, 0, 0o755), None);
         let path = std::env::var_os("PATH").unwrap();
-        for tool in SERVICE_TOOLS {
+        for tool in TOOLS.map(|tool| tool.name) {
             let real = std::env::split_paths(&path)
                 .map(|dir| dir.join(tool))
                 .find(|file| file.is_file())
@@ -857,6 +858,9 @@ impl SimHost {
             },
             ["ls", rest @ ..] => {
                 let dir = Path::new(rest.last().unwrap());
+                if dir.is_file() && self.stopped_at(who, dir).is_none() {
+                    return Output::ok(format!("{}\n", dir.display()));
+                }
                 if !self.reads(who, dir) || !dir.is_dir() {
                     return Output::exited(2, "");
                 }
