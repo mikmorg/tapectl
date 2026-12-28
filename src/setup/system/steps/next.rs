@@ -186,10 +186,12 @@ fn next_of_status(cx: &mut Cx) -> Result<Vec<String>, StepError> {
         &units["pending"],
         &units["staged"],
         &units["under_copied"],
-        // Units whose floor is not known, folders that are no unit yet, and
-        // writes not finished: with one of these "none" would be a guess.
+        // With one of the rest "none" would be a guess. Units whose floor is
+        // not known, folders that are no unit yet, writes not finished.
         &units["policy_unresolvable"],
         &units["unsynced_folders"],
+        // Units whose source could not be read: they may have changed.
+        &units["not_scanned"],
         &screen["interrupted"],
     ]
     .into_iter()
@@ -544,6 +546,7 @@ mod tests {
                     "under_copied": under_copied,
                     "policy_unresolvable": [],
                     "unsynced_folders": 0,
+                    "not_scanned": [],
                 },
                 "interrupted": [],
                 "next": next,
@@ -590,6 +593,7 @@ mod tests {
         for (key, value) in [
             ("/units/policy_unresolvable", serde_json::json!(["a"])),
             ("/units/unsynced_folders", serde_json::json!(2)),
+            ("/units/not_scanned", serde_json::json!(["b"])),
             ("/interrupted", serde_json::json!(["L6-0003"])),
         ] {
             let mut doc: serde_json::Value =
