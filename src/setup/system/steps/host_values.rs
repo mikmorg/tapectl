@@ -404,7 +404,7 @@ fn dropin_change(cx: &mut Cx, defaults: &str, plan: &mut Plan) -> Result<(), Ste
         plan.reload = reload_is_owed(cx);
         return Ok(());
     }
-    plan.reload = true;
+    plan.reload = cx.systemd_runs()?;
     let answers = &cx.answers;
     let config = cx.state.config.facts();
     let paths = cx.state.paths.as_ref();

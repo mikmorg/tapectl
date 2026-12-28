@@ -1076,7 +1076,7 @@ fn cmd_init(
                 tapectl::policy::depth_check::describe_tar(other)
             ),
         }
-        print!("{}", init_next_steps());
+        print!("{}", home.commands_for_this_home(&init_next_steps()));
     }
 
     Ok(())

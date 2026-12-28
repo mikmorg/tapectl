@@ -39,6 +39,7 @@ impl World {
     pub fn bare() -> World {
         let transcript = Transcript::new();
         let mut host = FakeHost::new(SystemPlaces::host());
+        host.with_stat("/run/systemd/system", FileStat::dir(0, 0, 0o755));
         host.set_transcript(transcript.clone());
         host.with_user(Account {
             name: SERVICE_USER.into(),

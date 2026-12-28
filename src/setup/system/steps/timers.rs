@@ -99,8 +99,7 @@ impl Survey {
 /// Look at the three timers. `None`: systemd does not run here. Nothing is
 /// changed.
 pub(in crate::setup::system) fn survey(cx: &mut Cx) -> Result<Option<Survey>, StepError> {
-    let runs = cx.places.root().join("run/systemd/system");
-    if cx.host.stat(&runs)?.is_none() {
+    if !cx.systemd_runs()? {
         return Ok(None);
     }
     let mut each = Vec::new();

@@ -209,6 +209,13 @@ pub struct Cx<'a> {
 }
 
 impl Cx<'_> {
+    /// Whether systemd is this host's init. Where it is not (a container),
+    /// nothing is there to read a unit again.
+    fn systemd_runs(&self) -> Result<bool, HostError> {
+        let runs = self.places.root().join("run/systemd/system");
+        Ok(self.host.stat(&runs)?.is_some())
+    }
+
     /// Print `line` and keep it in the record.
     pub fn say(&self, line: &str) {
         self.transcript.say(line);

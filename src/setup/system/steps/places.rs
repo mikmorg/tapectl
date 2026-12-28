@@ -2134,7 +2134,7 @@ fn write_the_host_files(cx: &mut Cx, plan: &mut Plan) -> Result<(), StepError> {
         plan.words
             .push("The units' settings changed and systemd has not read them yet.".to_string());
     }
-    if changed || owed {
+    if (changed || owed) && cx.systemd_runs()? {
         plan.actions
             .push(Action::root(&RELOAD, "systemd reads the units' settings"));
     }
@@ -2332,6 +2332,7 @@ mod tests {
                 });
             }
             host.with_file("/usr/bin/tapectl", "");
+            host.with_stat("/run/systemd/system", FileStat::dir(0, 0, 0o755));
             host.with_stat("/etc/tapectl", FileStat::dir(990, 989, 0o2750));
             host.script_look(&FINDMNT, Output::ok(mounts));
             host.script_look(&RELOAD_LOOK, Output::ok("no\n\nno\n\nno\n"));
@@ -2788,6 +2789,19 @@ mod tests {
         world.host.look(&RELOAD_LOOK).unwrap();
         world.run().unwrap();
         assert_eq!(world.changes(), ["sudo systemctl daemon-reload"]);
+    }
+
+    /// A container: the drop-ins are made all the same, and nothing is asked
+    /// to read them.
+    #[test]
+    fn a_host_where_systemd_does_not_run_is_not_reloaded() {
+        let mut world = World::stock();
+        world.host.remove(Path::new("/run/systemd/system"));
+        world.run().unwrap();
+        let mut lines = unit_lines();
+        assert_eq!(lines.pop().unwrap(), "sudo systemctl daemon-reload");
+        let changes = world.changes();
+        assert!(changes.ends_with(&lines), "{changes:?}");
     }
 
     #[test]
