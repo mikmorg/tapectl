@@ -243,6 +243,12 @@ pub trait Host {
     /// rehearsal. Returns the exit status only.
     fn service_terminal(&mut self, args: &[&str]) -> Result<i32, HostError>;
 
+    /// Run `argv` as the calling account, with no sudo, to look at the host:
+    /// `findmnt -T DIR`, `lsblk -s`, `systemctl is-enabled UNIT`. Returns
+    /// the exit status and stdout; stderr is dropped. **Only for a command
+    /// that changes nothing**: it is not printed, and a dry run runs it too.
+    fn look(&mut self, argv: &[&str]) -> Result<Output, HostError>;
+
     /// What `path` is, to the calling account, links followed; `None` when
     /// it does not exist or cannot be reached. No sudo.
     fn stat(&self, path: &Path) -> Option<FileStat>;
@@ -365,6 +371,19 @@ pub fn install_argv(
     line
 }
 
+/// Whether tapectl run with `args` changes nothing, so that a dry run may
+/// run it: `setup-service state`, `probe-dir` and `probe-device`, and
+/// `--version`. (A public command that opens the catalog may migrate it, so
+/// none is one, `status` included.)
+pub fn only_reads(args: &[&str]) -> bool {
+    matches!(
+        args,
+        ["setup-service", "state"]
+            | ["setup-service", "probe-dir" | "probe-device", ..]
+            | ["--version"]
+    )
+}
+
 /// One word as a person would type it in a shell: as it is when it holds
 /// only letters, digits and `_ @ % + = : , . / -`, else in single quotes.
 /// For showing a line; nothing is ever run from this text.
@@ -402,6 +421,19 @@ pub fn sudo_needs_password(status: i32, stderr: &str) -> bool {
             .any(|line| line.starts_with("sudo:") && line.contains("a password is required"))
 }
 
+/// The command that runs `argv`, its first word the program, without a
+/// shell. `TAPECTL_HOME` is taken out of its environment: it outranks
+/// `--config`, so one an operator exported, let through by a sudo
+/// `env_keep` rule, would put an archive command on another archive (the
+/// guarantees ledger's G19). It is dropped before sudo, as `tapectl-op`
+/// drops it, and not by an `env -u` after it: the sudoers rule setup offers
+/// names the program itself.
+fn command_of(argv: &[String]) -> Command {
+    let mut command = Command::new(&argv[0]);
+    command.args(&argv[1..]).env_remove("TAPECTL_HOME");
+    command
+}
+
 // ── The real host ────────────────────────────────────────────────────────
 
 /// How much of a command's stderr is kept to tell why sudo stopped.
@@ -411,6 +443,7 @@ const STDERR_HEAD: usize = 4096;
 pub struct SudoHost {
     places: SystemPlaces,
     non_interactive: bool,
+    dry_run: bool,
     path_var: OsString,
     transcript: Transcript,
 }
@@ -429,9 +462,29 @@ impl SudoHost {
         SudoHost {
             places,
             non_interactive,
+            dry_run: false,
             path_var,
             transcript,
         }
+    }
+
+    /// The same host for `--dry-run`: [`Host::root`],
+    /// [`Host::root_install`], [`Host::service_input`],
+    /// [`Host::service_terminal`], and every [`Host::service`] call that is
+    /// not known to change nothing ([`only_reads`]) print their line and run
+    /// nothing, and answer as a silent success.
+    pub fn dry_run(mut self) -> SudoHost {
+        self.dry_run = true;
+        self
+    }
+
+    /// In a dry run, print `argv`'s line as one that is not run.
+    fn held_back(&self, argv: &[String]) -> bool {
+        if self.dry_run {
+            self.transcript
+                .say(&format!("+ {}   (dry run: not run)", display_line(argv)));
+        }
+        self.dry_run
     }
 
     /// Print `+ line`, run `argv` with stdout captured, and give its status
@@ -441,9 +494,8 @@ impl SudoHost {
     fn run(&self, argv: &[String], input: Option<&str>) -> Result<Output, HostError> {
         let line = display_line(argv);
         self.transcript.say(&format!("+ {line}"));
-        let mut command = Command::new(&argv[0]);
+        let mut command = command_of(argv);
         command
-            .args(&argv[1..])
             .stdin(if input.is_some() {
                 Stdio::piped()
             } else {
@@ -537,7 +589,11 @@ impl Host for SudoHost {
     }
 
     fn root(&mut self, argv: &[&str], why: &str) -> Result<Output, HostError> {
-        let out = self.run(&root_argv(self.non_interactive, argv), None);
+        let argv = root_argv(self.non_interactive, argv);
+        if self.held_back(&argv) {
+            return Ok(Output::default());
+        }
+        let out = self.run(&argv, None);
         if !why.is_empty() {
             self.transcript.note(&format!("  ({why})"));
         }
@@ -552,6 +608,12 @@ impl Host for SudoHost {
         owner: &str,
         group: &str,
     ) -> Result<(), HostError> {
+        if self.dry_run {
+            let line = self.install_line(dest, mode, owner, group);
+            self.transcript
+                .say(&format!("+ {line}   (dry run: not run)"));
+            return Ok(());
+        }
         let temp_error = |source| HostError::TempFile {
             dest: dest.to_path_buf(),
             source,
@@ -573,21 +635,26 @@ impl Host for SudoHost {
     }
 
     fn service(&mut self, args: &[&str]) -> Result<Output, HostError> {
-        self.run(
-            &service_argv(self.non_interactive, &self.places, args),
-            None,
-        )
+        let argv = service_argv(self.non_interactive, &self.places, args);
+        if !only_reads(args) && self.held_back(&argv) {
+            return Ok(Output::default());
+        }
+        self.run(&argv, None)
     }
 
     fn service_input(&mut self, args: &[&str], input: &str) -> Result<Output, HostError> {
-        self.run(
-            &service_argv(self.non_interactive, &self.places, args),
-            Some(input),
-        )
+        let argv = service_argv(self.non_interactive, &self.places, args);
+        if self.held_back(&argv) {
+            return Ok(Output::default());
+        }
+        self.run(&argv, Some(input))
     }
 
     fn service_terminal(&mut self, args: &[&str]) -> Result<i32, HostError> {
         let argv = service_argv(self.non_interactive, &self.places, args);
+        if self.held_back(&argv) {
+            return Ok(0);
+        }
         let line = display_line(&argv);
         if self.non_interactive {
             // Nothing of the command itself may pass through a pipe, so
@@ -599,11 +666,26 @@ impl Host for SudoHost {
             }
         }
         self.transcript.say(&format!("+ {line}"));
-        let status = Command::new(&argv[0])
-            .args(&argv[1..])
+        let status = command_of(&argv)
             .status()
             .map_err(|source| HostError::Spawn { line, source })?;
         Ok(exit_code(status))
+    }
+
+    fn look(&mut self, argv: &[&str]) -> Result<Output, HostError> {
+        let argv = words(argv);
+        let out = command_of(&argv)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|source| HostError::Spawn {
+                line: display_line(&argv),
+                source,
+            })?;
+        Ok(Output {
+            status: exit_code(out.status),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        })
     }
 
     fn stat(&self, path: &Path) -> Option<FileStat> {
@@ -705,6 +787,11 @@ pub enum Call {
         /// tapectl's arguments, after `--config FILE`.
         args: Vec<String>,
     },
+    /// [`Host::look`].
+    Look {
+        /// The command.
+        argv: Vec<String>,
+    },
 }
 
 /// A file a [`FakeHost`] was asked to install.
@@ -747,6 +834,8 @@ fn words(args: &[&str]) -> Vec<String> {
 ///   the argument list ([`FakeHost::script_root`],
 ///   [`FakeHost::script_service`]). **A call that was not scripted panics,
 ///   naming the call**: a test fails loudly on a command it did not expect.
+/// - `look` answers the same way from [`FakeHost::script_look`], and is
+///   recorded too.
 /// - `service_input` and `service_terminal` exit 0 unless scripted
 ///   otherwise.
 /// - `root_install` puts the file in the fake's own file map: it is then
@@ -762,6 +851,7 @@ pub struct FakeHost {
     calls: Vec<Call>,
     root_answers: Answers<Output>,
     service_answers: Answers<Output>,
+    look_answers: Answers<Output>,
     input_answers: Answers<Output>,
     terminal_answers: Answers<i32>,
     installed: BTreeMap<PathBuf, InstalledFile>,
@@ -784,6 +874,7 @@ impl FakeHost {
             calls: Vec::new(),
             root_answers: Answers::new(),
             service_answers: Answers::new(),
+            look_answers: Answers::new(),
             input_answers: Answers::new(),
             terminal_answers: Answers::new(),
             installed: BTreeMap::new(),
@@ -827,6 +918,15 @@ impl FakeHost {
     pub fn script_service(&mut self, args: &[&str], output: Output) {
         self.service_answers
             .entry(words(args))
+            .or_default()
+            .push_back(output);
+    }
+
+    /// Answer `look(argv)` with `output`, in the order scripted; the last
+    /// one repeats.
+    pub fn script_look(&mut self, argv: &[&str], output: Output) {
+        self.look_answers
+            .entry(words(argv))
             .or_default()
             .push_back(output);
     }
@@ -923,6 +1023,7 @@ impl FakeHost {
             Call::Service { args }
             | Call::ServiceInput { args, .. }
             | Call::ServiceTerminal { args } => self.service_line(&strs(args)),
+            Call::Look { argv } => display_line(argv),
         }
     }
 
@@ -1022,6 +1123,18 @@ impl Host for FakeHost {
     fn service_terminal(&mut self, args: &[&str]) -> Result<i32, HostError> {
         self.record(Call::ServiceTerminal { args: words(args) })?;
         Ok(next_answer(&mut self.terminal_answers, &words(args)).unwrap_or(0))
+    }
+
+    fn look(&mut self, argv: &[&str]) -> Result<Output, HostError> {
+        // Not in the transcript, and no sudo to need a password.
+        self.calls.push(Call::Look { argv: words(argv) });
+        match next_answer(&mut self.look_answers, &words(argv)) {
+            Some(output) => Ok(output),
+            None => panic!(
+                "FakeHost: a look the test did not script: `{}` (script it with script_look)",
+                display_line(&words(argv))
+            ),
+        }
     }
 
     fn stat(&self, path: &Path) -> Option<FileStat> {
@@ -1372,6 +1485,83 @@ mod tests {
     fn an_unscripted_service_command_fails_the_test_and_prints_the_call() {
         let mut host = fake();
         let _ = host.service(&["drive", "add"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "did not script: `findmnt -T /srv`")]
+    fn an_unscripted_look_fails_the_test_and_prints_the_call() {
+        let _ = fake().look(&["findmnt", "-T", "/srv"]);
+    }
+
+    #[test]
+    fn a_look_is_answered_and_recorded_without_sudo() {
+        let mut host = fake();
+        host.script_look(
+            &["systemctl", "is-enabled", "x.timer"],
+            Output::exited(1, "disabled\n"),
+        );
+        let out = host.look(&["systemctl", "is-enabled", "x.timer"]).unwrap();
+        assert_eq!((out.status, out.stdout.as_str()), (1, "disabled\n"));
+        assert_eq!(host.lines(), ["systemctl is-enabled x.timer"]);
+    }
+
+    /// If the hold were broken these would run sudo; `-n` and a program that
+    /// is nowhere would then make them fail.
+    #[test]
+    fn a_dry_run_prints_each_changing_line_and_runs_none() {
+        let transcript = Transcript::new();
+        let places = SystemPlaces::under("/nonexistent/tapectl-root");
+        let mut host =
+            SudoHost::new(places.clone(), true, OsString::new(), transcript.clone()).dry_run();
+        let nothing = Output::default();
+        let program = "/nonexistent/tapectl-test-program";
+        assert_eq!(host.root(&[program], "why").unwrap(), nothing);
+        host.root_install("x", &places.sudoers_file(), 0o440, "root", "root")
+            .unwrap();
+        assert_eq!(host.service(&["location", "add", "x"]).unwrap(), nothing);
+        assert_eq!(
+            host.service_input(&["setup-service", "log"], "x").unwrap(),
+            nothing
+        );
+        assert_eq!(host.service_terminal(&["init"]).unwrap(), 0);
+        let lines = transcript.lines();
+        assert_eq!(lines.len(), 5);
+        for line in &lines {
+            assert!(line.starts_with("+ sudo -n "), "{line}");
+            assert!(line.ends_with("(dry run: not run)"), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_dry_run_may_run_only_what_changes_nothing() {
+        for reads in [
+            &["setup-service", "state"][..],
+            &["setup-service", "probe-dir", "/srv"],
+            &["setup-service", "probe-device", "/dev/nst0"],
+            &["--version"],
+        ] {
+            assert!(only_reads(reads), "{reads:?}");
+        }
+        for changes in [
+            &["setup-service", "log"][..],
+            &["setup-service", "escrow-mark", "set"],
+            &["config", "set", "x", "y"],
+            &["status"],
+            &["init"],
+            &[],
+        ] {
+            assert!(!only_reads(changes), "{changes:?}");
+        }
+    }
+
+    /// The guarantees ledger's G19, read from the command itself: nothing is
+    /// run.
+    #[test]
+    fn every_command_drops_tapectl_home_from_its_environment() {
+        let command = command_of(&service_argv(false, &host_places(), &["status"]));
+        assert_eq!(command.get_program(), "sudo");
+        let dropped: Vec<_> = command.get_envs().collect();
+        assert_eq!(dropped, [(std::ffi::OsStr::new("TAPECTL_HOME"), None)]);
     }
 
     #[test]

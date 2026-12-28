@@ -19,7 +19,7 @@
 //!
 //! | Kind | Type | Rule |
 //! |---|---|---|
-//! | a folder or file named in a unit, a drop-in or the defaults file | [`CheckedPath`] | absolute; no whitespace, quote, `%`, `\|`, `&`, backslash, control character, `.` or `..` component |
+//! | a folder or file named in a unit, a drop-in or the defaults file | [`CheckedPath`] | absolute; no whitespace, quote, `%`, `\|`, `&`, backslash, control character, shell syntax, `.` or `..` component |
 //! | a path that is only ever one argument of a command | [`ArgumentPath`] | absolute; no control character |
 //! | the backup folder against the state folder | [`backup_outside_state`] | not the state folder nor inside it |
 //! | `--tape-nice`, `--tape-ionice` | [`TapePriority`] | an integer -20 to 19 or empty; only `-c N` and `-n N` in ionice's ranges |
@@ -78,6 +78,21 @@ pub enum ValueError {
          cannot carry. Use a path without it"
     )]
     PipeAmpersandOrBackslash { flag: String, value: String },
+
+    /// One of `$`, a backtick, `;`, `#`, `(`, `)`, `<`, `>`, `*`, `?` or `~`
+    /// in a path: `tapectl-op` is a shell script that reads the defaults file
+    /// on every run (the guarantees ledger's G6), and no value there may mean
+    /// anything to a shell.
+    #[error(
+        "{flag} '{value}' contains {character}, which means something to a shell; the defaults \
+         file is read by one. Use a path without it"
+    )]
+    ShellSyntax {
+        flag: String,
+        value: String,
+        /// The first such character.
+        character: char,
+    },
 
     /// A `.` or `..` component in a path.
     #[error(
@@ -252,12 +267,13 @@ pub enum ValueError {
         why: String,
     },
 
-    /// A secret key where a public key or its file was asked for. The value
+    /// A secret key, given for any value at all. The value
     /// is never repeated: it is a secret.
     #[error(
-        "{flag} was given a secret key, not a public key (a recipient starts age1pq1); its \
-         public half is what `age-keygen -y` writes from it. Treat that key as seen: it is in \
-         this shell's history and it was in the process list"
+        "{flag} was given a secret key, which belongs in no flag and in no answers file; it is \
+         not shown. A public key starts age1pq1 (`age-keygen -y` writes it from the secret). \
+         Treat that key as seen: typed as a flag, it is in this shell's history and it was in \
+         the process list"
     )]
     SecretKey { flag: String },
 
@@ -276,6 +292,7 @@ impl ValueError {
             | ValueError::ControlCharacter { flag, .. }
             | ValueError::QuoteOrPercent { flag, .. }
             | ValueError::PipeAmpersandOrBackslash { flag, .. }
+            | ValueError::ShellSyntax { flag, .. }
             | ValueError::DotComponent { flag, .. }
             | ValueError::BackupInsideState { flag, .. }
             | ValueError::Nice { flag, .. }
@@ -308,6 +325,27 @@ fn named(flag: &str, value: &str) -> (String, String) {
     (flag.to_string(), value.to_string())
 }
 
+/// What a shell would read in a path, beside the characters systemd or the
+/// installer's rule refuses already.
+const SHELL_SYNTAX: [char; 11] = ['$', '`', ';', '#', '(', ')', '<', '>', '*', '?', '~'];
+
+/// Refuse a value that is, or holds, an age secret key
+/// ([`ValueError::SecretKey`], which never repeats it). Every type here asks
+/// this first, so a secret typed where a path or a name belongs is refused
+/// before anything prints it or logs it (the guarantees ledger's G5).
+pub fn refuse_secret(flag: &str, value: &str) -> Result<(), ValueError> {
+    let begins = value
+        .trim_start()
+        .get(..SECRET_KEY_PREFIX.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(SECRET_KEY_PREFIX));
+    if begins || crate::crypto::keys::without_secret_keys(value) != value {
+        return Err(ValueError::SecretKey {
+            flag: flag.to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Refuse whitespace, then any other control character.
 fn refuse_whitespace_and_control(flag: &str, value: &str) -> Result<(), ValueError> {
     let (flag, value) = named(flag, value);
@@ -326,7 +364,9 @@ fn refuse_whitespace_and_control(flag: &str, value: &str) -> Result<(), ValueErr
 /// `/etc/default/tapectl`, and onto a sudo command line.
 ///
 /// It promises: absolute; no whitespace, no control character, no `'`, `"`
-/// or `%`, no `|`, `&` or backslash, no `.` or `..` component; valid UTF-8;
+/// or `%`, no `|`, `&` or backslash, nothing a shell reads (`$`, a backtick,
+/// `;`, `#`, `(`, `)`, `<`, `>`, `*`, `?`, `~`), no `.` or `..` component;
+/// valid UTF-8;
 /// and no trailing slash (one given is dropped, so two spellings of one
 /// folder compare equal).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -337,9 +377,11 @@ impl CheckedPath {
     /// [`ValueError::Empty`], [`ValueError::NotAbsolute`],
     /// [`ValueError::Whitespace`], [`ValueError::ControlCharacter`],
     /// [`ValueError::QuoteOrPercent`],
-    /// [`ValueError::PipeAmpersandOrBackslash`],
-    /// [`ValueError::DotComponent`].
+    /// [`ValueError::PipeAmpersandOrBackslash`], [`ValueError::ShellSyntax`],
+    /// [`ValueError::DotComponent`]; a secret key before any of them
+    /// ([`refuse_secret`]).
     pub fn new(flag: &str, value: &str) -> Result<CheckedPath, ValueError> {
+        refuse_secret(flag, value)?;
         let err = || named(flag, value);
         if value.is_empty() {
             return Err(ValueError::Empty {
@@ -358,6 +400,14 @@ impl CheckedPath {
         if value.contains(['|', '&', '\\']) {
             let (flag, value) = err();
             return Err(ValueError::PipeAmpersandOrBackslash { flag, value });
+        }
+        if let Some(character) = value.chars().find(|c| SHELL_SYNTAX.contains(c)) {
+            let (flag, value) = err();
+            return Err(ValueError::ShellSyntax {
+                flag,
+                value,
+                character,
+            });
         }
         if value.split('/').any(|part| part == "." || part == "..") {
             let (flag, value) = err();
@@ -419,6 +469,7 @@ impl ArgumentPath {
     /// Check `value`, which `flag` gave. The refusals: [`ValueError::Empty`],
     /// [`ValueError::NotAbsolute`], [`ValueError::ControlCharacter`].
     pub fn new(flag: &str, value: &str) -> Result<ArgumentPath, ValueError> {
+        refuse_secret(flag, value)?;
         if value.is_empty() {
             return Err(ValueError::Empty {
                 flag: flag.to_string(),
@@ -456,8 +507,8 @@ impl fmt::Display for ArgumentPath {
 /// original is not a backup. `flag` is what named the backup folder.
 ///
 /// This reads the two paths' texts. A backup folder elsewhere in the tree
-/// but on the state folder's filesystem is refused by the step that makes
-/// it, which can ask the host.
+/// but on the state folder's filesystem is not refused: the step that makes
+/// it asks the host, and warns (plan section 14).
 pub fn backup_outside_state(
     flag: &str,
     backup: &CheckedPath,
@@ -552,6 +603,8 @@ impl TapePriority {
         ionice_flag: &str,
         ionice: &str,
     ) -> Result<TapePriority, ValueError> {
+        refuse_secret(nice_flag, nice)?;
+        refuse_secret(ionice_flag, ionice)?;
         let Some(nice) = parse_nice(nice_flag, nice)? else {
             return Ok(TapePriority::OFF);
         };
@@ -723,6 +776,7 @@ impl Login {
     /// [`ValueError::QuoteOrPercent`], [`ValueError::ShellCharacter`],
     /// [`ValueError::LeadingDash`].
     pub fn new(flag: &str, value: &str) -> Result<Login, ValueError> {
+        refuse_secret(flag, value)?;
         if value.is_empty() {
             return Err(ValueError::Empty {
                 flag: flag.to_string(),
@@ -764,6 +818,7 @@ impl TenantName {
     /// Check `value`, which `flag` gave; a refusal is
     /// [`ValueError::TenantName`] with the rule's words.
     pub fn new(flag: &str, value: &str) -> Result<TenantName, ValueError> {
+        refuse_secret(flag, value)?;
         crate::naming::validate_tenant_name(value).map_err(|e| ValueError::TenantName {
             flag: flag.to_string(),
             value: value.to_string(),
@@ -794,6 +849,7 @@ impl CollectionName {
     /// Check `value`, which `flag` gave; a refusal is
     /// [`ValueError::CollectionName`] with the rule's words.
     pub fn new(flag: &str, value: &str) -> Result<CollectionName, ValueError> {
+        refuse_secret(flag, value)?;
         crate::collection::validate_collection_name(value).map_err(|e| {
             ValueError::CollectionName {
                 flag: flag.to_string(),
@@ -832,6 +888,7 @@ impl LocationName {
     /// Check `value`, which `flag` gave; a refusal is
     /// [`ValueError::LocationName`].
     pub fn new(flag: &str, value: &str) -> Result<LocationName, ValueError> {
+        refuse_secret(flag, value)?;
         let name = value.trim();
         let refuse = |why: &str| ValueError::LocationName {
             flag: flag.to_string(),
@@ -873,6 +930,7 @@ impl Word {
     /// [`ValueError::Whitespace`], [`ValueError::ControlCharacter`],
     /// [`ValueError::LeadingDash`].
     pub fn new(flag: &str, value: &str) -> Result<Word, ValueError> {
+        refuse_secret(flag, value)?;
         if value.is_empty() {
             return Err(ValueError::Empty {
                 flag: flag.to_string(),
@@ -915,6 +973,7 @@ impl Description {
     /// Check `value`, which `flag` gave. The refusals: [`ValueError::Empty`],
     /// [`ValueError::ControlCharacter`], [`ValueError::LeadingDash`].
     pub fn new(flag: &str, value: &str) -> Result<Description, ValueError> {
+        refuse_secret(flag, value)?;
         let trimmed = value.trim_matches(' ');
         if trimmed.is_empty() {
             return Err(ValueError::Empty {
@@ -959,6 +1018,7 @@ impl PingUrl {
     /// [`ValueError::Whitespace`], [`ValueError::ControlCharacter`],
     /// [`ValueError::Quote`], [`ValueError::UrlScheme`].
     pub fn new(flag: &str, value: &str) -> Result<PingUrl, ValueError> {
+        refuse_secret(flag, value)?;
         if value.is_empty() {
             return Err(ValueError::Empty {
                 flag: flag.to_string(),
@@ -972,7 +1032,7 @@ impl PingUrl {
         let rest = value
             .strip_prefix("https://")
             .or_else(|| value.strip_prefix("http://"));
-        if !rest.is_some_and(|rest| !rest.is_empty()) {
+        if rest.is_none_or(str::is_empty) {
             return Err(ValueError::UrlScheme { flag, value });
         }
         Ok(PingUrl(value))
@@ -1002,6 +1062,7 @@ impl Generation {
     /// Check `value`, which `flag` gave; a refusal is
     /// [`ValueError::Generation`] with the rule's words.
     pub fn new(flag: &str, value: &str) -> Result<Generation, ValueError> {
+        refuse_secret(flag, value)?;
         crate::media::parse_generation_or_error(value).map_err(|e| ValueError::Generation {
             flag: flag.to_string(),
             value: value.to_string(),
@@ -1035,6 +1096,7 @@ pub struct Size {
 impl Size {
     /// Check `value`, which `flag` gave; a refusal is [`ValueError::Size`].
     pub fn new(flag: &str, value: &str) -> Result<Size, ValueError> {
+        refuse_secret(flag, value)?;
         let refuse = |why: String| ValueError::Size {
             flag: flag.to_string(),
             value: value.to_string(),
@@ -1153,8 +1215,9 @@ const SECRET_KEY_PREFIX: &str = "AGE-SECRET-KEY-";
 ///
 /// This checks only that the value can be handed on (`init
 /// --escrow-public-key VALUE`, as the service user) and that it is not a
-/// secret. Whether it is a post-quantum recipient is `init`'s to say, which
-/// parses it; the file is read by the service user, never here.
+/// secret. Whether it is a post-quantum recipient is
+/// [`super::answers::Resolved::check_escrow_key`]'s to say, before the first
+/// step, and `init`'s again.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum EscrowKey {
     /// A public key, typed out (`age1pq1…`).
@@ -1170,15 +1233,8 @@ impl EscrowKey {
     /// [`ValueError::NotAPublicKey`]; anything else is a path, with
     /// [`ArgumentPath`]'s refusals.
     pub fn new(flag: &str, value: &str) -> Result<EscrowKey, ValueError> {
+        refuse_secret(flag, value)?;
         let trimmed = value.trim();
-        let secret = trimmed
-            .get(..SECRET_KEY_PREFIX.len())
-            .is_some_and(|start| start.eq_ignore_ascii_case(SECRET_KEY_PREFIX));
-        if secret {
-            return Err(ValueError::SecretKey {
-                flag: flag.to_string(),
-            });
-        }
         if trimmed.starts_with("age1") {
             if !trimmed
                 .chars()
@@ -1310,6 +1366,82 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    /// The guarantees ledger's G6: a shell script reads the defaults file on
+    /// every run.
+    #[test]
+    fn what_a_shell_would_read_in_a_path_is_refused() {
+        for (bad, character) in [
+            ("/srv/$(id)", '$'),
+            ("/srv/`id`", '`'),
+            ("/srv/a;b", ';'),
+            ("/srv/a#b", '#'),
+            ("/srv/a(b", '('),
+            ("/srv/a)b", ')'),
+            ("/srv/a<b", '<'),
+            ("/srv/a>b", '>'),
+            ("/srv/a*", '*'),
+            ("/srv/a?", '?'),
+            ("/srv/~a", '~'),
+        ] {
+            assert_eq!(
+                path(bad),
+                Err(ValueError::ShellSyntax {
+                    flag: F.into(),
+                    value: bad.into(),
+                    character,
+                }),
+                "{bad}"
+            );
+        }
+        // Their neighbours pass.
+        for ok in [
+            "/srv/a_b",
+            "/srv/a!b",
+            "/srv/a=b",
+            "/srv/a,b",
+            "/srv/{a}[b]",
+        ] {
+            assert_eq!(path(ok).unwrap().as_str(), ok);
+        }
+    }
+
+    /// The guarantees ledger's G5: whatever the flag, a secret key is
+    /// refused as one, before any other rule could repeat it.
+    #[test]
+    fn a_secret_key_is_refused_by_every_type_and_never_repeated() {
+        const SECRET: &str =
+            "AGE-SECRET-KEY-PQ-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ";
+        let lower = SECRET.to_ascii_lowercase();
+        let in_a_path = format!("/home/op/{SECRET}");
+        let after_a_comment = format!("# created: 2026-12-27\n{SECRET}");
+        for value in [SECRET, &lower, &in_a_path, &after_a_comment] {
+            let refusals = [
+                CheckedPath::new(F, value).unwrap_err(),
+                ArgumentPath::new(F, value).unwrap_err(),
+                Login::new(F, value).unwrap_err(),
+                TenantName::new(F, value).unwrap_err(),
+                CollectionName::new(F, value).unwrap_err(),
+                LocationName::new(F, value).unwrap_err(),
+                Word::new(F, value).unwrap_err(),
+                Description::new(F, value).unwrap_err(),
+                PingUrl::new(F, value).unwrap_err(),
+                Generation::new(F, value).unwrap_err(),
+                Size::new(F, value).unwrap_err(),
+                EscrowKey::new(F, value).unwrap_err(),
+                TapePriority::new(F, value, "--tape-ionice", "").unwrap_err(),
+                TapePriority::new("--tape-nice", "", F, value).unwrap_err(),
+            ];
+            for e in refusals {
+                assert_eq!(e, ValueError::SecretKey { flag: F.into() });
+                assert!(!format!("{e} {e:?}")
+                    .to_ascii_uppercase()
+                    .contains("KEY-PQ-1Q"));
+            }
+        }
+        // A name that only mentions the words is no key.
+        assert!(Description::new(F, "where AGE-SECRET-KEY- files are kept").is_ok());
     }
 
     #[test]
@@ -2044,6 +2176,7 @@ mod tests {
             path("/a\0").unwrap_err(),
             path("/a%").unwrap_err(),
             path("/a|").unwrap_err(),
+            path("/a$").unwrap_err(),
             path("/a/..").unwrap_err(),
         ];
         for e in errors {

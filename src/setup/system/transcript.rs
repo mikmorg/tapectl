@@ -29,17 +29,23 @@ impl Transcript {
         Transcript::default()
     }
 
-    /// Print `line` on stdout and add it to the record.
+    /// Print `line` on stdout and add it to the record. An age secret key in
+    /// it is cut to its prefix in both: the values are refused before this
+    /// (the guarantees ledger's G5), and this is the last thing between one
+    /// that was not and the screen and the log.
     pub fn say(&self, line: &str) {
-        println!("{line}");
+        println!("{}", crate::crypto::keys::without_secret_keys(line));
         self.note(line);
     }
 
     /// Add `line` to the record without printing it: for what is already on
     /// the terminal (a question and its answer) or belongs only in the log
-    /// (a run's first line).
+    /// (the reason a command was run). A secret key is cut as in
+    /// [`Transcript::say`].
     pub fn note(&self, line: &str) {
-        self.lines.borrow_mut().push(line.to_string());
+        self.lines
+            .borrow_mut()
+            .push(crate::crypto::keys::without_secret_keys(line).into_owned());
     }
 
     /// Every line so far, in order.
@@ -63,6 +69,15 @@ impl Transcript {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_secret_key_never_enters_the_record() {
+        let t = Transcript::new();
+        t.note(
+            "+ sudo x --key AGE-SECRET-KEY-PQ-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ end",
+        );
+        assert_eq!(t.lines(), ["+ sudo x --key AGE-SECRET-KEY-(not shown) end"]);
+    }
 
     #[test]
     fn clones_share_one_record_in_order() {

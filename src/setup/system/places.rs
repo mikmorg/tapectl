@@ -213,6 +213,14 @@ impl SystemPlaces {
         self.at("var/log/tapectl")
     }
 
+    /// `/var/log/tapectl/setup.log`: what every run of `setup --system`
+    /// printed and ran. Always in the package's folder, wherever `[paths]
+    /// logs` points: a fresh host has no `[paths]` until step 3, and a run
+    /// refused before that is recorded too (the guarantees ledger's G20).
+    pub fn setup_log(&self) -> PathBuf {
+        self.default_logs_dir().join("setup.log")
+    }
+
     /// `/var/cache/tapectl`: the service user's, group `tapectl-ops`, 2750.
     /// Nothing sensitive is kept here (plan 3.1).
     pub fn cache_dir(&self) -> PathBuf {
@@ -327,6 +335,7 @@ mod tests {
             (p.config_file(), "/etc/tapectl/config.toml"),
             (p.upgrade_pending(), "/etc/tapectl/upgrade-pending"),
             (p.allow_downgrade(), "/etc/tapectl/allow-downgrade"),
+            (p.setup_log(), "/var/log/tapectl/setup.log"),
             (p.defaults_file(), "/etc/default/tapectl"),
             (p.sudoers_file(), "/etc/sudoers.d/tapectl-ops"),
             (
