@@ -1224,6 +1224,12 @@ impl Finish<'_> {
 
     /// Part 6: the Heir Kit with the new program.
     fn kit(&mut self, cx: &mut Cx) -> Result<(), StepError> {
+        let archive = cx.state.archive.as_ref();
+        if archive.is_some_and(|archive| !archive.escrow_key) {
+            // `key escrow-kit` refuses: there is no one to seal a kit to.
+            cx.say("  no Heir Kit to make: this archive has no escrow key");
+            return self.done_unless_dry(KIT, cx);
+        }
         run_step(self.steps, "kit", cx)?;
         if cx.mode == Mode::DryRun {
             return Ok(());
@@ -1243,6 +1249,9 @@ impl Finish<'_> {
                     status,
                 });
             }
+            // The command closes the kit's folder to the operators, and the
+            // step opens it.
+            run_step(self.steps, "kit", cx)?;
             if let Some(why) = kit_differs(cx)? {
                 return Err(StepError::refused(UpgradeRefusal::KitNotThisProgram {
                     dir,
@@ -1450,41 +1459,53 @@ fn way_back(
     lines
 }
 
-/// What about the kit is not the installed program's, if anything. A kit
-/// this account cannot read is said, and not taken for a wrong one.
+/// What about the kit is not the installed program's, if anything. Of a kit
+/// this account cannot read, root looks at the sheet, which names the sha256
+/// of the program the kit was made with.
 fn kit_differs(cx: &mut Cx) -> Result<Option<String>, StepError> {
     let dir = cx.answers.kit_out.value.as_path().to_path_buf();
     let carried = dir.join(format!("tapectl-{}", cx.version));
+    let not_in_it = format!("{} is not in it", carried.display());
     // Not there is known; out of this account's sight is not.
     if matches!(cx.host.stat(&carried), Ok(None)) {
-        return Ok(Some(format!("{} is not in it", carried.display())));
+        return Ok(Some(not_in_it));
     }
-    let (carried, installed) = (
+    let (carried, program) = (
         carried.display().to_string(),
         cx.places.program().display().to_string(),
     );
-    let out = cx.host.look(&["sha256sum", &carried, &installed])?;
+    let sheet = dir.join("COVER.txt");
+    let other_sheet = "its COVER.txt does not name that program's sha256".to_string();
+    let out = cx.host.look(&["sha256sum", &carried, &program])?;
     let sums: Vec<&str> = out
         .stdout
         .lines()
         .filter_map(|line| line.split_whitespace().next())
         .collect();
-    let cover = cx.host.read(&dir.join("COVER.txt"));
-    let (true, [carried, installed], Some(cover)) = (out.success(), &sums[..], cover) else {
-        cx.say(&format!(
-            "  note: this account could not read the kit in {} to compare its program with the \
-             installed one",
-            dir.display()
-        ));
-        return Ok(None);
+    let cover = cx.host.read(&sheet);
+    if let (true, [carried, installed], Some(cover)) = (out.success(), &sums[..], cover) {
+        return Ok(if carried != installed {
+            Some("its program has another sha256".to_string())
+        } else {
+            (!cover.contains(installed)).then_some(other_sheet)
+        });
+    }
+    let there = ["ls", carried.as_str()];
+    if !cx.host.root_look(&there, "the kit's program")?.success() {
+        return Ok(Some(not_in_it));
+    }
+    let hash = ["sha256sum", program.as_str()];
+    let out = cx.host.look(&hash)?;
+    let (true, Some(installed)) = (out.success(), out.stdout.split_whitespace().next()) else {
+        return Err(StepError::CommandFailed {
+            line: hash.join(" "),
+            status: out.status,
+        });
     };
-    Ok(if carried != installed {
-        Some("its program has another sha256".to_string())
-    } else if !cover.contains(installed) {
-        Some("its COVER.txt does not name that program's sha256".to_string())
-    } else {
-        None
-    })
+    let sheet = sheet.display().to_string();
+    let cover = cx.host.root_look(&["cat", &sheet], "the kit's sheet")?;
+    let names_it = cover.success() && cover.stdout.contains(installed);
+    Ok((!names_it).then_some(other_sheet))
 }
 
 /// The lines of the notes' "Upgrading" section; `None` when there is none.
@@ -2594,6 +2615,67 @@ mod tests {
         assert!(!up.removed_the_mark());
         // Its owner is never changed (G21).
         assert!(!up.lines().iter().any(|line| line.contains("chown")));
+    }
+
+    /// `key escrow-kit` closes the kit's folder to the operators: the step
+    /// opens it again, and until then root reads the sheet.
+    #[test]
+    fn a_kit_this_account_cannot_read_is_still_compared() {
+        let cover = "/var/cache/tapectl/heir-kit/COVER.txt";
+        let closed = |sheets: &[&str]| {
+            let mut up = Upgrade::with_kits(&[]);
+            let host = &mut up.bench.host;
+            host.close_dir("/var/cache/tapectl/heir-kit");
+            host.script_look(
+                &["sha256sum", CARRIED, "/usr/bin/tapectl"],
+                Output::exited(1, format!("{SHA}  /usr/bin/tapectl\n")),
+            );
+            host.script_look(
+                &["sha256sum", "/usr/bin/tapectl"],
+                Output::ok(format!("{SHA}  /usr/bin/tapectl\n")),
+            );
+            host.script_root_look(&["ls", CARRIED], Output::ok(CARRIED));
+            for sha in sheets {
+                host.script_root_look(&["cat", cover], Output::ok(format!("sha256  {sha}\n")));
+            }
+            up
+        };
+        let mut up = closed(&[SHA]);
+        assert!(up.finish().unwrap());
+        assert_eq!(*up.ran.borrow(), ["rehearsal", "kit"]);
+
+        let mut up = closed(&["bbbb", SHA]);
+        assert!(up.finish().unwrap());
+        assert_eq!(*up.ran.borrow(), ["rehearsal", "kit", "kit"]);
+        assert!(up.removed_the_mark());
+
+        let mut up = closed(&["bbbb", "bbbb"]);
+        let (part, refusal) = up.refusal();
+        assert_eq!(part, 6);
+        assert!(matches!(refusal, UpgradeRefusal::KitNotThisProgram { .. }));
+        assert!(!up.removed_the_mark());
+    }
+
+    /// `--no-escrow`: there is no one to seal a kit to, and `key escrow-kit`
+    /// refuses.
+    #[test]
+    fn an_archive_with_no_escrow_key_has_no_kit_and_is_finished() {
+        let without = |mut state: ArchiveState| {
+            state.archive.as_mut().unwrap().escrow_key = false;
+            state
+        };
+        let mut up = Upgrade::new();
+        up.kit_is_there = true;
+        up.bench.state = without(found(older()));
+        up.bench.host = Upgrade::host_answering(&up, &without(opened()));
+        up.bench.host.remove(CARRIED.as_ref());
+        assert!(up.finish().unwrap());
+        assert!(!up.lines().iter().any(|line| line.contains("escrow-kit")));
+        assert!(up.record().done.contains(&PARTS[KIT].to_string()));
+        assert!(up.removed_the_mark());
+        let said = up.bench.said();
+        assert!(said.contains("this archive has no escrow key"), "{said}");
+        assert!(!said.contains("COVER.txt"), "{said}");
     }
 
     #[test]
