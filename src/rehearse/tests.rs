@@ -571,6 +571,31 @@ fn the_check_names_what_is_missing_before_anything_else() {
     ));
 }
 
+/// The guarantees ledger's G26: a program named here comes with the package.
+#[test]
+fn every_program_it_needs_comes_with_the_package() {
+    let control = include_str!("../../packaging/debian/control.in");
+    let packages: Vec<&str> = control
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("Depends: ")
+                .or_else(|| line.strip_prefix("Recommends: "))
+        })
+        .flat_map(|line| line.split([',', '|']))
+        .map(str::trim)
+        .collect();
+    assert!(packages.contains(&"mtx"), "the control: {packages:?}");
+    // This package itself, and what no Debian or Ubuntu host is without
+    // (`Essential: yes`, or base-files' own dependency on an awk).
+    let exempt = ["tapectl", "bash", "coreutils", "mawk or gawk"];
+    for (tool, package) in TOOLS {
+        assert!(
+            packages.contains(&package) || exempt.contains(&package),
+            "{tool} is in {package}, which the package neither depends on nor recommends"
+        );
+    }
+}
+
 /// Found by the suite they would be found on an erased cartridge.
 #[test]
 fn a_tar_or_an_age_too_old_is_refused_by_the_check() {
