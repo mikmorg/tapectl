@@ -1,7 +1,8 @@
 //! The actions of the hidden command `tapectl setup-service`, as library
 //! functions (`docs/design/v2.6-install-plan.md` 5.1 and 6.1): `state`,
 //! `probe-dir`, `probe-device`, `probe-tar`, `probe-kit`,
-//! `escrow-mark set|clear` and `log`.
+//! `write-config`, `add-drive`, `drive-room`, `escrow-mark set|clear` and
+//! `log`.
 //!
 //! **Side: the service user's.** The operator's process never calls these: it
 //! asks for them through [`super::host::Host::service`], since "can the
@@ -19,7 +20,7 @@ use std::path::{Path, PathBuf};
 use nix::unistd::{access, AccessFlags};
 use serde::{Deserialize, Serialize};
 
-use super::places::SystemPlaces;
+use super::places::{SystemPlaces, OPS_GROUP};
 use super::state::{
     collect, escrow_mark_file, read_heir_kit, HeirKitFacts, NotTheDocument, Surroundings,
 };
@@ -54,6 +55,24 @@ pub enum ServiceError {
     /// A file could not be written or removed.
     #[error("{}: {why}", path.display())]
     Io { path: PathBuf, why: String },
+
+    /// An edit of `config.toml` was refused, by the rules of `tapectl config
+    /// set` and `tapectl drive add`. The file is as it was.
+    #[error(transparent)]
+    Config(TapectlError),
+
+    /// The config has no drive of that name.
+    #[error("{} has no drive named {drive}", file.display())]
+    NoSuchDrive { file: PathBuf, drive: String },
+
+    /// The drive has another `post_warning_bytes` already (ADR-0012 item
+    /// 200): it is never replaced here.
+    #[error("drive {drive} has post_warning_bytes = {has} already, and {asked} was given: the file is as it was")]
+    DriveRoomSet {
+        drive: String,
+        has: String,
+        asked: String,
+    },
 }
 
 fn io_error(path: &Path, why: impl std::fmt::Display) -> ServiceError {
@@ -246,6 +265,209 @@ pub fn probe_device(node: &Path) -> DeviceProbe {
         gid: meta.gid(),
         mode: meta.mode() & 0o7777,
     }
+}
+
+// ── config.toml ──────────────────────────────────────────────────────────
+
+/// The text of the file `path`; `None` when it is not there.
+fn text_of(path: &Path) -> Result<Option<String>, ServiceError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_error(path, e)),
+    }
+}
+
+/// `text` as a TOML string, for an edit of `config.toml`.
+fn quoted(text: &str) -> String {
+    toml_edit::Value::from(text).to_string().trim().to_string()
+}
+
+/// `write-config --state DIR --logs DIR --staging DIR`: make `config.toml`
+/// name this host's folders and the operators' group. `false` when it did
+/// already.
+///
+/// A config that is there keeps every other line and comment, and is replaced
+/// once and whole ([`crate::config_edit`]). Where there is none it is written
+/// as `init` writes one, 0640 and of the operators' group, never over one that
+/// appeared meanwhile; `init` then keeps it. No archive is needed: this comes
+/// before `init`, whose folders it names, so `config set` cannot do it.
+pub fn write_config(
+    places: &SystemPlaces,
+    state: &Path,
+    logs: &Path,
+    staging: &Path,
+) -> Result<bool, ServiceError> {
+    use crate::config_edit::{plan, replace_file, Edit};
+
+    for path in [state, logs, staging] {
+        if !path.is_absolute() {
+            return Err(ServiceError::NotAbsolute {
+                path: path.to_path_buf(),
+            });
+        }
+    }
+    let file = places.config_file();
+    let Some(original) = text_of(&file)? else {
+        return write_first_config(&file, state, logs, staging).map(|()| true);
+    };
+    let mut text = original.clone();
+    for (key, value) in [
+        ("paths.state", state.to_string_lossy().as_ref()),
+        ("paths.logs", logs.to_string_lossy().as_ref()),
+        ("staging.directory", staging.to_string_lossy().as_ref()),
+        ("ops.group", OPS_GROUP),
+    ] {
+        let edit = Edit::Set {
+            key: key.to_string(),
+            value: quoted(value),
+        };
+        text = plan(&text, &file, &edit)
+            .map_err(ServiceError::Config)?
+            .new_text;
+    }
+    if text == original {
+        return Ok(false);
+    }
+    replace_file(&file, &original, &text).map_err(ServiceError::Config)?;
+    Ok(true)
+}
+
+fn write_first_config(
+    file: &Path,
+    state: &Path,
+    logs: &Path,
+    staging: &Path,
+) -> Result<(), ServiceError> {
+    use crate::config::{Config, OpsConfig, PathsConfig};
+
+    let mut config = Config {
+        paths: Some(PathsConfig {
+            state: Some(state.to_path_buf()),
+            logs: Some(logs.to_path_buf()),
+        }),
+        ops: Some(OpsConfig {
+            group: OPS_GROUP.to_string(),
+        }),
+        ..Config::default()
+    };
+    config.staging.directory = staging.to_string_lossy().into_owned();
+    let mut text = toml::to_string_pretty(&config).map_err(|e| io_error(file, e))?;
+    // As `init` does: the tables a person fills in, commented out.
+    text.push_str(crate::config::LTO_BACKEND_EXAMPLE);
+    text.push_str(crate::config::HOST_CHECK_EXAMPLE);
+
+    let dir = file.parent().unwrap_or(Path::new("/"));
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".config-")
+        .suffix(".tmp")
+        .tempfile_in(dir)
+        .map_err(|e| io_error(dir, e))?;
+    tmp.write_all(text.as_bytes())
+        .and_then(|()| {
+            tmp.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o640))
+        })
+        .and_then(|()| tmp.as_file().sync_all())
+        .map_err(|e| io_error(file, e))?;
+    // Its group is the folder's, which is setgid: the operators'.
+    tmp.persist_noclobber(file)
+        .map_err(|e| io_error(file, e.error))?;
+    if let Ok(dir) = std::fs::File::open(dir) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// A drive to put in `config.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewDrive<'a> {
+    /// Its name.
+    pub name: &'a str,
+    /// Its by-id node.
+    pub device: &'a str,
+    /// The generation it writes.
+    pub generation: &'a str,
+    /// Its `post_warning_bytes`, when it was measured.
+    pub room: Option<&'a str>,
+}
+
+/// `add-drive --name NAME --device-tape NODE --generation GEN
+/// [--post-warning-bytes SIZE]`: `drive add`, on a host whose archive `init`
+/// has not made yet, which the public command needs. The same table, by the
+/// same editor and the same refusals; a name or a node that is configured
+/// already is refused.
+pub fn add_drive(places: &SystemPlaces, drive: &NewDrive) -> Result<(), ServiceError> {
+    use crate::config::{device_matches, validate_drive_generation, Config};
+
+    let refuse = |why: String| ServiceError::Config(TapectlError::Other(why));
+    crate::naming::validate_backend_name(drive.name).map_err(ServiceError::Config)?;
+    validate_drive_generation(drive.generation).map_err(refuse)?;
+    let generation = crate::media::Generation::parse(drive.generation)
+        .map_or(drive.generation, |generation| generation.as_str());
+    let file = places.config_file();
+    let original = text_of(&file)?.ok_or_else(|| io_error(&file, "it is not there"))?;
+    let config = Config::load(&file).map_err(ServiceError::Config)?;
+    if let Some(had) = config
+        .backends
+        .lto
+        .iter()
+        .find(|had| had.name == drive.name || device_matches(&had.device_tape, drive.device))
+    {
+        return Err(refuse(format!(
+            "{} has the drive {} at {} already",
+            file.display(),
+            had.name,
+            had.device_tape
+        )));
+    }
+    let mut fields =
+        crate::cli::backend::backend_fields(drive.name, drive.device, None, generation, None, None);
+    if let Some(room) = drive.room {
+        fields.push(format!("post_warning_bytes={}", quoted(room)));
+    }
+    let planned =
+        crate::cli::backend::plan_add(&original, &file, fields).map_err(ServiceError::Config)?;
+    crate::config_edit::replace_file(&file, &original, &planned.new_text)
+        .map_err(ServiceError::Config)
+}
+
+/// `drive-room NAME SIZE`: give the drive NAME its `post_warning_bytes` when
+/// it has none (ADR-0012 item 200). `false` when it has that amount already;
+/// another amount is refused ([`ServiceError::DriveRoomSet`]).
+pub fn set_drive_room(places: &SystemPlaces, name: &str, room: &str) -> Result<bool, ServiceError> {
+    use crate::config_edit::{plan, replace_file, Edit};
+    use crate::media::parse_capacity_to_bytes;
+
+    let file = places.config_file();
+    let original = text_of(&file)?.ok_or_else(|| io_error(&file, "it is not there"))?;
+    let config = crate::config::Config::load(&file).map_err(ServiceError::Config)?;
+    let at = config.backends.lto.iter().position(|had| had.name == name);
+    let Some(at) = at else {
+        return Err(ServiceError::NoSuchDrive {
+            file,
+            drive: name.to_string(),
+        });
+    };
+    if let Some(has) = config.backends.lto[at].post_warning_bytes.as_deref() {
+        let asked = parse_capacity_to_bytes(room).map_err(ServiceError::Config)?;
+        if parse_capacity_to_bytes(has).is_ok_and(|has| has == asked) {
+            return Ok(false);
+        }
+        return Err(ServiceError::DriveRoomSet {
+            drive: name.to_string(),
+            has: has.to_string(),
+            asked: room.to_string(),
+        });
+    }
+    let edit = Edit::Set {
+        // By its place: a drive may be named `2024`, which would be one.
+        key: format!("backends.lto[{at}].post_warning_bytes"),
+        value: quoted(room),
+    };
+    let planned = plan(&original, &file, &edit).map_err(ServiceError::Config)?;
+    replace_file(&file, &original, &planned.new_text).map_err(ServiceError::Config)?;
+    Ok(true)
 }
 
 // ── probe-tar ────────────────────────────────────────────────────────────
@@ -787,5 +1009,166 @@ mod tests {
             Err(ServiceError::NotAbsolute { .. })
         ));
         assert!(kit_from_json("sudo: a password is required").is_err());
+    }
+
+    /// `/etc/tapectl` under a folder of its own, with `config` in it.
+    fn etc(config: Option<&str>) -> (tempfile::TempDir, SystemPlaces, PathBuf) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let places = SystemPlaces::under(tmp.path());
+        std::fs::create_dir_all(places.config_dir()).unwrap();
+        let file = places.config_file();
+        if let Some(config) = config {
+            std::fs::write(&file, config).unwrap();
+        }
+        (tmp, places, file)
+    }
+
+    fn places_written(places: &SystemPlaces, state: &str) -> Result<bool, ServiceError> {
+        write_config(
+            places,
+            Path::new(state),
+            Path::new("/srv/logs"),
+            Path::new("/srv/staging"),
+        )
+    }
+
+    #[test]
+    fn the_first_config_is_inits_with_the_hosts_places() {
+        let (_tmp, places, file) = etc(None);
+        assert!(places_written(&places, "/srv/state").unwrap());
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains(crate::config::LTO_BACKEND_EXAMPLE));
+        assert!(text.contains(crate::config::HOST_CHECK_EXAMPLE));
+        let config = crate::config::Config::load(&file).unwrap();
+        let paths = config.paths.unwrap();
+        assert_eq!(paths.state.as_deref(), Some(Path::new("/srv/state")));
+        assert_eq!(paths.logs.as_deref(), Some(Path::new("/srv/logs")));
+        assert_eq!(config.staging.directory, "/srv/staging");
+        assert_eq!(config.ops.unwrap().group, "tapectl-ops");
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o7777,
+            0o640
+        );
+        // Again: nothing to write.
+        assert!(!places_written(&places, "/srv/state").unwrap());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        assert_eq!(std::fs::read_dir(places.config_dir()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_config_that_is_there_keeps_its_other_lines_and_its_mode() {
+        let had = "# mine\n[staging]\ndirectory = \"/old\" # why\njobs = 2\n\n[tar]\n\
+                   binary = \"/usr/local/bin/tar\"\n";
+        let (_tmp, places, file) = etc(Some(had));
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(places_written(&places, "/srv/state").unwrap());
+        let text = std::fs::read_to_string(&file).unwrap();
+        for line in [
+            "# mine\n",
+            "directory = \"/srv/staging\" # why\n",
+            "jobs = 2\n",
+            "binary = \"/usr/local/bin/tar\"\n",
+            "state = \"/srv/state\"\n",
+            "logs = \"/srv/logs\"\n",
+            "group = \"tapectl-ops\"\n",
+        ] {
+            assert!(text.contains(line), "{line}\n{text}");
+        }
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+        assert!(!places_written(&places, "/srv/state").unwrap());
+    }
+
+    #[test]
+    fn a_config_that_is_no_toml_and_a_relative_place_are_refused() {
+        let (_tmp, places, file) = etc(Some("[staging\n"));
+        assert!(matches!(
+            places_written(&places, "/srv/state"),
+            Err(ServiceError::Config(_))
+        ));
+        assert!(matches!(
+            places_written(&places, "srv/state"),
+            Err(ServiceError::NotAbsolute { .. })
+        ));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "[staging\n");
+    }
+
+    const DRIVE: NewDrive = NewDrive {
+        name: "lto6",
+        device: "/dev/tape/by-id/scsi-X-nst",
+        generation: "LTO-6",
+        room: Some("99008M"),
+    };
+
+    #[test]
+    fn a_drive_is_added_once_and_needs_no_archive() {
+        let (_tmp, places, file) = etc(None);
+        assert!(matches!(
+            add_drive(&places, &DRIVE),
+            Err(ServiceError::Io { .. })
+        ));
+        places_written(&places, "/srv/state").unwrap();
+        add_drive(&places, &DRIVE).unwrap();
+        let config = crate::config::Config::load(&file).unwrap();
+        let [drive] = &config.backends.lto[..] else {
+            panic!("one drive: {:?}", config.backends.lto);
+        };
+        assert_eq!(
+            (
+                drive.name.as_str(),
+                drive.device_tape.as_str(),
+                drive.generation.as_str(),
+                drive.post_warning_bytes.as_deref(),
+            ),
+            (DRIVE.name, DRIVE.device, "LTO-6", Some("99008M"))
+        );
+        // The same name, or the same node under another name.
+        let before = std::fs::read_to_string(&file).unwrap();
+        for again in [
+            DRIVE,
+            NewDrive {
+                name: "other",
+                ..DRIVE
+            },
+            NewDrive {
+                device: "/dev/tape/by-id/scsi-Y-nst",
+                ..DRIVE
+            },
+        ] {
+            let refused = add_drive(&places, &again).unwrap_err();
+            assert!(matches!(refused, ServiceError::Config(_)));
+            assert!(refused.to_string().contains("already"), "{refused}");
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    }
+
+    #[test]
+    fn a_drives_room_is_set_when_it_has_none_and_never_replaced() {
+        let (_tmp, places, file) = etc(None);
+        places_written(&places, "/srv/state").unwrap();
+        add_drive(
+            &places,
+            &NewDrive {
+                room: None,
+                ..DRIVE
+            },
+        )
+        .unwrap();
+        assert!(set_drive_room(&places, "lto6", "99008M").unwrap());
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("post_warning_bytes = \"99008M\""), "{text}");
+        assert!(!set_drive_room(&places, "lto6", "99008000000").unwrap());
+        let refused = set_drive_room(&places, "lto6", "90G").unwrap_err();
+        assert!(matches!(
+            &refused,
+            ServiceError::DriveRoomSet { has, asked, .. } if has == "99008M" && asked == "90G"
+        ));
+        assert!(matches!(
+            set_drive_room(&places, "lto9", "90G"),
+            Err(ServiceError::NoSuchDrive { .. })
+        ));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
     }
 }
