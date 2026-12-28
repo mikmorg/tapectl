@@ -96,6 +96,9 @@ pub struct ArchiveState {
     /// The text of the record a finished upgrade to this version left
     /// (`<state>/upgrade-<version>`, plan 7.1).
     pub upgrade_record: Option<String>,
+    /// The copies of the catalog that opens which changed its schema left
+    /// beside it ([`schema_copy_file`]), oldest schema first.
+    pub schema_copies: Vec<SchemaCopy>,
     /// The text of `/etc/tapectl/upgrade-pending`, the mark of an upgrade no
     /// one has finished (plan 7.1); `None` only when it is not there. While
     /// it is there the scheduled jobs are off, so a mark that cannot be read
@@ -107,6 +110,15 @@ pub struct ArchiveState {
     /// Where each of [`SERVICE_TOOLS`] is on the service user's `PATH`; a
     /// tool that is not there has no entry.
     pub tools: BTreeMap<String, PathBuf>,
+}
+
+/// A copy of the catalog from before its schema was changed (plan 7.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchemaCopy {
+    /// The schema the copy has: the one that was changed.
+    pub schema: i64,
+    /// When it was written, in seconds since 1970.
+    pub written_at: i64,
 }
 
 /// `config.toml`, as the service user finds it.
@@ -315,6 +327,15 @@ pub fn upgrade_record_file(state_dir: &Path, version: &str) -> PathBuf {
     state_dir.join(format!("upgrade-{version}"))
 }
 
+/// What the name of a [`SchemaCopy`] begins with; the schema ends it.
+const SCHEMA_COPY: &str = "tapectl.db.before-schema-";
+
+/// Where the first open that changes the schema puts its copy of a catalog at
+/// `schema`: `<state>/tapectl.db.before-schema-<schema>`.
+pub fn schema_copy_file(state_dir: &Path, schema: i64) -> PathBuf {
+    state_dir.join(format!("{SCHEMA_COPY}{schema}"))
+}
+
 /// Where the escrow mark is.
 pub fn escrow_mark_file(state_dir: &Path) -> PathBuf {
     state_dir.join(ESCROW_MARK)
@@ -379,6 +400,7 @@ pub fn collect(paths: &TapectlPaths, around: &Surroundings) -> ArchiveState {
         rehearsal: read_rehearsal(&paths.home, around),
         upgrade_record: std::fs::read_to_string(upgrade_record_file(&paths.home, &around.version))
             .ok(),
+        schema_copies: read_schema_copies(&paths.home),
         upgrade_pending: read_mark(&around.upgrade_pending),
         old_pointer: read_mark(&around.old_pointer),
         tools: SERVICE_TOOLS
@@ -389,6 +411,27 @@ pub fn collect(paths: &TapectlPaths, around: &Surroundings) -> ArchiveState {
             })
             .collect(),
     }
+}
+
+/// The copies from before a schema change in `state_dir`, by their names. A
+/// name whose end is no number is not one (a copy still being written).
+fn read_schema_copies(state_dir: &Path) -> Vec<SchemaCopy> {
+    let mut copies: Vec<SchemaCopy> = std::fs::read_dir(state_dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let schema = name.to_str()?.strip_prefix(SCHEMA_COPY)?.parse().ok()?;
+            let meta = entry.metadata().ok()?;
+            meta.is_file().then(|| SchemaCopy {
+                schema,
+                written_at: std::os::unix::fs::MetadataExt::mtime(&meta),
+            })
+        })
+        .collect();
+    copies.sort_by_key(|copy| copy.schema);
+    copies
 }
 
 /// The text of a file whose being there is what counts: `None` only when it
@@ -1017,6 +1060,31 @@ tenant = "family"
         }
         let tools = world.collect().tools;
         assert_eq!(tools, BTreeMap::from([("mt".to_string(), bin.join("mt"))]));
+    }
+
+    #[test]
+    fn the_copies_from_before_a_schema_change_are_found_by_name() {
+        let world = World::new();
+        assert!(world.collect().schema_copies.is_empty(), "no state folder");
+        let home = world.paths().home;
+        std::fs::create_dir(&home).unwrap();
+        for name in ["38", "9", "40.tmp", "x"] {
+            std::fs::write(home.join(format!("{SCHEMA_COPY}{name}")), "").unwrap();
+        }
+        std::fs::create_dir(schema_copy_file(&home, 7)).unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", schema_copy_file(&home, 8)).unwrap();
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(schema_copy_file(&home, 38))
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+        let state = world.collect();
+        let schemas: Vec<i64> = state.schema_copies.iter().map(|copy| copy.schema).collect();
+        assert_eq!(schemas, [9, 38]);
+        assert_eq!(state.schema_copies[1].written_at, 1_700_000_000);
+        assert_eq!(ArchiveState::from_json(&state.to_json()).unwrap(), state);
     }
 
     #[test]
