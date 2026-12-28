@@ -82,6 +82,7 @@ fn an_open_session_log_does_not_copy_the_secret() {
     let paths = tapectl::config::TapectlPaths::new(logs.path().join("home"));
     paths.ensure_dirs().unwrap();
     let conn = tapectl::db::open(&paths.db_file).unwrap();
+    tapectl::tenant::add_tenant(&conn, &paths, "friend", None, true).unwrap();
     let subscriber = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::TRACE)
         .with_ansi(false)
@@ -92,7 +93,7 @@ fn an_open_session_log_does_not_copy_the_secret() {
             Some(logs.path()),
             "a session",
             tapectl::progress::Display::Off,
-            false,
+            true, // the tee's target, as `main` opens it
         );
         tracing::info!("the control: this line is copied");
         let made = tapectl::cli::key::create_escrow_recipient(&conn, &paths, None).unwrap();
