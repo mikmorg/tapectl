@@ -38,6 +38,7 @@ use super::steps::timers::{survey, TimerState};
 use super::transcript::Transcript;
 use super::values::TapePriority;
 use super::{Cx, ServiceSide, SetupError, Step, StepError, StepState};
+use crate::config::{PathsConfig, TapectlPaths};
 use crate::error::EXIT_CATALOG_BUSY;
 use crate::setup::Mode;
 
@@ -577,7 +578,13 @@ fn host_files(cx: &mut Cx) -> Result<Files, StepError> {
     // an upgrade's to do.
     let state = state_dir(cx);
     let logs = match &cx.state.paths {
-        Some(paths) => paths.logs.clone().unwrap_or_else(|| state.join("logs")),
+        Some(paths) => {
+            let layout = PathsConfig {
+                state: Some(state.clone()),
+                logs: paths.logs.clone(),
+            };
+            TapectlPaths::with_layout(cx.places.config_file(), &layout).logs_dir
+        }
         None => cx.answers.logs.value.as_path().to_path_buf(),
     };
     let staging = match cx.state.config.facts() {
