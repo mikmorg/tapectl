@@ -282,10 +282,10 @@ tmux new -s tapectl
      It says that the folder the pointer `/etc/tapectl/home` names is not there (that home was
      deleted on 2026-12-26), and offers to remove the pointer: type `y`, Enter is **no** here.
      If it says instead that the pointer names a folder with an archive in it, stop: something
-     was left in the state folder, and 3 above moves it aside. Then it asks "Let them?": whether the operators may run tapectl as
-     the service user without a password. `home2.toml` does not answer that one, and Enter is
-     **no**: type `y`, because the verify that follows a days-long write must not wait at a
-     password prompt. "Do this, as root?" then adds your login to `tapectl-ops` and installs
+     was left in the state folder, and 3 above moves it aside. Then it asks "Let them?":
+     whether the operators may run tapectl as the service user without a password. `home2.toml`
+     does not answer that one, and Enter is **no**: type `y`, because the verify that follows a
+     days-long write must not wait at a password prompt. "Do this, as root?" then adds your login to `tapectl-ops` and installs
      `/etc/sudoers.d/tapectl-ops`: Enter. Last it offers to remove the older, wider rule
      `/etc/sudoers.d/tapectl-operator`: `y`;
    - **step 2** checks the tar against the floor and proves an ACL through it, checks the
