@@ -20,23 +20,2919 @@
 //! >
 //! > Was: 5, 7, 14, home2-prep 3 to 5
 //!
-//! Not built yet: a run stops here.
+//! Everything is looked at before anything is made: the mount points the
+//! answers file names, each folder and the ones above it, what the config and
+//! `/etc/default/tapectl` name already. Then every line root runs is shown,
+//! and there is one yes.
+//!
+//! The order of the work is the order a stopped run can go on from: the
+//! folders come before the config that names them, since a folder the config
+//! names and that is gone is never made again (the guarantees ledger's G1).
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use super::super::answers::{Answer, Source, DEFAULT_TAPE_IONICE};
+use super::super::host::{Account, HostError};
+use super::super::host_files::{defaults_with, unit_dropin, PollPriority};
+use super::super::places::{Unit, OPS_GROUP, SERVICE_GROUP, SERVICE_USER};
+use super::super::service::DirProbe;
+use super::super::state::{CatalogState, NotTheDocument};
+use super::super::values::{backup_outside_state, CheckedPath, TapePriority};
+use super::super::{ServiceSide, SetupError};
+use super::host::present;
 use super::{Cx, Step, StepError, StepState};
+use crate::config::{PathsConfig, TapectlPaths};
+use crate::setup::Mode;
+
+const BACKUP_KEY: &str = "TAPECTL_BACKUP_DIR";
+const ANSWERS_KEY: &str = "TAPECTL_SETUP_ANSWERS";
 
 /// Step 3, `places`.
 pub struct Places;
+
+// ── The four folders ─────────────────────────────────────────────────────
+
+/// One of the folders this step sees to, in the order it does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Role {
+    /// The catalog and the keys.
+    State,
+    /// The session logs.
+    Logs,
+    /// The encrypted slices on their way to a tape.
+    Staging,
+    /// The daily copies of the catalog.
+    Backup,
+}
+
+impl Role {
+    const ALL: [Role; 4] = [Role::State, Role::Logs, Role::Staging, Role::Backup];
+
+    fn noun(self) -> &'static str {
+        match self {
+            Role::State => "state folder",
+            Role::Logs => "logs folder",
+            Role::Staging => "staging folder",
+            Role::Backup => "backup folder",
+        }
+    }
+
+    fn flag(self) -> &'static str {
+        match self {
+            Role::State => "--state",
+            Role::Logs => "--logs",
+            Role::Staging => "--staging",
+            Role::Backup => "--backup-dir",
+        }
+    }
+}
+
+impl std::fmt::Display for Role {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.noun())
+    }
+}
+
+/// The group and the mode a folder is to have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Want {
+    group: &'static str,
+    mode: u32,
+}
+
+const PRIVATE: Want = Want {
+    group: SERVICE_GROUP,
+    mode: 0o700,
+};
+const SHARED: Want = Want {
+    group: OPS_GROUP,
+    mode: 0o2750,
+};
+
+/// Why step 3 stops before it changes anything (but [`PlaceRefusal::StillClosed`],
+/// which is found after).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PlaceRefusal {
+    /// A `requires-mount` path of the answers file is no mount point.
+    #[error(
+        "{} {} not mounted, and the answers file says this host's folders need {}: nothing was \
+         made, since it would be made on the filesystem below. Mount {}, then run setup again",
+        list(mounts), if mounts.len() == 1 { "is" } else { "are" }, it(mounts), it(mounts)
+    )]
+    NotMounted {
+        /// Every one that is not.
+        mounts: Vec<PathBuf>,
+    },
+
+    /// A folder this host's own files name is gone (the ledger's G1).
+    #[error(
+        "{} names {} as this host's {role}, and {} is not there: is its filesystem mounted? Mount \
+         it and run setup again. Setup never makes a folder the host names already. If it was \
+         removed on purpose: `sudo install -d -m {mode:04o} -o {SERVICE_USER} -g {group} {}`",
+        file.display(), dir.display(), missing.display(), dir.display()
+    )]
+    NamedFolderGone {
+        /// Which folder.
+        role: Role,
+        /// The folder.
+        dir: PathBuf,
+        /// The first part of its path that is not there.
+        missing: PathBuf,
+        /// The file that names it.
+        file: PathBuf,
+        /// The group it should have.
+        group: &'static str,
+        /// The mode it should have.
+        mode: u32,
+    },
+
+    /// More than the folder itself is missing.
+    #[error(
+        "the {role} {} cannot be made: {} is not there. Is its filesystem mounted? Mount it and \
+         run setup again. If the folder belongs on this filesystem, make the one above it first \
+         (`sudo mkdir -p {}`), or name another with {}",
+        dir.display(), missing.display(), dir.parent().unwrap_or(dir).display(), role.flag()
+    )]
+    ParentMissing {
+        /// Which folder.
+        role: Role,
+        /// The folder.
+        dir: PathBuf,
+        /// The first part of its path that is not there.
+        missing: PathBuf,
+    },
+
+    /// Something that is no folder is in the way.
+    #[error("the {role} {} cannot be used: {} is not a folder. Name another with {}", dir.display(), what.display(), role.flag())]
+    NotAFolder {
+        /// Which folder.
+        role: Role,
+        /// The folder.
+        dir: PathBuf,
+        /// The part of its path that is not one.
+        what: PathBuf,
+    },
+
+    /// The folder is there with another owner, group or mode. It is never
+    /// changed.
+    #[error(
+        "the {role} {} is there, {found}, and has to be {SERVICE_USER}:{group}, mode {mode:04o}. \
+         Setup does not change a folder it did not make. Look at what is in it, then `sudo chown \
+         {SERVICE_USER}:{group} {}` and `sudo chmod {mode:04o} {}`, or name another with {}",
+        dir.display(), dir.display(), dir.display(), role.flag()
+    )]
+    AnotherOwnerOrMode {
+        /// Which folder.
+        role: Role,
+        /// The folder.
+        dir: PathBuf,
+        /// What it has.
+        found: String,
+        /// The group it should have.
+        group: &'static str,
+        /// The mode it should have.
+        mode: u32,
+    },
+
+    /// It is the service user's and cannot be written.
+    #[error(
+        "{SERVICE_USER} cannot write in the {role} {}, though it is {SERVICE_USER}'s: is its \
+         filesystem mounted read-only? `findmnt -T {}` says",
+        dir.display(), dir.display()
+    )]
+    ReadOnly {
+        /// Which folder.
+        role: Role,
+        /// The folder.
+        dir: PathBuf,
+    },
+
+    /// A link is on the way to a folder the service user cannot reach.
+    #[error(
+        "{SERVICE_USER} cannot reach the {role} {}, and {} on the way is a link: name the folder \
+         by its own path with {} (`sudo readlink -f {}` gives it)",
+        dir.display(), link.display(), role.flag(), dir.display()
+    )]
+    ThroughALink {
+        /// Which folder.
+        role: Role,
+        /// The folder.
+        dir: PathBuf,
+        /// The link.
+        link: PathBuf,
+    },
+
+    /// Two of the four are one folder.
+    #[error("the {first} and the {second} are both {}: name another for one of them ({}, {})", dir.display(), first.flag(), second.flag())]
+    SamePlace {
+        /// The first.
+        first: Role,
+        /// The second.
+        second: Role,
+        /// The folder.
+        dir: PathBuf,
+    },
+
+    /// The folder was made or opened, and the service user still cannot
+    /// use it.
+    #[error(
+        "{SERVICE_USER} still cannot use the {role} {}: {found}. `sudo -u {SERVICE_USER} ls -ld \
+         {}` shows what it sees. Put that right, then run setup again",
+        dir.display(), dir.display()
+    )]
+    StillClosed {
+        /// Which folder.
+        role: Role,
+        /// The folder.
+        dir: PathBuf,
+        /// What the probe said.
+        found: String,
+    },
+
+    /// The host has an archive, and the answers ask for its state folder
+    /// elsewhere.
+    #[error(
+        "this host's archive is, or may be, in {}, and {} was given as the state folder. Setup does not move \
+         an archive. To leave it there, give no other state folder (`--state {}`). To move it, by \
+         hand: stop the three tapectl timers, `sudo mv {} {}`, change `state` under `[paths]` in \
+         {}, then run setup again",
+        had.display(), asked.display(), had.display(), had.display(), asked.display(),
+        config.display()
+    )]
+    ArchiveWouldMove {
+        /// The archive's state folder.
+        had: PathBuf,
+        /// The one asked for.
+        asked: PathBuf,
+        /// The config file.
+        config: PathBuf,
+    },
+
+    /// The state folder is a whole home of the older kind, its config in it.
+    #[error(
+        "{} is a whole archive of the older kind: its config.toml is in it. Setup does not take \
+         it over by itself: {}, \"A host the old script installed\", has the move, done once by \
+         hand. For a new archive, name another folder with --state",
+        dir.display(), doc.display()
+    )]
+    HoldsAHome {
+        /// The folder.
+        dir: PathBuf,
+        /// `docs/install.md` as the package has it.
+        doc: PathBuf,
+    },
+
+    /// `--yes`, and an archive no config names is in the state folder.
+    #[error(
+        "an archive is in {} already, and no config names it: --yes takes it as this host's only \
+         when the command line says so. Pass `--state {}`, or name another folder",
+        dir.display(), dir.display()
+    )]
+    HoldsAnArchive {
+        /// The folder.
+        dir: PathBuf,
+    },
+
+    /// `--yes`, and only the answers file asks for another folder than the
+    /// host has (#502).
+    #[error(
+        "this host's {role} is {had}, and the answers file says {asked}: --yes changes it only \
+         when the command line says so. Pass `{} {asked}`, or `{} {had}` to leave it",
+        role.flag(), role.flag()
+    )]
+    ChangedByFile {
+        /// Which folder.
+        role: Role,
+        /// What the host has.
+        had: String,
+        /// What the file says.
+        asked: String,
+    },
+
+    /// `--yes`, and the config names another operators' group.
+    #[error(
+        "`[ops] group` in {} is {had}, and a system install's is {OPS_GROUP}: --yes does not \
+         change it. Run setup without --yes, which asks",
+        config.display()
+    )]
+    OtherOpsGroup {
+        /// The group it names.
+        had: String,
+        /// The config file.
+        config: PathBuf,
+    },
+}
+
+fn list(paths: &[PathBuf]) -> String {
+    let names: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+    names.join(", ")
+}
+
+fn it(paths: &[PathBuf]) -> &'static str {
+    if paths.len() == 1 {
+        "it"
+    } else {
+        "them"
+    }
+}
+
+/// Why nothing was found out, as in step 1.
+enum Stop {
+    Refused(PlaceRefusal),
+    Failed(StepError),
+}
+
+impl From<PlaceRefusal> for Stop {
+    fn from(why: PlaceRefusal) -> Stop {
+        Stop::Refused(why)
+    }
+}
+
+impl From<StepError> for Stop {
+    fn from(e: StepError) -> Stop {
+        Stop::Failed(e)
+    }
+}
+
+impl From<HostError> for Stop {
+    fn from(e: HostError) -> Stop {
+        Stop::Failed(e.into())
+    }
+}
+
+impl From<Stop> for StepError {
+    fn from(stop: Stop) -> StepError {
+        match stop {
+            Stop::Refused(why) => StepError::refused(why),
+            Stop::Failed(e) => e,
+        }
+    }
+}
+
+// ── What is asked for, and what the host has ─────────────────────────────
+
+fn answer<'a>(cx: &'a Cx, role: Role) -> &'a Answer<CheckedPath> {
+    match role {
+        Role::State => &cx.answers.state,
+        Role::Logs => &cx.answers.logs,
+        Role::Staging => &cx.answers.staging,
+        Role::Backup => &cx.answers.backup_dir,
+    }
+}
+
+fn set_answer(cx: &mut Cx, role: Role, value: CheckedPath, source: Source) {
+    let slot = match role {
+        Role::State => &mut cx.answers.state,
+        Role::Logs => &mut cx.answers.logs,
+        Role::Staging => &mut cx.answers.staging,
+        Role::Backup => &mut cx.answers.backup_dir,
+    };
+    *slot = Answer { value, source };
+}
+
+/// The folders this host's own files name. A config with no `[paths]` table
+/// and no archive beside it names no state folder.
+#[derive(Debug, Default)]
+struct Had {
+    dirs: BTreeMap<Role, String>,
+    /// The archive's folder, when the config has no `[paths] state` and an
+    /// archive is beside it.
+    beside_the_config: bool,
+}
+
+impl Had {
+    fn get(&self, role: Role) -> Option<&str> {
+        self.dirs.get(&role).map(String::as_str)
+    }
+}
+
+fn what_the_host_has(cx: &mut Cx) -> Result<Had, StepError> {
+    let mut had = Had::default();
+    if let Some(dir) = cx.answers.on_host.backup_dir.clone() {
+        had.dirs.insert(Role::Backup, dir);
+    }
+    let Some(staging) = cx.state.config.facts().map(|c| c.staging_dir.clone()) else {
+        return Ok(had);
+    };
+    let facts = cx.state.paths.clone().unwrap_or_default();
+    let layout = PathsConfig {
+        state: facts.state.clone(),
+        logs: facts.logs.clone(),
+    };
+    let paths = TapectlPaths::with_layout(cx.places.config_file(), &layout);
+    let text = |path: &Path| path.to_string_lossy().into_owned();
+    had.beside_the_config = facts.state.is_none()
+        && (cx.state.catalog != CatalogState::Absent
+            || present(
+                cx,
+                std::slice::from_ref(&paths.keys_dir),
+                "whether an archive's keys are beside the config",
+            )?[0]);
+    if facts.state.is_some() || had.beside_the_config {
+        had.dirs.insert(Role::State, text(&paths.home));
+        had.dirs.insert(Role::Logs, text(&paths.logs_dir));
+    } else if let Some(logs) = &facts.logs {
+        had.dirs.insert(Role::Logs, text(logs));
+    }
+    // Beside a config with no table, its own default says nothing.
+    if had.get(Role::State).is_some() || Path::new(&staging) != paths.default_staging_dir() {
+        had.dirs.insert(Role::Staging, staging);
+    }
+    Ok(had)
+}
+
+/// Where no one named a folder and the host has one, the host's is the
+/// answer.
+fn settle(cx: &mut Cx, had: &Had) -> Result<(), StepError> {
+    for role in Role::ALL {
+        if answer(cx, role).source != Source::Default {
+            continue;
+        }
+        if let Some(dir) = had.get(role) {
+            let dir = CheckedPath::new(&format!("the {role} this host has"), dir)?;
+            set_answer(cx, role, dir, Source::Host);
+        }
+    }
+    Ok(())
+}
+
+fn check_backup(cx: &Cx) -> Result<(), StepError> {
+    backup_outside_state(
+        Role::Backup.flag(),
+        &cx.answers.backup_dir.value,
+        &cx.answers.state.value,
+    )
+    .map_err(StepError::from)
+}
+
+/// Ask for each folder nothing answered yet.
+fn ask(cx: &mut Cx) -> Result<(), StepError> {
+    if cx.mode != Mode::Ask {
+        return Ok(());
+    }
+    for role in Role::ALL {
+        if answer(cx, role).source != Source::Default {
+            continue;
+        }
+        cx.say(match role {
+            Role::State => {
+                "  The state folder holds the catalog and the only private keys: a disk that is \
+                 encrypted and backed up is best."
+            }
+            Role::Logs => {
+                "  The session logs: the operators read them, so they go outside the state folder."
+            }
+            Role::Staging => {
+                "  Staging holds a unit's encrypted slices until its tapes are written: it needs \
+                 as much room as the largest unit you archive, a whole tape's at most."
+            }
+            Role::Backup => {
+                "  The daily copies of the catalog: another disk than the state folder's, when \
+                 there is one."
+            }
+        });
+        loop {
+            let default = answer(cx, role).value.to_string();
+            let question = format!("The {role}");
+            let Some(typed) = cx.ask_text(&question, Some(&default), role.flag())? else {
+                break;
+            };
+            let checked = CheckedPath::new(role.flag(), &typed).and_then(|dir| {
+                if role == Role::Backup {
+                    backup_outside_state(role.flag(), &dir, &cx.answers.state.value)?;
+                }
+                Ok(dir)
+            });
+            match checked {
+                Ok(dir) => {
+                    set_answer(cx, role, dir, Source::Flag);
+                    break;
+                }
+                Err(why) => cx.say(&format!("  {why}.")),
+            }
+        }
+        if role == Role::State && cx.answers.staging.source == Source::Default {
+            let staging = cx.answers.state.value.child("--staging", "staging")?;
+            set_answer(cx, Role::Staging, staging, Source::Default);
+        }
+    }
+    Ok(())
+}
+
+// ── The mounts ───────────────────────────────────────────────────────────
+
+/// A mounted filesystem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Mount {
+    target: PathBuf,
+    source: String,
+    device: String,
+}
+
+const FINDMNT: [&str; 5] = ["findmnt", "-n", "-r", "-o", "TARGET,SOURCE,MAJ:MIN"];
+
+/// Every mount of the host. The whole table, once: `findmnt -T` says nothing
+/// of a folder that is not there yet, or that this account cannot reach.
+fn mounts(cx: &mut Cx) -> Result<Vec<Mount>, StepError> {
+    let out = cx.host.look(&FINDMNT)?;
+    let mounts: Vec<Mount> = out
+        .stdout
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split(' ');
+            Some(Mount {
+                target: words.next()?.into(),
+                source: words.next()?.to_string(),
+                device: words.next()?.to_string(),
+            })
+        })
+        .collect();
+    if mounts.iter().all(|m| m.target != Path::new("/")) {
+        return Err(StepError::CommandFailed {
+            line: FINDMNT.join(" "),
+            status: out.status,
+        });
+    }
+    Ok(mounts)
+}
+
+/// The mount `dir` is, or will be, on: the deepest above it, and of several
+/// at one place the last, which hides the others.
+fn mount_of<'a>(mounts: &'a [Mount], dir: &Path) -> &'a Mount {
+    mounts
+        .iter()
+        .filter(|m| dir.starts_with(&m.target))
+        .max_by_key(|m| m.target.components().count())
+        .expect("`/` is in the table")
+}
+
+fn check_required_mounts(cx: &Cx, mounts: &[Mount]) -> Result<(), PlaceRefusal> {
+    let missing: Vec<PathBuf> = cx
+        .answers
+        .requires_mounts
+        .iter()
+        .map(|m| m.as_path().to_path_buf())
+        .filter(|m| mounts.iter().all(|mount| mount.target != *m))
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(PlaceRefusal::NotMounted { mounts: missing })
+    }
+}
+
+/// The disks under `mount`, by name.
+fn disks_of(cx: &mut Cx, mount: &Mount) -> Result<BTreeSet<String>, StepError> {
+    // btrfs puts the subvolume in brackets behind the device.
+    let source = mount.source.split('[').next().unwrap_or_default();
+    if !source.starts_with("/dev/") {
+        return Ok(BTreeSet::new());
+    }
+    let out = cx
+        .host
+        .look(&["lsblk", "-s", "-n", "-r", "-o", "NAME,TYPE", source])?;
+    Ok(out
+        .stdout
+        .lines()
+        .filter_map(|line| line.strip_suffix(" disk"))
+        .map(str::to_string)
+        .collect())
+}
+
+// ── The folders ──────────────────────────────────────────────────────────
+
+/// What a folder is, whoever could see it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Seen {
+    Missing {
+        first: PathBuf,
+    },
+    NotAFolder {
+        what: PathBuf,
+    },
+    There {
+        uid: u32,
+        gid: u32,
+        mode: u32,
+        /// `None`: only root could look, so it is not known.
+        writable: Option<bool>,
+    },
+}
+
+fn probe(cx: &mut Cx, dir: &CheckedPath) -> Result<DirProbe, StepError> {
+    let printed = cx.service_ok(&["setup-service", "probe-dir", dir.as_str()])?;
+    serde_json::from_str(&printed)
+        .map_err(|e| SetupError::NotTheDocument(NotTheDocument::from(e)).into())
+}
+
+/// `dir`'s ancestors from `/` down, without itself.
+fn above(dir: &Path) -> Vec<PathBuf> {
+    let mut all: Vec<PathBuf> = dir.ancestors().skip(1).map(Path::to_path_buf).collect();
+    all.reverse();
+    all
+}
+
+/// One entry of `stat`'s, no link followed.
+#[derive(Debug, Clone, Copy)]
+struct Entry {
+    kind: u32,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+}
+
+const S_IFMT: u32 = 0o170000;
+const S_IFDIR: u32 = 0o040000;
+const S_IFLNK: u32 = 0o120000;
+
+/// What root sees: each path that is there, and which folders the service
+/// user cannot pass through. Two looks, whatever the number of folders.
+struct RootView {
+    entries: BTreeMap<PathBuf, Entry>,
+    closed: BTreeSet<PathBuf>,
+}
+
+fn root_view(cx: &mut Cx, dirs: &[&CheckedPath], user: &Account) -> Result<RootView, StepError> {
+    let ways: BTreeSet<PathBuf> = dirs.iter().flat_map(|dir| above(dir.as_path())).collect();
+    let mut paths = ways.clone();
+    paths.extend(dirs.iter().map(|dir| dir.as_path().to_path_buf()));
+    let names: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+    let mut argv = vec!["stat", "-c", "%f %u %g %n"];
+    argv.extend(names.iter().map(String::as_str));
+    let why = format!("what {SERVICE_USER} cannot reach");
+    let out = cx.host.root_look(&argv, &why)?;
+    let entries: BTreeMap<PathBuf, Entry> = out
+        .stdout
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.splitn(4, ' ');
+            let mode = u32::from_str_radix(words.next()?, 16).ok()?;
+            let uid = words.next()?.parse().ok()?;
+            let gid = words.next()?.parse().ok()?;
+            let entry = Entry {
+                kind: mode & S_IFMT,
+                mode: mode & 0o7777,
+                uid,
+                gid,
+            };
+            Some((words.next()?.into(), entry))
+        })
+        .collect();
+    // `stat` has one status for "not there" and for a sudo that failed: an
+    // answer without `/` is no answer.
+    if !entries.contains_key(Path::new("/")) {
+        return Err(StepError::CommandFailed {
+            line: cx.host.root_line(&argv),
+            status: out.status,
+        });
+    }
+
+    let folders: Vec<&PathBuf> = entries
+        .iter()
+        .filter(|(path, e)| e.kind == S_IFDIR && ways.contains(*path))
+        .map(|(path, _)| path)
+        .collect();
+    let names: Vec<String> = folders.iter().map(|p| p.display().to_string()).collect();
+    let mut argv = vec!["getfacl", "-p", "-n"];
+    argv.extend(names.iter().map(String::as_str));
+    let out = cx
+        .host
+        .root_look(&argv, &format!("who may pass where {SERVICE_USER} cannot"))?;
+    let blocks: Vec<&str> = out
+        .stdout
+        .split("\n\n")
+        .filter(|block| !block.trim().is_empty())
+        .collect();
+    if !out.success() || blocks.len() != folders.len() {
+        return Err(StepError::CommandFailed {
+            line: cx.host.root_line(&argv),
+            status: out.status,
+        });
+    }
+    let groups = cx.host.look(&["id", "-G", SERVICE_USER])?;
+    let groups: BTreeSet<u32> = groups
+        .stdout
+        .split_whitespace()
+        .filter_map(|gid| gid.parse().ok())
+        .chain([user.gid])
+        .collect();
+    let closed = folders
+        .into_iter()
+        .zip(blocks)
+        .filter(|(_, block)| !may_enter(block, user.uid, &groups))
+        .map(|(path, _)| path.clone())
+        .collect();
+    Ok(RootView { entries, closed })
+}
+
+/// Whether the account may pass through a folder whose `getfacl -n` is
+/// `acl`, by the order acl(5) judges in: the owner, the named user, the
+/// groups, everyone else.
+fn may_enter(acl: &str, uid: u32, groups: &BTreeSet<u32>) -> bool {
+    let mut owner = None;
+    let mut group = None;
+    let mut mask = true;
+    let mut own = false;
+    let mut other = false;
+    let mut named_user = None;
+    let mut group_entries = Vec::new();
+    for line in acl.lines() {
+        if let Some(id) = line.strip_prefix("# owner: ") {
+            owner = id.trim().parse::<u32>().ok();
+        } else if let Some(id) = line.strip_prefix("# group: ") {
+            group = id.trim().parse::<u32>().ok();
+        }
+        let entry = line.split(['\t', '#']).next().unwrap_or_default().trim();
+        let mut parts = entry.split(':');
+        let (Some(kind), Some(who), Some(bits), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue; // a comment, or a `default:` entry
+        };
+        let enter = bits.ends_with('x');
+        match (kind, who) {
+            ("user", "") => own = enter,
+            ("user", id) if id.parse() == Ok(uid) => named_user = Some(enter),
+            ("group", "") => group_entries.push((group, enter)),
+            ("group", id) => group_entries.push((id.parse().ok(), enter)),
+            ("mask", _) => mask = enter,
+            ("other", _) => other = enter,
+            _ => {}
+        }
+    }
+    if owner == Some(uid) {
+        return own;
+    }
+    if let Some(enter) = named_user {
+        return enter && mask;
+    }
+    let mine: Vec<bool> = group_entries
+        .into_iter()
+        .filter(|(id, _)| id.is_some_and(|id| groups.contains(&id)))
+        .map(|(_, enter)| enter)
+        .collect();
+    if mine.is_empty() {
+        other
+    } else {
+        mask && mine.contains(&true)
+    }
+}
+
+/// A folder that is asked for, and what was found of it.
+#[derive(Debug)]
+struct Folder {
+    role: Role,
+    dir: CheckedPath,
+    want: Want,
+    seen: Seen,
+}
+
+/// Look at the four folders: as the service user, and as root where that one
+/// is stopped. Gives them, and the ancestors that stop it.
+fn look_at_folders(cx: &mut Cx, user: &Account) -> Result<(Vec<Folder>, BTreeSet<PathBuf>), Stop> {
+    let asked: Vec<(Role, CheckedPath)> = Role::ALL
+        .into_iter()
+        .map(|role| (role, answer(cx, role).value.clone()))
+        .collect();
+    let mut probes = Vec::new();
+    for (_, dir) in &asked {
+        probes.push(probe(cx, dir)?);
+    }
+    let stopped: Vec<&CheckedPath> = asked
+        .iter()
+        .zip(&probes)
+        .filter(|(_, probe)| matches!(probe, DirProbe::NotTraversable { .. }))
+        .map(|((_, dir), _)| dir)
+        .collect();
+    let view = if stopped.is_empty() {
+        None
+    } else {
+        Some(root_view(cx, &stopped, user)?)
+    };
+    let mut closed = BTreeSet::new();
+    let mut folders = Vec::new();
+    for ((role, dir), probe) in asked.iter().zip(&probes) {
+        let there = |facts: &super::super::service::DirFacts, writable| Seen::There {
+            uid: facts.uid,
+            gid: facts.gid,
+            mode: facts.mode,
+            writable: Some(writable),
+        };
+        let seen = match (probe, &view) {
+            (DirProbe::Missing { first_missing }, _) => Seen::Missing {
+                first: first_missing.clone(),
+            },
+            (DirProbe::NotAFolder { what }, _) => Seen::NotAFolder { what: what.clone() },
+            (DirProbe::ReadOnly(facts), _) => there(facts, false),
+            (DirProbe::Writable(facts), _) => there(facts, true),
+            (DirProbe::NotTraversable { ancestor }, Some(view)) => {
+                let above = above(dir.as_path());
+                closed.extend(above.iter().filter(|p| view.closed.contains(*p)).cloned());
+                closed.insert(ancestor.clone());
+                seen_by_root(view, *role, dir, &above)?
+            }
+            (DirProbe::NotTraversable { .. }, None) => unreachable!("root looked"),
+        };
+        let inside = dir.is_inside(&cx.answers.state.value);
+        folders.push(Folder {
+            role: *role,
+            dir: dir.clone(),
+            want: if *role == Role::Logs && !inside {
+                SHARED
+            } else {
+                PRIVATE
+            },
+            seen,
+        });
+    }
+    Ok((folders, closed))
+}
+
+fn seen_by_root(
+    view: &RootView,
+    role: Role,
+    dir: &CheckedPath,
+    above: &[PathBuf],
+) -> Result<Seen, PlaceRefusal> {
+    let whole = above.iter().cloned().chain([dir.as_path().to_path_buf()]);
+    let mut last = None;
+    for path in whole {
+        let Some(entry) = view.entries.get(&path) else {
+            return Ok(Seen::Missing { first: path });
+        };
+        if entry.kind == S_IFLNK {
+            return Err(PlaceRefusal::ThroughALink {
+                role,
+                dir: dir.as_path().to_path_buf(),
+                link: path,
+            });
+        }
+        if entry.kind != S_IFDIR {
+            return Ok(Seen::NotAFolder { what: path });
+        }
+        last = Some(entry);
+    }
+    let entry = last.expect("a path has a last part");
+    Ok(Seen::There {
+        uid: entry.uid,
+        gid: entry.gid,
+        mode: entry.mode,
+        writable: None,
+    })
+}
+
+/// A folder that is to be made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Make {
+    dir: String,
+    /// `None`: a folder on the way, root's, 0755.
+    role: Option<Role>,
+    want: Want,
+}
+
+/// Judge one folder that is not there: what has to be made for it, after
+/// what is `planned` already.
+fn plan_missing(
+    folder: &Folder,
+    first: &Path,
+    named_by: Option<PathBuf>,
+    cx: &Cx,
+    planned: &[Make],
+) -> Result<Vec<Make>, PlaceRefusal> {
+    let dir = folder.dir.as_path();
+    if let Some(file) = named_by {
+        return Err(PlaceRefusal::NamedFolderGone {
+            role: folder.role,
+            dir: dir.to_path_buf(),
+            missing: first.to_path_buf(),
+            file,
+            group: folder.want.group,
+            mode: folder.want.mode,
+        });
+    }
+    let on_the_way: Vec<PathBuf> = above(dir)
+        .into_iter()
+        .filter(|path| path.starts_with(first))
+        .filter(|path| planned.iter().all(|make| Path::new(&make.dir) != path))
+        .collect();
+    // Every required mount is mounted: that was checked before.
+    let proven = cx
+        .answers
+        .requires_mounts
+        .iter()
+        .any(|mount| dir.starts_with(mount.as_path()));
+    if let (Some(missing), false) = (on_the_way.first(), proven) {
+        return Err(PlaceRefusal::ParentMissing {
+            role: folder.role,
+            dir: dir.to_path_buf(),
+            missing: missing.clone(),
+        });
+    }
+    let mut makes: Vec<Make> = on_the_way
+        .iter()
+        .map(|path| Make {
+            dir: path.display().to_string(),
+            role: None,
+            want: PRIVATE,
+        })
+        .collect();
+    makes.push(Make {
+        dir: folder.dir.to_string(),
+        role: Some(folder.role),
+        want: folder.want,
+    });
+    Ok(makes)
+}
+
+/// Judge a folder that is there.
+fn check_there(cx: &Cx, folder: &Folder, user: &Account) -> Result<(), PlaceRefusal> {
+    let dir = folder.dir.as_path().to_path_buf();
+    let role = folder.role;
+    let (uid, gid, mode, writable) = match &folder.seen {
+        Seen::There {
+            uid,
+            gid,
+            mode,
+            writable,
+        } => (*uid, *gid, *mode, *writable),
+        Seen::NotAFolder { what } => {
+            return Err(PlaceRefusal::NotAFolder {
+                role,
+                dir,
+                what: what.clone(),
+            })
+        }
+        Seen::Missing { .. } => return Ok(()),
+    };
+    // The setgid bit is not judged: tapectl itself keeps the logs folder's,
+    // and one made inside a setgid folder has it.
+    let mut right = uid == user.uid && mode & 0o1777 == folder.want.mode & 0o1777;
+    if folder.want == SHARED {
+        right &= cx.host.group(OPS_GROUP).is_some_and(|g| g.gid == gid);
+    }
+    if !right {
+        return Err(PlaceRefusal::AnotherOwnerOrMode {
+            role,
+            dir,
+            found: format!("uid {uid}, gid {gid}, mode {mode:04o}"),
+            group: folder.want.group,
+            mode: folder.want.mode,
+        });
+    }
+    if writable == Some(false) {
+        return Err(PlaceRefusal::ReadOnly { role, dir });
+    }
+    Ok(())
+}
+
+// ── The plan ─────────────────────────────────────────────────────────────
+
+/// One thing the step does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Action {
+    Root {
+        argv: Vec<String>,
+        why: &'static str,
+    },
+    /// Hold these folders to a probe as the service user, now that they are
+    /// made or open.
+    Recheck(Vec<(Role, CheckedPath)>),
+    /// `setup-service write-config`.
+    WriteConfig(Vec<String>),
+    Install {
+        dest: PathBuf,
+        text: String,
+    },
+}
+
+impl Action {
+    fn root(argv: &[&str], why: &'static str) -> Action {
+        Action::Root {
+            argv: argv.iter().map(|w| w.to_string()).collect(),
+            why,
+        }
+    }
+
+    fn line(&self, cx: &Cx) -> Option<String> {
+        match self {
+            Action::Root { argv, .. } => Some(cx.host.root_line(&strs(argv))),
+            Action::Recheck(_) => None,
+            Action::WriteConfig(args) => Some(cx.host.service_line(&strs(args))),
+            Action::Install { dest, .. } => Some(cx.host.install_line(dest, 0o644, "root", "root")),
+        }
+    }
+
+    fn apply(&self, cx: &mut Cx) -> Result<(), StepError> {
+        match self {
+            Action::Root { argv, why } => {
+                cx.root_ok(&strs(argv), why)?;
+            }
+            Action::Recheck(folders) => {
+                for (role, dir) in folders {
+                    let found = match probe(cx, dir)? {
+                        DirProbe::Writable(_) => continue,
+                        DirProbe::NotTraversable { ancestor } => {
+                            format!("{} does not let it through", ancestor.display())
+                        }
+                        DirProbe::ReadOnly(_) => "it cannot write there".to_string(),
+                        DirProbe::Missing { first_missing } => {
+                            format!("{} is not there", first_missing.display())
+                        }
+                        DirProbe::NotAFolder { what } => {
+                            format!("{} is not a folder", what.display())
+                        }
+                    };
+                    return Err(StepError::refused(PlaceRefusal::StillClosed {
+                        role: *role,
+                        dir: dir.as_path().to_path_buf(),
+                        found,
+                    }));
+                }
+            }
+            Action::WriteConfig(args) => {
+                cx.service_ok(&strs(args))?;
+            }
+            Action::Install { dest, text } => {
+                cx.host.root_install(text, dest, 0o644, "root", "root")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn strs(words: &[String]) -> Vec<&str> {
+    words.iter().map(String::as_str).collect()
+}
+
+/// A value the host has and would lose, asked about by itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Question {
+    words: Vec<String>,
+    question: String,
+    default: bool,
+    /// What a no leaves undone.
+    declined: String,
+}
+
+/// Everything a run would do.
+#[derive(Debug, Default)]
+struct Plan {
+    questions: Vec<Question>,
+    words: Vec<String>,
+    actions: Vec<Action>,
+}
+
+/// Look at the whole of it, and refuse what has to be refused. It changes
+/// nothing.
+fn look(cx: &mut Cx, had: &Had) -> Result<Plan, Stop> {
+    let user = cx.host.user(SERVICE_USER).ok_or_else(|| {
+        Stop::Failed(StepError::from(SetupError::ServiceSideNotReady {
+            side: ServiceSide::NoAccount,
+        }))
+    })?;
+    check_backup(cx)?;
+    check_apart(cx)?;
+    let mut plan = Plan::default();
+    check_changes(cx, had, &mut plan)?;
+    let mounts = mounts(cx)?;
+    check_required_mounts(cx, &mounts)?;
+    let (folders, closed) = look_at_folders(cx, &user)?;
+
+    let mut makes: Vec<Make> = Vec::new();
+    for folder in &folders {
+        if let Seen::Missing { first } = &folder.seen {
+            let named = had.get(folder.role) == Some(folder.dir.as_str());
+            let named_by = named.then(|| match folder.role {
+                Role::Backup => cx.places.defaults_file(),
+                _ => cx.places.config_file(),
+            });
+            let more = plan_missing(folder, first, named_by, cx, &makes)?;
+            makes.extend(more);
+        } else {
+            check_there(cx, folder, &user)?;
+        }
+    }
+    check_what_the_state_folder_holds(cx, had, &folders[0], &mut plan)?;
+    warn_about_the_backup(cx, had, &mounts, &mut plan)?;
+
+    join_the_operators(cx, &user, &mut plan);
+    open_the_way(cx, &folders, &closed, &mut plan);
+    make_the_folders(&makes, &mounts, &mut plan);
+    let recheck: Vec<(Role, CheckedPath)> = folders
+        .iter()
+        .filter(|f| {
+            !matches!(
+                f.seen,
+                Seen::There {
+                    writable: Some(true),
+                    ..
+                }
+            )
+        })
+        .map(|f| (f.role, f.dir.clone()))
+        .collect();
+    if !recheck.is_empty() {
+        plan.actions.push(Action::Recheck(recheck));
+    }
+    write_the_config(cx, had, &mut plan);
+    write_the_host_files(cx, &mut plan)?;
+    Ok(plan)
+}
+
+fn check_apart(cx: &Cx) -> Result<(), PlaceRefusal> {
+    for (i, first) in Role::ALL.into_iter().enumerate() {
+        for second in Role::ALL.into_iter().skip(i + 1) {
+            let dir = &answer(cx, first).value;
+            if *dir == answer(cx, second).value {
+                return Err(PlaceRefusal::SamePlace {
+                    first,
+                    second,
+                    dir: dir.as_path().to_path_buf(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Name each folder of the host's that the answers would change (#502, the
+/// ledger's G3), and refuse to move an archive.
+fn check_changes(cx: &mut Cx, had: &Had, plan: &mut Plan) -> Result<(), Stop> {
+    for role in Role::ALL {
+        let asked = answer(cx, role).clone();
+        let Some(had_dir) = had.get(role).map(str::to_string) else {
+            continue;
+        };
+        if had_dir == asked.value.as_str() {
+            continue;
+        }
+        if role == Role::State && an_archive_would_move(cx, had, &had_dir)? {
+            return Err(Stop::Refused(PlaceRefusal::ArchiveWouldMove {
+                had: had_dir.into(),
+                asked: asked.value.as_path().to_path_buf(),
+                config: cx.places.config_file(),
+            }));
+        }
+        if cx.mode == Mode::Yes && asked.source != Source::Flag {
+            return Err(Stop::Refused(PlaceRefusal::ChangedByFile {
+                role,
+                had: had_dir,
+                asked: asked.value.to_string(),
+            }));
+        }
+        let by = match asked.source {
+            Source::File => "the answers file says",
+            _ => "this run was given",
+        };
+        let mut words = vec![format!(
+            "This host's {role} is {had_dir}, and {by} {}.",
+            asked.value
+        )];
+        words.push(match role {
+            Role::Backup => format!(
+                "The daily copies go to {} from now on. The old ones stay in {had_dir}, and \
+                 nothing deletes the oldest of them any more.",
+                asked.value
+            ),
+            _ => format!("What is in {had_dir} stays there."),
+        });
+        plan.questions.push(Question {
+            words,
+            question: format!("Change the {role}?"),
+            default: asked.source == Source::Flag,
+            declined: format!(
+                "the {role} is still {had_dir}. Run setup again with `{} {had_dir}` to leave it so",
+                role.flag()
+            ),
+        });
+    }
+    let config = cx.places.config_file();
+    let group = cx.state.config.facts().and_then(|c| c.ops_group.clone());
+    if let Some(had) = group.filter(|group| group != OPS_GROUP) {
+        if cx.mode == Mode::Yes {
+            return Err(Stop::Refused(PlaceRefusal::OtherOpsGroup { had, config }));
+        }
+        plan.questions.push(Question {
+            words: vec![format!(
+                "`[ops] group` in {} is {had}. A system install's operators are {OPS_GROUP}: with \
+                 it, members of {had} no longer read the session logs.",
+                config.display()
+            )],
+            question: format!("Change it to {OPS_GROUP}?"),
+            default: false,
+            declined: format!("`[ops] group` is still {had}, and setup needs it to be {OPS_GROUP}"),
+        });
+    }
+    Ok(())
+}
+
+/// Whether the state folder the config names holds an archive, or may: one
+/// that is not there may be on a filesystem that is not mounted.
+fn an_archive_would_move(cx: &mut Cx, had: &Had, dir: &str) -> Result<bool, StepError> {
+    if had.beside_the_config
+        || cx.state.catalog != CatalogState::Absent
+        || !cx.state.state_dir_exists
+    {
+        return Ok(true);
+    }
+    let keys = Path::new(dir).join("keys");
+    Ok(present(cx, &[keys], "whether an archive's keys are there")?[0])
+}
+
+/// A state folder no config names yet, with an archive in it.
+fn check_what_the_state_folder_holds(
+    cx: &mut Cx,
+    had: &Had,
+    folder: &Folder,
+    plan: &mut Plan,
+) -> Result<(), Stop> {
+    let dir = folder.dir.as_path();
+    if had.get(Role::State) == Some(folder.dir.as_str())
+        || !matches!(folder.seen, Seen::There { .. })
+    {
+        return Ok(());
+    }
+    let asked = [
+        dir.join("config.toml"),
+        dir.join("tapectl.db"),
+        dir.join("keys"),
+    ];
+    let there = present(cx, &asked, "whether an archive is in the state folder")?;
+    if there[0] {
+        return Err(Stop::Refused(PlaceRefusal::HoldsAHome {
+            dir: dir.to_path_buf(),
+            doc: cx.places.doc_dir().join("install.md"),
+        }));
+    }
+    if !there[1] && !there[2] {
+        return Ok(());
+    }
+    if cx.mode == Mode::Yes && cx.answers.state.source != Source::Flag {
+        return Err(Stop::Refused(PlaceRefusal::HoldsAnArchive {
+            dir: dir.to_path_buf(),
+        }));
+    }
+    plan.questions.push(Question {
+        words: vec![format!(
+            "{} holds an archive already (a catalog or keys), and no config of this host names it.",
+            dir.display()
+        )],
+        question: "Is that this host's archive?".to_string(),
+        default: cx.mode == Mode::Yes,
+        declined: format!(
+            "{} is not taken over. Name another folder with --state",
+            dir.display()
+        ),
+    });
+    Ok(())
+}
+
+/// A backup folder on the disk that holds the state folder: warned about and
+/// asked once, when it is new or changed.
+fn warn_about_the_backup(
+    cx: &mut Cx,
+    had: &Had,
+    mounts: &[Mount],
+    plan: &mut Plan,
+) -> Result<(), StepError> {
+    let backup = cx.answers.backup_dir.value.clone();
+    let state = cx.answers.state.value.clone();
+    if had.get(Role::Backup) == Some(backup.as_str()) {
+        return Ok(());
+    }
+    let a = mount_of(mounts, state.as_path());
+    let b = mount_of(mounts, backup.as_path());
+    let shared = if a.device == b.device {
+        "filesystem".to_string()
+    } else {
+        let disks = disks_of(cx, a)?;
+        match disks_of(cx, b)?.intersection(&disks).next() {
+            Some(disk) => format!("disk ({disk})"),
+            None => return Ok(()),
+        }
+    };
+    plan.questions.push(Question {
+        words: vec![format!(
+            "The backup folder {backup} is on the same {shared} as the state folder {state}: when \
+             that is lost, the catalog and its copies are lost together."
+        )],
+        question: "Keep the copies there all the same?".to_string(),
+        default: true,
+        declined: "no backup folder. Name one on another disk with --backup-dir".to_string(),
+    });
+    Ok(())
+}
+
+/// The service user has to be in the operators' group itself: only a member
+/// may give a folder that group's setgid mode, and tapectl does so to the
+/// logs folder at every command.
+fn join_the_operators(cx: &Cx, user: &Account, plan: &mut Plan) {
+    let member = cx
+        .host
+        .group(OPS_GROUP)
+        .is_some_and(|g| g.gid == user.gid || g.members.iter().any(|m| m == SERVICE_USER));
+    if member {
+        return;
+    }
+    plan.words.push(format!(
+        "{SERVICE_USER} joins {OPS_GROUP}, so that the logs it writes are the group's to read."
+    ));
+    plan.actions.push(Action::root(
+        &["usermod", "-aG", OPS_GROUP, SERVICE_USER],
+        "the session logs are the operators' to read",
+    ));
+}
+
+fn open_the_way(cx: &Cx, folders: &[Folder], closed: &BTreeSet<PathBuf>, plan: &mut Plan) {
+    for dir in closed {
+        let name = dir.display().to_string();
+        plan.words.push(format!(
+            "{name} does not let {SERVICE_USER} through: it gets the right to pass, there alone, \
+             and none to list it."
+        ));
+        plan.actions.push(Action::root(
+            &["setfacl", "-m", &format!("u:{SERVICE_USER}:x"), &name],
+            "the service user passes through to its folders",
+        ));
+    }
+    // What stops the service user stops the operators too, and they get
+    // nothing here that no one asked for.
+    let logs = &folders[Role::Logs as usize];
+    if logs.want == PRIVATE {
+        plan.words.push(format!(
+            "The logs folder {} is inside the state folder, so the operators cannot read the logs.",
+            cx.answers.logs.value
+        ));
+    }
+    for dir in closed.iter().filter(|c| logs.dir.as_path().starts_with(c)) {
+        let dir = dir.display();
+        plan.words.push(format!(
+            "Members of {OPS_GROUP} may not get through {dir} to the logs either: `sudo setfacl \
+             -m g:{OPS_GROUP}:x {dir}` lets them, if you want that. Setup does not do it."
+        ));
+    }
+}
+
+fn make_the_folders(makes: &[Make], mounts: &[Mount], plan: &mut Plan) {
+    for make in makes {
+        let Make { dir, role, want } = make;
+        let mount = mount_of(mounts, Path::new(dir));
+        let on = format!("on {} ({})", mount.target.display(), mount.source);
+        let Some(role) = role else {
+            plan.words
+                .push(format!("New: {dir}, root's, mode 0755, {on}."));
+            plan.actions.push(Action::root(
+                &["mkdir", "-m", "0755", dir],
+                "a folder on the way, on a filesystem that is mounted",
+            ));
+            continue;
+        };
+        plan.words.push(format!(
+            "New: the {role} {dir}, {SERVICE_USER}:{}, mode {:04o}, {on}.",
+            want.group, want.mode
+        ));
+        // Without -p: it makes this one folder, and fails when the one above
+        // it went away since it was looked at.
+        plan.actions.push(Action::root(
+            &["mkdir", "-m", "0700", dir],
+            "one of the archive's folders",
+        ));
+        plan.actions.push(Action::root(
+            &["chown", &format!("{SERVICE_USER}:{}", want.group), dir],
+            "it is the service user's",
+        ));
+        if *want == SHARED {
+            plan.actions.push(Action::root(
+                &["chmod", "2750", dir],
+                "and the operators read in it",
+            ));
+        }
+    }
+}
+
+fn write_the_config(cx: &Cx, had: &Had, plan: &mut Plan) {
+    let folders = [Role::State, Role::Logs, Role::Staging];
+    let named = folders
+        .iter()
+        .all(|role| had.get(*role) == Some(answer(cx, *role).value.as_str()));
+    let group = cx.state.config.facts().and_then(|c| c.ops_group.as_deref());
+    if named && group == Some(OPS_GROUP) {
+        return;
+    }
+    let file = cx.places.config_file();
+    let file = file.display();
+    plan.words.push(if cx.state.config.facts().is_some() {
+        format!("{file} gets this host's folders and the group {OPS_GROUP}; its other lines stay.")
+    } else {
+        format!("{file} is written, with this host's folders and the group {OPS_GROUP}.")
+    });
+    let mut args = vec!["setup-service".to_string(), "write-config".to_string()];
+    for role in folders {
+        args.push(role.flag().to_string());
+        args.push(answer(cx, role).value.to_string());
+    }
+    plan.actions.push(Action::WriteConfig(args));
+}
+
+/// The priority the host's own file records, else the answers': step 6 names
+/// a change of it, and writes the poll's drop-in again.
+fn poll_priority(cx: &Cx) -> Result<PollPriority, StepError> {
+    let on_host = &cx.answers.on_host;
+    let priority = match &on_host.tape_nice {
+        None => cx.answers.tape_priority.value,
+        Some(nice) => TapePriority::new(
+            "TAPECTL_TAPE_NICE",
+            nice,
+            "TAPECTL_TAPE_IONICE",
+            on_host
+                .tape_ionice
+                .as_deref()
+                .unwrap_or(DEFAULT_TAPE_IONICE),
+        )?,
+    };
+    Ok(PollPriority {
+        nice: priority.nice(),
+        ionice: priority.ionice().map(|io| (io.class(), io.level())),
+    })
+}
+
+const RELOAD: [&str; 2] = ["systemctl", "daemon-reload"];
+
+/// Whether systemd has not read a unit's files since they changed: a run
+/// stopped between the drop-ins and the reload.
+fn reload_is_owed(cx: &mut Cx) -> bool {
+    let units = Unit::ALL.map(Unit::service);
+    let mut argv = vec![
+        "systemctl",
+        "show",
+        "--property=NeedDaemonReload",
+        "--value",
+    ];
+    argv.extend(units.iter().map(String::as_str));
+    cx.host
+        .look(&argv)
+        .is_ok_and(|out| out.stdout.lines().any(|line| line == "yes"))
+}
+
+fn write_the_host_files(cx: &mut Cx, plan: &mut Plan) -> Result<(), StepError> {
+    let file = cx.places.defaults_file();
+    let current = cx.host.read(&file);
+    let backup = cx.answers.backup_dir.value.to_string();
+    let answers_file = cx.answers.answers_file.as_ref().map(|f| f.to_string());
+    let mut set = vec![(BACKUP_KEY, backup.as_str())];
+    if let Some(answers_file) = &answers_file {
+        set.push((ANSWERS_KEY, answers_file));
+    }
+    let (text, changes) = defaults_with(current.as_deref(), &set);
+    for change in &changes {
+        let was = match &change.old {
+            Some(old) => format!(" (it was {old})"),
+            None => String::new(),
+        };
+        plan.words.push(format!(
+            "{} will say: {}={}{was}",
+            file.display(),
+            change.key,
+            change.new
+        ));
+    }
+    if !changes.is_empty() {
+        plan.actions.push(Action::Install { dest: file, text });
+    }
+
+    let folders: Vec<String> = Role::ALL
+        .into_iter()
+        .map(|role| answer(cx, role).value.to_string())
+        .collect();
+    let priority = poll_priority(cx)?;
+    let mut changed = false;
+    for unit in Unit::ALL {
+        let dest = cx.places.unit_dropin(unit);
+        let text = unit_dropin(
+            &strs(&folders),
+            (unit == Unit::DrivePoll).then_some(priority),
+        );
+        if cx.host.read(&dest).as_deref() == Some(text.as_str()) {
+            continue;
+        }
+        changed = true;
+        let dir = cx.places.unit_dropin_dir(unit);
+        if cx.host.stat(&dir)?.is_none() {
+            plan.actions.push(Action::root(
+                &[
+                    "install",
+                    "-d",
+                    "-m",
+                    "0755",
+                    "-o",
+                    "root",
+                    "-g",
+                    "root",
+                    &dir.display().to_string(),
+                ],
+                "the folder of a unit's own settings",
+            ));
+        }
+        plan.actions.push(Action::Install { dest, text });
+    }
+    if changed {
+        plan.words.push(
+            "The three scheduled jobs are told these folders, so that none runs while one is not \
+             mounted."
+                .to_string(),
+        );
+    }
+    let owed = !changed && reload_is_owed(cx);
+    if owed {
+        plan.words
+            .push("The units' settings changed and systemd has not read them yet.".to_string());
+    }
+    if changed || owed {
+        plan.actions
+            .push(Action::root(&RELOAD, "systemd reads the units' settings"));
+    }
+    Ok(())
+}
+
+/// Each folder asked for, in a line.
+fn the_places(cx: &Cx) -> Vec<String> {
+    Role::ALL
+        .into_iter()
+        .map(|role| {
+            let answer = answer(cx, role);
+            let asked = if answer.source == Source::Default {
+                " (the default; a run without --yes asks)"
+            } else {
+                ""
+            };
+            format!("the {role}: {}{asked}", answer.value)
+        })
+        .collect()
+}
+
+fn not_known_yet(cx: &mut Cx) -> Result<Vec<String>, StepError> {
+    let mut lines = the_places(cx);
+    if !cx.answers.requires_mounts.is_empty() {
+        let mounts = mounts(cx)?;
+        if let Err(why) = check_required_mounts(cx, &mounts) {
+            return Ok(vec![format!("stop here: {why}")]);
+        }
+    }
+    lines.push(
+        "make and check them, and write the config and the units' settings: which of it is done \
+         already is not known until step 1 has run"
+            .to_string(),
+    );
+    Ok(lines)
+}
 
 impl Step for Places {
     fn name(&self) -> &'static str {
         "places"
     }
 
-    fn state(&self, _cx: &mut Cx) -> Result<StepState, StepError> {
-        Ok(StepState::not_built())
+    fn state(&self, cx: &mut Cx) -> Result<StepState, StepError> {
+        if cx.service_side != ServiceSide::Ready {
+            return not_known_yet(cx).map(StepState::Todo);
+        }
+        let had = what_the_host_has(cx)?;
+        settle(cx, &had)?;
+        let plan = match look(cx, &had) {
+            Ok(plan) => plan,
+            Err(Stop::Refused(why)) => {
+                return Ok(StepState::Todo(vec![format!("stop here: {why}")]))
+            }
+            Err(Stop::Failed(e)) => return Err(e),
+        };
+        if plan.questions.is_empty() && plan.actions.is_empty() {
+            let named: Vec<String> = Role::ALL
+                .into_iter()
+                .map(|role| format!("the {role} {}", answer(cx, role).value))
+                .collect();
+            return Ok(StepState::Done(named.join(", ")));
+        }
+        let mut lines = the_places(cx);
+        for question in plan.questions {
+            lines.extend(question.words);
+            lines.push(format!("ask: {}", question.question));
+        }
+        lines.extend(plan.words);
+        lines.extend(plan.actions.iter().filter_map(|a| a.line(cx)));
+        Ok(StepState::Todo(lines))
     }
 
-    fn run(&self, _cx: &mut Cx) -> Result<(), StepError> {
-        Err(StepError::NotBuilt { step: self.name() })
+    fn run(&self, cx: &mut Cx) -> Result<(), StepError> {
+        let had = what_the_host_has(cx)?;
+        settle(cx, &had)?;
+        ask(cx)?;
+        let plan = look(cx, &had)?;
+        for question in &plan.questions {
+            for line in &question.words {
+                cx.say(&format!("  {line}"));
+            }
+            if !cx.confirm(&question.question, question.default)? {
+                return Err(StepError::Declined {
+                    what: question.declined.clone(),
+                });
+            }
+        }
+        for line in &plan.words {
+            cx.say(&format!("  {line}"));
+        }
+        let lines: Vec<String> = plan.actions.iter().filter_map(|a| a.line(cx)).collect();
+        if lines.is_empty() {
+            return Ok(());
+        }
+        if !cx.consent(&lines, "Do all this?")? {
+            return Err(StepError::Declined {
+                what: "nothing was made and nothing was written, and no later step can go on \
+                       without these folders"
+                    .to_string(),
+            });
+        }
+        plan.actions.iter().try_for_each(|action| action.apply(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::answers::{Answers, OnHost, Resolved, SystemFlags};
+    use super::super::super::host::{Call, FakeHost, FileStat, GroupEntry, Host, Output};
+    use super::super::super::places::SystemPlaces;
+    use super::super::super::service::DirFacts;
+    use super::super::super::state::{ArchiveState, ConfigFacts, ConfigState, PathsFacts};
+    use super::super::super::transcript::Transcript;
+    use super::super::super::{drive, STATE_ARGS};
+    use super::*;
+    use crate::setup::{Ask, Facts};
+
+    const ONE_DISK: &str = "/ /dev/vda1 254:1\n";
+    const RELOAD_LOOK: [&str; 7] = [
+        "systemctl",
+        "show",
+        "--property=NeedDaemonReload",
+        "--value",
+        "tapectl-audit.service",
+        "tapectl-backup.service",
+        "tapectl-drive-poll.service",
+    ];
+    const UNITS: [&str; 3] = ["tapectl-audit", "tapectl-backup", "tapectl-drive-poll"];
+
+    struct World {
+        host: FakeHost,
+        state: ArchiveState,
+        flags: SystemFlags,
+        file: Option<String>,
+        mode: Mode,
+        input: &'static str,
+        said: Transcript,
+    }
+
+    fn facts(gid: u32, mode: u32) -> DirFacts {
+        DirFacts {
+            uid: 990,
+            gid,
+            mode,
+            readable: true,
+        }
+    }
+
+    fn private() -> DirProbe {
+        DirProbe::Writable(facts(990, 0o700))
+    }
+
+    fn shared() -> DirProbe {
+        DirProbe::Writable(facts(989, 0o2750))
+    }
+
+    fn missing(first: &str) -> DirProbe {
+        DirProbe::Missing {
+            first_missing: first.into(),
+        }
+    }
+
+    impl World {
+        /// A host whose mounts are `mounts`, with the accounts, and nothing
+        /// else: no folder has been probed.
+        fn new(mounts: &str) -> World {
+            let said = Transcript::new();
+            let mut host = FakeHost::new(SystemPlaces::host());
+            host.set_transcript(said.clone());
+            host.with_user(Account {
+                name: "tapectl".into(),
+                uid: 990,
+                gid: 990,
+                home: "/".into(),
+                shell: "/bin/sh".into(),
+            });
+            for (name, gid, members) in [
+                ("tapectl", 990, vec![]),
+                ("tapectl-ops", 989, vec!["tapectl"]),
+            ] {
+                host.with_group(GroupEntry {
+                    name: name.into(),
+                    gid,
+                    members: members.into_iter().map(String::from).collect(),
+                });
+            }
+            host.with_file("/usr/bin/tapectl", "");
+            host.with_stat("/etc/tapectl", FileStat::dir(990, 989, 0o2750));
+            host.script_look(&FINDMNT, Output::ok(mounts));
+            host.script_look(&RELOAD_LOOK, Output::ok("no\n\nno\n\nno\n"));
+            host.script_root(&RELOAD, Output::ok(""));
+            for unit in UNITS {
+                let dir = format!("/etc/systemd/system/{unit}.service.d");
+                host.script_root(
+                    &[
+                        "install", "-d", "-m", "0755", "-o", "root", "-g", "root", &dir,
+                    ],
+                    Output::ok(""),
+                );
+            }
+            World {
+                host,
+                state: ArchiveState::default(),
+                flags: SystemFlags::default(),
+                file: None,
+                mode: Mode::Ask,
+                input: "\n\n\n\n\n\n",
+                said,
+            }
+        }
+
+        /// The package was installed on a host of one disk, and steps 1 and
+        /// 2 ran.
+        fn stock() -> World {
+            let mut world = World::new(ONE_DISK);
+            world.probes("/var/lib/tapectl", &[private()]);
+            world.probes("/var/log/tapectl", &[shared()]);
+            for dir in ["/var/lib/tapectl/staging", "/var/backups/tapectl"] {
+                world.is_made(dir, "tapectl", false);
+            }
+            world.writes_config(
+                "/var/lib/tapectl",
+                "/var/log/tapectl",
+                "/var/lib/tapectl/staging",
+            );
+            world
+        }
+
+        /// The step is done there.
+        fn finished() -> World {
+            let mut world = World::stock();
+            world.state = configured(
+                Some("/var/lib/tapectl"),
+                Some("/var/log/tapectl"),
+                "/var/lib/tapectl/staging",
+            );
+            let folders = [
+                "/var/lib/tapectl",
+                "/var/log/tapectl",
+                "/var/lib/tapectl/staging",
+                "/var/backups/tapectl",
+            ];
+            world.now_there("/var/lib/tapectl/staging");
+            world.now_there("/var/backups/tapectl");
+            world.host.with_file(
+                "/etc/default/tapectl",
+                "# mine\nTAPECTL_BACKUP_DIR=/var/backups/tapectl\nTAPECTL_TAPE_NICE=-5\n\
+                 TAPECTL_TAPE_IONICE=-c2 -n1\n",
+            );
+            for unit in UNITS {
+                let priority = (unit == "tapectl-drive-poll").then_some(PollPriority {
+                    nice: Some(-5),
+                    ionice: Some((2, Some(1))),
+                });
+                world.host.with_file(
+                    format!("/etc/systemd/system/{unit}.service.d/10-paths.conf"),
+                    unit_dropin(&folders, priority),
+                );
+                world.host.with_stat(
+                    format!("/etc/systemd/system/{unit}.service.d"),
+                    FileStat::dir(0, 0, 0o755),
+                );
+            }
+            world
+        }
+
+        fn probes(&mut self, dir: &str, answers: &[DirProbe]) {
+            for answer in answers {
+                self.host.script_service(
+                    &["setup-service", "probe-dir", dir],
+                    Output::ok(answer.to_json()),
+                );
+            }
+        }
+
+        /// `dir` is missing until root made it: seen so by the step's state
+        /// and by its run.
+        fn is_made(&mut self, dir: &str, group: &str, ops: bool) {
+            let there = if ops { shared() } else { private() };
+            self.probes(dir, &[missing(dir), missing(dir), there]);
+            self.may_make(dir, group);
+        }
+
+        fn may_make(&mut self, dir: &str, group: &str) {
+            self.root(&["mkdir", "-m", "0700", dir]);
+            self.root(&["chown", &format!("tapectl:{group}"), dir]);
+            self.root(&["chmod", "2750", dir]);
+        }
+
+        /// Forget the missing answers of [`World::is_made`].
+        fn now_there(&mut self, dir: &str) {
+            for _ in 0..2 {
+                self.host
+                    .service(&["setup-service", "probe-dir", dir])
+                    .unwrap();
+            }
+        }
+
+        fn root(&mut self, argv: &[&str]) {
+            self.host.script_root(argv, Output::ok(""));
+        }
+
+        fn writes_config(&mut self, state: &str, logs: &str, staging: &str) {
+            self.host.script_service(
+                &[
+                    "setup-service",
+                    "write-config",
+                    "--state",
+                    state,
+                    "--logs",
+                    logs,
+                    "--staging",
+                    staging,
+                ],
+                Output::ok("{\"changed\":true}\n"),
+            );
+        }
+
+        fn with<T>(&mut self, body: impl FnOnce(&mut Cx) -> T) -> T {
+            self.host.set_non_interactive(self.mode == Mode::Yes);
+            self.host
+                .script_service(&STATE_ARGS, Output::ok(self.state.to_json()));
+            let places = SystemPlaces::host();
+            let defaults = self.host.read(&places.defaults_file());
+            let path = CheckedPath::new("--answers", "/etc/tapectl/host.toml").unwrap();
+            let tmp = tempfile::TempDir::new().unwrap();
+            let answers = self.file.as_ref().map(|text| {
+                let file = tmp.path().join("host.toml");
+                std::fs::write(&file, text).unwrap();
+                Answers::load(&file).unwrap()
+            });
+            let answers = Resolved::resolve(
+                &self.flags,
+                answers.as_ref().map(|a| (&path, a)),
+                &OnHost::read(&self.state, defaults.as_deref()),
+                &places,
+                "op",
+            )
+            .unwrap();
+            let facts = Facts {
+                user: "op".into(),
+                euid: 1000,
+                user_home: "/home/op".into(),
+                groups: vec![],
+                path_var: "".into(),
+                unit_dir: "/nonexistent".into(),
+                by_id_dir: "/nonexistent".into(),
+                tapectl_exe: "/usr/bin/tapectl".into(),
+                stdin_is_terminal: true,
+                linger: false,
+            };
+            let service_side = super::super::super::service_side(&self.host).unwrap();
+            let mut input = self.input.as_bytes();
+            body(&mut Cx {
+                mode: self.mode,
+                answers,
+                host: &mut self.host,
+                ask: Ask {
+                    mode: self.mode,
+                    input: &mut input,
+                },
+                places,
+                facts: &facts,
+                state: self.state.clone(),
+                service_side,
+                transcript: self.said.clone(),
+                version: "2.6.0".into(),
+            })
+        }
+
+        /// The step, as the driver runs it.
+        fn run(&mut self) -> Result<(), StepError> {
+            self.with(|cx| drive(&[Box::new(Places)], cx, None))
+                .map_err(|e| match e {
+                    SetupError::Step { source, .. } => source,
+                    other => panic!("{other}"),
+                })
+        }
+
+        fn state(&mut self) -> StepState {
+            self.with(|cx| Places.state(cx)).unwrap()
+        }
+
+        /// The refusal of a run that changed nothing, which the step's state
+        /// says too.
+        fn refused(&mut self) -> PlaceRefusal {
+            let err = self.run().unwrap_err();
+            let refusal = err
+                .refusal::<PlaceRefusal>()
+                .unwrap_or_else(|| panic!("{err}"))
+                .clone();
+            assert_eq!(self.changes(), Vec::<String>::new());
+            refusal
+        }
+
+        fn declined(&mut self) -> String {
+            let StepError::Declined { what } = self.run().unwrap_err() else {
+                panic!("not a no");
+            };
+            assert_eq!(self.changes(), Vec::<String>::new());
+            what
+        }
+
+        /// The lines that change something, in order.
+        fn changes(&self) -> Vec<String> {
+            let lines = self.host.lines();
+            self.host
+                .calls()
+                .iter()
+                .zip(lines)
+                .filter(|(call, _)| match call {
+                    Call::Root { .. } | Call::RootInstall { .. } => true,
+                    Call::Service { args } => args[1] == "write-config",
+                    _ => false,
+                })
+                .map(|(_, line)| line)
+                .collect()
+        }
+
+        fn says(&self, words: &str) -> bool {
+            self.said.text().contains(words)
+        }
+
+        fn text(&self, file: &str) -> String {
+            self.host.read(Path::new(file)).unwrap()
+        }
+    }
+
+    fn configured(state: Option<&str>, logs: Option<&str>, staging: &str) -> ArchiveState {
+        ArchiveState {
+            config: ConfigState::Loaded(Box::new(ConfigFacts {
+                staging_dir: staging.into(),
+                ops_group: Some("tapectl-ops".into()),
+                ..ConfigFacts::default()
+            })),
+            paths: (state.is_some() || logs.is_some()).then(|| PathsFacts {
+                state: state.map(Into::into),
+                logs: logs.map(Into::into),
+            }),
+            state_dir_exists: true,
+            ..ArchiveState::default()
+        }
+    }
+
+    const CONFIG_LINE: &str = "sudo -u tapectl -H /usr/bin/tapectl --config \
+                               /etc/tapectl/config.toml setup-service write-config --state \
+                               /var/lib/tapectl --logs /var/log/tapectl --staging \
+                               /var/lib/tapectl/staging";
+    const DEFAULTS_LINE: &str =
+        "sudo install -m 0644 -o root -g root <temporary file> /etc/default/tapectl";
+
+    /// The three drop-ins' lines, and the reload's.
+    fn unit_lines() -> Vec<String> {
+        let mut lines = Vec::new();
+        for unit in UNITS {
+            let dir = format!("/etc/systemd/system/{unit}.service.d");
+            lines.push(format!("sudo install -d -m 0755 -o root -g root {dir}"));
+            lines.push(format!(
+                "sudo install -m 0644 -o root -g root <temporary file> {dir}/10-paths.conf"
+            ));
+        }
+        lines.push("sudo systemctl daemon-reload".into());
+        lines
+    }
+
+    fn stock_lines() -> Vec<String> {
+        let mut lines: Vec<String> = [
+            "sudo mkdir -m 0700 /var/lib/tapectl/staging",
+            "sudo chown tapectl:tapectl /var/lib/tapectl/staging",
+            "sudo mkdir -m 0700 /var/backups/tapectl",
+            "sudo chown tapectl:tapectl /var/backups/tapectl",
+            CONFIG_LINE,
+            DEFAULTS_LINE,
+        ]
+        .map(String::from)
+        .to_vec();
+        lines.extend(unit_lines());
+        lines
+    }
+
+    #[test]
+    fn a_fresh_host_gets_its_folders_its_config_and_the_units_settings_in_order() {
+        let mut world = World::stock();
+        world.run().unwrap();
+        assert_eq!(world.changes(), stock_lines());
+        // Shown whole before the first ran, behind one yes.
+        let said = world.said.lines();
+        let ran = said
+            .iter()
+            .position(|l| l == "+ sudo mkdir -m 0700 /var/lib/tapectl/staging")
+            .unwrap();
+        for line in stock_lines() {
+            let shown = said.iter().position(|l| l == &format!("    {line}"));
+            assert!(shown.unwrap() < ran, "{line}");
+        }
+        assert_eq!(
+            said.iter().filter(|l| l.contains("Do all this?")).count(),
+            1
+        );
+        // The four questions, and the one about the one disk.
+        for asked in [
+            "The state folder: /var/lib/tapectl",
+            "The logs folder: /var/log/tapectl",
+            "The staging folder: /var/lib/tapectl/staging",
+            "The backup folder: /var/backups/tapectl",
+            "Keep the copies there all the same?: yes",
+        ] {
+            assert!(world.says(asked), "{asked}");
+        }
+        assert!(world.says("mode 0700, on / (/dev/vda1)."));
+        // What was written.
+        assert!(world
+            .text("/etc/default/tapectl")
+            .ends_with("\nTAPECTL_BACKUP_DIR=/var/backups/tapectl\n"));
+        let folders = "/var/lib/tapectl /var/log/tapectl /var/lib/tapectl/staging \
+                       /var/backups/tapectl";
+        for unit in UNITS {
+            let text = world.text(&format!(
+                "/etc/systemd/system/{unit}.service.d/10-paths.conf"
+            ));
+            assert!(text.contains(&format!("\nRequiresMountsFor={folders}\n")));
+            assert_eq!(text.contains("\nNice=-10\n"), unit == "tapectl-drive-poll");
+        }
+    }
+
+    #[test]
+    fn under_yes_the_defaults_are_taken_and_the_one_disk_is_said() {
+        let mut world = World::stock();
+        world.mode = Mode::Yes;
+        world.run().unwrap();
+        let lines: Vec<String> = stock_lines()
+            .iter()
+            .map(|line| line.replacen("sudo", "sudo -n", 1))
+            .collect();
+        assert_eq!(world.changes(), lines);
+        assert!(world.says("on the same filesystem as the state folder /var/lib/tapectl"));
+    }
+
+    #[test]
+    fn a_dry_run_says_all_of_it_and_changes_nothing() {
+        let mut world = World::stock();
+        world.mode = Mode::DryRun;
+        world.run().unwrap();
+        assert_eq!(world.changes(), Vec::<String>::new());
+        for line in stock_lines() {
+            assert!(world.says(&format!("  would: {line}\n")), "{line}");
+        }
+        assert!(world.says("would: the state folder: /var/lib/tapectl (the default;"));
+        assert!(world.says("would: ask: Keep the copies there all the same?"));
+    }
+
+    #[test]
+    fn a_dry_run_before_step_1_ran_does_not_say_there_is_nothing() {
+        let mut world = World::stock();
+        world.mode = Mode::DryRun;
+        world
+            .host
+            .with_stat("/etc/tapectl", FileStat::dir(0, 0, 0o755));
+        world.run().unwrap();
+        assert_eq!(world.host.calls(), []);
+        assert!(world.says("not known until step 1 has run"));
+        assert!(world.says("the state folder: /var/lib/tapectl"));
+        // The mount points can be asked about all the same.
+        world.file = Some("requires-mount = [\"/srv/a\"]\n".into());
+        world.run().unwrap();
+        assert!(world.says("would: stop here: /srv/a is not mounted"));
+    }
+
+    #[test]
+    fn a_no_changes_nothing_and_says_what_is_left_undone() {
+        let mut world = World::stock();
+        world.input = "\n\n\n\n\nn\n";
+        assert!(world.declined().starts_with("nothing was made"));
+        let mut world = World::stock();
+        world.input = "\n\n\n\nn\n";
+        assert!(world.declined().contains("--backup-dir"));
+    }
+
+    #[test]
+    fn a_finished_host_is_done_in_one_line_and_changes_nothing() {
+        for mode in [Mode::Ask, Mode::Yes, Mode::DryRun] {
+            let mut world = World::finished();
+            world.mode = mode;
+            world.input = "";
+            world.run().unwrap();
+            assert_eq!(world.changes(), Vec::<String>::new());
+            assert!(world.says(
+                "already done: the state folder /var/lib/tapectl, the logs folder \
+                 /var/log/tapectl, the staging folder /var/lib/tapectl/staging, the backup \
+                 folder /var/backups/tapectl\n"
+            ));
+        }
+        // A logs folder tapectl itself left without its setgid bit is right.
+        let mut world = World::finished();
+        world.host.script_service(
+            &["setup-service", "probe-dir", "/var/log/tapectl"],
+            Output::ok(DirProbe::Writable(facts(989, 0o750)).to_json()),
+        );
+        world.probe_once("/var/log/tapectl");
+        assert!(matches!(world.state(), StepState::Done(_)));
+    }
+
+    impl World {
+        fn probe_once(&mut self, dir: &str) {
+            self.host
+                .service(&["setup-service", "probe-dir", dir])
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_half_done_host_gets_what_is_left() {
+        // Stopped after the folders: no config yet.
+        let mut world = World::stock();
+        world.now_there("/var/lib/tapectl/staging");
+        world.now_there("/var/backups/tapectl");
+        world.run().unwrap();
+        assert_eq!(world.changes(), stock_lines()[4..]);
+
+        // Stopped after the first of the drop-ins.
+        let mut world = World::finished();
+        for unit in ["tapectl-backup", "tapectl-drive-poll"] {
+            let dir = format!("/etc/systemd/system/{unit}.service.d");
+            world.host.remove(Path::new(&dir));
+            world
+                .host
+                .remove(Path::new(&format!("{dir}/10-paths.conf")));
+        }
+        world.run().unwrap();
+        assert_eq!(world.changes(), unit_lines()[2..]);
+        // The priority is the host's own, for step 6 to change.
+        let poll = "/etc/systemd/system/tapectl-drive-poll.service.d/10-paths.conf";
+        assert!(world.text(poll).contains("\nNice=-5\n"));
+
+        // Stopped before the reload.
+        let mut world = World::finished();
+        world.host.look(&RELOAD_LOOK).unwrap();
+        world
+            .host
+            .script_look(&RELOAD_LOOK, Output::ok("no\n\nyes\n\nno\n"));
+        world.host.look(&RELOAD_LOOK).unwrap();
+        world.run().unwrap();
+        assert_eq!(world.changes(), ["sudo systemctl daemon-reload"]);
+    }
+
+    #[test]
+    fn the_service_user_joins_the_operators_group_first() {
+        let mut world = World::stock();
+        world.host.with_group(GroupEntry {
+            name: "tapectl-ops".into(),
+            gid: 989,
+            members: vec!["op".into()],
+        });
+        world.root(&["usermod", "-aG", "tapectl-ops", "tapectl"]);
+        world.run().unwrap();
+        assert_eq!(world.changes()[0], "sudo usermod -aG tapectl-ops tapectl");
+        assert_eq!(world.changes()[1..], stock_lines());
+    }
+
+    // ── home2: closed folders and folders on the way ─────────────────────
+
+    const HOME2: &str = "/ /dev/sda2 8:2\n/srv/archive_meta /dev/mapper/meta 254:1\n\
+                         /srv/acache /dev/md5 9:5\n/srv/local_backup /dev/mapper/backup 254:3\n";
+
+    fn acl(dir: &str, group_bits: &str, more: &str) -> String {
+        format!(
+            "# file: {dir}\n# owner: 0\n# group: 0\nuser::rwx\n{more}group::{group_bits}\n\
+             other::---\n\n"
+        )
+    }
+
+    /// The host of `contrib/hosts/home2.toml` before anything was made.
+    fn home2() -> World {
+        let mut world = World::new(HOME2);
+        world.file = Some(include_str!("../../../../contrib/hosts/home2.toml").to_string());
+        let closed = |ancestor: &str| DirProbe::NotTraversable {
+            ancestor: ancestor.into(),
+        };
+        let meta = closed("/srv/archive_meta");
+        let acache = closed("/srv/acache");
+        for (dir, probe, after) in [
+            ("/srv/archive_meta/tapectl", &meta, private()),
+            ("/srv/archive_meta/tapectl-logs", &meta, shared()),
+            ("/srv/acache/tapectl/staging", &acache, private()),
+        ] {
+            world.probes(dir, &[probe.clone(), probe.clone(), after]);
+        }
+        world.is_made("/srv/local_backup/tapectl", "tapectl", false);
+        world.may_make("/srv/archive_meta/tapectl", "tapectl");
+        world.may_make("/srv/archive_meta/tapectl-logs", "tapectl-ops");
+        world.may_make("/srv/acache/tapectl/staging", "tapectl");
+        world.root(&["mkdir", "-m", "0755", "/srv/acache/tapectl"]);
+        for dir in ["/srv/archive_meta", "/srv/acache"] {
+            world.root(&["setfacl", "-m", "u:tapectl:x", dir]);
+        }
+        world.root_sees(
+            "41ed 0 0 /\n41ed 0 0 /srv\n41c8 0 0 /srv/acache\n41e8 0 0 /srv/archive_meta\n",
+        );
+        world.host.script_root_look(
+            &[
+                "getfacl",
+                "-p",
+                "-n",
+                "/",
+                "/srv",
+                "/srv/acache",
+                "/srv/archive_meta",
+            ],
+            Output::ok(format!(
+                "{}{}{}{}",
+                acl("/", "r-x", "").replace("other::---", "other::r-x"),
+                acl("/srv", "r-x", "").replace("other::---", "other::r-x"),
+                acl("/srv/acache", "--x", ""),
+                acl("/srv/archive_meta", "r-x", ""),
+            )),
+        );
+        world
+            .host
+            .script_look(&["id", "-G", "tapectl"], Output::ok("990 6 989\n"));
+        world.host.script_look(
+            &[
+                "lsblk",
+                "-s",
+                "-n",
+                "-r",
+                "-o",
+                "NAME,TYPE",
+                "/dev/mapper/meta",
+            ],
+            Output::ok("meta crypt\nsda1 part\nsda disk\n"),
+        );
+        world.host.script_look(
+            &[
+                "lsblk",
+                "-s",
+                "-n",
+                "-r",
+                "-o",
+                "NAME,TYPE",
+                "/dev/mapper/backup",
+            ],
+            Output::ok("backup crypt\nmd3 raid1\nsdc1 part\nsdc disk\nsdd1 part\nsdd disk\n"),
+        );
+        world.writes_config(
+            "/srv/archive_meta/tapectl",
+            "/srv/archive_meta/tapectl-logs",
+            "/srv/acache/tapectl/staging",
+        );
+        world
+    }
+
+    const ROOT_STAT: [&str; 11] = [
+        "stat",
+        "-c",
+        "%f %u %g %n",
+        "/",
+        "/srv",
+        "/srv/acache",
+        "/srv/acache/tapectl",
+        "/srv/acache/tapectl/staging",
+        "/srv/archive_meta",
+        "/srv/archive_meta/tapectl",
+        "/srv/archive_meta/tapectl-logs",
+    ];
+
+    impl World {
+        fn root_sees(&mut self, lines: &str) {
+            // It exits 1 for the ones that are not there.
+            self.host
+                .script_root_look(&ROOT_STAT, Output::exited(1, lines));
+        }
+    }
+
+    #[test]
+    fn home2_gets_the_right_to_pass_the_folder_on_the_way_and_its_own() {
+        let mut world = home2();
+        world.input = "\n";
+        world.run().unwrap();
+        let folders = "--state /srv/archive_meta/tapectl --logs /srv/archive_meta/tapectl-logs \
+                       --staging /srv/acache/tapectl/staging";
+        let mut lines: Vec<String> = [
+            "sudo setfacl -m u:tapectl:x /srv/acache",
+            "sudo setfacl -m u:tapectl:x /srv/archive_meta",
+            "sudo mkdir -m 0700 /srv/archive_meta/tapectl",
+            "sudo chown tapectl:tapectl /srv/archive_meta/tapectl",
+            "sudo mkdir -m 0700 /srv/archive_meta/tapectl-logs",
+            "sudo chown tapectl:tapectl-ops /srv/archive_meta/tapectl-logs",
+            "sudo chmod 2750 /srv/archive_meta/tapectl-logs",
+            "sudo mkdir -m 0755 /srv/acache/tapectl",
+            "sudo mkdir -m 0700 /srv/acache/tapectl/staging",
+            "sudo chown tapectl:tapectl /srv/acache/tapectl/staging",
+            "sudo mkdir -m 0700 /srv/local_backup/tapectl",
+            "sudo chown tapectl:tapectl /srv/local_backup/tapectl",
+        ]
+        .map(String::from)
+        .to_vec();
+        lines.push(format!(
+            "sudo -u tapectl -H /usr/bin/tapectl --config /etc/tapectl/config.toml setup-service \
+             write-config {folders}"
+        ));
+        lines.push(DEFAULTS_LINE.into());
+        lines.extend(unit_lines());
+        assert_eq!(world.changes(), lines);
+        // The filesystem of each, and no question but the one yes.
+        assert!(world.says("0700, on /srv/archive_meta (/dev/mapper/meta)."));
+        assert!(world.says("root's, mode 0755, on /srv/acache (/dev/md5)."));
+        assert!(!world.says("Keep the copies"));
+        // The operators' way to the logs is named, and left to the person.
+        assert!(world.says("`sudo setfacl -m g:tapectl-ops:x /srv/archive_meta`"));
+        assert!(!world.says("g:tapectl-ops:x /srv/acache"));
+        // The answers file is recorded.
+        assert!(world
+            .text("/etc/default/tapectl")
+            .contains("\nTAPECTL_SETUP_ANSWERS=/etc/tapectl/host.toml\n"));
+    }
+
+    #[test]
+    fn a_volume_that_is_not_mounted_stops_it_before_anything_is_looked_for() {
+        let without = HOME2.replace("/srv/archive_meta /dev/mapper/meta 254:1\n", "");
+        let mut unmounted = World::new(&without);
+        unmounted.file = home2().file;
+        assert_eq!(
+            unmounted.refused(),
+            PlaceRefusal::NotMounted {
+                mounts: vec!["/srv/archive_meta".into()]
+            }
+        );
+        // No folder was even probed.
+        assert!(!unmounted.says("probe-dir"));
+    }
+
+    #[test]
+    fn a_missing_parent_is_refused_unless_a_mount_proves_it() {
+        // The control is `home2_gets_the_right_to_pass_...`: the same folders,
+        // with the mount named.
+        let mut world = home2();
+        let text = world.file.take().unwrap();
+        world.file = Some(text.replace("\"/srv/acache\", ", ""));
+        assert_eq!(
+            world.refused(),
+            PlaceRefusal::ParentMissing {
+                role: Role::Staging,
+                dir: "/srv/acache/tapectl/staging".into(),
+                missing: "/srv/acache/tapectl".into(),
+            }
+        );
+        // On a host with no answers file, the same.
+        let mut world = World::stock();
+        world.flags.backup_dir = Some("/mnt/usb/tapectl".into());
+        world.probes("/mnt/usb/tapectl", &[missing("/mnt/usb")]);
+        assert!(matches!(
+            world.refused(),
+            PlaceRefusal::ParentMissing { missing, .. } if missing == Path::new("/mnt/usb")
+        ));
+    }
+
+    #[test]
+    fn a_state_folder_made_now_is_a_parent_that_is_there() {
+        let mut world = World::stock();
+        world.input = "\n\n\n\n\n\n";
+        world.flags.state = Some("/data/tapectl".into());
+        world.is_made("/data/tapectl", "tapectl", false);
+        world.may_make("/data/tapectl/staging", "tapectl");
+        world.probes(
+            "/data/tapectl/staging",
+            &[
+                missing("/data/tapectl"),
+                missing("/data/tapectl"),
+                private(),
+            ],
+        );
+        world.writes_config("/data/tapectl", "/var/log/tapectl", "/data/tapectl/staging");
+        world.run().unwrap();
+        assert_eq!(
+            world.changes()[..3],
+            [
+                "sudo mkdir -m 0700 /data/tapectl",
+                "sudo chown tapectl:tapectl /data/tapectl",
+                "sudo mkdir -m 0700 /data/tapectl/staging",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_way_that_stays_closed_and_a_link_on_it_are_refused() {
+        let dir = "/srv/acache/tapectl/staging";
+        let closed = DirProbe::NotTraversable {
+            ancestor: "/srv/acache".into(),
+        };
+        // It answers "closed" to the state's look, the run's, and after.
+        let mut still = home2();
+        still.input = "\n";
+        still.probes(dir, &[closed.clone(), closed.clone(), closed]);
+        for _ in 0..3 {
+            still.probe_once(dir);
+        }
+        let err = still.run().unwrap_err();
+        assert_eq!(
+            err.refusal::<PlaceRefusal>(),
+            Some(&PlaceRefusal::StillClosed {
+                role: Role::Staging,
+                dir: dir.into(),
+                found: "/srv/acache does not let it through".into(),
+            })
+        );
+        // Nothing names it: the config was not written.
+        assert!(!still.changes().iter().any(|l| l.contains("write-config")));
+
+        let mut linked = World::new(HOME2);
+        linked.file = still.file.clone();
+        let meta = DirProbe::NotTraversable {
+            ancestor: "/srv/archive_meta".into(),
+        };
+        linked.probes("/srv/archive_meta/tapectl", std::slice::from_ref(&meta));
+        linked.probes("/srv/archive_meta/tapectl-logs", &[shared()]);
+        linked.probes(dir, &[private()]);
+        linked.probes("/srv/local_backup/tapectl", &[private()]);
+        linked.host.script_root_look(
+            &[
+                "stat",
+                "-c",
+                "%f %u %g %n",
+                "/",
+                "/srv",
+                "/srv/archive_meta",
+                "/srv/archive_meta/tapectl",
+            ],
+            Output::ok(
+                "41ed 0 0 /\n41ed 0 0 /srv\n41e8 0 0 /srv/archive_meta\n\
+                 a1ff 0 0 /srv/archive_meta/tapectl\n",
+            ),
+        );
+        linked.host.script_root_look(
+            &["getfacl", "-p", "-n", "/", "/srv", "/srv/archive_meta"],
+            Output::ok(format!(
+                "{}{}{}",
+                acl("/", "r-x", ""),
+                acl("/srv", "r-x", ""),
+                acl("/srv/archive_meta", "r-x", "")
+            )),
+        );
+        linked
+            .host
+            .script_look(&["id", "-G", "tapectl"], Output::ok("990\n"));
+        assert!(matches!(
+            linked.refused(),
+            PlaceRefusal::ThroughALink { link, .. } if link == Path::new("/srv/archive_meta/tapectl")
+        ));
+    }
+
+    #[test]
+    fn who_may_pass_is_judged_as_the_kernel_does() {
+        let groups = BTreeSet::from([990, 989]);
+        let may = |text: &str| may_enter(text, 990, &groups);
+        let head = "# file: /x\n# owner: 0\n# group: 0\nuser::rwx\n";
+        for (rest, passes) in [
+            ("group::r-x\nother::---\n", false),
+            ("group::---\nother::--x\n", true),
+            ("user:990:--x\ngroup::---\nmask::--x\nother::---\n", true),
+            ("user:990:--x\ngroup::---\nmask::r--\nother::--x\n", false),
+            ("user:990:---\ngroup::---\nmask::--x\nother::--x\n", false),
+            ("user:991:--x\ngroup::---\nmask::--x\nother::---\n", false),
+            ("group::---\ngroup:989:r-x\nmask::r-x\nother::---\n", true),
+            (
+                "group::---\ngroup:989:r-x\t#effective:r--\nmask::r--\nother::--x\n",
+                false,
+            ),
+            (
+                "group::r-x\nother::---\ndefault:user:990:rwx\ndefault:other::rwx\n",
+                false,
+            ),
+        ] {
+            assert_eq!(may(&format!("{head}{rest}")), passes, "{rest}");
+        }
+        // Its own folder, and one of its group.
+        assert!(!may(
+            "# owner: 990\n# group: 0\nuser::rw-\ngroup::r-x\nother::r-x\n"
+        ));
+        assert!(may(
+            "# owner: 0\n# group: 990\nuser::---\ngroup::--x\nother::---\n"
+        ));
+        assert!(!may(
+            "# owner: 0\n# group: 990\nuser::--x\ngroup::---\nother::--x\n"
+        ));
+    }
+
+    // ── A folder the host names, or would change ─────────────────────────
+
+    #[test]
+    fn a_folder_the_host_names_and_that_is_gone_is_never_made() {
+        for (dir, first, role, file) in [
+            (
+                "/var/lib/tapectl",
+                "/var/lib/tapectl",
+                Role::State,
+                "/etc/tapectl/config.toml",
+            ),
+            (
+                "/var/backups/tapectl",
+                "/var/backups",
+                Role::Backup,
+                "/etc/default/tapectl",
+            ),
+        ] {
+            for mode in [Mode::Ask, Mode::Yes] {
+                let mut world = World::finished();
+                world.mode = mode;
+                world.probes(dir, &[missing(first)]);
+                world.probe_once(dir);
+                let refusal = world.refused();
+                assert!(
+                    matches!(
+                        &refusal,
+                        PlaceRefusal::NamedFolderGone { role: r, missing, file: f, .. }
+                            if *r == role && missing == Path::new(first) && f == Path::new(file)
+                    ),
+                    "{refusal:?}"
+                );
+                assert!(refusal.to_string().contains("is its filesystem mounted?"));
+            }
+        }
+    }
+
+    /// A finished host that is asked for its backups in `/mnt/usb/tapectl`,
+    /// a disk of its own.
+    fn other_backup() -> World {
+        let mut world = World::finished();
+        world.probe_once("/var/backups/tapectl");
+        let mut moved = World::new("/ /dev/vda1 254:1\n/mnt/usb /dev/sdb1 8:17\n");
+        std::mem::swap(&mut moved.state, &mut world.state);
+        for file in ["/etc/default/tapectl"] {
+            moved.host.with_file(file, world.text(file));
+        }
+        moved.probes("/var/lib/tapectl", &[private()]);
+        moved.probes("/var/log/tapectl", &[shared()]);
+        moved.probes("/var/lib/tapectl/staging", &[private()]);
+        moved.is_made("/mnt/usb/tapectl", "tapectl", false);
+        for (disk, lines) in [
+            ("/dev/vda1", "vda1 part\nvda disk\n"),
+            ("/dev/sdb1", "sdb1 part\nsdb disk\n"),
+        ] {
+            moved.host.script_look(
+                &["lsblk", "-s", "-n", "-r", "-o", "NAME,TYPE", disk],
+                Output::ok(lines),
+            );
+        }
+        moved
+    }
+
+    #[test]
+    fn a_changed_backup_folder_is_named_and_asked_about() {
+        // The command line, without --yes: Enter is yes.
+        let mut world = other_backup();
+        world.flags.backup_dir = Some("/mnt/usb/tapectl".into());
+        world.run().unwrap();
+        assert_eq!(
+            world.changes()[..2],
+            [
+                "sudo mkdir -m 0700 /mnt/usb/tapectl",
+                "sudo chown tapectl:tapectl /mnt/usb/tapectl"
+            ]
+        );
+        assert!(world.says("backup folder is /var/backups/tapectl, and this run was given"));
+        assert!(world.says("nothing deletes the oldest of them any more"));
+        assert!(world.says("TAPECTL_BACKUP_DIR=/mnt/usb/tapectl (it was /var/backups/tapectl)"));
+        assert!(world
+            .text("/etc/default/tapectl")
+            .starts_with("# mine\nTAPECTL_BACKUP_DIR=/mnt/usb/tapectl\n"));
+        // Another disk: no warning.
+        assert!(!world.says("on the same"));
+
+        // Under --yes from the command line: taken, and said.
+        let mut world = other_backup();
+        world.flags.backup_dir = Some("/mnt/usb/tapectl".into());
+        world.mode = Mode::Yes;
+        world.run().unwrap();
+        assert!(world.says("backup folder is /var/backups/tapectl"));
+
+        // A no.
+        let mut world = other_backup();
+        world.flags.backup_dir = Some("/mnt/usb/tapectl".into());
+        world.input = "n\n";
+        assert!(world.declined().contains("still /var/backups/tapectl"));
+    }
+
+    #[test]
+    fn a_change_only_the_answers_file_asks_for_is_not_taken_under_yes() {
+        let file = "backup-dir = \"/mnt/usb/tapectl\"\n";
+        let mut world = other_backup();
+        world.file = Some(file.into());
+        world.mode = Mode::Yes;
+        assert_eq!(
+            world.refused(),
+            PlaceRefusal::ChangedByFile {
+                role: Role::Backup,
+                had: "/var/backups/tapectl".into(),
+                asked: "/mnt/usb/tapectl".into(),
+            }
+        );
+        // Asked, Enter is no.
+        let mut world = other_backup();
+        world.file = Some(file.into());
+        world.declined();
+        // The same value as the host's is no change, --yes or not.
+        let mut world = World::finished();
+        world.file = Some("backup-dir = \"/var/backups/tapectl\"\n".into());
+        world.mode = Mode::Yes;
+        world.run().unwrap();
+        assert!(!world.says("Change the"));
+    }
+
+    #[test]
+    fn two_filesystems_on_one_disk_are_warned_about() {
+        let mut world = World::new("/ /dev/vda1 254:1\n/data /dev/vda2[/sub] 254:2\n");
+        world.flags.backup_dir = Some("/data/tapectl".into());
+        world.mode = Mode::Yes;
+        world.probes("/var/lib/tapectl", &[private()]);
+        world.probes("/var/log/tapectl", &[shared()]);
+        world.is_made("/var/lib/tapectl/staging", "tapectl", false);
+        world.is_made("/data/tapectl", "tapectl", false);
+        world.writes_config(
+            "/var/lib/tapectl",
+            "/var/log/tapectl",
+            "/var/lib/tapectl/staging",
+        );
+        for part in ["vda1", "vda2"] {
+            let device = format!("/dev/{part}");
+            world.host.script_look(
+                &["lsblk", "-s", "-n", "-r", "-o", "NAME,TYPE", &device],
+                Output::ok(format!("{part} part\nvda disk\n")),
+            );
+        }
+        world.run().unwrap();
+        assert!(world.says("on the same disk (vda) as the state folder"));
+    }
+
+    #[test]
+    fn an_archive_is_never_moved() {
+        for (what, change) in [
+            (
+                "a catalog",
+                (|w: &mut World| w.state.catalog = CatalogState::Current { schema: 3 })
+                    as fn(&mut World),
+            ),
+            ("a folder that is not there", |w| {
+                w.state.state_dir_exists = false
+            }),
+            ("keys", |w| {
+                w.host
+                    .with_stat("/var/lib/tapectl/keys", FileStat::dir(990, 990, 0o700))
+            }),
+        ] {
+            let mut world = World::finished();
+            world.flags.state = Some("/data/tapectl".into());
+            world.mode = Mode::Yes;
+            change(&mut world);
+            assert!(
+                matches!(
+                    world.refused(),
+                    PlaceRefusal::ArchiveWouldMove { had, .. } if had == Path::new("/var/lib/tapectl")
+                ),
+                "{what}"
+            );
+        }
+        // Control: with no archive there it is a change like another.
+        let mut world = World::finished();
+        world.flags.state = Some("/data/tapectl".into());
+        world.is_made("/data/tapectl", "tapectl", false);
+        world.writes_config(
+            "/data/tapectl",
+            "/var/log/tapectl",
+            "/var/lib/tapectl/staging",
+        );
+        world.run().unwrap();
+        assert!(world.says("This host's state folder is /var/lib/tapectl"));
+    }
+
+    #[test]
+    fn a_config_with_no_paths_names_the_archive_beside_it() {
+        // An archive beside it: not moved.
+        let mut world = World::stock();
+        world.state = configured(None, None, "/etc/tapectl/staging");
+        world.state.catalog = CatalogState::Current { schema: 3 };
+        assert!(matches!(
+            { world.flags.state = Some("/var/lib/tapectl".into()); world.refused() },
+            PlaceRefusal::ArchiveWouldMove { had, .. } if had == Path::new("/etc/tapectl")
+        ));
+        // None: a config a person put there gets its folders.
+        let mut world = World::stock();
+        world.state = configured(None, None, "/etc/tapectl/staging");
+        world.run().unwrap();
+        assert_eq!(world.changes(), stock_lines());
+        assert!(world.says("its other lines stay"));
+        assert!(!world.says("Change the"));
+    }
+
+    #[test]
+    fn an_archive_in_the_state_folder_is_named_before_it_is_taken() {
+        let with = |name: &str| {
+            let mut world = World::stock();
+            world.host.with_stat(
+                format!("/var/lib/tapectl/{name}"),
+                FileStat::file(990, 990, 0o600),
+            );
+            world
+        };
+        assert!(matches!(
+            with("config.toml").refused(),
+            PlaceRefusal::HoldsAHome { .. }
+        ));
+        let mut world = with("tapectl.db");
+        world.mode = Mode::Yes;
+        assert_eq!(
+            world.refused(),
+            PlaceRefusal::HoldsAnArchive {
+                dir: "/var/lib/tapectl".into()
+            }
+        );
+        // The command line's own word is one.
+        let mut world = with("tapectl.db");
+        world.mode = Mode::Yes;
+        world.flags.state = Some("/var/lib/tapectl".into());
+        world.run().unwrap();
+        // Asked, Enter is no.
+        assert!(with("keys").declined().contains("not taken over"));
+        // Closed to the operator: root looks.
+        let mut world = with("tapectl.db");
+        world.host.close_dir("/var/lib/tapectl");
+        world.host.script_root_look(
+            &[
+                "stat",
+                "-c",
+                "%n",
+                "/",
+                "/var/lib/tapectl/config.toml",
+                "/var/lib/tapectl/tapectl.db",
+                "/var/lib/tapectl/keys",
+            ],
+            Output::exited(1, "/\n/var/lib/tapectl/tapectl.db\n"),
+        );
+        world.declined();
+    }
+
+    // ── A folder that will not do ────────────────────────────────────────
+
+    #[test]
+    fn a_folder_of_another_owner_or_mode_is_named_and_never_changed() {
+        for (facts, found) in [
+            (
+                DirFacts {
+                    uid: 0,
+                    ..facts(0, 0o755)
+                },
+                "uid 0, gid 0, mode 0755",
+            ),
+            (facts(990, 0o755), "uid 990, gid 990, mode 0755"),
+        ] {
+            let mut world = World::stock();
+            world.now_there("/var/lib/tapectl/staging");
+            let probe = DirProbe::ReadOnly(facts);
+            world.probes("/var/lib/tapectl/staging", &[probe]);
+            world.probe_once("/var/lib/tapectl/staging");
+            let refusal = world.refused();
+            assert!(
+                matches!(&refusal, PlaceRefusal::AnotherOwnerOrMode { role: Role::Staging, found: f, .. }
+                    if f == found),
+                "{refusal:?}"
+            );
+            assert!(refusal
+                .to_string()
+                .contains("has to be tapectl:tapectl, mode 0700"));
+        }
+        // The logs folder's group is judged too.
+        let mut world = World::stock();
+        world.probes(
+            "/var/log/tapectl",
+            &[DirProbe::Writable(facts(990, 0o2750))],
+        );
+        world.probe_once("/var/log/tapectl");
+        assert!(matches!(
+            world.refused(),
+            PlaceRefusal::AnotherOwnerOrMode {
+                role: Role::Logs,
+                group: "tapectl-ops",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_read_only_disk_a_file_and_one_folder_for_two_are_refused() {
+        let mut world = World::stock();
+        world.probes("/var/lib/tapectl", &[DirProbe::ReadOnly(facts(990, 0o700))]);
+        world.probe_once("/var/lib/tapectl");
+        assert!(matches!(
+            world.refused(),
+            PlaceRefusal::ReadOnly {
+                role: Role::State,
+                ..
+            }
+        ));
+
+        let mut world = World::stock();
+        world.flags.staging = Some("/data/file/staging".into());
+        world.probes(
+            "/data/file/staging",
+            &[DirProbe::NotAFolder {
+                what: "/data/file".into(),
+            }],
+        );
+        assert!(matches!(
+            world.refused(),
+            PlaceRefusal::NotAFolder { what, .. } if what == Path::new("/data/file")
+        ));
+
+        let mut world = World::stock();
+        world.flags.staging = Some("/data/one".into());
+        world.flags.backup_dir = Some("/data/one/".into());
+        assert_eq!(
+            world.refused(),
+            PlaceRefusal::SamePlace {
+                first: Role::Staging,
+                second: Role::Backup,
+                dir: "/data/one".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_typed_folder_is_checked_and_asked_for_again() {
+        let mut world = World::stock();
+        world.input = "tapes\n/data/t\n\n\n/data/t/backup\n\n\n\n\n";
+        world.is_made("/data/t", "tapectl", false);
+        world.may_make("/data/t/staging", "tapectl");
+        world.probes("/data/t/staging", &[missing("/data/t"), private()]);
+        world.writes_config("/data/t", "/var/log/tapectl", "/data/t/staging");
+        // The state's look is of the defaults: `/data/t` is probed by the
+        // run alone.
+        world.probe_once("/data/t");
+        world.run().unwrap();
+        assert!(world.says("tapes"));
+        // Staging follows the state folder that was typed.
+        assert!(world.says("The staging folder: /data/t/staging"));
+        assert_eq!(world.changes()[0], "sudo mkdir -m 0700 /data/t");
+    }
+
+    #[test]
+    fn another_operators_group_is_asked_about_and_never_changed_under_yes() {
+        let other = || {
+            let mut world = World::finished();
+            if let ConfigState::Loaded(facts) = &mut world.state.config {
+                facts.ops_group = Some("archivists".into());
+            }
+            world
+        };
+        let mut world = other();
+        world.mode = Mode::Yes;
+        assert!(matches!(
+            world.refused(),
+            PlaceRefusal::OtherOpsGroup { had, .. } if had == "archivists"
+        ));
+        assert!(other().declined().contains("archivists"));
+        let mut world = other();
+        world.input = "y\ny\n";
+        world.run().unwrap();
+        assert_eq!(world.changes(), [CONFIG_LINE]);
+    }
+
+    #[test]
+    fn logs_inside_the_state_folder_are_private_and_it_says_so() {
+        let mut world = World::stock();
+        world.flags.logs = Some("/var/lib/tapectl/logs".into());
+        world.is_made("/var/lib/tapectl/logs", "tapectl", false);
+        world.writes_config(
+            "/var/lib/tapectl",
+            "/var/lib/tapectl/logs",
+            "/var/lib/tapectl/staging",
+        );
+        world.run().unwrap();
+        assert!(world
+            .changes()
+            .contains(&"sudo chown tapectl:tapectl /var/lib/tapectl/logs".to_string()));
+        assert!(!world.changes().iter().any(|l| l.contains("chmod")));
+        assert!(world.says("the operators cannot read the logs"));
     }
 }

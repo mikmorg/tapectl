@@ -312,7 +312,7 @@ impl From<HostError> for Stop {
 /// Which of `paths` are there: as this account sees them, and as root where
 /// it may not. `stat` gives one status for "not there" and for a sudo that
 /// failed, so `/` is asked about too: an answer without it is no answer.
-fn present(cx: &mut Cx, paths: &[PathBuf], why: &str) -> Result<Vec<bool>, StepError> {
+pub(super) fn present(cx: &mut Cx, paths: &[PathBuf], why: &str) -> Result<Vec<bool>, StepError> {
     let seen: Result<Vec<bool>, _> = paths
         .iter()
         .map(|p| cx.host.stat(p).map(|stat| stat.is_some()))
