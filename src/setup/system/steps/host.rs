@@ -1521,7 +1521,7 @@ mod tests {
         world.mode = Mode::Yes;
         world.flags.operator_sudo = Some(true);
         world.run().unwrap();
-        let yes = |line: &str| line.replace("sudo ", "sudo -n ");
+        let yes = |line: &str| line.replacen("sudo ", "sudo -n ", 1);
         assert_eq!(world.lines(), [yes(CHECK), yes(INSTALL), yes(RECORD)]);
         assert!(world.says("was no on this host and becomes yes."));
     }
