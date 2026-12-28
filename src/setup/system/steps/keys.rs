@@ -139,6 +139,23 @@ pub enum KeysRefusal {
         aside: String,
     },
 
+    /// Keys, and no catalog: it is lost. A new archive beside them would have
+    /// an escrow identity none of its tapes knows, so `init` refuses it too
+    /// ([`crate::startup::refuse_a_lost_catalog`]).
+    #[error(
+        "{state} holds an archive's keys and no catalog, so its catalog is lost and setup makes no \
+         keys beside them. Put it back from the newest `db backup` copy: `tapectl-op db import \
+         BACKUP`. With no copy, it comes back from the tapes: docs/keys-and-recovery.md, runbook \
+         C, which has you move {keys} out of that folder and keep it. Then run `{SETUP}` again. (For a \
+         new archive, move {keys} out too, and keep it)",
+        state = state.display(),
+        keys = state.join("keys").display()
+    )]
+    CatalogLost {
+        /// The state folder.
+        state: std::path::PathBuf,
+    },
+
     /// The catalog does not open, so whether the keys are there is not
     /// known. Setup makes none beside it.
     #[error(
@@ -206,6 +223,9 @@ fn found(cx: &Cx) -> Result<Found, StepError> {
         })
     };
     match &cx.state.catalog {
+        CatalogState::Absent if cx.state.keys_without_catalog => {
+            return Err(StepError::refused(KeysRefusal::CatalogLost { state }))
+        }
         CatalogState::Absent => return Ok(Found::Nothing),
         CatalogState::Unreadable { why } => {
             return Err(out_of_reach(format!(
@@ -1360,6 +1380,35 @@ mod tests {
                 Some(KeysRefusal::CatalogOutOfReach { .. })
             ));
             assert_eq!(world.calls(), [STATE]);
+        }
+    }
+
+    /// Before a question is asked, and with the mark, if there is one, left.
+    #[test]
+    fn a_lost_catalog_is_refused_before_anything_is_asked() {
+        let lost = ArchiveState {
+            keys_without_catalog: true,
+            ..fresh()
+        };
+        for state in [lost.clone(), with_mark(lost)] {
+            for mode in [Mode::Ask, Mode::Yes, Mode::DryRun] {
+                let mut world = World::new(std::slice::from_ref(&state))
+                    .mode(mode)
+                    .typed("\ny\n");
+                world.flags.mint_escrow = mode == Mode::Yes;
+                let error = world.stop();
+                assert!(
+                    matches!(error.refusal(), Some(KeysRefusal::CatalogLost { .. })),
+                    "{error:?}"
+                );
+                let text = error.to_string();
+                assert!(text.contains("tapectl-op db import BACKUP"), "{text}");
+                assert!(text.contains("move /var/lib/tapectl/keys out"), "{text}");
+                assert_eq!(world.calls(), [STATE]);
+                let said = world.said();
+                assert!(!said.contains("The operator's name"), "{said}");
+                assert!(!said.contains("would: make"), "{said}");
+            }
         }
     }
 
