@@ -425,6 +425,15 @@ pub enum TapectlError {
     #[error("configuration file not found: {0}")]
     ConfigNotFound(String),
 
+    /// Where an archive's files are could not be settled, or its config
+    /// could not be written where it is (2.6.0: ADR-0012 item 372,
+    /// `docs/design/v2.6-install-plan.md` 3.1, 3.3 and T1.4). The refusal is
+    /// [`crate::config::LayoutRefusal`], which a caller branches on; its
+    /// text is the whole message, with no prefix and no source, so nothing
+    /// prints twice.
+    #[error("{0}")]
+    Layout(crate::config::LayoutRefusal),
+
     // Tenant
     #[error("tenant not found: {0}")]
     TenantNotFound(String),
@@ -1202,11 +1211,17 @@ impl PolicyLayer {
     /// Takes the unit path because only the dotfile remedy is unit-scoped;
     /// the other two point at shared state, which is itself worth conveying —
     /// a `[defaults]` fault is not one unit's problem.
-    pub fn remedy(&self, unit_path: Option<&str>) -> String {
+    /// `config_file` is the config's own path where the layout is split
+    /// ([`crate::config::Config::split_file`]); `None` keeps the words of a
+    /// single folder.
+    pub fn remedy(&self, unit_path: Option<&str>, config_file: Option<&std::path::Path>) -> String {
         match self {
             PolicyLayer::Defaults => {
-                "fix the [defaults] section in ~/.tapectl/config.toml (it affects every unit)"
-                    .to_string()
+                let file = config_file.map_or_else(
+                    || "~/.tapectl/config.toml".to_string(),
+                    |f| f.display().to_string(),
+                );
+                format!("fix the [defaults] section in {file} (it affects every unit)")
             }
             PolicyLayer::ArchiveSet => {
                 "fix the unit's archive set — `tapectl archive-set list` to find it, \
@@ -1932,5 +1947,20 @@ mod tests {
         let shown = as_operator_sees_it(err);
         assert_eq!(shown, format!("database error: {text}"));
         assert_eq!(shown.matches("no_such_table").count(), 1, "{shown}");
+    }
+
+    /// The `[defaults]` remedy: the words of every release for a single
+    /// folder, and the config's own path for a split layout.
+    #[test]
+    fn the_defaults_remedy_names_a_split_layout_s_config() {
+        let remedy = |file: Option<&std::path::Path>| PolicyLayer::Defaults.remedy(None, file);
+        assert_eq!(
+            remedy(None),
+            "fix the [defaults] section in ~/.tapectl/config.toml (it affects every unit)"
+        );
+        assert_eq!(
+            remedy(Some("/etc/tapectl/config.toml".as_ref())),
+            "fix the [defaults] section in /etc/tapectl/config.toml (it affects every unit)"
+        );
     }
 }

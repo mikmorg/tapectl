@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, params_from_iter, Connection};
 use tracing::warn;
 
-use crate::config::Config;
+use crate::config::{Config, TapectlPaths};
 use crate::db::events;
 use crate::error::Result;
 
@@ -1556,13 +1556,13 @@ impl CleanReport {
 pub fn reclaim_session_dirs_and_lockfiles(
     conn: &Connection,
     config: &Config,
-    db_file: &Path,
+    paths: &TapectlPaths,
     force: bool,
     report: &mut CleanReport,
 ) -> Result<()> {
     reclaim_session_dirs(conn, config, force, report)?;
-    reclaim_lockfiles(conn, db_file, report)?;
-    reclaim_home_leftovers(db_file, report)?;
+    reclaim_lockfiles(conn, &paths.db_file, report)?;
+    reclaim_home_leftovers(&paths.work_dir, report)?;
     reclaim_recovery_read_dirs(conn, config, report)?;
     reclaim_cleaned_sets_ciphertext(conn, config, report)?;
     Ok(())
@@ -1744,13 +1744,10 @@ const HOME_TMP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 
 ///   probe, the write's `catalog.db`), when nothing in the entry changed for
 ///   [`HOME_TMP_MAX_AGE`]. Never a younger one: a live run is using it.
 ///
-/// The home is the directory holding the catalog, as for the lockfiles.
-fn reclaim_home_leftovers(db_file: &Path, report: &mut CleanReport) -> Result<()> {
-    let Some(home) = db_file.parent() else {
-        return Ok(());
-    };
+/// `work_dir` is [`TapectlPaths::work_dir`], where `home_work_dir` makes them.
+fn reclaim_home_leftovers(work_dir: &Path, report: &mut CleanReport) -> Result<()> {
     let now = std::time::SystemTime::now();
-    if let Ok(entries) = fs::read_dir(home.join("tmp")) {
+    if let Ok(entries) = fs::read_dir(work_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             let old = newest_change(&path)
@@ -4059,12 +4056,11 @@ mod tests {
         )
         .unwrap();
 
-        let db_file = dir.path().join("tapectl.db");
         let mut report = CleanReport::default();
         reclaim_session_dirs_and_lockfiles(
             &conn,
             &config_for(dir.path()),
-            &db_file,
+            &TapectlPaths::new(dir.path().to_path_buf()),
             false,
             &mut report,
         )
@@ -4106,9 +4102,8 @@ mod tests {
 
             let config = config_for(dir.path());
             let mut report = clean_staging(&conn, &config, true, CleanScope::Whole).unwrap();
-            let db_file = dir.path().join("tapectl.db");
-            reclaim_session_dirs_and_lockfiles(&conn, &config, &db_file, false, &mut report)
-                .unwrap();
+            let paths = TapectlPaths::new(dir.path().to_path_buf());
+            reclaim_session_dirs_and_lockfiles(&conn, &config, &paths, false, &mut report).unwrap();
 
             for f in &others {
                 assert!(f.exists(), "{status}: {} was removed", f.display());
@@ -4543,7 +4538,6 @@ mod tests {
     fn staging_clean_removes_home_tmp_entries_older_than_a_day_and_only_those() {
         let conn = db::open_memory().unwrap();
         let home = tempfile::tempdir().unwrap();
-        let db_file = home.path().join("tapectl.db");
         let tmp = home.path().join("tmp");
         std::fs::create_dir_all(&tmp).unwrap();
         let ago = |secs: u64| std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
@@ -4587,7 +4581,7 @@ mod tests {
         reclaim_session_dirs_and_lockfiles(
             &conn,
             &config_for(home.path()),
-            &db_file,
+            &TapectlPaths::new(home.path().to_path_buf()),
             false,
             &mut report,
         )
@@ -4615,7 +4609,6 @@ mod tests {
     fn staging_clean_reaps_recovery_read_directories_nothing_staged_references() {
         let conn = db::open_memory().unwrap();
         let home = tempfile::tempdir().unwrap();
-        let db_file = home.path().join("tapectl.db");
         let staging = tempfile::tempdir().unwrap();
         let (set_staged, _path, _guard) = seed_stage_set_rows(&conn, "staged");
         let snapshot_id: i64 = conn
@@ -4675,7 +4668,7 @@ mod tests {
         reclaim_session_dirs_and_lockfiles(
             &conn,
             &config_for(staging.path()),
-            &db_file,
+            &TapectlPaths::new(home.path().to_path_buf()),
             false,
             &mut report,
         )

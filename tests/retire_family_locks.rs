@@ -290,14 +290,8 @@ fn volume_move_is_refused_while_a_session_holds_the_volume() {
     let f = fixture("initialized", "in_use");
     let held = f.hold();
     let home = f._dir.path().join("home");
-    let paths = TapectlPaths {
-        home: home.clone(),
-        config_file: home.join("config.toml"),
-        db_file: f._dir.path().join("tapectl.db"),
-        keys_dir: home.join("keys"),
-        stage_reports_dir: home.join("stage-reports"),
-        logs_dir: home.join("logs"),
-    };
+    let mut paths = TapectlPaths::new(home.clone());
+    paths.db_file = f._dir.path().join("tapectl.db");
     let command = VolumeCommands::Move {
         label: LABEL.to_string(),
         to: "home".to_string(),

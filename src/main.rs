@@ -345,6 +345,24 @@ fn run(
         return Ok(());
     }
 
+    // 2.6.0, plan 3.3: where this archive is must be settled before a
+    // command acts on it. A `[paths]` that cannot be read, or a state folder
+    // that is not there, is refused by name here, before anything is made.
+    // `setup` asks for itself above.
+    if !answers_for_a_faulty_layout(&cli.command, &home) {
+        home.require_layout()?;
+    }
+
+    // `config check` is how a file at fault is mended, so it runs on one with
+    // no catalog to open. With a catalog where the file says, it goes the
+    // ordinary way below.
+    if is_config_check(&cli.command) && home.layout_fault.is_some() && !paths.is_initialized() {
+        let no_catalog = rusqlite::Connection::open_in_memory()?;
+        let exit_code = cli::config::check(&no_catalog, &home, cli.json)?;
+        exit_if_nonzero(exit_code);
+        return Ok(());
+    }
+
     // Init is special — it creates everything from scratch
     if let Commands::Init {
         ref operator,
@@ -387,7 +405,7 @@ fn run(
     }
 
     // Issue #393: `status` runs for an account that can only read
-    // `<home>/logs/` (a member of the `[ops] group`), so it is dispatched
+    // the session logs (a member of the `[ops] group`), so it is dispatched
     // before the initialization gate and `ensure_dirs` below, neither of
     // which such an account could pass. It opens the catalog itself when it
     // may (ADR-0012 item 213) and decides its own exit code: 0 when it read
@@ -482,12 +500,7 @@ fn run(
     // the raw file either way, so it does not need the lenient parser, and
     // issue #172's own acceptance test depends on `Config::load` actually
     // running for it (the "loaded config" DEBUG line only fires from there).
-    if matches!(
-        cli.command,
-        Commands::Config {
-            command: ConfigCommands::Check
-        }
-    ) {
+    if is_config_check(&cli.command) {
         let conn = db::open(&paths.db_file).context("failed to open database")?;
         // Item 213: it names the home it checked, and why that one.
         let exit_code = cli::config::check(&conn, &home, cli.json)?;
@@ -733,6 +746,31 @@ fn run(
     Ok(())
 }
 
+fn is_config_check(command: &Commands) -> bool {
+    matches!(
+        command,
+        Commands::Config {
+            command: ConfigCommands::Check
+        }
+    )
+}
+
+/// Whether `command` runs, or refuses in its own words, where the layout is
+/// at fault ([`startup::Startup::layout_fault`]): `config check`, which names
+/// the fault; `host check`, which opens no archive; and `init` on a config
+/// that is not TOML, which refuses that file itself before anything is made
+/// (`setup::existing_config`, issue #538).
+fn answers_for_a_faulty_layout(command: &Commands, home: &startup::Startup) -> bool {
+    match command {
+        Commands::Host { .. } => true,
+        Commands::Init { .. } => matches!(
+            home.layout_fault,
+            Some(tapectl::config::LayoutRefusal::ConfigNotToml { .. })
+        ),
+        other => is_config_check(other),
+    }
+}
+
 /// `tapectl init` — bootstrap everything.
 fn cmd_init(
     home: &startup::Startup,
@@ -800,7 +838,7 @@ fn cmd_init(
     // home), so this sits above `paths.ensure_dirs()`, the first side
     // effect, exactly the way #139's escrow-key parse above it stays pure.
     if dry_run {
-        let staging_dir = paths.home.join("staging");
+        let staging_dir = paths.default_staging_dir();
         let escrow_desc = if no_escrow {
             "not created (--no-escrow)".to_string()
         } else if let Some(ref value) = adopted_escrow_public_key {
