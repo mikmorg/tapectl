@@ -391,11 +391,11 @@ mod tests {
                 ENABLE_LINE.replace("sudo", "sudo -n"),
             ),
         ] {
-            assert_eq!(todo(&mut bench), [line.clone()]);
+            assert_eq!(todo(&mut bench), [line.as_str()]);
             assert!(bench.lines().is_empty(), "the state changes nothing");
             bench.host.script_root(&ENABLE, Output::ok(""));
             bench.run(&Timers).unwrap();
-            assert_eq!(bench.lines(), [line.clone()]);
+            assert_eq!(bench.lines(), [line.as_str()]);
             let said = bench.said();
             assert!(said.contains(&format!("    {line}\n")), "{said}");
             for part in [

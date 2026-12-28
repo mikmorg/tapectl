@@ -625,9 +625,12 @@ struct Finish<'s> {
     systemd: bool,
 }
 
+/// One of the parts.
+type Part<F> = fn(&mut F, &mut Cx) -> Result<(), StepError>;
+
 impl Finish<'_> {
     fn all(&mut self, cx: &mut Cx) -> Result<(), SetupError> {
-        let parts: [fn(&mut Self, &mut Cx) -> Result<(), StepError>; 9] = [
+        let parts: [Part<Self>; PARTS.len()] = [
             Self::notes,
             Self::first_open,
             Self::write_host_files,
@@ -1394,7 +1397,7 @@ mod tests {
             host.script_service(&REMAKE, Output::ok("kit written\n"));
             host.with_file(
                 "/var/cache/tapectl/heir-kit/COVER.txt",
-                &format!("      sha256  {SHA}\n"),
+                format!("      sha256  {SHA}\n"),
             );
             host.script_service(
                 &STATE_ARGS,
@@ -1596,7 +1599,7 @@ mod tests {
                 (file, text)
             })
         {
-            again.bench.host.with_file(&file, &content);
+            again.bench.host.with_file(file, content);
         }
         assert!(again.finish().unwrap());
         assert_eq!(
@@ -1619,7 +1622,7 @@ mod tests {
         for unit in ["audit", "backup", "drive-poll"] {
             let file = format!("/etc/systemd/system/tapectl-{unit}.service.d/10-paths.conf");
             let text = up.bench.host.read(file.as_ref()).unwrap();
-            told.bench.host.with_file(&file, &text);
+            told.bench.host.with_file(file, text);
         }
         record.done = vec![PARTS[NOTES].into(), PARTS[FIRST_OPEN].into()];
         told.bench.state.upgrade_record = Some(toml::to_string(&record).unwrap());
