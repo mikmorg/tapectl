@@ -30,11 +30,11 @@ const SERVICES: [&str; 3] = [
     "tapectl-backup.service",
     "tapectl-drive-poll.service",
 ];
-/// The real tools the four scripts use: coreutils and sed, which every system
+/// The real tools the four scripts use: coreutils, sed and flock, which every system
 /// has when a maintainer script runs.
-const TOOLS: [&str; 19] = [
-    "cat", "chmod", "cut", "date", "dirname", "env", "head", "id", "ln", "mkdir", "mktemp", "mv",
-    "rm", "rmdir", "sed", "sort", "stat", "tail", "tr",
+const TOOLS: [&str; 21] = [
+    "cat", "chmod", "cut", "date", "dirname", "env", "flock", "head", "id", "ln", "mkdir",
+    "mktemp", "mv", "rm", "rmdir", "sed", "sort", "stat", "tail", "tr", "true",
 ];
 /// What the old program says when no write session is interrupted.
 const CLEAN: &str = "{\n  \"home\": \"/x\",\n  \"interrupted\": [],\n  \"sessions\": []\n}\n";
@@ -395,6 +395,45 @@ fn a_second_configure_changes_nothing() {
     assert!(
         calls.iter().any(|c| c.starts_with("getent passwd tapectl")),
         "the control: the second run looked"
+    );
+}
+
+/// home2's own start (2026-12-29): a script of the older install had left its
+/// lock file as the person who ran it, and the rehearsal could not open it.
+#[test]
+fn another_accounts_left_tape_lock_is_cleared_unless_it_is_held() {
+    let h = Host::new();
+    let lock = h.root("run/tapectl/tape.lock");
+    // The service user's own stays, whoever holds it.
+    h.script("postinst", &["configure", ""]);
+    h.put("run/tapectl/tape.lock", "mine");
+    assert_eq!(h.script("postinst", &["configure", ""]).code, 0);
+    assert_eq!(std::fs::read_to_string(&lock).unwrap(), "mine");
+
+    // Now the file is another account's than the service user's.
+    h.state("passwd", "tapectl:x:4999:901::/var/lib/tapectl:/x\n");
+    let held = std::fs::File::open(&lock).unwrap();
+    held.lock().unwrap();
+    let r = h.script("postinst", &["configure", ""]);
+    assert_eq!(r.code, 0, "{r:?}");
+    assert!(lock.exists());
+    assert!(
+        r.err.contains("sudo rm") && r.err.contains("may be in use"),
+        "{r:?}"
+    );
+    drop(held);
+    let r = h.script("postinst", &["configure", ""]);
+    assert_eq!((r.code, r.err.as_str()), (0, ""), "{r:?}");
+    assert!(!lock.exists());
+
+    // A link is removed, and what it names is not touched.
+    h.put("elsewhere", "kept");
+    std::os::unix::fs::symlink(h.root("elsewhere"), &lock).unwrap();
+    assert_eq!(h.script("postinst", &["configure", ""]).code, 0);
+    assert!(lock.symlink_metadata().is_err());
+    assert_eq!(
+        std::fs::read_to_string(h.root("elsewhere")).unwrap(),
+        "kept"
     );
 }
 

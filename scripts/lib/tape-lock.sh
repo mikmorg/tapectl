@@ -103,7 +103,8 @@ tape_lock_take() {
         *) die "tape_lock_take: the file descriptor must be one digit, got '$fd'" ;;
     esac
     tape_lock_check "$lock"
-    eval "exec $fd>\"\$lock\"" || die "cannot open the tape lock $lock"
+    eval "exec $fd>\"\$lock\"" \
+        || die "cannot open the tape lock $lock: it belongs to $(stat -c %U "$lock" 2>/dev/null || echo 'another account'), not to $(id -un). If no tape script is running, remove it (sudo rm $lock) and run again"
     flock -n "$fd" || die "another process holds the tape lock ($lock)${why:+ — $why}"
     return 0
 }
