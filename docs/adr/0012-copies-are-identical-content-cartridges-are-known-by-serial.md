@@ -6165,3 +6165,9 @@ clean (one medium, the rest low or nit). The coordinator put six questions to th
        program copies its catalog before it changes the schema, `setup --system` finishes), the way
        back being the previous release's package. Not built: a root helper for priority, a static
        tar in the package, an apt repository.
+     - **Ruled when it was built and tested** (2026-12-29; "ratify all"): (Q1) the candidate is tried on
+       home2 before the tag, and the trial is the first half of home2's real fresh start: the package from
+       an unpublished release-type build, the setup, the escrow paper, the rehearsal on the test cartridge
+       EW7VWMVKF6. The released package is installed after the tag and the Heir Kit made again before
+       L6-0001 is written. (Q2) The choices above and in the plan's sections 12, 15 and 16 stand. (Q3) The
+       branch is pushed and merged once its checks pass; the tag is asked for by itself.
