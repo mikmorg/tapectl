@@ -79,7 +79,10 @@ sudo)
     program=$1
     shift
     [ -x "$bin/$program" ] || refuse "no program $program"
-    AS_ROOT=yes exec "$bin/$program" "$@"
+    # This folder's programs for what it starts too (`find -exec setfacl`): the
+    # machine's own setfacl wants a tapectl account the machine may not have.
+    export PATH="$bin" AS_ROOT=yes
+    exec "$bin/$program" "$@"
     ;;
 mkdir)
     changes "$@"
