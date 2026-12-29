@@ -57,10 +57,28 @@ start_enabled_timers() {
 	done
 }
 
+# older A B: is version A older than B? dpkg decides where there is one. A
+# tarball's host has none, and there both are X.Y.Z (install.sh checks).
+older() {
+	if command -v dpkg >/dev/null 2>&1; then
+		dpkg --compare-versions "$1" lt "$2"
+		return
+	fi
+	a=$1. b=$2.
+	while [ -n "$a" ] && [ -n "$b" ]; do
+		x=${a%%.*} y=${b%%.*}
+		a=${a#*.} b=${b#*.}
+		[ "$x" -lt "$y" ] && return 0
+		[ "$x" -gt "$y" ] && return 1
+	done
+	return 1
+}
+
 # A mark an unfinished upgrade left names the version it went to. After a remove
-# another version may be installed, by no upgrade: the finish refuses a mark that
-# names a program that is not here, so it is made to name this one. Back at the
-# version the upgrade began from, there is nothing to finish.
+# another version may be installed, by no upgrade, and the finish refuses a mark
+# that names a program that is not here: it is made to say what an upgrade from
+# the version it names to this one would (preinst's write_pending). An older one is
+# a way back, whose finish names the catalog's copy from before a schema change.
 settle_a_left_mark() {
 	[ -f "$PENDING" ] || return 0
 	first='' second='' began=''
@@ -68,17 +86,23 @@ settle_a_left_mark() {
 	here=$("$ROOT/usr/bin/tapectl" --version 2>/dev/null) || return 0
 	here=${here#tapectl }
 	here=${here%% *}
-	case $here in
-	'' | *[!0-9.]*) return 0 ;;
-	esac
+	for v in "$here" "$second"; do
+		case $v in
+		'' | *[!0-9.]*) return 0 ;;
+		esac
+	done
 	[ "$second" != "$here" ] || return 0
-	if [ "$first" = "$here" ]; then
-		rm -f "$PENDING"
-		return 0
+	from=$second
+	at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+	if [ -n "$first" ] && older "$first" "$here" && older "$second" "$here"; then
+		from=$first
+		case $began in
+		[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z) at=$began ;;
+		esac
 	fi
 	# As preinst writes it: a new file renamed into place follows no link.
 	new=$(mktemp "$PENDING.XXXXXX")
-	echo "$first $here $began" >"$new"
+	echo "$from $here $at" >"$new"
 	chmod 0644 "$new"
 	mv -f "$new" "$PENDING"
 }
