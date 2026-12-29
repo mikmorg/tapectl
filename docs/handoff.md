@@ -148,6 +148,17 @@ Whether the candidate is first proven on home2's real drive, as item 371 Q2 did 
 
 ## The fresh start (item 244)
 
+> **Where home2 stands (2026-12-29).** Steps 1 to 6 are done, with an unpublished 2.6.0
+> ([the record](runs/2026-12-29-2.6.0-home2-trial.md)): the archive, its keys and the escrow
+> paper are the real ones, and stay. Once `v2.6.0` is tagged, do only this, and go on at step 7:
+>
+> 1. step 5 again, with the released package: `apt install ./tapectl_2.6.0_amd64.deb` puts it
+>    over the other, and `tapectl --version` must then say `(v2.6.0, …)`;
+> 2. the rehearsal of that program, with EW7VWMVKF6 loaded:
+>    `tapectl rehearse --device /dev/tape/by-id/scsi-HUJ808A5L4-nst`;
+> 3. the Heir Kit again, with that program in it: the `key escrow-kit` and `setfacl` lines of
+>    "Finish", below.
+
 In this order. Never run the setup under `script` or `tee`: when its step 5 mints an escrow
 identity, the secret prints there once.
 

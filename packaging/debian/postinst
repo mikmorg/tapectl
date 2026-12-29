@@ -44,6 +44,19 @@ folder() {
 	fi
 }
 
+# A tape script of an older install left its lock file here as the person who ran
+# it. The folder is the service user's now, whose rehearsal could not open that
+# file. One that a process holds is left: it says that a tape script runs.
+clear_an_older_tape_lock() {
+	lock=$ROOT/run/tapectl/tape.lock
+	if [ ! -e "$lock" ] && [ ! -L "$lock" ]; then return 0; fi
+	[ "$(stat -c %u "$lock")" != "$(getent passwd tapectl | cut -d: -f3)" ] || return 0
+	if [ -L "$lock" ] || flock -n "$lock" true; then
+		rm -f "$lock" && return 0
+	fi
+	echo "tapectl: $lock is another account's and may be in use, so it was left. tapectl rehearse cannot take it: once no tape script runs, sudo rm $lock" >&2
+}
+
 # How a timer that `prerm` stopped comes back. A disabled one stays off, and
 # while an upgrade is unfinished all do: `setup --system` starts them.
 start_enabled_timers() {
@@ -117,6 +130,7 @@ configure)
 	# /run/tapectl, which the same rule makes at every boot.
 	systemd-tmpfiles ${ROOT:+--root="$ROOT"} --create tapectl.conf ||
 		echo "tapectl: systemd-tmpfiles could not make /run/tapectl; the next boot does" >&2
+	clear_an_older_tape_lock
 	rm -f "$ETC/allow-downgrade" "$ETC/allow-unread-session" "$PENDING.previous"
 	settle_a_left_mark
 	# On a first install no timer is enabled, so this starts none. After the

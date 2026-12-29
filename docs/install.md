@@ -135,7 +135,8 @@ a key, a catalog or a backup. Installing:
 - adds `tapectl` to the group `tape`, when the host has that group;
 - makes the folders `/etc/tapectl`, `/var/lib/tapectl`, `/var/log/tapectl` and
   `/var/cache/tapectl`, and leaves one that is already there as it is;
-- makes `/run/tapectl` now, and at every boot;
+- makes `/run/tapectl` now, and at every boot, and removes a `tape.lock` in it that a script of
+  an older install left as another account, when nothing holds it;
 - reloads systemd, and prints one line: `next: tapectl setup --system`. A host
   with an answers file adds `--answers FILE` to it.
 
