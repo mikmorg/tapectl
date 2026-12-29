@@ -130,13 +130,20 @@ jobs:
       - name: Cache cargo registry & build
         uses: Swatinem/rust-cache@v2
 
-      - name: Install the pinned age v1.3.2
-        # The pin of src/crypto/heir_age.rs and scripts/first-run.sh (AGE_SHA256).
+      - name: Install the pinned age
+        # The pin is src/crypto/heir_age.rs's alone; it is read here as
+        # packaging/build.sh reads it.
         run: |
           set -euo pipefail
-          curl -fsSL -o "$RUNNER_TEMP/age.tar.gz" \
-            https://github.com/FiloSottile/age/releases/download/v1.3.2/age-v1.3.2-linux-amd64.tar.gz
-          echo "cbe24006683f8eb669266162894b9a522a1af52f2665fbc63a4bb032ed26ac10  $RUNNER_TEMP/age.tar.gz" | sha256sum -c -
+          pin() {
+            sed -n '/^pub const HEIR_AGE:/,/^};/p' src/crypto/heir_age.rs | tr '\n' ' ' |
+              grep -oE "[ {]$1: *\"[^\"]*\"" | sed 's/.*"\(.*\)"$/\1/'
+          }
+          url="$(pin tarball_url)"
+          sha="$(pin tarball_sha256)"
+          [[ $sha =~ ^[0-9a-f]{64}$ ]]
+          curl -fsSL -o "$RUNNER_TEMP/age.tar.gz" "$url"
+          echo "$sha  $RUNNER_TEMP/age.tar.gz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/agebin"
           tar -xzf "$RUNNER_TEMP/age.tar.gz" -C "$RUNNER_TEMP/agebin" --strip-components=1 age/age age/age-keygen
           echo "$RUNNER_TEMP/agebin" >> "$GITHUB_PATH"
@@ -212,6 +219,69 @@ jobs:
           chmod 0755 control/tapectl-2.2.0-x86_64-linux-musl
           scripts/prove-static-asset.sh --expect-sigill control/tapectl-2.2.0-x86_64-linux-musl
           scripts/prove-static-asset.sh "target/$TARGET/release/tapectl"
+
+  package:
+    name: The package builds
+    # docs/design/v2.6-install-plan.md T2.4: the .deb and the tarball from the debug program,
+    # by the script the release runs, so a change that breaks them fails before a tag does.
+    # Both are dropped; the release job makes the ones that are published.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.94.1"
+
+      - name: Cache cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install shellcheck and xz
+        # dpkg-deb is the runner's own (package dpkg).
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck xz-utils
+          shellcheck --version | head -2
+          dpkg-deb --version | head -1
+
+      - name: shellcheck over packaging/
+        # Every file whose first line names a shell: the maintainer scripts and tapectl-op
+        # have no .sh to go by.
+        run: |
+          set -euo pipefail
+          files=()
+          while IFS= read -r -d '' f; do
+            first="$(head -n 1 "$f" | tr -d '\0')"
+            if [[ $first =~ ^\#!.*[/\ ](ba|da)?sh([[:space:]]|$) ]]; then files+=("$f"); fi
+          done < <(find packaging -type f -print0 | sort -z)
+          printf '%s\n' "${files[@]}"
+          for f in packaging/build.sh packaging/debian/postrm packaging/tree/usr/bin/tapectl-op; do
+            if [[ " ${files[*]} " != *" $f "* ]]; then echo "::error::$f was not found as a shell file"; exit 1; fi
+          done
+          shellcheck "${files[@]}"
+
+      - name: Build the program (debug)
+        run: cargo build --locked
+
+      - name: Build the package and the tarball
+        # The version is Cargo.toml's: build.sh holds the program and the release notes to it.
+        # The program is read back out of both, as the release job does.
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+          out="$RUNNER_TEMP/package"
+          top="tapectl-${version}-x86_64-linux"
+          packaging/build.sh --binary target/debug/tapectl --version "$version" --out "$out"
+          want="$(sha256sum < target/debug/tapectl)"
+          in_deb="$(dpkg-deb --fsys-tarfile "$out/tapectl_${version}_amd64.deb" | tar -xOf - ./usr/bin/tapectl | sha256sum)"
+          in_tar="$(tar -xzOf "$out/$top.tar.gz" "$top/root/usr/bin/tapectl" | sha256sum)"
+          if [ "$in_deb" != "$want" ] || [ "$in_tar" != "$want" ]; then
+            echo "::error::the program built is $want, the package's $in_deb, the tarball's $in_tar"
+            exit 1
+          fi
+          dpkg-deb --info "$out/tapectl_${version}_amd64.deb"
 
   audit:
     name: Dependency audit

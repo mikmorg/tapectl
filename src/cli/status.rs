@@ -11,7 +11,7 @@
 //! confirmed write was invisible until the CTO ran a sudo script, and an
 //! agent misread it as having ended early.
 //!
-//! The sessions come from `<home>/logs/` alone, which `[ops] group` makes
+//! The sessions come from the logs folder alone, which `[ops] group` makes
 //! readable to one group (`config::OpsConfig`), so a member of that group
 //! sees a live session's phase and progress and the last sessions'
 //! outcomes. The catalog stays closed to that group: for an account that
@@ -32,6 +32,9 @@ use serde::Serialize;
 
 use crate::config::Config;
 use crate::error::{Result, TapectlError, EXIT_CATALOG_BUSY, EXIT_ERROR, EXIT_SUCCESS};
+use crate::setup::system::places::SystemPlaces;
+use crate::setup::system::service::surroundings;
+use crate::setup::system::state::{escrow_mark_file, read_rehearsal, Surroundings, REHEARSALS_DIR};
 use crate::startup::Startup;
 
 /// One session, as its log tells it.
@@ -264,12 +267,24 @@ const TAIL_BYTES: u64 = 16 * 1024;
 /// never pruned (ADR-0012 2026-10-07 item 13). So once the finished list is
 /// full, a log is read in full only when its tail has no end line.
 pub fn read_sessions(logs_dir: &Path, last: usize) -> Result<Vec<SessionStatus>> {
-    let entries = std::fs::read_dir(logs_dir).map_err(|e| unreadable(logs_dir, &e))?;
+    read_sessions_of(logs_dir, last, None)
+}
+
+/// [`read_sessions`]; `config_file` is a split layout's config, for the
+/// message of logs this account cannot read.
+fn read_sessions_of(
+    logs_dir: &Path,
+    last: usize,
+    config_file: Option<&Path>,
+) -> Result<Vec<SessionStatus>> {
+    let unreadable = |e: &std::io::Error| unreadable(logs_dir, e, config_file);
+    let entries = std::fs::read_dir(logs_dir).map_err(|e| unreadable(&e))?;
     let mut names: Vec<String> = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|e| unreadable(logs_dir, &e))?;
+        let entry = entry.map_err(|e| unreadable(&e))?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".log") {
+        // `setup --system` keeps its own record there, `setup.log`: no session.
+        if name.ends_with(".log") && name.starts_with(|c: char| c.is_ascii_digit()) {
             names.push(name);
         }
     }
@@ -349,7 +364,16 @@ impl SessionStatus {
     }
 }
 
-fn unreadable(dir: &Path, e: &std::io::Error) -> TapectlError {
+fn unreadable(dir: &Path, e: &std::io::Error, config_file: Option<&Path>) -> TapectlError {
+    if let Some(config_file) = config_file {
+        return TapectlError::Other(format!(
+            "cannot read the session logs in {}: {e}. They belong to the user tapectl runs \
+             as; another account reads them as a member of the group named by `[ops] group` \
+             in {} (docs/operator-guide.md, \"Watching from another account\").",
+            dir.display(),
+            config_file.display()
+        ));
+    }
     TapectlError::Other(format!(
         "cannot read the session logs in {}: {e}. They belong to the user tapectl runs \
          as; another account reads them as a member of the group named by `[ops] group` \
@@ -872,13 +896,24 @@ fn due_verify(conn: &Connection, defaults_interval: i64) -> Result<Vec<DueVerify
 /// continues it). A crashed session's rows were turned `interrupted` by the
 /// catalog's open; a live one's stay `in_progress` and show as running.
 fn interrupted_write_targets(conn: &Connection) -> Result<Vec<String>> {
+    write_targets_where(conn, "w.status = 'interrupted'")
+}
+
+/// [`interrupted_write_targets`] of a catalog no open has swept, one opened
+/// read-only (`setup-service sessions`): a row still `in_progress` counts,
+/// since a session that crashed is told from one that runs only by the sweep.
+pub(crate) fn unfinished_write_targets(conn: &Connection) -> Result<Vec<String>> {
+    write_targets_where(conn, "w.status IN ('interrupted', 'in_progress')")
+}
+
+fn write_targets_where(conn: &Connection, session: &str) -> Result<Vec<String>> {
     let rows: Vec<(String, String, String)> = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT DISTINCT v.label, v.status, v.observed_condition
                FROM volumes v JOIN writes w ON w.volume_id = v.id
-              WHERE w.status = 'interrupted'
-              ORDER BY v.label",
-        )?
+              WHERE {session}
+              ORDER BY v.label"
+        ))?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<std::result::Result<_, _>>()?;
     Ok(rows
@@ -914,7 +949,7 @@ pub fn overview(startup: &Startup) -> Overview {
     // `status` never reaches a drive, so a backend collision does not stop
     // it (the #261 reasoning `report` follows).
     let config = match Config::load_tolerating_backend_ambiguity(&paths.config_file) {
-        Ok(c) => c,
+        Ok(c) => c.settle_on(paths),
         Err(e) => return Overview::Unreadable(format!("failed to load config: {e}")),
     };
     let conn = match crate::db::open(&paths.db_file) {
@@ -1156,6 +1191,122 @@ pub fn overview_json(
     doc
 }
 
+/// What `setup` or an upgrade left for a person to finish (2.6.0). Each is
+/// read with no catalog, so it is known when the catalog is not. `None`: this
+/// account cannot tell, or there is nothing to tell of such a home.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Unfinished {
+    /// Whether an escrow secret was shown and no one has said it is on paper.
+    escrow_not_confirmed: Option<bool>,
+    /// Whether this build has passed its rehearsal on this host. Only an
+    /// archive the system config places has one to pass.
+    rehearsed: Option<bool>,
+    /// The upgrade by package no one has finished.
+    upgrade_pending: Option<PendingUpgrade>,
+    /// Whether this is the archive the system config places, which `setup
+    /// --system` sets up.
+    system: bool,
+}
+
+/// The two versions `/etc/tapectl/upgrade-pending` names; `None` for one that
+/// cannot be read there. The file counts either way: while it is there the
+/// scheduled jobs are off.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+struct PendingUpgrade {
+    from: Option<String>,
+    to: Option<String>,
+}
+
+impl Unfinished {
+    /// As far as this account can see, for the program in `around`.
+    fn read(startup: &Startup, around: &Surroundings) -> Unfinished {
+        let state = &startup.paths.home;
+        let config = &startup.paths.config_file;
+        // Compared with the file, not with the rule that chose it:
+        // `tapectl-op` names it with `--config`.
+        let system = startup
+            .system_config_file
+            .as_deref()
+            .is_some_and(|file| same_file(file, config));
+        let rehearsed = || {
+            Some(is_there(&state.join(REHEARSALS_DIR))? && read_rehearsal(state, around).is_some())
+        };
+        let pending = config.with_file_name("upgrade-pending");
+        Unfinished {
+            escrow_not_confirmed: is_there(&escrow_mark_file(state)),
+            rehearsed: if system { rehearsed() } else { None },
+            upgrade_pending: (system && is_there(&pending) == Some(true))
+                .then(|| PendingUpgrade::from_text(&std::fs::read_to_string(&pending).ok())),
+            system,
+        }
+    }
+
+    /// The screen's lines: only what there is to finish, so most homes show
+    /// none.
+    fn render(&self, startup: &Startup) -> String {
+        let setup = if self.system {
+            "tapectl setup --system".to_string()
+        } else {
+            format!("{} setup", startup.command_word())
+        };
+        let mut out = String::new();
+        if let Some(PendingUpgrade { from, to }) = &self.upgrade_pending {
+            let versions = match (from, to) {
+                (Some(from), Some(to)) => format!(" from {from} to {to}"),
+                _ => String::new(),
+            };
+            out += &format!(
+                "upgrade: the one{versions} is not finished, and no scheduled job runs until it \
+                 is: {setup}\n"
+            );
+        }
+        if self.escrow_not_confirmed == Some(true) {
+            out += &format!("escrow: no one has said that its secret is on paper: {setup} asks\n");
+        }
+        if self.rehearsed == Some(false) {
+            out += "rehearsal: this build has not passed one on this host: tapectl rehearse \
+                    --device DEVICE\n";
+        }
+        out
+    }
+
+    /// The keys of the `--json` document.
+    fn add_to(&self, doc: &mut serde_json::Value) {
+        doc["escrow_not_confirmed"] = serde_json::json!(self.escrow_not_confirmed);
+        doc["rehearsed"] = serde_json::json!(self.rehearsed);
+        doc["upgrade_pending"] = serde_json::json!(self.upgrade_pending);
+    }
+}
+
+impl PendingUpgrade {
+    /// `<from> <to> <time>`, as the package's `preinst` writes it.
+    fn from_text(text: &Option<String>) -> PendingUpgrade {
+        let words: Vec<&str> = text.iter().flat_map(|t| t.split_whitespace()).collect();
+        match words[..] {
+            [from, to, _] => PendingUpgrade {
+                from: Some(from.to_string()),
+                to: Some(to.to_string()),
+            },
+            _ => PendingUpgrade::default(),
+        }
+    }
+}
+
+/// Whether `path` is there; `None` when this account cannot tell, which is
+/// never "no" (the state folder is closed to everyone but the service user).
+fn is_there(path: &Path) -> Option<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Some(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    a == b || real(a) == real(b)
+}
+
 /// `tapectl status`: its exit code (OQ6).
 pub fn run(startup: &Startup, last: usize, json_output: bool) -> Result<i32> {
     let logs_dir = &startup.paths.logs_dir;
@@ -1164,15 +1315,25 @@ pub fn run(startup: &Startup, last: usize, json_output: bool) -> Result<i32> {
     if !json_output {
         println!("{}", startup.home_line());
     }
+    let unfinished = Unfinished::read(startup, &surroundings(&SystemPlaces::host()));
+    if !json_output {
+        print!("{}", unfinished.render(startup));
+    }
     // A home with no logs directory yet has run no session; any other
     // failure to read it is said as before.
     let sessions = match std::fs::symlink_metadata(logs_dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        _ => read_sessions(logs_dir, last)?,
+        _ => {
+            let paths = &startup.paths;
+            let config_file = paths.is_split().then_some(paths.config_file.as_path());
+            read_sessions_of(logs_dir, last, config_file)?
+        }
     };
     let overview = overview(startup);
     if json_output {
-        crate::render::print_json(&overview_json(startup, &sessions, &overview));
+        let mut doc = overview_json(startup, &sessions, &overview);
+        unfinished.add_to(&mut doc);
+        crate::render::print_json(&doc);
     } else {
         print!(
             "{}{}",
@@ -1806,6 +1967,169 @@ mod tests {
         crate::startup::resolve_from(Some(home.to_str().unwrap()), None, None, None, None).unwrap()
     }
 
+    /// A host with the system config, its archive's state folder beside it.
+    struct SystemHost {
+        tmp: tempfile::TempDir,
+    }
+
+    impl SystemHost {
+        fn new() -> SystemHost {
+            let host = SystemHost {
+                tmp: tempfile::tempdir().unwrap(),
+            };
+            for dir in ["etc", "state", "own"] {
+                std::fs::create_dir(host.p(dir)).unwrap();
+            }
+            std::fs::write(
+                host.p("etc/config.toml"),
+                format!("[paths]\nstate = {:?}\n", host.p("state")),
+            )
+            .unwrap();
+            std::fs::write(host.p("tapectl"), "the program").unwrap();
+            host
+        }
+
+        fn p(&self, rel: &str) -> PathBuf {
+            self.tmp.path().join(rel)
+        }
+
+        /// What `status` finds unfinished, and prints, in the archive that
+        /// `--config`, as `tapectl-op` gives it, or `--home` names.
+        fn look(&self, home: Option<&str>, config: Option<&str>) -> (Unfinished, String) {
+            let (home, config) = (home.map(|h| self.p(h)), config.map(|c| self.p(c)));
+            let mut startup = crate::startup::resolve_from(
+                home.as_deref().map(|h| h.to_str().unwrap()),
+                config.as_deref().map(|c| c.to_str().unwrap()),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            startup.system_config_file = Some(self.p("etc/config.toml"));
+            let around = Surroundings {
+                program: self.p("tapectl"),
+                host: "here".into(),
+                ..surroundings(&SystemPlaces::host())
+            };
+            let found = Unfinished::read(&startup, &around);
+            let text = found.render(&startup);
+            (found, text)
+        }
+
+        fn rehearsed_on(&self, host: &str) {
+            use crate::setup::system::state::{rehearsal_record_file, RehearsalRecord};
+            use sha2::Digest;
+            let sha256 = format!("{:x}", sha2::Sha256::digest("the program"));
+            let file = rehearsal_record_file(&self.p("state"), &sha256);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let record = RehearsalRecord {
+                at: "2026-12-28T08:00:00Z".into(),
+                serial: "E01001L6".into(),
+                version: "2.6.0".into(),
+                host: host.into(),
+            };
+            std::fs::write(file, record.to_text()).unwrap();
+        }
+    }
+
+    const SYSTEM: Option<&str> = Some("etc/config.toml");
+
+    /// 2.6.0 T3.4: what is left to finish on a host with the system config.
+    #[test]
+    fn a_system_archive_names_what_is_unfinished() {
+        let host = SystemHost::new();
+        let (found, text) = host.look(None, SYSTEM);
+        assert_eq!(found.escrow_not_confirmed, Some(false));
+        assert_eq!(found.rehearsed, Some(false));
+        assert_eq!(found.upgrade_pending, None);
+        assert!(
+            text.starts_with("rehearsal: ") && text.lines().count() == 1,
+            "{text}"
+        );
+
+        // Another host's record does not count; this one's does.
+        host.rehearsed_on("elsewhere");
+        assert_eq!(host.look(None, SYSTEM).0.rehearsed, Some(false));
+        host.rehearsed_on("here");
+        let (found, text) = host.look(None, SYSTEM);
+        assert_eq!((found.rehearsed, text.as_str()), (Some(true), ""));
+        // Another build has not passed it.
+        std::fs::write(host.p("tapectl"), "another program").unwrap();
+        assert_eq!(host.look(None, SYSTEM).0.rehearsed, Some(false));
+
+        std::fs::write(host.p("state/escrow-not-confirmed"), "").unwrap();
+        std::fs::write(
+            host.p("etc/upgrade-pending"),
+            "2.6.0 2.7.0 2027-01-02T03:04:05Z\n",
+        )
+        .unwrap();
+        let (found, text) = host.look(None, SYSTEM);
+        let mut json = serde_json::json!({});
+        found.add_to(&mut json);
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "escrow_not_confirmed": true,
+                "rehearsed": false,
+                "upgrade_pending": {"from": "2.6.0", "to": "2.7.0"},
+            })
+        );
+        assert!(
+            text.contains("from 2.6.0 to 2.7.0 is not finished"),
+            "{text}"
+        );
+        assert!(text.contains("tapectl setup --system asks\n"), "{text}");
+
+        // A mark that cannot be read is an upgrade all the same.
+        std::fs::write(host.p("etc/upgrade-pending"), "").unwrap();
+        let (found, text) = host.look(None, SYSTEM);
+        assert_eq!(found.upgrade_pending, Some(PendingUpgrade::default()));
+        assert!(text.contains("upgrade: the one is not finished"), "{text}");
+    }
+
+    /// A home of an account's own on the same host has no upgrade and no
+    /// rehearsal; it is told of its own escrow secret alone.
+    #[test]
+    fn an_own_home_is_told_of_its_escrow_secret_alone() {
+        let host = SystemHost::new();
+        std::fs::write(host.p("etc/upgrade-pending"), "2.6.0 2.7.0 x\n").unwrap();
+        let (found, text) = host.look(Some("own"), None);
+        assert_eq!(text, "");
+        assert_eq!(
+            found,
+            Unfinished {
+                escrow_not_confirmed: Some(false),
+                ..Unfinished::default()
+            }
+        );
+        std::fs::write(host.p("own/escrow-not-confirmed"), "").unwrap();
+        let (_, text) = host.look(Some("own"), None);
+        let command = format!("tapectl --home {} setup asks", host.p("own").display());
+        assert!(text.contains(&command), "{text}");
+        assert_eq!(text.lines().count(), 1, "{text}");
+    }
+
+    /// An operator may not look into the state folder: that is "not known",
+    /// never "no".
+    #[test]
+    fn what_this_account_cannot_see_is_null() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            eprintln!("skipped: root enters a mode-0 folder");
+            return;
+        }
+        let host = SystemHost::new();
+        let close = |mode| {
+            std::fs::set_permissions(host.p("state"), std::fs::Permissions::from_mode(mode))
+                .unwrap()
+        };
+        close(0o000);
+        let (found, text) = host.look(None, SYSTEM);
+        close(0o700);
+        assert_eq!((found.escrow_not_confirmed, found.rehearsed), (None, None));
+        assert_eq!(text, "");
+    }
+
     /// OQ6: no catalog is "not initialized", exit 2, naming the path; JSON
     /// keeps `logs_dir` and `sessions` and says why in `error`.
     #[test]
@@ -1903,6 +2227,66 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("[ops] group"), "{err}");
+        assert!(err.contains("that home's config.toml"), "{err}");
+    }
+
+    /// R3 risk 5, a split layout: an account that can read the config and
+    /// not the state folder is shown the sessions in the logs folder that
+    /// `[paths]` names, and sent to the service user for the rest; one that
+    /// cannot read the logs is told which config names their group.
+    #[test]
+    fn a_split_layout_s_logs_are_found_by_its_config() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, logs) = (tmp.path().join("state"), tmp.path().join("log"));
+        for d in [&state, &logs] {
+            std::fs::create_dir(d).unwrap();
+        }
+        let config = tmp.path().join("config.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[paths]\nstate = {:?}\nlogs = {:?}\n",
+                state.to_str().unwrap(),
+                logs.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        std::fs::write(state.join("tapectl.db"), "").unwrap();
+        std::fs::write(
+            logs.join("20261001T031240Z-volume-write-L6-0001-4242.log"),
+            RUNNING,
+        )
+        .unwrap();
+        let startup =
+            crate::startup::resolve_from(None, config.to_str(), None, None, None).unwrap();
+        let mode = |dir: &Path, mode| {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        mode(&state, 0o000);
+        let root = std::fs::read_dir(&state).is_ok();
+        let seen = overview(&startup);
+        let code = run(&startup, 5, true);
+        mode(&state, 0o700);
+        if root {
+            return; // root reads anything: nothing to prove here
+        }
+        assert!(matches!(seen, Overview::NeedsServiceUser), "{seen:?}");
+        assert_eq!(code.unwrap(), 0);
+        assert_eq!(read_sessions(&startup.paths.logs_dir, 5).unwrap().len(), 1);
+
+        mode(&logs, 0o000);
+        let err = run(&startup, 5, true);
+        mode(&logs, 0o700);
+        let err = err.unwrap_err().to_string();
+        for needed in [
+            logs.to_str().unwrap(),
+            config.to_str().unwrap(),
+            "[ops] group",
+        ] {
+            assert!(err.contains(needed), "{needed}: {err}");
+        }
+        assert!(!err.contains("that home's config.toml"), "{err}");
     }
 
     /// #529: v1 current, v2 minted and never staged, the source equal to v2.

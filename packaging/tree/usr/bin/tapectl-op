@@ -1,0 +1,244 @@
+#!/bin/sh
+# tapectl-op — run tapectl as the service user that owns the catalog and keys.
+# Part of the tapectl package. It carries no value of its host: the service
+# user, the program and the config are the package's fixed ones, and the two
+# tape-priority values are read from /etc/default/tapectl each time it runs.
+# `tapectl setup --system` writes that file; change the values there, never
+# here: a package upgrade replaces this file.
+#
+# A TAPE COMMAND (one that moves or reads the tape) runs at raised CPU and I/O
+# priority (issue #432, ADR-0012 2026-10-15 item 58, extended by item 196): the
+# drive wants an even feed, and a busy host starves it. A process cannot raise its own priority, so
+# the raise is made as root and the command then drops to the service user:
+#
+#   sudo nice -n N ionice ARGS runuser -u tapectl -- \
+#     env -u TAPECTL_HOME tapectl --config FILE ...
+#
+# runuser sets HOME, USER and LOGNAME to the service user's, as `sudo -u USER -H`
+# does. Every other command is the plain `sudo -u tapectl -H tapectl --config
+# FILE ...`, and so is a tape command when the raise is switched off (an empty
+# TAPECTL_TAPE_NICE) or cannot be had (see below).
+#
+# Every command is given --config /etc/tapectl/config.toml, so which archive it
+# works on never depends on the service user's $HOME or on a stray ~/.tapectl
+# there: the file's [paths] table says where the catalog and the logs are.
+# Only a command that names an archive itself (--home or --config) is not: it
+# works on that one, and the host's config beside it would name this host's.
+# TAPECTL_HOME outranks --config, so the caller's is dropped here, before a sudo
+# rule that keeps it (env_keep) could hand it on. The raised form drops it once
+# more beside the program. The plain form does not: sudo's command there must be
+# the program itself, or the sudoers rule setup offers, which names that one
+# program, would no longer match and every command would ask for a password.
+unset TAPECTL_HOME
+SVC_USER=tapectl
+TAPECTL=/usr/bin/tapectl
+CONFIG=/etc/tapectl/config.toml
+# The host's values. TAPECTL_OP_DEFAULTS is a TEST SEAM (tests/packaging_wrapper.rs
+# names another file with it): nothing on a host sets it. It can choose the two
+# priority values and nothing else, and they are checked below like any others.
+DEFAULTS=${TAPECTL_OP_DEFAULTS:-/etc/default/tapectl}
+
+# This script expands no pattern, and splits one value into words on purpose.
+set -f
+
+# Is this a tape command? Decided by the first two words that are not options.
+# Global options may stand anywhere before them: --config and --home take a
+# value (skipped with it); every other option word starts with '-' and is
+# skipped on its own. The label of a volume can only be a THIRD word
+# (`volume info write` is volume + info), and the scan stops at the second, so
+# a label equal to a tape subcommand's name cannot misfire. If the CLI ever
+# grows another global option that takes a value, add it beside --config; the
+# failure of forgetting is safe (the command runs at normal priority).
+tape=0 skip=0 n=0 first='' second=''
+for a in "$@"; do
+  if [ "$skip" = 1 ]; then skip=0; continue; fi
+  case "$a" in
+    --config | --home) skip=1 ;;
+    -*) ;;
+    *)
+      n=$((n + 1))
+      if [ "$n" = 1 ]; then first=$a; else second=$a; break; fi
+      ;;
+  esac
+done
+case "$first" in
+  volume)
+    case "$second" in
+      write | resume | verify | read-slices | compact-read | init | identify) tape=1 ;;
+    esac
+    ;;
+  restore)
+    case "$second" in
+      unit | file | volume | raw-volume) tape=1 ;;
+    esac
+    ;;
+  cartridge) [ "$second" = erase ] && tape=1 ;;
+  collection) [ "$second" = run ] && tape=1 ;;
+  catalog) [ "$second" = rebuild ] && tape=1 ;;
+  drive)
+    case "$second" in
+      poll | eject) tape=1 ;;
+    esac
+    ;;
+esac
+
+# Does the operator name an archive? A global option may stand anywhere, so
+# every word is read, up to a `--`.
+named=0
+for a in "$@"; do
+  case "$a" in
+    --) break ;;
+    --home | --home=* | --config | --config=*) named=1; break ;;
+  esac
+done
+
+# The command the service user runs. Set only after the two scans above, which
+# read the operator's own words.
+if [ "$named" = 1 ]; then
+  set -- "$TAPECTL" "$@"
+else
+  set -- "$TAPECTL" --config "$CONFIG" "$@"
+fi
+
+# refuse WORDS...: a value in the host's file that cannot be used, with the
+# reason. It reaches no command line. The command still runs, at normal
+# priority and with a notice (below): the priority helps the drive's feed and is
+# never a reason to fail a write. refuse only notes the reason, so its caller
+# must return, or read no further, after it.
+why=''
+refuse() { why=$*; }
+
+# value_of NAME: the value of the last NAME=... line of the host's file, in
+# $value; status 1 when no line sets it. The file is READ, never sourced: a
+# line is taken as text, so nothing in it is ever run. As systemd reads an
+# EnvironmentFile=: blanks around the value are dropped, and so is one pair of
+# quotes around the whole of it.
+value_of() {
+  value='' found=1
+  while IFS= read -r line || [ -n "$line" ]; do
+    while :; do
+      case "$line" in
+        ' '* | '	'*) line=${line#?} ;;
+        *) break ;;
+      esac
+    done
+    case "$line" in
+      "$1="*) value=${line#"$1="} found=0 ;;
+    esac
+  done <"$DEFAULTS"
+  [ "$found" = 0 ] || return 1
+  cr=$(printf '\r')
+  while :; do
+    case "$value" in
+      ' '* | '	'*) value=${value#?} ;;
+      *' ' | *'	' | *"$cr") value=${value%?} ;;
+      *) break ;;
+    esac
+  done
+  case "$value" in
+    \"*\") value=${value#\"} value=${value%\"} ;;
+    \'*\') value=${value#\'} value=${value%\'} ;;
+  esac
+  return 0
+}
+
+# io_words WORD...: the words of TAPECTL_TAPE_IONICE, in the shapes ionice(1)
+# accepts: -c CLASS and -n LEVEL only. Sets IO_C and IO_N to the checked
+# '-cN' and '-nM' (IO_N empty for class 3), or refuses and leaves both empty.
+io_words() {
+  io_class='' io_prio=''
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -c)
+        [ $# -ge 2 ] || { refuse "TAPECTL_TAPE_IONICE: -c needs a class, in '$TAPE_IONICE'"; return; }
+        io_class=$2
+        shift 2
+        ;;
+      -c[0-9]) io_class=${1#-c}; shift ;;
+      -n)
+        [ $# -ge 2 ] || { refuse "TAPECTL_TAPE_IONICE: -n needs a level, in '$TAPE_IONICE'"; return; }
+        io_prio=$2
+        shift 2
+        ;;
+      -n[0-9]) io_prio=${1#-n}; shift ;;
+      *) refuse "TAPECTL_TAPE_IONICE takes only -c CLASS and -n LEVEL (e.g. '-c2 -n0'), got '$1' in '$TAPE_IONICE'"; return ;;
+    esac
+  done
+  case "$io_class" in
+    1 | 2 | 3) ;;
+    *) refuse "TAPECTL_TAPE_IONICE needs -c 1 (realtime), 2 (best-effort) or 3 (idle), got '${io_class:-none}' in '$TAPE_IONICE'"; return ;;
+  esac
+  case "$io_prio" in
+    '') [ "$io_class" = 3 ] || { refuse "TAPECTL_TAPE_IONICE class $io_class needs -n LEVEL (0-7), in '$TAPE_IONICE'"; return; } ;;
+    [0-7]) [ "$io_class" != 3 ] || { refuse "TAPECTL_TAPE_IONICE: class 3 (idle) takes no -n level, in '$TAPE_IONICE'"; return; } ;;
+    *) refuse "TAPECTL_TAPE_IONICE -n must be 0-7, got '$io_prio' in '$TAPE_IONICE'"; return ;;
+  esac
+  IO_C="-c$io_class"
+  IO_N=${io_prio:+-n$io_prio}
+}
+
+# The two priority values, read only for a tape command: no other command uses
+# them, so no other command is held up by them. A host without the file has
+# the defaults; in a file, a line that is not there leaves its default, and an
+# empty TAPECTL_TAPE_NICE means "never raise". The rules are the ones the two
+# values were always held to (issue #432; scripts/lib/install-values.sh until
+# 2.6.0): nice an integer from -20 to 19; ionice read only when nice raises.
+TAPE_NICE='' TAPE_IONICE='' IO_C='' IO_N=''
+if [ "$tape" = 1 ]; then
+  TAPE_NICE=-10
+  TAPE_IONICE='-c2 -n0'
+  if [ -e "$DEFAULTS" ]; then
+    if [ -f "$DEFAULTS" ] && [ -r "$DEFAULTS" ]; then
+      if value_of TAPECTL_TAPE_NICE; then TAPE_NICE=$value; fi
+      if value_of TAPECTL_TAPE_IONICE; then TAPE_IONICE=$value; fi
+    else
+      refuse "is not a file $(id -un) can read (it is meant to be a plain file, root's, mode 0644), so the tape priority this host chose is not known"
+    fi
+  fi
+  case "$TAPE_NICE" in
+    '' | [0-9] | 1[0-9] | -[0-9] | -1[0-9] | -20) ;;
+    *) refuse "TAPECTL_TAPE_NICE must be an integer from -20 to 19, or empty to turn the raise off; got '$TAPE_NICE'" ;;
+  esac
+  if [ -z "$why" ] && [ -n "$TAPE_NICE" ] && [ -n "$TAPE_IONICE" ]; then
+    # Split into words here and nowhere else (set -f above: never globbed).
+    # shellcheck disable=SC2086
+    io_words $TAPE_IONICE
+  fi
+  if [ -n "$why" ]; then
+    TAPE_NICE='' # not raised: neither value is used, and no password is asked
+    echo "tapectl-op: this tape command runs at NORMAL priority: $DEFAULTS: $why. Correct the file (tapectl setup --system writes it)" >&2
+  fi
+fi
+
+if [ "$tape" = 1 ] && [ -n "$TAPE_NICE" ]; then
+  # The raise needs ROOT's sudo, which is not the operator's usual one: the
+  # sudoers rule setup offers lets an operator run tapectl AS the service user
+  # without a password, and root-level sudo still asks. So: use it when it
+  # needs no password (or its timestamp is fresh), ask for the password when
+  # there is a terminal to ask on, and otherwise run at normal priority rather
+  # than fail over a nicety, saying so.
+  # The probe is the whole chain on `true`: nice, ionice, runuser and the drop
+  # to the service user, so a runuser that sudo's PATH cannot find (or a nice
+  # value root may not set) falls back here instead of failing the command.
+  raised() {
+    if [ -n "$IO_C" ]; then
+      sudo -n nice -n "$TAPE_NICE" ionice "$IO_C" ${IO_N:+"$IO_N"} runuser -u "$SVC_USER" -- true
+    else
+      sudo -n nice -n "$TAPE_NICE" runuser -u "$SVC_USER" -- true
+    fi
+  }
+  ready=0
+  if raised >/dev/null 2>&1; then
+    ready=1
+  elif ( : </dev/tty ) 2>/dev/null && sudo -v && raised >/dev/null 2>&1; then
+    ready=1
+  fi
+  if [ "$ready" = 1 ]; then
+    if [ -n "$IO_C" ]; then
+      exec sudo nice -n "$TAPE_NICE" ionice "$IO_C" ${IO_N:+"$IO_N"} runuser -u "$SVC_USER" -- env -u TAPECTL_HOME "$@"
+    fi
+    exec sudo nice -n "$TAPE_NICE" runuser -u "$SVC_USER" -- env -u TAPECTL_HOME "$@"
+  fi
+  echo "tapectl-op: this tape command runs at NORMAL priority: raising it (sudo nice ionice runuser) did not work here without a password: root's sudo may ask for one, or runuser is not on sudo's PATH (docs/install.md, 'The wrapper')" >&2
+fi
+exec sudo -u "$SVC_USER" -H "$@"

@@ -19,8 +19,8 @@ of every command is in the [command reference](cli/README.md). The index of all
 documentation is [docs/README.md](README.md).
 
 > [!NOTE]
-> Commands are written `tapectl …`. An install made with
-> `scripts/first-run.sh` runs tapectl as a dedicated service user, `tapectl`,
+> Commands are written `tapectl …`. An install made from the package with
+> `tapectl setup --system` runs tapectl as a dedicated service user, `tapectl`,
 > so on such a machine type the same command as `tapectl-op …` (the installed
 > wrapper) or `sudo -u tapectl -H tapectl …`. With one drive configured, tapectl
 > finds it, so the examples leave `--device` out ([when it is
@@ -67,42 +67,42 @@ documentation is [docs/README.md](README.md).
 > [!IMPORTANT]
 > One drive on your own account: run `tapectl setup` from the
 > [Quick start](quick-start.md). A host run by a service user, like home2:
-> install with `scripts/first-run.sh`. It does everything in this section
-> interactively, in order, explains each step, detects what is already done,
-> and rehearses on a test cartridge before your first real write.
+> install the package and run `tapectl setup --system`. It does everything in
+> this section interactively, in order, explains each step, detects what is
+> already done, and rehearses on a test cartridge before your first real write.
 > [install.md](install.md) is its runbook: what each step creates on the host,
-> how to resume, re-run, move to a new host and uninstall. The text below
+> how to run it again, move to a new host and uninstall. The text below
 > summarises what the result looks like, for reference.
 
 ### The service user
 
 A production install runs tapectl as a dedicated nologin account, `tapectl`,
 not as your login. The reason is what the tapectl home holds — the operator
-private key, every tenant private key, the catalog — and the fact that tapectl
-finds that home purely from `$HOME`: under its own account those files share a
-home with nothing else, and the systemd timers get the fixed `User=` and
-`HOME=` they need. Tenants are key domains, not Unix accounts; one service
+private key, every tenant private key, the catalog: under its own account
+those files share a folder with nothing else, closed to every other account,
+and the systemd timers get the fixed `User=` they need. Tenants are key domains, not Unix accounts; one service
 user reads every tenant's data and encrypts each to its own key.
 
-`first-run.sh` creates the account (home `/var/lib/tapectl`, so the tapectl
-home is `/var/lib/tapectl/.tapectl`), adds it to the group that owns the drive
-nodes, gives it the staging directory, and installs the wrapper
-`/usr/local/bin/tapectl-op`, which is
-`sudo -u tapectl -H /usr/local/bin/tapectl "$@"` — except that a tape command
+The package creates the account (home `/var/lib/tapectl`, which is also the
+state folder: the catalog and the keys) and installs the wrapper
+`/usr/bin/tapectl-op`; the setup adds the account to the group that owns the
+drive nodes and gives it the staging directory. The wrapper is
+`sudo -u tapectl -H /usr/bin/tapectl --config /etc/tapectl/config.toml "$@"` —
+except that a tape command
 (`volume write`, `resume`, `verify`, `cartridge erase`, `collection run`, …)
 runs at raised CPU and I/O priority, raised as root and then dropped to the
 service user ([install.md §7](install.md#7-the-timers-and-the-operator-wrapper)).
-The installer also gives both `tapectl` and `tapectl-op` bash completion, so a
+The package also gives both `tapectl` and `tapectl-op` bash completion, so a
 command typed through the wrapper completes as one typed as yourself.
 A restore destination
 must be writable by `tapectl`; restore itself needs no root (tar extracts as the
 account that runs it), and restored files are owned by the service user.
-`first-run.sh --no-service-user` keeps a run-as-yourself layout for a
-single-user machine.
+A single-user machine needs no service user: `tapectl setup`, without
+`--system`, keeps a run-as-yourself layout ([Quick start](quick-start.md)).
 
 The service user needs **read** on every tree it archives and **write** on
-each unit's top directory (for the `.tapectl-unit.toml` dotfile). The installer
-grants this for the trees you name then. For a tree you add later,
+each unit's top directory (for the `.tapectl-unit.toml` dotfile). The setup
+grants this, after one yes, for the collections you name then. For a tree you add later,
 `tapectl-op collection add` checks it as the service user and, when it cannot
 read or write what it must, prints the POSIX ACL lines (package `acl`) that
 grant it and adds nothing, since it cannot grant them itself
@@ -118,7 +118,8 @@ sudo setfacl -m u:tapectl:x /data /data/alice           # traverse each ancestor
 
 ### Initialize tapectl
 
-`first-run.sh` step 7 runs this for you; by hand it is:
+`tapectl setup --system` runs this for you at its step 5, as the service user;
+by hand it is:
 
 ```bash
 tapectl init --operator mike
@@ -198,10 +199,10 @@ and the way forward is a fresh start ([release notes](releases/2.2.0.md)).
 
 ### Configure
 
-The config file is `config.toml` in the home (`~/.tapectl/config.toml`, or
-the service user's home on a production install; `config check` and `status`
-name the home in use). Register the drive with `drive add` rather than by
-editing the file — `first-run.sh` step 8 does this. `drive add` reads the
+The config file is `config.toml` in the home (`~/.tapectl/config.toml`), or
+`/etc/tapectl/config.toml` on a host with a service user; `config check` and
+`status` name the one in use. Register the drive with `drive add` rather than by
+editing the file — the setup's step 4 does this. `drive add` reads the
 drive's generation from its model, so it needs only the device:
 
 ```bash
@@ -315,7 +316,7 @@ as the by-id path, when:
   [install.md](install.md)), and those pages name the drive every time. A write never runs without a backend.
 - **you run something other than tapectl.** `mt`, `dd`, `fuser` and the
   `sg_*` tools always need their device, and so do the scripts in `scripts/` and
-  the test harnesses (`first-run.sh --device`, `lifecycle-suite.sh --device`),
+  the test harnesses (`lifecycle-suite.sh --device`),
   which take their own flag.
 
 ### Working on a different archive
@@ -331,7 +332,7 @@ TAPECTL_HOME=/mnt/usb/archive tapectl audit
 
 `tapectl status` and `tapectl config check` print the home in use on a `home:`
 line, with the rule that chose it (`named by --home`, `named by TAPECTL_HOME`,
-`this account's ~/.tapectl`, the home pointer `/etc/tapectl/home`, …), so a
+`this account's ~/.tapectl`, `named by the system config /etc/tapectl/config.toml`, …), so a
 command about to work on the wrong archive shows it.
 
 `--config` points at a config *file*. On its own it **also** relocates the
@@ -370,8 +371,9 @@ next:
 From the top:
 
 - **The home**, and why it is the one: `named by --home`, `named by
-  TAPECTL_HOME`, `named by the home pointer /etc/tapectl/home`, `this account's
-  ~/.tapectl`, or the default. Every command works on the home this line
+  TAPECTL_HOME`, `this account's ~/.tapectl`, `named by the system config
+  /etc/tapectl/config.toml`, or the default (through `tapectl-op`: `placed by [paths] in
+  /etc/tapectl/config.toml`). Every command works on the home this line
   names; `config check` names it the same way.
 - **What is running and how the last sessions ended**, from the session logs:
   the live session's phase, progress, rate and ETA, and each recent session's
@@ -897,22 +899,24 @@ tapectl status --last 20 --json
 tapectl-op status                    # the whole overview, as the service user
 ```
 
-The home comes from the pointer `/etc/tapectl/home` (written by first-run step 7 and
-`install-systemd.sh`) when the account has no `~/.tapectl` of its own, and
-`--home` or `TAPECTL_HOME` override it. Root never reads the pointer: on a host
-that has one, a command run as root is refused unless `--home` or `TAPECTL_HOME`
-names the home, since it would otherwise open `/root/.tapectl`, an archive
+The archive comes from the system config `/etc/tapectl/config.toml` when the
+account has no `~/.tapectl` of its own (on a host that a release before 2.6.0
+installed, from the pointer `/etc/tapectl/home`), and `--home` or
+`TAPECTL_HOME` override it
+([Configuration](configuration.md#which-archive-a-command-works-on)). Root
+never reads either: on a host that has one, a command run as root is refused
+unless `--home` or `TAPECTL_HOME` names the home, since it would otherwise open `/root/.tapectl`, an archive
 nobody chose; run it as `tapectl-op <command>`. (`host check`, `--version`,
 `--help` and `completions` run as root regardless.)
 
 ```text
-home: /srv/archive_meta/tapectl/home (named by the home pointer /etc/tapectl/home)
-session logs: /srv/archive_meta/tapectl/home/logs
+home: /var/lib/tapectl (named by the system config /etc/tapectl/config.toml)
+session logs: /var/log/tapectl
 running: volume write L6-0002 (pid 81234), started 2026-10-06 03:12 UTC
   phase:    write
   progress: write 512.0 GiB of 1.20 TiB (41.7%), 145.2 MiB/s, ETA 1h 21m, elapsed 1h 00m — file 19 of 43 (at 2026-10-06 04:12 UTC)
   last log line at 2026-10-06 04:12 UTC
-  log:      /srv/archive_meta/tapectl/home/logs/20261006T031240Z-volume-write-L6-0002-81234.log
+  log:      /var/log/tapectl/20261006T031240Z-volume-write-L6-0002-81234.log
 recent:
   2026-10-05 19:02 UTC  stage create keepsake/1998-wedding  — ok
       check            2.1 s
@@ -949,11 +953,11 @@ group can read the logs and open nothing else: every other entry of the home
 Until the service user is a member, the home and `logs/` stay 0700 rather
 than open to whatever group they already have. `config check` (as the service user) says whether
 the group, the memberships and the modes are as they should be;
-[configuration.md](configuration.md#ops) has the details. `scripts/first-run.sh`
-does all of it in step 7 when the host profile sets `OPS_GROUP` — on an existing
-install, `scripts/first-run.sh --profile <profile> --from 7 --to 7`, once the
-installed tapectl is 1.1.0 or later (`tapectl --version`): an older one refuses
-`[ops]` as an unknown key, and step 7 would leave it in `config.toml`.
+[configuration.md](configuration.md#ops) has the details. On a host set up
+with `tapectl setup --system` all of it is done: the package makes the group
+`tapectl-ops`, step 1 adds your login to it, and step 3 writes `[ops] group`.
+There the logs are in their own folder, `/var/log/tapectl`, and the state
+folder stays 0700.
 
 ### Register units
 
@@ -1056,10 +1060,11 @@ service user, under `tapectl-op`), that it can read the whole tree and write a
 prints the lines that grant it, to run as root:
 
 ```text
-error: user tapectl cannot read everything and write each unit folder's .tapectl-unit.toml under /media/movies, and tapectl cannot grant that itself. Grant it as root (POSIX ACLs: owners and modes stay as they are):
-  sudo setfacl -R -m u:tapectl:rX /media/movies
+error: user tapectl cannot read everything and write each unit folder's .tapectl-unit.toml under /media/movies, and tapectl cannot grant that itself. Grant it as root, in this order (POSIX ACL entries: no owner or group is changed, and a mode only in its group bits, which then show the entries' mask; an entry of someone else that a mode held back takes effect again):
+  sudo find /media/movies -mindepth 1 -maxdepth 1 -exec setfacl -R -P -m u:tapectl:rX {} +
   sudo setfacl -R -d -m u:tapectl:rX /media/movies
   sudo find /media/movies -mindepth 1 -maxdepth 1 -type d -exec setfacl -m u:tapectl:rwX {} +
+  sudo setfacl -m u:tapectl:rX /media/movies
 then run `tapectl collection add` again. For a source tapectl must not write, add it with --no-dotfiles instead: each unit is then known by its path. What failed:
   cannot read /media/movies/Alien.1979
   cannot write /media/movies/Heat.1995
@@ -1231,7 +1236,7 @@ command's log records each unit's start and end and names its log, and
 Every name is checked before anything is staged. If one unit fails, no further
 unit is started; the ones already running finish and stay staged, and the error
 names what was staged, what failed and what was not started. `collection run
---jobs N` and first-run's staging step stage the same way. A unit is never
+--jobs N` stages the same way. A unit is never
 staged twice at once: a second `stage create` of a unit that is being staged
 right now is refused.
 
@@ -1474,12 +1479,12 @@ So, before a write or a verify, make the host quiet:
   skips rather than read the drive under it. The lock does not stop a second
   tapectl command: the kernel's `st` driver refuses a second open on its own
   ("Device or resource busy"), and a command that finds the lock held waits a
-  minute and then proceeds without it. The repository's scripts
-  (`first-run.sh` step 13 and the test harnesses) also take
+  minute and then proceeds without it. The repository's test harnesses, and
+  through them `tapectl rehearse`, also take
   `/run/tapectl/tape.lock` and refuse a second user, but a command you type by
-  hand does not check that one. `/run/tapectl` is the operator's own directory
-  (mode 0700), made at every boot by `/etc/tmpfiles.d/tapectl.conf`, which
-  `first-run.sh` step 6 installs.
+  hand does not check that one. On an installed host `/run/tapectl` is the
+  service user's own directory (mode 0700), made at every boot by the
+  package's `/usr/lib/tmpfiles.d/tapectl.conf`.
 - Memory matters too: a process killed for memory pressure mid-write costs the
   cartridge its session (a clean abort to an unsealed tape, but the time is
   gone). Keep a few GB free. tapectl itself holds up to 256 MiB of tape blocks
@@ -1537,15 +1542,12 @@ contender_units = ["nightly-ci.timer", "photo-sync.timer"]
 
 and pause them for the write with `sudo systemctl stop <unit>…` (`start` them
 again afterwards). `tapectl host check --systemd-unit <unit>` checks a unit once
-without editing the config; `first-run.sh` step 13 does exactly that for the
-host profile's `CONTENDER_UNITS` before its WRITE confirmation.
+without editing the config.
 
 The tape commands also run at a higher priority than the work they compete with
 (#432): to `nice -10` and best-effort I/O level 0. The wrapper `tapectl-op`
 raises a tape command as root and then drops to the service user;
-`first-run.sh` step 13 raises its own shell once (`sudo renice`), and the
-commands it starts inherit that; `tapectl-drive-poll.service` sets the same
-with `Nice=` and `IOSchedulingClass=`. Neither replaces the quiet, and each
+`tapectl-drive-poll.service` runs at the same priority. Neither replaces the quiet, and each
 reaches less than its name suggests:
 - **nice** ranks the tape command only among processes in its own cgroup. The
   kernel shares a CPU between cgroups by group weight, so a guest's vCPUs or a
@@ -1557,8 +1559,8 @@ reaches less than its name suggests:
 On home2 as configured (measured 2026-10-20, #488), neither reaches what
 competes with a write: `vm-desk1`'s vCPU threads run in libvirtd's cgroup, and
 the staging disks use mq-deadline on a 4.19 kernel. The lever that does work
-there is CPU affinity (pinning), a host decision that
-`contrib/hosts/home2-prep.sh` §9 describes and never applies. To see what a
+there is CPU affinity (pinning), a host decision that no part of tapectl
+applies. To see what a
 running write got, find its process (`pgrep -x tapectl`) and read
 `ps -o pid,ni -p <pid>` and `ionice -p <pid>`.
 
@@ -3041,28 +3043,24 @@ copy.
 ### Scheduling the advisory half
 
 The weekly glance is the one part of the cadence a machine can do for you,
-because it is read-only and needs no tape in the drive. A `first-run.sh`
-install already has it: step 14 runs `scripts/install-systemd.sh`, which
-installs three timers from `contrib/systemd/` — a weekly audit, a daily
-catalog backup and a [daily drive poll](#the-daily-drive-poll) — plus the
-`tapectl-op` wrapper, bash completion for both `tapectl` and `tapectl-op`
+because it is read-only and needs no tape in the drive. A host installed from
+the package already has it: the package carries three timers — a weekly audit,
+a daily catalog backup and a [daily drive poll](#the-daily-drive-poll) — plus
+the `tapectl-op` wrapper, bash completion for both `tapectl` and `tapectl-op`
 (`tapectl-op` completes as `tapectl` does), and the man pages (`man tapectl`,
-`man tapectl-volume-write`, …; `tapectl-op` has none of its own). The
-completion is rendered by the installed binary (`tapectl completions bash`), so
-re-running the script after an upgrade brings it up to date. To install or
-re-render them on their own:
+`man tapectl-volume-write`, …; `tapectl-op` has none of its own).
+`tapectl setup --system` enables the timers at its step 10, and an upgrade of
+the package brings all of them up to date.
 
-```bash
-scripts/install-systemd.sh --dry-run                        # print the plan, change nothing
-scripts/install-systemd.sh --backup-dir /mnt/backup/tapectl # install (or re-render) for this host
-```
-
-Re-run the script rather than editing the installed units by hand, and put a
-setting of your own (a healthcheck URL, a keep count) in a drop-in, which a
-re-run leaves alone;
-[install.md §7](install.md#7-the-timers-and-the-operator-wrapper) lists its
-options (`--user`, `--home` for a run-as-yourself install, and so on), the
-schedules, and the backup retention. To check them:
+The units are the package's: never edit them. The backup folder, the keep count
+and the tape commands' priority are values of `/etc/default/tapectl`, changed
+by running the setup again with the flag (`tapectl setup --system --backup-dir
+DIR`, `--backup-keep N`). Put a setting of your own (a healthcheck URL, another
+time) in a drop-in, which neither an upgrade nor the setup touches;
+[install.md §7](install.md#7-the-timers-and-the-operator-wrapper) has the
+schedules, the drop-ins and the backup retention. A single-user home gets its
+own two timers from `tapectl setup` ([Quick start](quick-start.md)). To check
+them:
 
 ```bash
 systemctl list-timers --all 'tapectl-*'
@@ -3295,7 +3293,7 @@ tapectl home: the lock is `<home>/locks/drive-<node>.lock`, so a command run
 against another home (a throwaway rehearsal home, `--home` elsewhere) holds a
 different lock, and the poll does not see it. Stop the poll's timer for such
 runs (`sudo systemctl stop tapectl-drive-poll.timer`, and `start` it after).
-`first-run.sh`'s step-12 rehearsal does this itself (ADR-0012 item 190). Nor does it
+`tapectl rehearse` does this itself (ADR-0012 item 190). Nor does it
 read a page the catalog cannot record: it takes the catalog's write lock and
 records its contact before the first page, and reads nothing when it cannot (75
 for a catalog another command is writing, 2 for one that refuses writes); a
@@ -3353,7 +3351,7 @@ first sign of trouble should not wait a week. The service runs as the service
 user with `DevicePolicy=closed` and `DeviceAllow=char-sg rw` — every
 `/dev/sg*`, whatever its number after a reboot, and no `/dev/nst*` — and it
 needs that user in the group that owns the sg node (usually `tape`;
-`first-run.sh` step 6 adds it). The audit's service keeps
+the setup's step 4 adds it). The audit's service keeps
 `PrivateDevices=true`.
 
 ### Monthly — verify a rotating slice of the library
@@ -4181,7 +4179,7 @@ change between tapes and nothing to remember. If you load media the drive
 cannot write, `volume init` refuses before touching the tape, and no `--force`
 overrides it.
 
-`first-run.sh` fills `generation` in from the drive's own INQUIRY product
+`drive add` fills `generation` in from the drive's own INQUIRY product
 identification — never from whatever cartridge happens to be loaded, which is a
 fact about that tape and not about the drive. If it is ever wrong (you moved
 the config to a different drive, or declared it by hand), the refusal above
@@ -4264,7 +4262,8 @@ for it with the extension replaced by `.keys`
 directory as secret wherever it ends up. (Before 1.9.0 the file was named by
 `--to`; that spelling is refused, naming `db backup PATH`.)
 
-A `first-run.sh` install already backs the catalog up daily to a second disk
+A host set up with `tapectl setup --system` already backs the catalog up
+daily, to the backup folder you named there, which belongs on a second disk
 ([install.md §7](install.md#7-the-timers-and-the-operator-wrapper)). Run the
 backup service by hand at the end of every write session too
 (`sudo systemctl start tapectl-backup.service`). A backup taken mid-session,
@@ -4515,8 +4514,9 @@ There are two sources — the heir kit's catalog bundle, and the tapes themselve
 rebuilding tapes would silently discard everything you just rebuilt.
 
 Run these six steps in sequence on the rebuilt machine. (On a fresh
-production host, `scripts/first-run.sh` step 7 asks for the original escrow
-public key and does step 1 for you.)
+production host, `tapectl setup --system --escrow-public-key escrow.pub
+--through host-values` does step 1 for you and stops before it would make
+tenants and locations: [install.md §8b](install.md#8b-from-the-heir-kit).)
 
 **1. Register the original escrow identity.** Make the key file first: the
 escrow *secret* (`AGE-SECRET-KEY-PQ-1…`, 77 characters, CAPITALS) typed alone on
@@ -4913,9 +4913,9 @@ last-mount timestamp) while `data.0`/`indx.0`/`meta.0` stay byte-identical —
 expected, not corruption, when comparing tape trees before and after a mount.
 
 > [!NOTE]
-> **For the maintainers' machines.** The development VM's mhvtl setup, its
-> `first-run.sh` rehearsal profile and the production host's profile and
-> preparation script are in [`contrib/hosts/`](../contrib/hosts/)
-> (`vm-desk1-mhvtl.profile`, `home2.profile`, `home2-prep.sh`). Running the
+> **For the maintainers' machines.** The answers files of the development VM's
+> mhvtl rehearsal and of the production host are in
+> [`contrib/hosts/`](../contrib/hosts/) (`vm-desk1-mhvtl.toml`, `home2.toml`),
+> and the package carries both as examples. Running the
 > gated test suites against mhvtl is described in the repository's
 > `CLAUDE.md` ("Testing").

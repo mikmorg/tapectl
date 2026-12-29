@@ -1,0 +1,77 @@
+[Unit]
+Description=tapectl daily drive health poll (read-only, SCSI generic node only)
+Documentation=file:/usr/share/doc/tapectl/operator-guide.md
+# Ordering only — this unit is harmless if the network never comes up.
+After=network-online.target
+# A package upgrade writes this file and `tapectl setup --system` removes it
+# when the upgrade is finished: until then nothing scheduled opens the catalog
+# with the new program. A skipped run is not a failed one.
+ConditionPathExists=!/etc/tapectl/upgrade-pending
+
+[Service]
+Type=oneshot
+
+# The same account, home and config as tapectl-audit.service: the wrapper
+# gives every tapectl call --config /etc/tapectl/config.toml, and that file's
+# [paths] table says where the catalog and the logs are.
+User=tapectl
+Environment=HOME=/var/lib/tapectl
+Environment=TAPECTL_BIN=/usr/bin/tapectl
+
+# Host values, written by `tapectl setup --system`. A host that has none yet
+# runs on the defaults, so a missing file is not an error (the leading -).
+EnvironmentFile=-/etc/default/tapectl
+# TAPECTL_HOME outranks --config, so one that got in by any way (a line added
+# to that file, a drop-in) would send the run to another archive: it is taken
+# out last, after everything above.
+UnsetEnvironment=TAPECTL_HOME
+
+# Optional healthchecks.io-style endpoint for THIS check — a second check,
+# with its own UUID, separate from the audit's: a raised TapeAlert is a
+# hardware fact, not a policy finding, and must be able to go red on its own.
+# Set it in a drop-in (sudo systemctl edit tapectl-drive-poll.service), not
+# here: this file is the package's, an upgrade replaces it, and a drop-in is
+# left alone (ADR-0012 item 191).
+#Environment=TAPECTL_DRIVE_HEALTHCHECK_URL=https://hc-ping.com/YOUR-OTHER-UUID
+
+ExecStart=/usr/lib/tapectl/tapectl-scheduled-drive-poll.sh
+
+# Tape commands run at raised CPU and I/O priority (issue #432, ADR-0012
+# 2026-10-15 item 58): the drive wants an even feed. systemd applies these as
+# root before it drops to User=, so no grant is needed. They are the defaults
+# of TAPECTL_TAPE_NICE and TAPECTL_TAPE_IONICE, which tapectl-op reads from
+# the host's values; systemd cannot read a unit setting from that file, so a
+# host with other values gives this unit its own in a drop-in (Nice=0 and
+# IOSchedulingClass=best-effort with IOSchedulingPriority=4 put it back at
+# normal priority). This is the only unit that runs a tape command: the audit
+# and backup units stay at normal priority.
+Nice=-10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=0
+
+# 75: a tapectl command holds the drive (or the catalog), so the poll read
+# nothing. Not a failure — the next run tries again.
+SuccessExitStatus=75
+
+# ADR-0012, 2026-10-07 item 29: the poll may open the SCSI generic node and
+# NOTHING ELSE. `DevicePolicy=closed` admits only the pseudo-devices
+# (/dev/null, /dev/zero, /dev/urandom, ...); `DeviceAllow=` adds every SCSI
+# generic node — the `sg` group in /proc/devices, i.e. /dev/sg* whatever its
+# number after a reboot — read and write: sg_logs and sg_read_attr open the
+# node read-write to send their commands, which is why `rw` and not `r`. The
+# st driver's nodes (/dev/nst*, /dev/st*) are the `st` group and stay closed,
+# so this unit cannot move a tape even by mistake. Do NOT set
+# PrivateDevices=true here (it hides /dev/sg* too), and never relax
+# tapectl-audit.service's, which reads no device at all.
+#
+# ReadWritePaths= names the default places: the state folder (the poll's
+# reading is journalled in the catalog), the session logs, and the config's
+# folder. A leading - means a folder that is not there is passed over: a host
+# that keeps its state or logs elsewhere has them named in the drop-in
+# `tapectl setup --system` writes, tapectl-drive-poll.service.d/10-paths.conf,
+# which adds to this list.
+DevicePolicy=closed
+DeviceAllow=char-sg rw
+ProtectSystem=strict
+ReadWritePaths=-/var/lib/tapectl -/var/log/tapectl /etc/tapectl
+NoNewPrivileges=true

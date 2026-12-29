@@ -6,9 +6,11 @@
 
 Set up tapectl for one drive on your own account, step by step
 
-For one person with one tape drive on their own Linux account (a host with a service user is set up by scripts/first-run.sh instead). Each step says what it is about to do, then what it did: the home (~/.tapectl unless --home names another; a config.toml already there is kept, never replaced); a staging directory; the drive, found under /dev/tape/by-id/ with its generation read from its model (the tape is never opened); the operator's keys and a new escrow identity, whose secret is printed once on stderr, as `init` prints it, to copy onto paper, and stored nowhere (under --yes, only with --mint-escrow; --escrow-public-key adopts one you hold instead); two locations; a first collection, its units registered on yes; a daily catalog-backup and a weekly audit timer as systemd user units (files only); `config check`. Then what needs root, as one block for you to run (setup never runs sudo), and the commands for the first two copies.
+For one person with one tape drive on their own Linux account; with --system, for a host with a service user, below. Each step says what it is about to do, then what it did: the home (~/.tapectl unless --home names another; a config.toml already there is kept, never replaced); a staging directory; the drive, found under /dev/tape/by-id/ with its generation read from its model (the tape is never opened); the operator's keys and a new escrow identity, whose secret is printed once on stderr, as `init` prints it, to copy onto paper, and stored nowhere (under --yes, only with --mint-escrow; --escrow-public-key adopts one you hold instead); two locations; a first collection, its units registered on yes; a daily catalog-backup and a weekly audit timer as systemd user units (files only); `config check`. Then what needs root, as one block for you to run (setup never runs sudo), and the commands for the first two copies.
 
 A step already done is skipped, so a run that stopped is finished by running setup again, and a run on a finished home changes nothing. Each question has its flag; --yes takes every default and refuses a question that has none, naming its flag; --dry-run says what each step would do and changes nothing. Without a terminal, setup needs --yes or --dry-run.
+
+--system sets up this host's one system archive instead, on a host the tapectl package is installed on: its config is /etc/tapectl/config.toml, the service user `tapectl` owns it, and the members of the group `tapectl-ops` use it through `tapectl-op`. Run it as yourself, never as root: it shows each command root has to run, asks, and runs it with sudo. --answers FILE answers the questions from a file, and a flag given beside it wins.
 
 ```text
 tapectl setup [OPTIONS]
@@ -16,9 +18,12 @@ tapectl setup [OPTIONS]
 
 **Options**
 
+- `--system` — Set up this host's one system archive, with a service user
+  
+    For a host the tapectl package is installed on. The flags that say "with --system" need it.
 - `--staging <DIR>` — Directory for staged slices: ideally a big disk that is not the source
   
-    Created when it does not exist (setup asks first). Default: the staging directory config.toml already names, `<home>/staging` in a new home.
+    Created when it does not exist (setup asks first). Default: the staging directory config.toml already names, `<home>/staging` in a new home. With --system: `<state>/staging`.
 - `--device <PATH>` — The tape drive's node, preferably its /dev/tape/by-id/…-nst link
   
     Default: the one drive under /dev/tape/by-id/; with several, setup asks which. A /dev/nstN is written as the by-id link that names it, when one does. Only the drive's identity is read (from the kernel's records); the tape is never opened.
@@ -31,7 +36,7 @@ tapectl setup [OPTIONS]
     An age1pq1… literal, or a path to a .pub file, as for `init --escrow-public-key`. Left out, setup asks whether to mint one; under --yes it mints one only with --mint-escrow, and refuses otherwise.
 - `--mint-escrow` — Mint a new escrow identity; under --yes, setup mints one only with this
   
-    The escrow identity is permanent: no command replaces it (ADR-0005), so an unattended run never mints one unasked (ADR-0012 item 320, as `first-run.sh --auto --mint-escrow`, item 188). Minted as `init` does: its secret is printed once on stderr (terminal or not), to copy onto paper, and stored nowhere. Interactively it answers the question.
+    The escrow identity is permanent: no command replaces it (ADR-0005), so an unattended run never mints one unasked (ADR-0012 items 188 and 320). Minted as `init` does: its secret is printed once on stderr (terminal or not), to copy onto paper, and stored nowhere. Interactively it answers the question.
 - `--location <NAME>` — A place cartridges are kept; give it twice (default: home, offsite)
 - `--collection-root <DIR>` — The folder whose subfolders are the units, e.g. /media/photos
   
@@ -42,6 +47,42 @@ tapectl setup [OPTIONS]
     Added when it does not exist.
 - `--backup-dir <DIR>` — Directory for the daily catalog backup, best on another disk
   
-    Default: ~/tapectl-backups (setup warns when it is on the home's disk).
-- `--no-timers` — Write no systemd user timers for the backup and the audit
+    Default: ~/tapectl-backups (setup warns when it is on the home's disk). With --system: /var/backups/tapectl.
+- `--no-timers` — Set up no timers for the scheduled jobs (backup, audit)
+  
+    No systemd user timers are written; with --system, the package's three timers (backup, audit, drive poll) are not turned on.
+- `--answers <FILE>` — Read the answers from this TOML file, or `none` for no file
+  
+    Each key is a flag's long name; a flag given beside it wins. The host records the file, and a later run must name one again, or `none`. A file cannot answer --mint-escrow, --no-escrow or --rehearse-serial.
+- `--operator-login <NAME>` — The login to put in the group tapectl-ops (default: yours)
+- `--state <DIR>` — Folder for the catalog and the keys (default: /var/lib/tapectl)
+  
+    The folder above it must be there: a missing one may be a filesystem that is not mounted.
+- `--logs <DIR>` — Folder for the session logs (default: /var/log/tapectl)
+- `--operator-sudo` — Let operators run tapectl as the service user without a password
+  
+    It installs /etc/sudoers.d/tapectl-ops: the members of tapectl-ops may run /usr/bin/tapectl as the service user, and nothing as root. So a verify after a days-long write does not wait at a password prompt.
+- `--no-operator-sudo` — Operators type their password for each tapectl-op command
+- `--adopt-keys-from <DIR>` — Adopt DIR/<name>.key for the operator and each tenant, minting none
+- `--tape-nice <N>` — Nice value of tape commands (default: -10; "" never raises them)
+- `--tape-ionice <ARGS>` — ionice arguments of tape commands (default: "-c2 -n0")
+- `--post-warning-bytes <SIZE>` — The drive's measured room past its early warning, e.g. 99008M
+  
+    As `drive add --post-warning-bytes` takes it. A value the drive has already is never replaced.
+- `--staging-jobs <N>` — How many units are staged at once ([staging] jobs)
+- `--verify-interval-days <N>` — Days after which a tape is due a verify
+- `--contender-process <NAME>` — A program that must not run beside a tape write; repeat for more
+- `--tar <PATH>` — The GNU tar tapectl writes with (default: tar on the PATH)
+- `--kit-out <DIR>` — Folder for the Heir Kit's files (default: /var/cache/tapectl/heir-kit)
+- `--rehearse-serial <SERIAL>` — Rehearse on the test cartridge with this serial, which is ERASED
+  
+    The medium serial of the cartridge in the drive. Under --yes the rehearsal runs only with this.
+- `--rehearse-work <DIR>` — The rehearsal's folder (default: /var/cache/tapectl/rehearsal)
+- `--backup-keep <N>` — How many daily catalog copies are kept (default: 14)
+- `--no-escrow` — Make the archive with no escrow key
+  
+    Nothing is staged or written until one is registered (`key import --escrow`, `key generate --escrow`).
+- `--through <STEP>` — Stop after this step, by name, and say what is next
+  
+    For a host being recovered: stop before the tenants and locations are made, and bring them back with `db import` or `catalog rebuild`.
 

@@ -29,6 +29,32 @@
 # SAME function whether this is `--dry-run` or a real run: in dry-run every
 # primitive prints "PLAN: <exact command>" and returns success instead of
 # acting, so the ordered trace IS the real execution order.
+#
+# It runs from its own folder, in a checkout or out of one: the package
+# installs that folder as /usr/lib/tapectl/rehearsal, for the rehearsal
+# (docs/design/v2.6-install-plan.md section 8, T4.1). With TAPECTL_BIN naming
+# the program, `--scenario first-year` needs these and nothing of a checkout.
+#
+# Files, laid out as here (packaging/build.sh copies exactly these;
+# tests/rehearsal_suite_standalone.rs copies what this list says):
+#   lifecycle-suite.sh
+#   mhvtl-device.sh
+#   lib/tape-lock.sh
+#
+# Tools, by Debian package:
+#   bash, coreutils, diffutils, findutils, grep, sed, an awk
+#   tar         1.35 or later, built with ACL support: the program's writer
+#   age         1.3 or later (the package's own, put first on PATH)
+#   mt-st       mt
+#   sg3-utils   sg_read_attr here; sg_raw, sg_inq, sg_logs, sg_modes and
+#               sg_wr_mode for the program
+#   lsscsi
+#   mtx         on a real drive too: mhvtl-device.sh refuses without it. It is
+#               in /usr/sbin, which must be on PATH
+#   python3     with its sqlite3 module (Debian's python3, not python3-minimal)
+#   util-linux  flock
+#   sudo        only when /run/tapectl, the tape lock's folder, is missing
+# cargo and shellcheck are for a run that builds the program (no TAPECTL_BIN).
 set -uo pipefail
 
 # ---------- defaults ----------
@@ -170,7 +196,8 @@ esac
 die() { echo "LIFECYCLE PRECONDITION FAILED: $*" >&2; exit 2; }
 # The tape lock and its directory (#603): TAPE_LOCK, tape_lock_mkdir, tape_lock_take.
 # shellcheck source=lib/tape-lock.sh
-. "$(dirname "${BASH_SOURCE[0]}")/lib/tape-lock.sh"
+. "$(dirname "${BASH_SOURCE[0]}")/lib/tape-lock.sh" \
+    || die "lib/tape-lock.sh is not beside this script: without it nothing would hold the tape lock"
 
 # ---------- mode setup: dry-run gets placeholders, real gets the real thing ----------
 # Both branches leave behind the SAME variable set (RUN, HOME_DIR, CFG, SRC,
@@ -195,7 +222,10 @@ if [ "$DRY_RUN" = 1 ]; then
     STAMP="dryrun"
 else
     # ---------- preconditions (loud — see mhvtl-verify-gate.sh's rationale) ----------
-    for bin in lsscsi mtx mt tar age sha256sum python3 cargo shellcheck; do
+    NEEDED=(lsscsi mtx mt tar age sha256sum python3)
+    # A host with the package has neither, and builds nothing (G26).
+    [ -n "${TAPECTL_BIN:-}" ] || NEEDED+=(cargo shellcheck)
+    for bin in "${NEEDED[@]}"; do
         command -v "$bin" >/dev/null || die "required binary missing: $bin"
     done
     [ -n "$TAPE_DEV" ] || die "--device (or TAPECTL_GATE_TAPE) is required; there is no default"

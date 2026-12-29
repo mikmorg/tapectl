@@ -1,0 +1,19 @@
+Package: tapectl
+Version: @VERSION@
+Architecture: amd64
+Maintainer: The tapectl project <tapectl@noreply.invalid>
+Installed-Size: @INSTALLED_SIZE@
+Depends: tar, mt-st, sg3-utils, acl, attr, gzip, xz-utils, zstd, lsscsi, sudo | sudo-rs, systemd, util-linux, passwd
+Recommends: mtx, python3
+Section: admin
+Priority: optional
+Homepage: https://github.com/mikmorg/tapectl
+Description: long-term archival storage on LTO tape
+ tapectl writes encrypted archives to LTO tape and keeps the catalog of what
+ is on each one. A tape it writes describes itself: with a key, tar, mt and age
+ it can be restored on a machine that has never seen tapectl.
+ .
+ This package holds the static program, the operator's wrapper tapectl-op,
+ three timers (audit, catalog backup, drive health), the rehearsal suite and
+ the pinned age the tapes are read with. It makes the service user and its
+ folders and starts nothing: "tapectl setup --system" sets the host up.

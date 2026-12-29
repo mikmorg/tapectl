@@ -4,15 +4,16 @@
 # it lives in (issue #603, ADR-0012 item 333).
 #
 # One tape user at a time, across processes (#9): the mhvtl gate, the
-# lifecycle suite, the acceptance scripts, the profiler and first-run.sh's
-# step 13 each take an flock on one file before they touch a drive. That file
+# lifecycle suite, the acceptance scripts and the profiler each take an flock on
+# one file before they touch a drive. That file
 # was the fixed name /tmp/tapectl-tape.lock, in a directory every account can
 # write, so another account could create it first and hold every tape script
-# out. It is now /run/tapectl/tape.lock, and /run/tapectl is the operator's
-# own directory (the account that runs the scripts), mode 0700:
-#   - on a host first-run.sh installs, /etc/tmpfiles.d/tapectl.conf
-#     (contrib/tmpfiles.d/tapectl.conf, rendered for the operator) makes it at
-#     every boot; first-run.sh's step 6 and --upgrade's step 6 install it;
+# out. It is now /run/tapectl/tape.lock, and /run/tapectl belongs to the
+# account that runs the scripts, mode 0700:
+#   - on a host with the tapectl package that is the service user, whom
+#     `tapectl rehearse` runs the suite as; /usr/lib/tmpfiles.d/tapectl.conf
+#     makes it at every boot. A developer's harness there names a lock of its
+#     own with TAPECTL_TAPE_LOCK;
 #   - on the dev VM the mhvtl harnesses make it when it is missing
 #     (tape_lock_mkdir, below: sudo install -d, never a password prompt).
 # An mhvtl rehearsal takes its drive's own lock beside the global one,
@@ -25,7 +26,8 @@
 # 9>` would follow it and truncate its target as the invoker).
 #
 # TAPECTL_TAPE_LOCK names another lock file. It is a test seam, as
-# TAPECTL_INSTALL_BIN is: the ungated tests point it into a directory of their
+# TAPECTL_INSTALL_BIN is (and `tapectl rehearse`'s, in a home of one's own):
+# the ungated tests point it into a directory of their
 # own, so they never hold the lock a gate on the same host needs, and never
 # touch /run. Its directory is checked exactly as /run/tapectl is, and is
 # never made by tape_lock_mkdir.
@@ -52,13 +54,13 @@ tape_lock_check() {
         die "$dir, the tape lock's directory, is a symbolic link: it is not followed. Look at who made it, remove it, and run again"
     fi
     if [ ! -e "$dir" ]; then
-        die "$dir, the tape lock's directory, does not exist. It is the operator's, mode 0700: on a host first-run.sh installed, sudo systemd-tmpfiles --create /etc/tmpfiles.d/tapectl.conf makes it (first-run.sh --from 6 --to 6 installs that file); elsewhere, sudo install -d -m 0700 -o $me -g $(id -gn) $dir"
+        die "$dir, the tape lock's directory, does not exist. On a host with the tapectl package it is the service user's, and sudo systemd-tmpfiles --create tapectl.conf makes it; elsewhere it is yours, mode 0700: sudo install -d -m 0700 -o $me -g $(id -gn) $dir"
     fi
     if [ ! -d "$dir" ]; then
         die "$dir, the tape lock's directory, is not a directory. Look at what it is, remove it, and run again"
     fi
     if [ ! -O "$dir" ]; then
-        die "$dir, the tape lock's directory, belongs to $(stat -c %U "$dir" 2>/dev/null || echo 'another account'), not to $me: only the operator who runs the tape scripts may own it, or another account could hold the lock. Run this as that operator. If $me is the operator, look at who made $dir and why; on a host first-run.sh installed, sudo systemd-tmpfiles --create /etc/tmpfiles.d/tapectl.conf gives it back to the operator, mode 0700"
+        die "$dir, the tape lock's directory, belongs to $(stat -c %U "$dir" 2>/dev/null || echo 'another account'), not to $me: only the operator who runs the tape scripts may own it, or another account could hold the lock. On a host with the tapectl package it is the service user's: run tapectl rehearse, or name a lock of your own, TAPECTL_TAPE_LOCK=DIR/tape.lock with DIR yours and mode 0700. Elsewhere, look at who made $dir and why"
     fi
     mode="$(stat -c %a "$dir" 2>/dev/null)" || mode=""
     case "$mode" in
@@ -107,8 +109,8 @@ tape_lock_take() {
 }
 
 # tape_lock_free LOCK — tape_lock_check, then succeed when no process holds
-# LOCK, without holding it: for a harness whose child (first-run.sh, the
-# lifecycle suite) takes it itself, since a parent holding it would deadlock
+# LOCK, without holding it: for a harness whose child (the lifecycle
+# suite) takes it itself, since a parent holding it would deadlock
 # the child (flock is per open file description).
 tape_lock_free() {
     local lock="$1"

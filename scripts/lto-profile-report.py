@@ -86,7 +86,8 @@ def media_by_density(code):
 
 def drive_generation_from_model(model):
     """The DRIVE's own generation from its INQUIRY product identification
-    (the python twin of scripts/lib/drive-generation.sh): IBM ULT3580-TDn /
+    (as the program's generation_from_model does,
+    src/tape/drive_identity.rs; tests/lto_profile.rs holds them equal): IBM ULT3580-TDn /
     -HHn and ULTRIUM-TDn / -HHn, HP/HPE "Ultrium n-SCSI". None when unknown;
     never a guess."""
     model = model or ""

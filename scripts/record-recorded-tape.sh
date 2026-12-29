@@ -55,6 +55,8 @@ SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
 REPO="$(dirname "$SCRIPT_DIR")"
 
 die() { echo "record-recorded-tape: $*" >&2; exit 2; }
+# shellcheck source=lib/production-homes.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib/production-homes.sh"
 
 ARGS="$*"
 DEVICE=""; DEVICE2=""; BIN=""; WORK=""; OUT=""
@@ -95,7 +97,14 @@ node_of() {
 TAPE_DEV="$(node_of "$DEVICE")"
 TAPE_DEV2="$(node_of "$DEVICE2")"
 [ "$TAPE_DEV" != "$TAPE_DEV2" ] || die "--device and --second-device are the same drive"
-case "$WORK" in "$HOME/.tapectl"*|/etc/tapectl*) die "refused: --work is a production home" ;; esac
+# Never in this host's own archive, nor above it.
+prod_homes_find
+WORK_C="$(readlink -m "$WORK")"
+for p in "${PROD_HOMES[@]}" /etc/tapectl; do
+    pc="$(readlink -m "$p")"
+    case "$WORK_C/" in "$pc"/*) die "refused: --work is a production home ($p)" ;; esac
+    case "$pc/" in "$WORK_C"/*) die "refused: --work contains a production home ($p)" ;; esac
+done
 if [ -e "$WORK" ] && [ -n "$(ls -A "$WORK" 2>/dev/null)" ]; then die "--work $WORK is not empty"; fi
 mkdir -p "$WORK"
 WORK="$(readlink -f "$WORK")"

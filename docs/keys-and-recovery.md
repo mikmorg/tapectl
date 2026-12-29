@@ -8,11 +8,15 @@ ahead of time: writing down the escrow secret, making the kit, keeping a
 key-bearing copy of the home off the machine.
 
 > [!NOTE]
-> Commands are written `tapectl …`. On a host installed with `scripts/first-run.sh`,
-> tapectl runs as the `tapectl` service user and its home is
-> `/var/lib/tapectl/.tapectl`, so the same command there is `tapectl-op …` (or
-> `sudo -u tapectl -H tapectl …`). Paths below written `<home>` mean that
-> directory, or `~/.tapectl` for a personal install.
+> Commands are written `tapectl …`. On a host installed from the package and set up
+> with `tapectl setup --system` ([Install](install.md)), tapectl runs as the `tapectl`
+> service user, so the same command there is `tapectl-op …`. Paths below written
+> `<home>` mean the folder that holds the catalog and the keys: `~/.tapectl` for a
+> personal install, and on a host with a service user the state folder,
+> `/var/lib/tapectl` unless the host names another. On such a host `config.toml` is not
+> in that folder but at `/etc/tapectl/config.toml`:
+> [Where each part lives, and goes back](#where-each-part-lives-and-goes-back) has
+> both layouts.
 
 **Contents**
 
@@ -248,7 +252,7 @@ $ tapectl init --operator alice
 
 > [!WARNING]
 > **The screen is not the only place the secret can stay.** Do not run `init` or
-> `tapectl setup` (or `scripts/first-run.sh`'s step 7) under `script`, `tee` or
+> `tapectl setup` (with or without `--system`) under `script`, `tee` or
 > anything else that records the terminal: the secret would be written into that
 > file. A terminal multiplexer keeps it in its scrollback: after copying it, clear
 > that (`tmux clear-history`, or close the window in `screen`), and close any
@@ -319,7 +323,8 @@ So:
 | `tapectl db backup X.db --include-keys` | yes | yes, as a directory `X.keys/` beside it | no |
 | The daily backup timer (`tapectl-backup.timer`, see [install.md §7](install.md#7-the-timers-and-the-operator-wrapper)) | yes | no, unless you set `TAPECTL_BACKUP_INCLUDE_KEYS=1` in a drop-in for its service (`sudo systemctl edit tapectl-backup.service`) | no |
 | The Heir Kit's `catalog.db.age` | yes, encrypted to escrow | **no** | no |
-| A tarball of the whole home ([install.md §9](install.md#9-moving-to-a-new-host)) | yes | yes | yes |
+| A tarball of the whole home ([install.md §9](install.md#9-moving-to-a-new-host)) | yes | yes | yes in a single-folder home; on a host with a service user `config.toml` is in `/etc/tapectl` and is copied beside the tarball |
+| `tapectl.db.before-schema-<n>`, beside the catalog ([below](#the-copy-before-a-schema-change)) | yes, as it was before an upgrade changed its schema | no | no |
 
 ```text
 $ tapectl db backup /tmp/tour/backup
@@ -362,7 +367,8 @@ mode 0600. The command also logs a warning naming that directory.
 `db backup` copies `tapectl.db` and, with `--include-keys`, `keys/`. Nothing else
 in the home is copied: not `config.toml`,
 not the stage reports in `stage-reports/`. Only a tarball of the home carries
-those.
+those, and on a host with a service user `config.toml` is not in the home at all:
+copy `/etc/tapectl/config.toml` beside the backup.
 
 `db backup` never creates directories, so a mistyped or unmounted path cannot
 quietly put a backup, and its keys, on the local disk. It refuses, and writes
@@ -388,7 +394,70 @@ after each `key rotate` or `tenant add`:
 tapectl db backup /media/usb/tapectl.db --include-keys
 ```
 
+On a host with a service user the copy is written as that user, so it needs a folder of
+its own on the medium ([install.md §12](install.md#12-after-an-install--the-five-minute-check)
+has the lines).
+
 The daily backup timer does not make it: it leaves the keys out.
+
+### Where each part lives, and goes back
+
+A host that is put back needs three things: the catalog, `keys/` and `config.toml`.
+Where each lives, and so where each goes back, depends on the layout
+([Configuration](configuration.md#where-the-configuration-lives) has the rule: a
+`config.toml` with a `[paths]` table says where the rest is, and one without it has
+everything beside it).
+
+| Part | A single-folder home | A host with a service user (`tapectl setup --system`) |
+|---|---|---|
+| the catalog, `tapectl.db` | `~/.tapectl/tapectl.db` | `/var/lib/tapectl/tapectl.db`: the state folder, `[paths] state` |
+| the private keys, `keys/` | `~/.tapectl/keys/` | `/var/lib/tapectl/keys/`, in the state folder with the catalog |
+| `config.toml` | `~/.tapectl/config.toml` | `/etc/tapectl/config.toml` |
+| owner and mode | yours; the home 0700, the catalog and each `.age.key` 0600 | the state folder and all in it `tapectl`'s, 0700 and 0600; `config.toml` owned by `tapectl`, group `tapectl-ops`, mode 0640 |
+| the way back for the catalog | `tapectl db import FILE` | `tapectl-op db import FILE`, with the file where the service user can read it |
+
+- **The catalog and the keys always go back together, into the same folder.**
+  `db import` puts the catalog into the state folder and requires that folder to be
+  there. On a host whose `[paths] state` is on its own filesystem, mount it first:
+  tapectl never creates a state folder, and says "is its filesystem mounted?" when
+  it is missing.
+- **`config.toml` goes back first.** It says where the state folder is, and it holds
+  the drive, the collections and the policy. On a host with a service user check its
+  `[paths]` table once it is back: it must name the folder you put the catalog and
+  the keys in.
+- **`db backup --include-keys` is the same in both layouts**: the catalog, and
+  `keys/` beside it. `config.toml` is never part of it.
+- **The session logs are not needed** to put a host back. They are in `<home>/logs`
+  in a single-folder home and in `/var/log/tapectl` (`[paths] logs`) on a host with a
+  service user.
+
+### The copy before a schema change
+
+From 2.6.0 the program keeps its own way back from an upgrade. When a new release
+changes the catalog's schema, its first open of the catalog first writes a whole copy
+beside it, `<home>/tapectl.db.before-schema-<n>`, where `<n>` is the schema version
+the catalog had. It is the same copy `db backup` makes, and the program says on
+stderr and in the session log that it made it (`the catalog's schema goes from 2 to 3: it
+was copied first, to … (checked)`). If the copy cannot be written, the
+command stops before it changes anything. A copy of that name that is less than an
+hour old is kept, and its age is said; an older or damaged one is taken again.
+
+It is the way back from that upgrade, and only that: it is on the catalog's own
+disk, so it is no backup against losing the disk, and it holds no key. To go back,
+install the older release again and import the copy with it
+([install.md §10](install.md#10-upgrading-in-place), "Rolling back", has the lines
+for a host with a service user; [Quick start](quick-start.md#upgrading) for a
+single-user home):
+
+```bash
+tapectl db import ~/.tapectl/tapectl.db.before-schema-<n>
+tapectl db fsck
+```
+
+Whatever the catalog recorded after the copy is lost with the import, as with any
+older backup ([runbook D](#d-restore-the-catalog-from-a-db-backup-copy)). Remove the
+copy once the new release has proved itself. Each release's notes say whether it
+changes the schema.
 
 ---
 
@@ -424,11 +493,12 @@ the files by hand, as a user who can read the home:
 tapectl key list --tenant family
 
 # 2. copy each alias's .age.key file to the removable medium, mode 0600
-#    (service-user install shown; for a personal install the home is ~/.tapectl)
+#    (a host with a service user shown, with the default state folder; for a
+#    personal install the keys are in ~/.tapectl/keys)
 mkdir -p /media/usb/family-keys
 sudo install -m 0600 -o "$USER" \
-    /var/lib/tapectl/.tapectl/keys/family-primary.age.key \
-    /var/lib/tapectl/.tapectl/keys/family-backup.age.key \
+    /var/lib/tapectl/keys/family-primary.age.key \
+    /var/lib/tapectl/keys/family-backup.age.key \
     /media/usb/family-keys/
 ```
 
@@ -558,7 +628,7 @@ still to do, and only you can do it:
   4. store copies in at least TWO independent failure domains
 ```
 
-The directory is the command's one argument (`--out DIR` was 1.8's spelling). It is created if absent, mode 0700. Running the command again into the
+The directory is the command's one argument (`--out DIR` was 1.8's spelling). It is created if absent, mode 0700. On a host with a service user the command is `tapectl-op key escrow-kit /var/cache/tapectl/heir-kit --age-dir /usr/lib/tapectl` ([install.md §7](install.md#7-the-timers-and-the-operator-wrapper), "After a session"). Running the command again into the
 same directory is the routine refresh: it writes the kit's files over the old ones.
 
 | File | What it is |
@@ -568,7 +638,7 @@ same directory is the routine refresh: it writes the kit's files over the old on
 | `catalog.db.age` | The **whole** `tapectl.db`, encrypted to the escrow recipient: units, versions, which volume is on which cartridge, and which location it is in. It holds no private keys |
 | `RESTORE.sh` | From 2.1.0: the heir's restore script, the same bytes this tapectl writes as File 2 of every tape (mode 0755). The sheet prints its size and sha256 (check it with `sha256sum`). It reads every Layout 3 tape written by this release or an earlier one, so when a tape's own RESTORE.sh does not read that tape, run the kit's in its place, with the same options |
 | `tapectl-<version>` | A copy of the tapectl program that made the kit (mode 0755), for Linux on the machine type the cover sheet names. The sheet prints its size and sha256 (check it with `sha256sum`). It is the heir's tool for reading around a damaged slice (`restore unit --key escrow.key`), so that does not depend on the repository surviving. A kit made before 1.5.0 has none. The kit copies whichever binary runs `key escrow-kit`, so run the installed production build. Regenerating a kit after an upgrade removes the older `tapectl-<oldversion>` and says so; it removes only the names a kit writes (`tapectl-X.Y.Z`, `tapectl-X.Y.Z-x86_64-linux-musl`), never the program running nor a `--static-binary`, and names any other file it finds (an own `tapectl-notes` stays). Run on its own folder, the kit's `tapectl-<version>` is used where it lies, not copied onto itself |
-| `age`, `age-keygen`, `age-LICENSE` | From 2.2.0: the pinned static age v1.3.2 (linux-amd64) and its licence (BSD 3-Clause). The tapes are sealed to post-quantum keys, which only age 1.3 or later reads, and the age many distributions install (1.2.1 on Ubuntu 26.04 and Debian 13) cannot. The sheet prints each program's size and sha256. The kit takes them from `--age-dir DIR` (the unpacked release tarball's `age` directory) or as `command -v` finds them on PATH, and refuses, before it writes anything, any build whose sha256 is not the pinned one. `--without-age` makes the kit without them: the sheet then says it holds no age and names the release tarball by URL and sha256, and an earlier kit's three age files in the folder are removed |
+| `age`, `age-keygen`, `age-LICENSE` | From 2.2.0: the pinned static age v1.3.2 (linux-amd64) and its licence (BSD 3-Clause). The tapes are sealed to post-quantum keys, which only age 1.3 or later reads, and the age many distributions install (1.2.1 on Ubuntu 26.04 and Debian 13) cannot. The sheet prints each program's size and sha256. The kit takes them from `--age-dir DIR` (the unpacked age release's `age` directory; on a host installed from the package, `/usr/lib/tapectl`, which `tapectl-op` does not have on PATH) or as `command -v` finds them on PATH, and refuses, before it writes anything, any build whose sha256 is not the pinned one. `--without-age` makes the kit without them: the sheet then says it holds no age and names the release tarball by URL and sha256, and an earlier kit's three age files in the folder are removed |
 | `tapectl-<version>-x86_64-linux-musl` | From 1.9.1, only with `--static-binary FILE`: the release's static build of the same version (mode 0755). It needs no library from the machine, so it runs on any Linux on x86_64 machines whose CPU has AVX, where the copy above runs only where its C library does. The release builds up to 2.2.0 die on a CPU without AVX, at the first command that opens a catalog (ADR-0012 item 339): prove one with `--home "$(mktemp -d)" init --operator probe --no-escrow` on the machine at hand before you rely on it. The kit refuses a file that is not a static x86_64 program, whose `--version` is not the running tapectl's, or that does not open a catalog on this machine. A later regeneration without `--static-binary` (the routine one) keeps the one already in the folder when it passes the same check, and removes it, saying why, when it does not. The sheet names it first, with its size and sha256 |
 
 **The static binary (1.9.1).** Each release from 1.9.1 carries a static build of
@@ -932,7 +1002,8 @@ tenant's envelope. `--unit` then picks the right one, or `--list` first and
 The home is lost or unusable, with no `db backup` copy (if you have one, use
 [runbook D](#d-restore-the-catalog-from-a-db-backup-copy)). This rebuilds the
 catalog from the Heir Kit and the tapes. [install.md §8](install.md#8-getting-the-catalog-back)
-is the same procedure for a service-user host.
+is the same procedure for a host with a service user, where `tapectl setup --system`
+makes the home in step 3 below.
 
 **The order matters: home, then keys, then rows.** `db import` replaces the
 *whole* live database, so anything rebuilt before it is lost.
@@ -989,7 +1060,13 @@ is the same procedure for a service-user host.
    **`config.toml` comes back before this step**, if a copy survived (a home
    tarball, or the host's own backup of it): put it in the new home first
    (make the home directory, mode 0700, and copy the file in as
-   `<home>/config.toml`).
+   `<home>/config.toml`). On a host with a service user it goes back as
+   `/etc/tapectl/config.toml` instead (owner `tapectl`, group `tapectl-ops`, mode
+   0640), its `[paths]` table says where the home is, and `tapectl setup --system
+   --escrow-public-key escrow.pub --through host-values` runs this `init` for you,
+   as the service user, at its step 5, and stops before it would make locations
+   and tenants that the import brings back
+   ([install.md §8b](install.md#8b-from-the-heir-kit)).
    `init` keeps a `config.toml` it finds, never writing the defaults over it,
    and says so on its `config:` line (`kept: the file that was there, not
    replaced`), so its drives, collections, archive sets and defaults are back
@@ -1003,7 +1080,9 @@ is the same procedure for a service-user host.
 
    If you hold only the operator key and cannot find the escrow public key, run
    `tapectl init --operator mike --no-escrow` now and
-   `tapectl key import --escrow escrow.pub` once you find it. Until then escrow
+   `tapectl key import --escrow escrow.pub` once you find it (on a host with a
+   service user: `tapectl setup --system --no-escrow --through host-values`, then
+   `tapectl-op key import --escrow escrow.pub`). Until then escrow
    coverage cannot be confirmed, and `audit` does **not** say so: with no
    identity to compare against, it skips its escrow checks, so a clean `audit`
    tells you nothing about escrow. `catalog locate` shows `-` in its Escrow
@@ -1314,8 +1393,11 @@ What a catalog rebuilt from tapes alone (step 7 without step 6) **does not have*
 The home and its `keys/` survive, but the database is damaged or lost (a command
 then says the home's `catalog is missing` and names this way back). Its
 `config.toml` is still there, and `db import` leaves it alone. Use the
-newest copy (on a service-user install, the daily timer writes them to
-`/var/backups/tapectl/`):
+newest copy (on a host with a service user, the daily timer writes them to
+`/var/backups/tapectl/`, or to the folder `TAPECTL_BACKUP_DIR` names in
+`/etc/default/tapectl`). `db import` puts the catalog back where it was, in the
+home beside `keys/`; after an upgrade that changed the schema, the copy to go back
+to is the program's own ([The copy before a schema change](#the-copy-before-a-schema-change)):
 
 ```bash
 tapectl db import /var/backups/tapectl/tapectl-20260924T030000Z.db
@@ -1452,7 +1534,10 @@ tapectl audit
 
 ### E. Moving to a new host
 
-Nothing is lost. The home (catalog, keys, config) moves as one tarball, and the
+Nothing is lost. The home (catalog and keys) moves as one tarball, with
+`config.toml`: inside the tarball for a single-folder home, copied beside it from
+`/etc/tapectl` on a host with a service user
+([Where each part lives, and goes back](#where-each-part-lives-and-goes-back)). The
 escrow identity moves inside the catalog. Follow
 [install.md §9](install.md#9-moving-to-a-new-host), and treat the tarball as
 every private key in the archive.
@@ -1483,11 +1568,11 @@ go back into `keys/` (runbooks C and D).
    `tapectl key list --tenant <tenant>` on the old home. Copy by exact alias,
    not with a `family-*` glob, which would also pick up a tenant named
    `family-old`. The operator's file is named after the operator. On a
-   service-user install the old home is the service user's and mode 0700, so
+   host with a service user the old home is the service user's and mode 0700, so
    copy with `sudo`, into a directory the service user owns:
 
    ```bash
-   OLD=/var/lib/tapectl/.tapectl              # the old home
+   OLD=/var/lib/tapectl                       # the old home: the state folder (before 2.6.0, /var/lib/tapectl/.tapectl)
    sudo install -d -m 0700 -o tapectl /srv/adopt-keys
    sudo install -m 0600 -o tapectl "$OLD/keys/mike-primary.age.key"   /srv/adopt-keys/mike.key
    sudo install -m 0600 -o tapectl "$OLD/keys/family-primary.age.key" /srv/adopt-keys/family.key
@@ -1523,11 +1608,17 @@ go back into `keys/` (runbooks C and D).
    tenant "family" created (id=2) with the adopted key "family-primary" (age1pq1mxfrlkn8jaack6y7ugcs…(the whole key)); no key was minted
    ```
 
-   With `scripts/first-run.sh`, set `ADOPT_KEYS_FROM=/srv/adopt-keys` in the
-   host profile (or pass `--adopt-keys-from`): step 7 adopts `<operator>.key`
-   and step 11 adopts `<tenant>.key` for each profile tenant, each after a
-   `--dry-run` of the same command. A missing file stops the step before it
-   creates anything, so a typo never quietly becomes a new key.
+   With `tapectl setup --system`, pass `--adopt-keys-from /srv/adopt-keys` (or set
+   `adopt-keys-from` in the answers file): step 5 adopts `<operator>.key`, and
+   step 8 adopts `<tenant>.key` for each tenant it adds. Every tenant's key file is
+   checked before the first tenant is added, so a missing file or a typo stops the
+   step before it creates anything and never quietly becomes a new key.
+
+   The operator's file is looked for under the operator's name, which is your login
+   unless `--operator` gives another. A file that is not there is refused by name:
+   `there is no /srv/adopt-keys/mike.key to adopt as the operator's key, so nothing
+   was made`, and `--adopt-keys-from: there is no /srv/adopt-keys/work.key for the
+   tenant work, so no tenant was added`.
 
 4. **What you get.** The file is stored byte for byte as
    `<home>/keys/<tenant>-primary.age.key`, mode 0600, with its public half
@@ -1640,7 +1731,7 @@ tapectl, needs to know this:
 - [README](../README.md) and the [documentation index](README.md)
 - [Concepts](concepts.md): tenants, units, versions, copies, the escrow recipient
 - [Operator guide](operator-guide.md): day-to-day work, cadence, the annual heir drill
-- [Install](install.md): the service user, the backup timer, §8 getting the catalog back, §9 moving hosts
+- [Install](install.md): the package and `tapectl setup --system`, the service user, the backup timer, §8 getting the catalog back, §9 moving hosts, §10 upgrading and the way back
 - [Walkthrough](walkthrough.md) · [Configuration](configuration.md) · [Troubleshooting](troubleshooting.md)
 - Command reference: [key](cli/key.md), [restore](cli/restore.md),
   [catalog rebuild](cli/catalog.md#tapectl-catalog-rebuild), [db](cli/db.md),

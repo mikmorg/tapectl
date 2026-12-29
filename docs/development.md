@@ -10,7 +10,7 @@ for and what it needs, and links there rather than copying the command lines.
 ```bash
 cargo check --all-targets       # fast compile verification
 cargo build                     # debug binary at target/debug/tapectl
-cargo test                      # about 5,700 tests; needs GNU tar 1.35 on PATH, no tape hardware
+cargo test                      # about 6,800 tests; needs GNU tar 1.35 on PATH, no tape hardware
 cargo clippy --all-targets      # must stay warning-clean
 cargo fmt --check
 scripts/check-docs.py           # `tapectl …` examples: subcommands and long flags must exist
@@ -45,8 +45,9 @@ CI runs fmt, clippy, `cargo test` (with a GNU tar at the floor installed; `man_f
 `cli_md_fresh` hold docs/man and docs/cli to the binary), `scripts/check-docs.py`,
 a blocking `cargo audit` (ADR-0012 item 323), the heir job (`RESTORE.sh` under `bash -n` and
 `shellcheck`, its awk programs under gawk, mawk and BusyBox awk, and the heir suites and the
-recorded 2.2.0 tape with the pinned real `age`) and the static-asset job (the release's musl build,
-run on an emulated CPU without AVX; item 339), on pushes and pull requests to `master` only. Its runner
+recorded 2.2.0 tape with the pinned real `age`), the static-asset job (the release's musl build,
+run on an emulated CPU without AVX; item 339) and, from 2.6.0, a job that builds the package
+from the debug program and runs `shellcheck` over `packaging/`, on pushes and pull requests to `master` only. Its runner
 is GitHub's `ubuntu-latest`, Ubuntu 26.04 as of 1.8.0, whose coreutils are uutils, so
 a change to `RESTORE.sh` should pass
 `tests/heir_restore.rs` in an `ubuntu:26.04` container as an ordinary user (root
@@ -112,8 +113,10 @@ decrypts anything (Ubuntu 26.04's and Debian 13's package is 1.2.1).
 ([lifecycle-suite.md](lifecycle-suite.md); `--list` names its scenarios). It takes an
 mhvtl drive of any generation. On a drive that is not mhvtl it switches to a
 real-drive mode that runs only with `--erase short`, `--single-cartridge` and
-`--i-will-lose-the-cartridge SERIAL`, and erases that cartridge. It is what the
-installer's step-12 rehearsal runs.
+`--i-will-lose-the-cartridge SERIAL`, and erases that cartridge. Its `first-year`
+scenario is what `tapectl rehearse` runs on a host: the package ships the suite whole, with
+the helpers it sources, in `/usr/lib/tapectl/rehearsal/`, so the script and its helpers must
+find each other by their own folder and need nothing from a checkout.
 
 ## The plaintext scan
 
@@ -122,19 +125,77 @@ real stage with inotify. `scripts/plaintext-scan.sh <tapectl binary>` (needs sud
 tape) stages a marker tree onto a `sync,nodiscard` loop-mounted image and scans the
 raw image for the marker, with a deleted canary as its positive control.
 
-## The installer's re-entry acceptance
+## The package
 
-`scripts/first-run-reentry-mhvtl.sh` is issue #414's acceptance. It drives
-`scripts/first-run.sh` itself (a throwaway home, `--auto`, a profile of its own)
-through the step-12 rehearsal, kills the step-13 write part-way, and checks that
-re-entering with `--from 13` resumes the write and finishes the verify, audit, shelf
-move and Heir Kit. It takes an mhvtl drive by its by-id name and refuses any other:
+From 2.6.0 a host is installed from a package, not from a checkout
+([install.md](install.md); the design is
+[v2.6-install-plan.md](design/v2.6-install-plan.md)). Everything a host gets beside the
+program is in `packaging/`:
 
-```bash
-TAPECTL_MHVTL=1 scripts/first-run-reentry-mhvtl.sh --device /dev/tape/by-id/scsi-XYZZY_A1-nst
-```
+- `packaging/tree/` holds the files as they are installed: the three services and timers
+  under `usr/lib/systemd/system/`, the scheduled wrappers under `usr/lib/tapectl/`,
+  `usr/bin/tapectl-op`, `usr/lib/tmpfiles.d/tapectl.conf` and
+  `usr/share/tapectl/build-gnu-tar.sh`. The units are generic: fixed paths,
+  `--config /etc/tapectl/config.toml`, `EnvironmentFile=-/etc/default/tapectl`, and no
+  host's values. `tests/packaging_units.rs` and `packaging_wrapper.rs` hold them.
+- `packaging/debian/` holds the control file and the maintainer scripts (`preinst`,
+  `postinst`, `prerm`, `postrm`): POSIX sh, clean under `shellcheck`, and held to Ubuntu
+  26.04's uutils. They never ask a question, never touch a tape and never delete a key, a
+  catalog or a backup. Each takes a root prefix from `TAPECTL_PKG_ROOT` and its tools from
+  `PATH`, so `tests/packaging_scripts.rs` runs them against a temporary root with stub
+  tools.
+- `packaging/tarball/` holds `install.sh` and `uninstall.sh`, the same install without
+  dpkg: they copy the tree and call the same four scripts in dpkg's order.
+- `packaging/build.sh` lays out one tree and makes both files from it, so they cannot
+  drift:
+
+  ```bash
+  packaging/build.sh --binary target/debug/tapectl --version 2.6.0 --out /tmp/pkg
+  ```
+
+  It adds the program, the man pages from `docs/man/`, both completions, the release
+  notes and the docs, the rehearsal suite, and upstream's static `age` and `age-keygen`
+  (downloaded and checked against the pin in `src/crypto/heir_age.rs`, or taken from
+  `--age-dir DIR` and checked the same way). It writes `tapectl_X.Y.Z_amd64.deb`
+  (`dpkg-deb`, compressed with xz, because Debian 10's dpkg cannot unpack zstd) and
+  `tapectl-X.Y.Z-x86_64-linux.tar.gz`, and prints each file's sha256.
+  It builds no program: the one it is given must say that version, and
+  `docs/releases/X.Y.Z.md` must exist. It needs `dpkg-deb`, `tar`, `gzip` and `xz`.
+  `SOURCE_DATE_EPOCH` gives every file's time. `tests/packaging_tree.rs` builds one with a
+  stub program and holds the file list, owners, modes and control fields.
+
+The guided setup is `src/setup/system/` and the rehearsal `src/rehearse.rs`; every step
+of the setup is unit-tested against a recording fake of the host, so no test needs root.
+
+## The install's acceptance on a virtual tape library
+
+What only a real host and a tape can show is proven on mhvtl, for real, with sudo, before
+a release: the package installed, `tapectl setup --system --answers
+contrib/hosts/vm-desk1-mhvtl.toml`, a second run that changes nothing, a run stopped at
+the escrow question and resumed, `tapectl rehearse` on a test cartridge, `collection run`
+to a sealed tape, each timer fired once, the wrapper's checks
+(`scripts/check-tapectl-op.sh`), then an upgrade from package to package and its way
+back. It takes the place of the re-entry acceptance of the shell installer, which is
+retired with it.
+
+**The upgrade leg starts again from 2.6.1.** `scripts/upgrade-mhvtl.sh` installs the
+previous release and upgrades it to the candidate. 2.6.0 does not take over a host that
+the shell installer set up, so it has no predecessor to upgrade from, as 2.0.0 and 2.2.0
+had none: the harness is not part of 2.6.0's chain, and runs again from 2.6.1 on, package
+to package, from the `v2.6.0` tag.
 
 ## Releases are never replaced
+
+From 2.6.0 a release page has six files, all from the one release build (ADR-0012 item
+230): the static program `tapectl-X.Y.Z-x86_64-linux-musl` with its `SHA256SUMS`, the
+package `tapectl_X.Y.Z_amd64.deb`, the tarball `tapectl-X.Y.Z-x86_64-linux.tar.gz`, and a
+`.sha256` for each of those two.
+**`SHA256SUMS` stays the one line it is**, the bare
+program's: the Heir Kit's paper says `sha256sum -c SHA256SUMS`, and a list that named
+files an heir did not download would fail that check. The package and the tarball each have their own
+`<asset>.sha256`, checked the same way (`sha256sum -c <asset>.sha256`). `release.yml`
+proves the static program first, then runs `packaging/build.sh` with that same file, and
+sends every file up in one upload.
 
 A release's binary and `SHA256SUMS` are the only check an heir has on a downloaded
 tapectl, so `release.yml` uploads without `--clobber` and fails when the release
@@ -150,8 +211,17 @@ one stays, marked as superseded in its notes.
   tree only as a hidden stub, so nothing generated from the tree shows it.
 - `src/render.rs`: the output helpers every command shares (tables, UTC times,
   plurals, human sizes, verdict words, the `--json` error document).
+- `src/startup.rs`: which archive a command works on, and from 2.6.0 the layout a
+  `config.toml` with a `[paths]` table gives it. `TapectlPaths` is built there and nowhere
+  else, and no other code joins a child's name onto the home for the config, the logs, the
+  work folder or the default staging folder.
+- `src/setup.rs`: the single-user `tapectl setup`. `src/setup/system/` is
+  `setup --system`: the driver, one file a step, the answers file, and `host.rs`, the one
+  way a step reaches the machine (through sudo on a host, a recording fake in a test).
+  `src/rehearse.rs` is `tapectl rehearse`.
 - `src/db/`: the SQLite catalog and its forward-only migrations; `ontape_catalog.rs`
-  is the operator envelope's `catalog.db`.
+  is the operator envelope's `catalog.db`. From 2.6.0 `open` copies an existing catalog to
+  `tapectl.db.before-schema-<n>` before the first migration that changes it.
 - `src/tar/`: the writer's floor and probe, the pax stream's reader and its checks.
 - `src/staging/`: tar's stream, read as it passes, cut at member starts into slices,
   compressed and age-encrypted in memory.

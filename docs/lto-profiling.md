@@ -10,7 +10,7 @@ It is a script, not a tapectl command, so a change to a measurement needs no rel
 works for LTO-5 to LTO-9, the generations `src/media.rs` knows, on IBM and HPE drives: the
 drive is keyed by what `sg_inq` says (vendor, product, firmware) and the generation of the
 loaded cartridge, nothing is assumed from a model name except the drive's generation, which
-comes from the same table `first-run.sh` uses.
+comes from the same table of models that `tapectl drive add` reads.
 
 **It erases the loaded cartridge.** Use a test cartridge you are willing to lose, never a
 production tape.
@@ -267,10 +267,11 @@ drive (`config get post_warning_bytes` reads it back):
 tapectl config set post_warning_bytes 99008M
 ```
 
-On a host installed by `scripts/first-run.sh`, put the figure in the host profile instead,
-`POST_WARNING_BYTES=99008M`: step 8 writes it onto the drive's `post_warning_bytes`, on a first
-run and a re-run alike, and refuses, naming both values, a drive that already says something else
-([install.md](install.md)). Until the figure is set, `config check`
+On a host with a service user the command is `tapectl-op config set post_warning_bytes 99008M`.
+A host that is still to be set up gives the figure to `tapectl setup --system`, as
+`--post-warning-bytes` or as `post-warning-bytes` in its answers file: step 4 writes it when it
+registers the drive, and never replaces a value the drive already has
+([install.md](install.md) §3). Until the figure is set, `config check`
 says what the drive loses without it in a `note:` line.
 
 ## `post_warning_bytes` and the slice cap

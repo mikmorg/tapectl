@@ -9,8 +9,7 @@
 //! that release's LICENSE (BSD 3-Clause, whose notice goes with every copy).
 //!
 //! The pins are in one place, [`HEIR_AGE`]: the tarball's URL and sha256
-//! (the same pin `scripts/first-run.sh` installs from, held equal by a test
-//! here) and the sha256 and size of each program in it. The kit copies a
+//! (the package's build and CI read it from here, held by a test below) and the sha256 and size of each program in it. The kit copies a
 //! pair whose sha256s are the pins and nothing else: from `--age-dir`, or as
 //! `command -v` would find them on PATH ([`AgeSource`]). Tests pass their own
 //! [`AgePins`] for small stand-in files.
@@ -28,7 +27,7 @@ pub struct AgePins<'a> {
     pub tag: &'a str,
     /// The release tarball the programs come from.
     pub tarball_url: &'a str,
-    /// Its sha256 (hex), as `scripts/first-run.sh` pins it.
+    /// Its sha256 (hex).
     pub tarball_sha256: &'a str,
     /// The machine type the programs are built for.
     pub arch: &'a str,
@@ -52,9 +51,9 @@ impl AgePins<'_> {
 }
 
 /// age v1.3.2's `linux-amd64` release, measured by the coordinator from the
-/// tarball whose sha256 `scripts/first-run.sh` pins (AGE_TAG, AGE_SHA256).
-/// A new release is a new pin here and there together
-/// (`first_run_pins_the_same_age_release`).
+/// tarball. A new release is a new pin here and nowhere else:
+/// `packaging/build.sh` and CI read this constant
+/// (`this_is_the_one_pin_of_age`).
 pub const HEIR_AGE: AgePins<'static> = AgePins {
     tag: "v1.3.2",
     tarball_url:
@@ -97,6 +96,25 @@ pub enum AgeSource<'a> {
 pub struct AgeFound {
     pub age: PathBuf,
     pub age_keygen: PathBuf,
+}
+
+/// The `age-keygen` the package installs, which is on no `PATH`
+/// (`docs/design/v2.6-install-plan.md` 4.3).
+pub const PACKAGED_KEYGEN: &str = "/usr/lib/tapectl/age-keygen";
+
+/// The command that checks a paper copy of the escrow secret, typed on its
+/// stdin. On a packaged host it names the package's program: a bare name
+/// that is not found, or that is an age before 1.3, ends at once, and the
+/// secret is then typed at the shell's prompt, into its history.
+pub fn paper_check_command() -> String {
+    check_command_with(Path::new(PACKAGED_KEYGEN))
+}
+
+fn check_command_with(packaged: &Path) -> String {
+    match packaged.is_file() {
+        true => format!("{} -y | sha256sum", packaged.display()),
+        false => "age-keygen -y | sha256sum".to_string(),
+    }
 }
 
 /// The first executable `name` in `path`, as `command -v` finds it: each
@@ -366,28 +384,36 @@ mod tests {
         assert!(text.contains("Redistribution and use in source and binary forms"));
     }
 
-    /// One pin in two places: `scripts/first-run.sh` step 2 installs age
-    /// from the tarball the kit names, and both name the same sha256.
+    /// The pin is here alone: what downloads age, the package's build and
+    /// CI's heir job, reads it from this file and holds no copy of its own.
+    /// (The control: this file holds the value the search looks for.)
     #[test]
-    fn first_run_pins_the_same_age_release() {
-        let script =
-            fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/first-run.sh"))
-                .unwrap();
-        let value = |var: &str| -> String {
-            let prefix = format!("{var}=\"");
-            let lines: Vec<&str> = script
-                .lines()
-                .map(str::trim)
-                .filter(|l| l.starts_with(&prefix))
-                .collect();
-            assert_eq!(lines.len(), 1, "one {var} in first-run.sh: {lines:?}");
-            lines[0][prefix.len()..].trim_end_matches('"').to_string()
+    fn this_is_the_one_pin_of_age() {
+        let read = |rel: &str| {
+            fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(rel))
+                .unwrap_or_else(|e| panic!("read {rel}: {e}"))
         };
-        let tag = value("AGE_TAG");
-        assert_eq!(tag, HEIR_AGE.tag);
-        assert_eq!(value("AGE_SHA256"), HEIR_AGE.tarball_sha256);
-        let url = value("AGE_URL").replace("${AGE_TAG}", &tag);
-        assert_eq!(url, HEIR_AGE.tarball_url);
+        let pins = [
+            HEIR_AGE.tarball_url,
+            HEIR_AGE.tarball_sha256,
+            HEIR_AGE.age_sha256,
+            HEIR_AGE.keygen_sha256,
+        ];
+        let here = read("src/crypto/heir_age.rs");
+        for pin in pins {
+            assert_eq!(here.matches(pin).count(), 1, "{pin}");
+        }
+        for reader in ["packaging/build.sh", ".github/workflows/ci.yml"] {
+            let text = read(reader);
+            assert!(text.contains("src/crypto/heir_age.rs"), "{reader}");
+            assert!(
+                !text.contains("FiloSottile/age/releases/download"),
+                "{reader} names a release of its own"
+            );
+            for pin in pins {
+                assert!(!text.contains(pin), "{reader} holds {pin}");
+            }
+        }
         assert_eq!(tarball_name(&HEIR_AGE), "age-v1.3.2-linux-amd64.tar.gz");
         assert_eq!(HEIR_AGE.version(), "1.3.2");
     }
@@ -416,5 +442,20 @@ mod tests {
         // A directory of that name is not a program.
         fs::create_dir(a.join("age-keygen")).unwrap();
         assert_eq!(find_on_path("age-keygen", Some(&path)), None);
+    }
+
+    /// The package's program is named by its path where it is there.
+    #[test]
+    fn the_paper_check_names_the_packaged_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let keygen = dir.path().join("age-keygen");
+        assert_eq!(check_command_with(&keygen), "age-keygen -y | sha256sum");
+        std::fs::write(&keygen, "").unwrap();
+        assert_eq!(
+            check_command_with(&keygen),
+            format!("{} -y | sha256sum", keygen.display())
+        );
+        let places = crate::setup::system::places::SystemPlaces::host();
+        assert_eq!(places.age_keygen(), Path::new(PACKAGED_KEYGEN));
     }
 }

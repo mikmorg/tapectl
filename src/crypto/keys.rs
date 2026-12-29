@@ -655,9 +655,13 @@ pub struct KeyFileFinding {
 /// key; a tape whose recipients are not known counts): nothing new is sealed
 /// to it either, so a private half that is gone for good ends with `key
 /// rotate` and, in time, its tapes.
+///
+/// `shown` is what the messages call the keys folder
+/// ([`crate::config::TapectlPaths::keys_shown`]).
 pub fn key_file_findings(
     conn: &Connection,
     keys_dir: &Path,
+    shown: &str,
     sealed_to: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<KeyFileFinding>> {
     // `SELECT *`: a backup of schema 1, asked before `db import` migrates
@@ -694,14 +698,14 @@ pub fn key_file_findings(
             Held::Key(_) => (
                 true,
                 format!(
-                    "the key file keys/{file} is not the key the catalog records as \"{alias}\": \
+                    "the key file {shown}/{file} is not the key the catalog records as \"{alias}\": \
                      {} tapes are sealed to the recorded key, and this file does not open them",
                     if active { "new" } else { "older" }
                 ),
             ),
             Held::Unreadable(why) => (
                 false,
-                format!("the key file keys/{file} cannot be read: {why}"),
+                format!("the key file {shown}/{file} cannot be read: {why}"),
             ),
             Held::Missing if on_host == Some(true) => (
                 false,
@@ -762,14 +766,15 @@ pub(crate) struct SecretsHere {
     pub(crate) without: Vec<(String, Option<String>)>,
 }
 
-/// The files under `keys_dir` of `keys`, each with its tenant's name. A file
+/// The files in the keys folder of `keys`, each with its tenant's name. A file
 /// that is another key is refused, naming the way on (C-1): what is sealed
 /// to the key it stands for would not open with it. A file that is not there
 /// or cannot be read is no refusal: a host may keep its secrets elsewhere.
 pub(crate) fn secrets_here(
     keys: &[(crate::db::models::EncryptionKey, String)],
-    keys_dir: &Path,
+    paths: &crate::config::TapectlPaths,
 ) -> Result<SecretsHere> {
+    let (keys_dir, shown) = (&paths.keys_dir, paths.keys_shown());
     let mut here = SecretsHere::default();
     for (key, tenant) in keys {
         let alias = &key.alias;
@@ -778,18 +783,18 @@ pub(crate) fn secrets_here(
             Held::Key(identity) if identity.to_public() == key.public_key => {
                 here.held.push(crate::crypto::sealing::HeldKey {
                     alias: alias.clone(),
-                    file: format!("keys/{file}"),
+                    file: format!("{shown}/{file}"),
                     public_key: key.public_key.clone(),
                     identity,
                 })
             }
             Held::Key(_) => {
                 return Err(TapectlError::Encryption(format!(
-                    "the key file keys/{file} is not the key the catalog records as \"{alias}\": \
+                "the key file {shown}/{file} is not the key the catalog records as \"{alias}\": \
                      the slices would be sealed to the recorded key, and this file would not open \
                      them. Nothing was staged. To go on, {}",
-                    put_back(keys_dir, &file, true, Some(tenant))
-                )))
+                put_back(keys_dir, &file, true, Some(tenant))
+            )))
             }
             Held::Missing => here.without.push((alias.clone(), None)),
             Held::Unreadable(why) => here.without.push((alias.clone(), Some(why))),
@@ -2022,7 +2027,7 @@ mod tests {
         conn: &rusqlite::Connection,
         paths: &crate::config::TapectlPaths,
     ) -> Result<Vec<KeyFileFinding>> {
-        key_file_findings(conn, &paths.keys_dir, &|_| true)
+        key_file_findings(conn, &paths.keys_dir, &paths.keys_shown(), &|_| true)
     }
 
     /// A home with an operator, one public key imported for it, and the
@@ -2096,6 +2101,32 @@ mod tests {
         );
     }
 
+    /// The same finding in a split layout names the file by its whole path;
+    /// a single folder keeps `keys/`.
+    #[test]
+    fn a_key_file_of_a_split_layout_is_named_by_its_path() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, _) = home_with_keys(&tmp);
+        let (_, primary) = key_paths(&paths.keys_dir, "op", "primary");
+        fs::write(&primary, "not a key\n").unwrap();
+        let split = crate::config::TapectlPaths::with_layout(
+            tmp.path().join("etc/config.toml"),
+            &crate::config::PathsConfig {
+                state: Some(paths.home.clone()),
+                logs: None,
+            },
+        );
+        assert_eq!(split.keys_dir, paths.keys_dir);
+        for (at, named) in [
+            (&paths, "keys/op-primary.age.key".to_string()),
+            (&split, primary.display().to_string()),
+        ] {
+            let found = findings(&conn, at).unwrap();
+            let begins = format!("the key file {named} cannot be read");
+            assert!(found[0].message.starts_with(&begins), "{found:?}");
+        }
+    }
+
     /// A private half this host wrote and no longer has: a warning, in other
     /// words for a key no longer active. A row that does not say (from
     /// before 2.5.0) is no finding.
@@ -2128,7 +2159,7 @@ mod tests {
         // nothing: `key rotate` is the way out of a private half that is
         // gone (runbook C, step 9), whatever its file is now.
         let nothing = |_: &str| false;
-        let said = key_file_findings(&conn, &paths.keys_dir, &nothing).unwrap();
+        let said = key_file_findings(&conn, &paths.keys_dir, "keys", &nothing).unwrap();
         assert_eq!(said.len(), 1, "{said:?}");
         assert_eq!(said[0].alias, "op-primary");
         assert!(said[0].action.contains("`tapectl key rotate --tenant op`"));

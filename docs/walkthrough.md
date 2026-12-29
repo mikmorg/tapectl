@@ -23,7 +23,7 @@ without it; those lines are cut below, as are the warnings about running over ss
 outside tmux. On a real drive the commands and the shape of the output are the same.
 
 > [!NOTE]
-> A production install made with [`scripts/first-run.sh`](install.md) runs tapectl as
+> A production install made with the package and [`tapectl setup --system`](install.md) runs tapectl as
 > a dedicated `tapectl` service user, so there every command below is
 > `tapectl-op …` (or `sudo -u tapectl -H tapectl …`). This walkthrough runs tapectl as
 > yourself, with the default home `~/.tapectl`.

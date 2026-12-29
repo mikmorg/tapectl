@@ -490,8 +490,7 @@ fn escrow_key_files(home: &Path) -> Vec<PathBuf> {
 }
 
 /// Item 320 (#613): unattended, setup mints the permanent escrow identity
-/// only when `--mint-escrow` asks for it, as `first-run.sh --auto` does
-/// (item 188). Without it, `--yes` refuses at the keys step, naming the
+/// only when `--mint-escrow` asks for it. Without it, `--yes` refuses at the keys step, naming the
 /// flag and the alternative, and mints nothing: no secret shown, no escrow
 /// row, no escrow key file. The run after it, with the flag, mints as before.
 #[test]
@@ -519,6 +518,11 @@ fn yes_without_mint_escrow_refuses_and_mints_nothing() {
     let (stdout, stderr) = assert_ok(&w.setup(&[]), "setup --yes --mint-escrow");
     assert!(stderr.contains("AGE-SECRET-KEY-"), "{stderr}");
     assert!(stdout.contains("escrow:   age1"), "{stdout}");
+    // This test's stderr is a pipe, which now holds the secret.
+    assert!(
+        stdout.contains("delete every file that holds it"),
+        "{stdout}"
+    );
     assert_eq!(escrow_rows(&w.home()), 1);
     assert_eq!(escrow_key_files(&w.home()).len(), 1);
 }
@@ -898,13 +902,13 @@ fn a_bad_config_on_a_made_home_is_never_to_be_moved_aside() {
 }
 
 /// Review 15 #22 (G5-6): a home the system pointer chose is the service
-/// user's, set up by first-run.sh: setup refuses it before anything, naming
+/// user's: setup refuses it before anything, naming
 /// the pointer, `tapectl-op` and `--home DIR`, and makes nothing there.
 /// Positive control: the same account with --home sets up its own.
 #[test]
 fn setup_refuses_a_home_chosen_by_the_pointer() {
     let w = World::new();
-    // The home the pointer names exists (first-run.sh made it); setup must
+    // The home the pointer names exists; setup must
     // still make nothing in it.
     let service_home = w.p("srv/tapectl/home");
     std::fs::create_dir_all(&service_home).unwrap();
@@ -939,7 +943,7 @@ fn setup_refuses_a_home_chosen_by_the_pointer() {
         );
         for needed in [
             "named by the home pointer",
-            "scripts/first-run.sh",
+            "tapectl setup --system",
             "tapectl-op",
             "tapectl --home DIR setup",
         ] {
@@ -962,10 +966,10 @@ fn the_escrow_line_checks_the_paper_copy_on_stdin() {
     let w = World::new();
     let (stdout, stderr) = assert_ok(&w.setup(&[]), "setup");
     assert!(
-        stdout.contains(
-            "check it with `age-keygen -y | sha256sum`, typing the secret without the spaces, \
-             then Enter and Ctrl-D"
-        ),
+        stdout.contains(&format!(
+            "check it with `{}`, typing the secret without the spaces, then Enter and Ctrl-D",
+            tapectl::crypto::heir_age::paper_check_command()
+        )),
         "{stdout}"
     );
     assert!(
@@ -1160,24 +1164,6 @@ fn setup_again_replaces_the_weekly_timer_and_the_old_service_together() {
     assert_eq!(std::fs::read_to_string(&timer).unwrap(), daily);
     assert!(stdout.contains("now keeps the newest 14"), "{stdout}");
     assert!(stdout.contains("now runs daily"), "{stdout}");
-}
-
-/// #599 9-6: first-run step 12's eject hint is built from `OP_CMD`, which
-/// names the home (`--home`) whenever TAPECTL_HOME_DIR is set (item 197), not
-/// from literal text that does not.
-#[test]
-fn first_run_step_12s_eject_hint_names_the_home_through_op_cmd() {
-    let script =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/first-run.sh"))
-            .unwrap();
-    let hint = script
-        .lines()
-        .find(|l| l.contains("Eject the test cartridge"))
-        .expect("step 12's eject hint");
-    assert!(
-        hint.contains("$OP_CMD drive eject --device $DEVICE"),
-        "{hint}"
-    );
 }
 
 // ── the writer's tar floor (T5.4; ADR-0012 items 229, 274) ───────────────

@@ -6,3 +6,8 @@
 # sets it per child where it exercises the pointer, and pins that this is in force.
 [env]
 TAPECTL_HOME_POINTER = "/nonexistent/tapectl-home-pointer"
+# The same for the system config (/etc/tapectl/config.toml, 2.6.0), the rung read before the
+# pointer: on a host the package installed, a HOME-isolated test would otherwise resolve to
+# the host's real archive. A path that does not exist switches the rung off;
+# tests/system_config.rs sets it per child where it exercises the rung, and pins this.
+TAPECTL_SYSTEM_CONFIG = "/nonexistent/tapectl-system-config.toml"

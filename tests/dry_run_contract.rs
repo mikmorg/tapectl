@@ -235,6 +235,10 @@ const TABLE: &[(&[&str], Verdict)] = &[
     (&["location", "info"], Verdict::ReadOnly),
     (&["location", "list"], Verdict::ReadOnly),
     (&["location", "rename"], Verdict::Honours),
+    // 2.6.0 plan section 8: the lines it would run, in order, and none run
+    // (`rehearse::tests`: a_dry_run_prints_the_lines_in_order_and_runs_none,
+    // and a_home_of_ones_own_runs_the_same_checks_with_no_sudo).
+    (&["rehearse"], Verdict::Honours),
     (&["report", "age"], Verdict::ReadOnly),
     (&["report", "capacity"], Verdict::ReadOnly),
     (&["report", "cartridge-health"], Verdict::ReadOnly),
@@ -283,6 +287,88 @@ const TABLE: &[(&[&str], Verdict)] = &[
     // ADR-0012 item 227: each step says what it would do and the whole
     // tree is unchanged, proven in `tests/setup.rs` (a_dry_run_writes_nothing).
     (&["setup"], Verdict::Honours),
+    // 2.6.0: the hidden half of `setup --system`, whose dry run runs none of
+    // its changing actions. `probe-tar` makes and removes a temporary file.
+    (
+        &["setup-service", "escrow-mark"],
+        Verdict::Refuses {
+            probe_args: &["set"],
+        },
+    ),
+    (
+        &["setup-service", "log"],
+        Verdict::Refuses { probe_args: &[] },
+    ),
+    (
+        &["setup-service", "add-drive"],
+        Verdict::Refuses {
+            probe_args: &[
+                "--name",
+                "d",
+                "--device-tape",
+                "/dev/none-nst",
+                "--generation",
+                "LTO-6",
+            ],
+        },
+    ),
+    (
+        &["setup-service", "drive-room"],
+        Verdict::Refuses {
+            probe_args: &["d", "1G"],
+        },
+    ),
+    (
+        &["setup-service", "keep-schema-copy"],
+        Verdict::Refuses {
+            probe_args: &["1", "/nonexistent"],
+        },
+    ),
+    (&["setup-service", "probe-device"], Verdict::ReadOnly),
+    (&["setup-service", "probe-dir"], Verdict::ReadOnly),
+    (&["setup-service", "probe-kit"], Verdict::ReadOnly),
+    (&["setup-service", "probe-tar"], Verdict::ReadOnly),
+    (&["setup-service", "rehearse", "check"], Verdict::ReadOnly),
+    (&["setup-service", "rehearse", "look"], Verdict::ReadOnly),
+    (&["setup-service", "rehearse", "old"], Verdict::ReadOnly),
+    (
+        &["setup-service", "rehearse", "run"],
+        Verdict::Refuses {
+            probe_args: &[
+                "--device",
+                "/dev/none-nst",
+                "--serial",
+                "NONE",
+                "--work",
+                "/nonexistent",
+            ],
+        },
+    ),
+    (
+        &["setup-service", "rehearse", "tidy"],
+        Verdict::Refuses {
+            probe_args: &["--work", "/nonexistent", "run-1"],
+        },
+    ),
+    (&["setup-service", "sessions"], Verdict::ReadOnly),
+    (&["setup-service", "state"], Verdict::ReadOnly),
+    (
+        &["setup-service", "upgrade-record"],
+        Verdict::Refuses { probe_args: &[] },
+    ),
+    (
+        &["setup-service", "write-config"],
+        Verdict::Refuses {
+            probe_args: &[
+                "--state",
+                "/nonexistent/s",
+                "--logs",
+                "/nonexistent/l",
+                "--staging",
+                "/nonexistent/g",
+            ],
+        },
+    ),
     (
         &["snapshot", "create"],
         Verdict::Refuses {

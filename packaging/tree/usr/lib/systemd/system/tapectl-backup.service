@@ -1,0 +1,72 @@
+[Unit]
+Description=tapectl catalog backup (db backup to a second disk, no tape)
+Documentation=file:/usr/share/doc/tapectl/install.md
+# Ordering only — the backup needs no network at all.
+After=network-online.target
+# A package upgrade writes this file and `tapectl setup --system` removes it
+# when the upgrade is finished: until then nothing scheduled opens the catalog
+# with the new program. A skipped run is not a failed one.
+ConditionPathExists=!/etc/tapectl/upgrade-pending
+
+[Service]
+Type=oneshot
+
+# The package's service user and its home. A systemd service inherits no
+# $HOME, so it is set. Which archive the run works on is never left to $HOME:
+# the wrapper gives every tapectl call --config /etc/tapectl/config.toml, and
+# that file's [paths] table says where the catalog and the logs are.
+User=tapectl
+Environment=HOME=/var/lib/tapectl
+Environment=TAPECTL_BIN=/usr/bin/tapectl
+
+# Where the copies go, and how many to keep (ADR-0012, 2026-09-24 amendment,
+# item 5: "to a second disk"): TAPECTL_BACKUP_DIR and TAPECTL_BACKUP_KEEP,
+# from the host's values, written by `tapectl setup --system`. Without the
+# file (the leading -) the wrapper's own defaults hold, /var/backups/tapectl
+# and 14. Change either THERE, not in a drop-in: a value in that file wins
+# over an Environment= line. The folder must be OUTSIDE the state folder — a
+# backup on the disk that holds the original is not a backup — and it must
+# exist, the service user's, before the first run: setup makes it, and the
+# wrapper refuses a folder that is not there rather than make one on the
+# filesystem below an unmounted disk.
+EnvironmentFile=-/etc/default/tapectl
+# TAPECTL_HOME outranks --config, so one that got in by any way (a line added
+# to that file, a drop-in) would send the run to another archive: it is taken
+# out last, after everything above.
+UnsetEnvironment=TAPECTL_HOME
+
+# Private keys are NOT copied by default (issue #40): a key copy makes the
+# backup destination a key-escrow point. Set to 1 only for a destination you
+# keep as secret as the state folder itself.
+# Set it in a drop-in (sudo systemctl edit tapectl-backup.service), not here:
+# this file is the package's, an upgrade replaces it, and a drop-in is left
+# alone (ADR-0012 item 191).
+#Environment=TAPECTL_BACKUP_INCLUDE_KEYS=1
+
+# Optional healthchecks.io-style endpoint. Leave unset for no pinging.
+# In a drop-in too, for the same reason.
+#Environment=TAPECTL_HEALTHCHECK_URL=https://hc-ping.com/YOUR-UUID
+
+ExecStart=/usr/lib/tapectl/tapectl-scheduled-backup.sh
+
+# Exit 75 is "the catalog was busy; retry later", not a failure (the wrapper's
+# header, the timer): no backup this run, and no failed unit.
+SuccessExitStatus=75
+
+# No tape device, no writes outside tapectl's own folders and the backup
+# folder. ProtectSystem=strict makes every path not listed in ReadWritePaths=
+# read-only, so a backup folder named in the host's values but not here cannot
+# be written.
+#
+# ReadWritePaths= names the default places: the state folder (the catalog is
+# in WAL mode, so even a read-only open writes the -wal/-shm sidecars beside
+# tapectl.db), the session logs, the config's folder, and the default backup
+# folder. A leading - means a folder that is not there is passed over: a host
+# that keeps its state, logs or backups elsewhere has them named in the
+# drop-in `tapectl setup --system` writes,
+# tapectl-backup.service.d/10-paths.conf, which adds to this list.
+# No ProtectHome= — a host may keep any of them under /home.
+PrivateDevices=true
+ProtectSystem=strict
+ReadWritePaths=-/var/lib/tapectl -/var/log/tapectl /etc/tapectl -/var/backups/tapectl
+NoNewPrivileges=true

@@ -1,0 +1,237 @@
+#!/bin/sh
+# preinst: may this package be installed here, now?
+#
+# docs/design/v2.6-install-plan.md 4.2 and 7.1. It only refuses. It asks no
+# question, touches no tape, makes no backup and stops nothing. The one thing
+# it writes is /etc/tapectl/upgrade-pending, and it writes it last, so a
+# refusal leaves the host as it was. (The timers were stopped by `prerm
+# upgrade` before this ran; after a refusal dpkg runs `postinst
+# abort-upgrade`, which starts them again.)
+#
+# TAPECTL_PKG_ROOT goes in front of every path, for a test or a staged install.
+set -eu
+
+ROOT=${TAPECTL_PKG_ROOT:-}
+ETC=$ROOT/etc/tapectl
+PENDING=$ETC/upgrade-pending
+PREVIOUS=$ETC/upgrade-pending.previous
+ALLOW=$ETC/allow-downgrade
+UNREAD=$ETC/allow-unread-session
+SERVICES='tapectl-audit.service tapectl-backup.service tapectl-drive-poll.service'
+
+refuse() {
+	echo "tapectl: $*" >&2
+	exit 1
+}
+
+# older A B: is version A older than B? dpkg decides where there is one. A
+# tarball's host has none, and there both are X.Y.Z (install.sh checks).
+older() {
+	if command -v dpkg >/dev/null 2>&1; then
+		dpkg --compare-versions "$1" lt "$2"
+		return
+	fi
+	a=$1. b=$2.
+	while [ -n "$a" ] && [ -n "$b" ]; do
+		x=${a%%.*} y=${b%%.*}
+		a=${a#*.} b=${b#*.}
+		[ "$x" -lt "$y" ] && return 0
+		[ "$x" -gt "$y" ] && return 1
+	done
+	return 1
+}
+
+# A 2.5.0 or earlier host: its files in /usr/local and /etc/systemd come before
+# the package's, so the old program and the old units would go on running.
+refuse_beside_a_script_made_install() {
+	found=''
+	for f in "$ROOT/usr/local/bin/tapectl" "$ROOT/usr/local/bin/tapectl-op" \
+		"$ROOT/usr/local/lib/tapectl" \
+		"$ROOT"/etc/systemd/system/tapectl-*.service \
+		"$ROOT"/etc/systemd/system/tapectl-*.timer \
+		"$ROOT/etc/tmpfiles.d/tapectl.conf"; do
+		if [ -e "$f" ] || [ -L "$f" ]; then found="$found $f"; fi
+	done
+	[ -z "$found" ] || refuse "an install made without this package is still on this host, and its files would be used in place of the package's:$found. Nothing was installed. Move the host first: docs/install.md, \"A host the old script installed\" (https://github.com/mikmorg/tapectl/blob/master/docs/install.md)"
+}
+
+# roots_word FILE: has root made FILE, to allow what is refused otherwise? The
+# folder is the service user's, so the word counts only when it is root's own
+# (the account this script runs as). `postinst configure` takes it back.
+roots_word() {
+	if [ ! -e "$1" ] && [ ! -L "$1" ]; then return 1; fi
+	[ "$(stat -c %u "$1")" = "$(id -u)" ] ||
+		refuse "$1 is there but root did not make it, so it allows nothing. Remove it, and make it again with sudo touch"
+}
+
+# install.sh records its version, and calls `preinst install` only where there
+# is none. So a record here means dpkg is calling, on a host whose program it
+# does not know: it would replace it with none of an upgrade's checks.
+refuse_over_the_tarballs_install() {
+	record=$ROOT/usr/lib/tapectl/VERSION
+	[ -e "$record" ] || return 0
+	refuse "tapectl $(head -n 1 "$record") was installed here from the tarball ($record), and this package's checks for an upgrade would not run over it. Nothing was installed. Finish any interrupted write session (tapectl-op status names it), take the tarball's files off with its own sudo ./uninstall.sh, which leaves the archive and its settings, then install again"
+}
+
+refuse_a_downgrade() {
+	older "$NEW" "$OLD" || return 0
+	if roots_word "$ALLOW"; then return 0; fi
+	refuse "$NEW is older than the installed $OLD, and an older program refuses a catalog a newer one has changed. To go back on purpose, see \"Rolling back\" in docs/install.md: sudo touch $ALLOW, then install again"
+}
+
+# The service user's tapectl processes, a pid a line. pgrep is not in every
+# minimal system, so without it (or when it cannot tell) /proc is read.
+service_processes() {
+	uid=$(getent passwd tapectl | cut -d: -f3) || uid=''
+	[ -n "$uid" ] || return 0
+	if command -v pgrep >/dev/null 2>&1; then
+		rc=0
+		pids=$(pgrep -x -u "$uid" tapectl) || rc=$?
+		case $rc in
+		0) echo "$pids"; return 0 ;;
+		1) return 0 ;;
+		esac
+	fi
+	for d in "$ROOT"/proc/[0-9]*; do
+		# A process may end while it is looked at.
+		name=''
+		{ read -r name <"$d/comm"; } 2>/dev/null || continue
+		[ "$name" = tapectl ] || continue
+		while read -r key _ effective _; do
+			if [ "$key" = Uid: ] && [ "$effective" = "$uid" ]; then echo "${d##*/}"; fi
+		done 2>/dev/null <"$d/status" || continue
+	done
+}
+
+refuse_while_running() {
+	pids=$(service_processes | tr '\n' ' ')
+	[ -z "$pids" ] || refuse "a tapectl command of the service user is running (pid ${pids% }). Wait for it to finish, then install again"
+	[ -d "$ROOT/run/systemd/system" ] || return 0
+	for s in $SERVICES; do
+		state=$(systemctl is-active "$s" 2>/dev/null) || :
+		case $state in
+		active | activating | deactivating | reloading)
+			refuse "$s is running now ($state). Wait for it to finish (systemctl status $s), then install again"
+			;;
+		esac
+	done
+}
+
+# Asked of the OLD program: a session it left open must be finished by it, or
+# the tape would be finished by another build. It fails closed: any answer that
+# does not hold the list refuses, unless root has said to go on without one. A
+# program that cannot open the catalog is what a rollback or a fixed release is
+# installed for. No word gets past a session that is known to be open.
+#
+# `setup-service sessions` and never `status`: this may still refuse, and
+# `status` opens the catalog as every command does, which can change its schema.
+refuse_an_interrupted_session() {
+	program=$ROOT/usr/bin/tapectl
+	config=$ETC/config.toml
+	{ [ -x "$program" ] && [ -f "$config" ]; } || return 0
+	errors=$(mktemp)
+	rc=0
+	# As the service user, never root. From / because it may not enter the
+	# folder dpkg was started in; without TAPECTL_HOME, which outranks --config.
+	answer=$(
+		cd /
+		unset TAPECTL_HOME
+		HOME=/var/lib/tapectl
+		export HOME
+		runuser -u tapectl -- "$program" --config "$config" setup-service sessions 2>"$errors"
+	) || rc=$?
+	said=$(tr '\n' ' ' <"$errors" | cut -c 1-300)
+	rm -f "$errors"
+	# In JSON a quote inside a string is escaped, so this key is a key.
+	flat=$(printf '%s' "$answer" | tr -d '[:space:]')
+	case $flat in
+	*[\{,]'"interrupted":[]'*) [ "$rc" != 0 ] || return 0 ;;
+	*[\{,]'"interrupted":['*)
+		names=${flat##*'"interrupted":['}
+		names=$(printf '%s' "${names%%]*}" | tr -d '"')
+		refuse "a write session is interrupted on $names. Finish it with the installed $OLD first (tapectl-op volume resume LABEL, or end it with tapectl-op volume abort LABEL), then install again: after the upgrade another build would finish the tape"
+		;;
+	esac
+	why=$(printf '%s' "$answer" | tr '\n' ' ' | sed -n 's/.*[{,][[:space:]]*"error"[[:space:]]*:[[:space:]]*"\(\([^"\\]\|\\.\)*\)".*/\1/p' | cut -c 1-300)
+	[ "$rc" != 75 ] || refuse "the catalog is busy, so the installed $OLD could not say whether a write session is interrupted (${why:-$said}). Another tapectl holds it: install again when it is done"
+	why="the installed $OLD could not say whether a write session is interrupted (setup-service sessions, exit $rc: ${why:-${said:-it printed no list of them}})"
+	# A downgrade got here on root's word for it.
+	word=$UNREAD
+	if older "$NEW" "$OLD"; then word=$ALLOW; fi
+	if roots_word "$word"; then
+		echo "tapectl: $why. Going on without an answer, because root made $word" >&2
+		return 0
+	fi
+	# An archive not made yet is an empty list, where the state folder is there
+	# and the service user's. One that is missing may be on a disk that is not
+	# mounted. Root knows.
+	refuse "$why. Put that right, then install again. If no session is open and only another version can put it right: sudo touch $word, then install again. If the setup of this host stopped before it made the archive, finish it first: tapectl setup --system. If $OLD cannot finish it, and no archive was ever made here (a state folder that is only not mounted looks the same), make $word as above"
+}
+
+# dpkg replaces a changed unit file without a word. Named, never refused.
+name_changed_units() {
+	command -v dpkg >/dev/null 2>&1 || return 0
+	changed=$(dpkg --verify tapectl 2>/dev/null | sed -n 's|^[^/]*\(/usr/lib/systemd/system/.*\)$|\1|p') || :
+	[ -n "$changed" ] || return 0
+	echo "tapectl: these unit files were changed by hand and are replaced now:"
+	echo "$changed" | sed 's/^/  /'
+	echo "  keep a change of your own in a drop-in, which no upgrade touches: systemctl edit UNIT"
+}
+
+# One line: the version upgraded from, the version upgraded to, the time that
+# upgrade began (the first one's, when it carries on an unfinished one). The
+# packaged services do not run while it is there, and `tapectl setup --system`
+# removes it.
+write_pending() {
+	# No config folder: no archive, and no config a service could open.
+	[ -d "$ETC" ] || return 0
+	from=$OLD
+	at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+	rm -f "$PREVIOUS"
+	if [ -f "$PENDING" ]; then
+		first='' second='' began=''
+		read -r first second began <"$PENDING" || :
+		# An upgrade to the installed version was never finished. It is kept for
+		# an abort, and its first version is carried on, so the finish shows the
+		# notes of every release in between. So is its time: a catalog copy
+		# written since then is from before a schema change of this upgrade.
+		if [ "$second" = "$OLD" ]; then
+			ln "$PENDING" "$PREVIOUS"
+			if [ -n "$first" ] && older "$first" "$NEW" && older "$OLD" "$NEW"; then
+				from=$first
+				case $began in
+				[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z) at=$began ;;
+				esac
+			fi
+		fi
+	fi
+	# The folder is the service user's: a new file renamed into place follows
+	# no link someone left under the name.
+	new=$(mktemp "$PENDING.XXXXXX")
+	echo "$from $NEW $at" >"$new"
+	chmod 0644 "$new"
+	mv -f "$new" "$PENDING"
+}
+
+case ${1:-} in
+install)
+	# Also `install OLD NEW`: removed earlier, its settings kept.
+	refuse_beside_a_script_made_install
+	refuse_over_the_tarballs_install
+	;;
+upgrade)
+	OLD=${2:-} NEW=${3:-}
+	{ [ -n "$OLD" ] && [ -n "$NEW" ]; } || refuse "preinst upgrade needs the old and the new version"
+	refuse_a_downgrade
+	refuse_while_running
+	# The same version again puts the package's files back and is no upgrade:
+	# there is nothing to finish, and a damaged program could not answer.
+	[ "$OLD" != "$NEW" ] || exit 0
+	refuse_an_interrupted_session
+	name_changed_units
+	write_pending
+	;;
+abort-upgrade) ;;
+*) refuse "preinst called with an argument it does not know: ${1:-none}" ;;
+esac
+exit 0

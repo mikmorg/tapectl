@@ -1,21 +1,23 @@
-//! Issue #408: `contrib/systemd/tapectl-scheduled-audit.sh` reads `tapectl
+//! Issue #408: the packaged `tapectl-scheduled-audit.sh` reads `tapectl
 //! audit`'s exit code, and only 2 is a violation. Every code the audit's
-//! contract does not name — a panic (101), an error exit, a code a later
-//! release adds — is "no verdict", never "VIOLATIONS": a wrapper that pages
+//! contract does not name (a panic (101), an error exit, a code a later
+//! release adds) is "no verdict", never "VIOLATIONS": a wrapper that pages
 //! an operator about policy violations when the audit never reached a
 //! verdict sends them to the wrong problem.
 //!
-//! Runs the real script with `TAPECTL_BIN` pointing at a stub that exits
-//! with the code under test, and a `curl` stub on `PATH` that records each
-//! healthcheck ping. Ungated: no device, no catalog.
+//! Runs the real script of `packaging/tree/` with `TAPECTL_BIN` pointing at a
+//! stub that exits with the code under test, and a `curl` stub on `PATH` that
+//! records each healthcheck ping. Every tapectl call it makes must carry the
+//! system config. Ungated: no device, no catalog.
 
-#[path = "common/stub.rs"]
-mod stub;
+#[path = "common/scheduled.rs"]
+mod scheduled;
 
-use std::path::Path;
 use std::process::Command;
 
 use tempfile::TempDir;
+
+use scheduled::{calls_with_the_config, recording, repo, sh_stub, WRAPPER_DIR};
 
 /// What one run of the wrapper did.
 struct Run {
@@ -25,11 +27,8 @@ struct Run {
     pings: Vec<String>,
     /// The same of the second check, `TAPECTL_WARNINGS_HEALTHCHECK_URL`.
     warnings: Vec<String>,
-}
-
-fn stub(dir: &Path, name: &str, body: &str) {
-    let p = dir.join(name);
-    stub::executable(&p, &format!("#!/bin/sh\n{body}\n"));
+    /// tapectl's commands, each given the system config.
+    calls: Vec<String>,
 }
 
 /// Run the wrapper over a `tapectl` whose `audit` exits `audit_rc`.
@@ -37,14 +36,18 @@ fn run(audit_rc: i32) -> Run {
     let dir = TempDir::new().unwrap();
     let bin = dir.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
-    stub(
+    let calls = dir.path().join("calls");
+    sh_stub(
         &bin,
         "tapectl",
-        &format!("[ \"$1\" = audit ] && exit {audit_rc}\nexit 0"),
+        &format!(
+            "{}\n[ \"$1\" = audit ] && exit {audit_rc}\nexit 0",
+            recording(&calls)
+        ),
     );
     let pings = dir.path().join("pings");
     // The last argument is the URL; record what follows the base.
-    stub(
+    sh_stub(
         &bin,
         "curl",
         &format!(
@@ -54,8 +57,8 @@ fn run(audit_rc: i32) -> Run {
     );
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
     let out = Command::new("bash")
-        .arg("contrib/systemd/tapectl-scheduled-audit.sh")
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .arg(format!("{WRAPPER_DIR}/tapectl-scheduled-audit.sh"))
+        .current_dir(repo())
         .env("PATH", path)
         .env("TAPECTL_BIN", bin.join("tapectl"))
         .env("TAPECTL_HEALTHCHECK_URL", "http://hc.invalid/x")
@@ -79,12 +82,13 @@ fn run(audit_rc: i32) -> Run {
         ),
         pings: of("x"),
         warnings: of("w"),
+        calls: calls_with_the_config(&calls),
     }
 }
 
-/// The owner's ruling of 2026-12-25: a second check is red while the audit
-/// is not clean, warnings included, and green again once it is; a run with no
-/// verdict leaves it as it was. The first check is as it was.
+/// The owner's ruling of 2026-12-25: a second check is red while the
+/// audit is not clean, warnings included, and green again once it is; a
+/// run with no verdict leaves it as it was. The first check is as it was.
 #[test]
 fn the_warnings_check_is_red_until_the_audit_is_clean() {
     for (rc, want) in [
@@ -103,13 +107,15 @@ fn the_warnings_check_is_red_until_the_audit_is_clean() {
 
 /// The audit's own contract, unchanged: 0 clean, 1 warnings (both a
 /// success ping), 2 violations (a fail ping), 75 catalog busy (no verdict
-/// ping). The wrapper exits with the audit's code.
+/// ping). The wrapper exits with the audit's code. Both of its tapectl
+/// calls carry the system config.
 #[test]
 fn the_audits_named_codes_keep_their_meaning() {
     let clean = run(0);
     assert_eq!(clean.code, 0);
     assert!(clean.output.contains("audit: clean"), "{}", clean.output);
     assert_eq!(clean.pings, ["/start", ""]);
+    assert_eq!(clean.calls, ["audit", "report verify-status"]);
 
     let warn = run(1);
     assert_eq!(warn.code, 1);
@@ -124,6 +130,7 @@ fn the_audits_named_codes_keep_their_meaning() {
         violations.output
     );
     assert_eq!(violations.pings, ["/start", "/fail"]);
+    assert_eq!(violations.calls, ["audit", "report verify-status"]);
 
     let busy = run(75);
     assert_eq!(busy.code, 75);
@@ -132,9 +139,9 @@ fn the_audits_named_codes_keep_their_meaning() {
 }
 
 /// ADR-0012, 2026-10-07 item 19: `tapectl audit` exits 70 (`EX_SOFTWARE`)
-/// when it stops on an error — the code it used to share with violations.
-/// The wrapper names it as the audit's own error: no verdict, a fail ping,
-/// the code passed through, and never "VIOLATIONS".
+/// when it stops on an error — the code it used to share with
+/// violations. The wrapper names it as the audit's own error: no verdict,
+/// a fail ping, the code passed through, and never "VIOLATIONS".
 #[test]
 fn exit_70_is_the_audit_s_own_error_not_violations() {
     let r = run(70);
@@ -150,8 +157,8 @@ fn exit_70_is_the_audit_s_own_error_not_violations() {
 }
 
 /// Any other code is a run that reached no verdict: never reported as
-/// violations, still a failure (a fail ping, the code passed through) so a
-/// broken audit does not go quiet.
+/// violations, still a failure (a fail ping, the code passed through) so
+/// a broken audit does not go quiet.
 #[test]
 fn any_other_code_is_no_verdict_never_violations() {
     for rc in [3, 70, 101, 127] {

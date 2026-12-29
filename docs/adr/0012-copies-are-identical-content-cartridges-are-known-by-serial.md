@@ -6126,3 +6126,48 @@ clean (one medium, the rest low or nit). The coordinator put six questions to th
        written at 881e0b1a. Each new test was seen to fail on the code before its fix. **Q2's
        real-drive test:** at 03d453cf, 2026-12-26, a static release build on home2's drive: 53 of 53
        (`docs/runs/2026-12-26-2.5.0-real-drive.md`).
+
+372. **2.6.0 before the drill: a package, a guided setup in the program, standard places.** (2026-12-27; the
+     owner's words: "i want you to go ahead with 2.6.0 NOW, before we go through our drill any further.
+     ratify all recommendations. build a comprehensive plan/instructions for implementation & complete any
+     research/design ahead of implementation", then "ultracode as needed, make all improvmeents, changes;
+     hold on integration testing (stick with unit tests) to try to get as much change done asap and then
+     test comprehensively after".)
+     - **The order.** home2's fresh start on 2.5.0 stopped on 2026-12-27 with the program installed and
+       the service user made, before `init`: no home, no escrow identity, nothing permanent. It goes on
+       with 2.6.0. Item 371 Q4 ("no feature until the drill's result") and item 319's freeze are lifted
+       for this scope alone; the drill itself is as ruled.
+     - **Ratified:** standard Linux places, each changeable in config, keys no longer beside logs; a
+       `.deb` and a tarball on each GitHub release, no apt repository; on home2's shared disks one folder
+       per project per disk; while building, unit tests only, and the whole proof after
+       (`docs/design/v2.6-install-plan.md` section 11).
+     - **The plan** is `docs/design/v2.6-install-plan.md`; its inventories are
+       `docs/research/2026-12-27-install/`. `scripts/first-run.sh`, `install-systemd.sh`,
+       `contrib/hosts/home2-prep.sh` and the shell profiles are retired. This amends item 6 of
+       2026-09-24 (the one entry point is now the package and `tapectl setup --system`), items 192 and
+       228 (the upgrade and home2's path leave the script), and item 227 for the system mode (its root
+       lines are run through sudo after a yes; the user mode prints them as before). Items 58, 62 and
+       213 stand: no sudoers line or limits.d grant for priority, and tapectl is never run as root
+       against an archive.
+     - **Nothing that reaches a tape changes:** no pin, no recorded tape, not `RESTORE.sh`, not File 1.
+       A single-folder home (`--home`, `TAPECTL_HOME`, `init`) works as in 2.5.0, because tapes already
+       written and the Heir Kit's paper say so.
+     - **The number.** Item 201 would make this 2.5.1 (no on-tape byte, no removed command, item 232). The
+       owner named it 2.6.0. Item 201 is amended: the minor also moves when the way a host is installed,
+       or where its files live, changes.
+     - **Proposed by the coordinator under these rulings, built as written, the owner's to overrule
+       before the release** (the plan's section 12): the `[paths]` table and the system config's rung;
+       `setup --system` and its flags, the answers file, the hidden `setup-service`; `tapectl rehearse`
+       and its record in the state folder; the new `status` lines; the operators' sudo rule as a setup
+       question, narrowed to the one program; no in-place move of a host the script installed, and so no
+       upgrade leg in 2.6.0's chain (as item 337 for 2.2.0); the package carrying upstream's age 1.3.2
+       and no tar; the upgrade's safeguards in three places (the package's scripts only refuse, the
+       program copies its catalog before it changes the schema, `setup --system` finishes), the way
+       back being the previous release's package. Not built: a root helper for priority, a static
+       tar in the package, an apt repository.
+     - **Ruled when it was built and tested** (2026-12-29; "ratify all"): (Q1) the candidate is tried on
+       home2 before the tag, and the trial is the first half of home2's real fresh start: the package from
+       an unpublished release-type build, the setup, the escrow paper, the rehearsal on the test cartridge
+       EW7VWMVKF6. The released package is installed after the tag and the Heir Kit made again before
+       L6-0001 is written. (Q2) The choices above and in the plan's sections 12, 15 and 16 stand. (Q3) The
+       branch is pushed and merged once its checks pass; the tag is asked for by itself.

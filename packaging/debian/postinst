@@ -1,0 +1,141 @@
+#!/bin/sh
+# postinst: the accounts and the folders, and never a unit enabled.
+#
+# docs/design/v2.6-install-plan.md 3.2, 4.2 and 7.1. What exists is left as it
+# is: an account with another home, a folder with another owner. `tapectl setup
+# --system` judges those. It asks nothing, opens no catalog and touches no tape.
+#
+# TAPECTL_PKG_ROOT goes in front of every path, for a test or a staged install.
+# The account tools are found on PATH and act on the running host.
+set -eu
+
+ROOT=${TAPECTL_PKG_ROOT:-}
+ETC=$ROOT/etc/tapectl
+PENDING=$ETC/upgrade-pending
+TIMERS='tapectl-audit.timer tapectl-backup.timer tapectl-drive-poll.timer'
+
+systemd_runs() { [ -d "$ROOT/run/systemd/system" ]; }
+
+make_accounts() {
+	getent group tapectl-ops >/dev/null || groupadd --system tapectl-ops
+	getent group tapectl >/dev/null || groupadd --system tapectl
+	getent passwd tapectl >/dev/null ||
+		useradd --system --gid tapectl --home-dir /var/lib/tapectl --no-create-home \
+			--shell /usr/sbin/nologin --comment "tapectl service user" tapectl
+	# The group that owns the tape nodes, where the host has one.
+	if tape=$(getent group tape); then
+		case ",${tape##*:}," in
+		*,tapectl,*) ;;
+		*) usermod -a -G tape tapectl ;;
+		esac
+	fi
+}
+
+# folder PATH GROUP MODE: make it, the service user's, when nothing is there.
+folder() {
+	if [ -e "$1" ] || [ -L "$1" ]; then return 0; fi
+	mkdir -p "$(dirname "$1")"
+	mkdir -m 0700 "$1"
+	# A folder left half made would be taken for the host's own next time.
+	if ! { chown "tapectl:$2" "$1" && chmod "$3" "$1"; }; then
+		rmdir "$1"
+		echo "tapectl: could not give $1 its owner and mode" >&2
+		exit 1
+	fi
+}
+
+# How a timer that `prerm` stopped comes back. A disabled one stays off, and
+# while an upgrade is unfinished all do: `setup --system` starts them.
+start_enabled_timers() {
+	systemd_runs || return 0
+	systemctl daemon-reload || echo "tapectl: systemctl daemon-reload failed" >&2
+	[ ! -e "$PENDING" ] || return 0
+	for t in $TIMERS; do
+		if systemctl is-enabled --quiet "$t" 2>/dev/null; then
+			systemctl start "$t" || echo "tapectl: $t did not start: systemctl status $t" >&2
+		fi
+	done
+}
+
+# older A B: is version A older than B? dpkg decides where there is one. A
+# tarball's host has none, and there both are X.Y.Z (install.sh checks).
+older() {
+	if command -v dpkg >/dev/null 2>&1; then
+		dpkg --compare-versions "$1" lt "$2"
+		return
+	fi
+	a=$1. b=$2.
+	while [ -n "$a" ] && [ -n "$b" ]; do
+		x=${a%%.*} y=${b%%.*}
+		a=${a#*.} b=${b#*.}
+		[ "$x" -lt "$y" ] && return 0
+		[ "$x" -gt "$y" ] && return 1
+	done
+	return 1
+}
+
+# A mark an unfinished upgrade left names the version it went to. After a remove
+# another version may be installed, by no upgrade, and the finish refuses a mark
+# that names a program that is not here: it is made to say what an upgrade from
+# the version it names to this one would (preinst's write_pending). An older one is
+# a way back, whose finish names the catalog's copy from before a schema change.
+settle_a_left_mark() {
+	[ -f "$PENDING" ] || return 0
+	first='' second='' began=''
+	read -r first second began <"$PENDING" || :
+	here=$("$ROOT/usr/bin/tapectl" --version 2>/dev/null) || return 0
+	here=${here#tapectl }
+	here=${here%% *}
+	for v in "$here" "$second"; do
+		case $v in
+		'' | *[!0-9.]*) return 0 ;;
+		esac
+	done
+	[ "$second" != "$here" ] || return 0
+	from=$second
+	at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+	if [ -n "$first" ] && older "$first" "$here" && older "$second" "$here"; then
+		from=$first
+		case $began in
+		[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z) at=$began ;;
+		esac
+	fi
+	# As preinst writes it: a new file renamed into place follows no link.
+	new=$(mktemp "$PENDING.XXXXXX")
+	echo "$from $here $at" >"$new"
+	chmod 0644 "$new"
+	mv -f "$new" "$PENDING"
+}
+
+case ${1:-} in
+configure)
+	make_accounts
+	folder "$ETC" tapectl-ops 2750
+	folder "$ROOT/var/lib/tapectl" tapectl 0700
+	folder "$ROOT/var/log/tapectl" tapectl-ops 2750
+	folder "$ROOT/var/cache/tapectl" tapectl-ops 2750
+	# /run/tapectl, which the same rule makes at every boot.
+	systemd-tmpfiles ${ROOT:+--root="$ROOT"} --create tapectl.conf ||
+		echo "tapectl: systemd-tmpfiles could not make /run/tapectl; the next boot does" >&2
+	rm -f "$ETC/allow-downgrade" "$ETC/allow-unread-session" "$PENDING.previous"
+	settle_a_left_mark
+	# On a first install no timer is enabled, so this starts none. After the
+	# same version was installed again it starts what `prerm` stopped.
+	start_enabled_timers
+	if [ -e "$PENDING" ]; then
+		echo "upgrade not finished: run tapectl setup --system"
+	else
+		# After a remove too: the timers were disabled, and setup enables them.
+		echo "next: tapectl setup --system"
+	fi
+	;;
+abort-upgrade | abort-remove | abort-deconfigure)
+	start_enabled_timers
+	;;
+triggered) ;;
+*)
+	echo "tapectl: postinst called with an argument it does not know: ${1:-none}" >&2
+	exit 1
+	;;
+esac
+exit 0

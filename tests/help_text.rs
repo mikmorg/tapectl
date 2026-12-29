@@ -387,9 +387,10 @@ fn the_top_level_help_lists_every_visible_command_once_in_its_group() {
         .map(|s| s.get_name().to_string())
         .collect();
     // Positive control: `help` is among the visible. No stub of a removed
-    // spelling is left to be hidden (ADR-0012 item 258(d)).
+    // spelling is left to be hidden (ADR-0012 item 258(d)): the one hidden
+    // command is `setup --system`'s own half (2.6.0, plan 5.1).
     assert!(visible.contains("help") && visible.contains("status"));
-    assert!(hidden.is_empty(), "{hidden:?}");
+    assert_eq!(hidden, ["setup-service"]);
 
     let grouped: Vec<String> = HELP_GROUPS
         .iter()

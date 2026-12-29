@@ -1,0 +1,78 @@
+# contrib/hosts/vm-desk1-mhvtl.toml: the answers of `tapectl setup --system`
+# for a rehearsal on the dev VM against mhvtl, NEVER the real drive. It
+# replaces contrib/hosts/vm-desk1-mhvtl.profile, and exercises what home2's
+# file uses (its own places, a tar path, several locations and tenants) and a
+# collection, which home2's file does not set. Everything it names is under
+# /scratch.
+#
+#   mkdir -p /scratch/fr-src/keepsake/{a,b}
+#   echo a >/scratch/fr-src/keepsake/a/f && echo b >/scratch/fr-src/keepsake/b/f
+#   tapectl setup --system --answers contrib/hosts/vm-desk1-mhvtl.toml \
+#       --yes --mint-escrow --no-operator-sudo --rehearse-serial <the loaded cartridge's serial>
+#
+# The command line must still give what a file may not carry or does not know:
+#
+#   --mint-escrow (or --escrow-public-key FILE, or --no-escrow)
+#       The escrow answer; a file cannot carry the consent to mint one or to
+#       go without (ADR-0012 items 188, 320).
+#   --rehearse-serial SERIAL
+#       The cartridge loaded in the mhvtl drive below, which the rehearsal
+#       erases. Typed when asked; on the command line only under --yes.
+#   --operator-sudo or --no-operator-sudo
+#       Asked; under --yes it must be given.
+#
+# What the profile set and this file does not, and why:
+#   TAPECTL, SKIP_BUILD, SKIP_TESTS   the package installs the program; setup
+#                                     builds and tests nothing
+#   LABEL (L8-TEST)                   the first tape is not setup's
+#   CONTENDER_UNITS=()                no flag; config's own default is the empty list
+#   POST_WARNING_BYTES                unset there too, on purpose (item 200): it is
+#                                     a measurement of a real drive's room past its
+#                                     early warning, and mhvtl has none to measure
+
+operator = "mikmorg"
+
+# The profile's HOME_DIR. The session logs were inside that home; a system
+# install keeps them in a folder of their own.
+state = "/scratch/fr-home"
+logs = "/scratch/fr-logs"
+staging = "/scratch/fr-staging"
+backup-dir = "/scratch/fr-backups"
+kit-out = "/scratch/fr-kit"
+# Setup makes it: it is to be the service user's, or not there yet. (The
+# profile's /scratch/fr-work is another account's on that VM.)
+rehearse-work = "/scratch/fr-rehearsal"
+
+# An mhvtl drive by id (scsi-XYZZY_A*; scsi-HUJ808A5L4 is the real one). A1 is
+# an LTO-8 emulation.
+device = "/dev/tape/by-id/scsi-XYZZY_A1-nst"
+generation = "LTO-8"
+
+tar = "/usr/bin/tar"
+
+# Tape commands at raised priority (#432), as home2 runs them. These are also
+# the defaults.
+tape-nice = -10
+tape-ionice = "-c2 -n0"
+
+[[location]]
+name = "fr-rack"
+description = "the rehearsal shelf"
+
+[[location]]
+name = "fr-offsite"
+description = "the rehearsal second place"
+
+[[tenant]]
+name = "parents"
+description = "rehearsal ring two"
+
+[[tenant]]
+name = "family"
+description = "rehearsal ring three"
+
+[[collection]]
+name = "keepsake"
+root = "/scratch/fr-src/keepsake"
+tenant = "family"
+unit-depth = 1

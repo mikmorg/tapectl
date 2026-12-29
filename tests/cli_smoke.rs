@@ -959,6 +959,16 @@ fn issue_233_db_fsck_repair_can_fix_a_database_ordinary_commands_refuse_to_open(
         String::from_utf8_lossy(&refused.stderr)
     );
 
+    // 2.6.0 (install plan 7.1): the catalog was copied before the migration
+    // was tried, and the command said where.
+    let copy = home.path().join(".tapectl/tapectl.db.before-schema-2");
+    assert!(copy.is_file());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains(copy.to_str().unwrap()),
+        "stderr={}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+
     // What the refusal says to run first opens the same catalog, names the
     // row, and changes nothing.
     let looked = behind(&["db", "fsck"]);
@@ -2718,7 +2728,7 @@ fn quiet_silences_progress_and_volume_info_json_keeps_its_shape() {
             "writes",
         ],
         "volume info --json is unchanged by issue #386 (sealed_at was added after it, \
-         for first-run.sh step 13; feed_ratios by issue #439; ended_after by \
+         for a script to read; feed_ratios by issue #439; ended_after by \
          issue #490; range_units by #478; write_lbp and write_lbp_note by #388)"
     );
 }
@@ -3097,8 +3107,8 @@ fn closed_pipe() -> std::io::PipeWriter {
 
 /// Issue #404's follow-up: a closed stdout pipe must not panic. Before, the
 /// first `println!` after the reader went panicked ("failed printing to
-/// stdout: Broken pipe") and the process exited 101 — under `first-run.sh`'s
-/// `run … | tee`, a write whose tee died to Ctrl-C read as "did not seal".
+/// stdout: Broken pipe") and the process exited 101 — under a
+/// script's `run … | tee`, a write whose tee died to Ctrl-C read as "did not seal".
 /// `host check` needs no initialised home and always prints.
 #[test]
 fn a_closed_stdout_pipe_does_not_panic() {

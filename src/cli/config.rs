@@ -107,7 +107,7 @@ pub fn run_edit(paths: &TapectlPaths, command: &ConfigCommands, globals: Globals
 /// comes from, through [`crate::config_edit::get`]. Reads only.
 fn run_get(paths: &TapectlPaths, key: &str, json_output: bool) -> Result<()> {
     let original = std::fs::read_to_string(&paths.config_file)?;
-    let effective = crate::config::Config::load(&paths.config_file)?;
+    let effective = crate::config::Config::load(&paths.config_file)?.settle_on(paths);
     let got = crate::config_edit::get(&original, &effective, key)?;
     if json_output {
         crate::render::print_json(&serde_json::json!({
@@ -228,6 +228,9 @@ fn run_check(
     home: Option<&crate::startup::Startup>,
     json_output: bool,
 ) -> Result<i32> {
+    // A catalog where a layout at fault only guesses at the archive is not
+    // this archive's to ask, and `conn` is not on it.
+    let has_catalog = paths.db_file.exists() && home.is_none_or(|h| h.require_layout().is_ok());
     let toml_str = std::fs::read_to_string(&paths.config_file)?;
     let mut report = crate::policy::lenient_config::check(&toml_str, &paths.config_file);
     // A best-effort `Config`, present whenever the lenient parse could
@@ -242,14 +245,14 @@ fn run_check(
     // already; the lenient parse of one that does not never was, so it is
     // done here (idempotent) and the checks below read the same thing every
     // other command would.
-    let mut best_effort = report.best_effort.clone();
+    let mut best_effort = report.best_effort.take().map(|cfg| cfg.settle_on(paths));
     if let Some(cfg) = best_effort.as_mut() {
         cfg.fill_derived_sg_nodes();
     }
     let loaded = best_effort.as_ref();
     // Review 15 SC3-2: the catalog's archive sets are held to the slice cap
     // as the file's tables are; `stage create` resolves the row.
-    if let (Some(cfg), true) = (loaded, paths.db_file.exists()) {
+    if let (Some(cfg), true) = (loaded, has_catalog) {
         report
             .slice_cap_problems
             .extend(row_slice_cap_problems(conn, cfg)?);
@@ -262,7 +265,7 @@ fn run_check(
     // archive_set's policy fields (Recast of v4.0 §2.2,
     // docs/design-errata.md, issue #92). Needs only the database, not a
     // loaded Config, so it always runs.
-    let shadowing_hits = if paths.db_file.exists() {
+    let shadowing_hits = if has_catalog {
         crate::policy::shadowing::scan(conn)
     } else {
         Vec::new()
@@ -273,7 +276,7 @@ fn run_check(
     // `stage create` and `unit info` — so `config check`, the command run
     // precisely to find bad configuration, must not be the one place that
     // stays silent about it. Advisory: reported, never an exit-code change.
-    let unreadable_dotfiles = if paths.db_file.exists() {
+    let unreadable_dotfiles = if has_catalog {
         crate::policy::shadowing::scan_unreadable(conn)
     } else {
         Vec::new()
@@ -292,7 +295,7 @@ fn run_check(
     // Decorative-key advisory (issue #62, #92/#50 precedent; populated by
     // issue #347). Reads the `archive_sets` table too.
     let decorative_hits = match loaded {
-        Some(cfg) if paths.db_file.exists() => crate::policy::decorative::scan(cfg, conn),
+        Some(cfg) if has_catalog => crate::policy::decorative::scan(cfg, conn),
         Some(cfg) => crate::policy::decorative::scan(cfg, &rusqlite::Connection::open_in_memory()?),
         None => Vec::new(),
     };
@@ -300,7 +303,7 @@ fn run_check(
     // Advisory scan (issue #97): an archive_sets row whose compression is
     // not one of the algorithms tapectl carries.
     let unsupported_compression_hits = match loaded {
-        Some(_) if paths.db_file.exists() => crate::policy::compression_capability::scan(conn),
+        Some(_) if has_catalog => crate::policy::compression_capability::scan(conn),
         _ => Vec::new(),
     };
 
@@ -312,7 +315,10 @@ fn run_check(
     // directory when there is a home, else in the system's.
     let tar_check = match loaded {
         Some(cfg) => {
-            let scratch = if paths.home.is_dir() {
+            // No work folder where the layout is at fault: the home is then
+            // a guess (the config's own folder), and nothing is made in it.
+            let settled = home.is_none_or(|h| h.layout_fault.is_none());
+            let scratch = if settled && paths.home.is_dir() {
                 Some(crate::staging::home_work_dir(paths, ".tar-probe-")?)
             } else {
                 None
@@ -366,7 +372,7 @@ fn run_check(
     // exit 0 — a missing drive, a drive without its measured post-warning
     // room, a collection that cannot run.
     let notes = loaded
-        .map(|cfg| check_notes(paths.db_file.exists().then_some(conn), cfg))
+        .map(|cfg| check_notes(has_catalog.then_some(conn), cfg))
         .unwrap_or_default();
 
     // #571 / ADR-0012 item 298: the memory a restore of what this config
@@ -426,11 +432,16 @@ fn run_check(
         );
     }
 
-    Ok(if report.valid && report.slice_cap_problems.is_empty() {
-        EXIT_SUCCESS
-    } else {
-        EXIT_ERROR
-    })
+    // 2.6.0: a file that loads and places the archive in a folder that is
+    // not there. Every command but this one refuses it.
+    let settled = home.is_none_or(|h| h.layout_fault.is_none());
+    Ok(
+        if report.valid && report.slice_cap_problems.is_empty() && settled {
+            EXIT_SUCCESS
+        } else {
+            EXIT_ERROR
+        },
+    )
 }
 
 /// Issue #431: the backends of `cfg` whose `device_sg` the file does not set
@@ -636,6 +647,7 @@ fn print_json(
         "restore_memory": memory_warnings,
         "home": home.map(|h| h.paths.home.display().to_string()),
         "home_source": home.map(|h| h.source.key()),
+        "layout": home.map(layout_json),
     }));
 }
 
@@ -672,6 +684,9 @@ fn print_human(
     // which scripts and tests read as the first line, and its problems.
     if let Some(home) = home {
         println!("{}", home.home_line());
+        for line in layout_lines(home) {
+            println!("{line}");
+        }
     }
     // Issue #479: the file loads, so every other command runs, but a slice
     // size the measured post-warning room cannot hold is an error `config
@@ -1047,6 +1062,114 @@ fn inherited_level_note(
     ))
 }
 
+/// The folders of an archive's layout, each with what it holds and its mode
+/// (`None`: not there, or not to be seen by this account).
+fn layout_folders(paths: &TapectlPaths) -> Vec<(&'static str, std::path::PathBuf, Option<u32>)> {
+    use std::os::unix::fs::PermissionsExt;
+    let folders = if paths.is_split() {
+        vec![
+            ("config", crate::config::folder_of(&paths.config_file)),
+            ("state", paths.home.clone()),
+            ("logs", paths.logs_dir.clone()),
+        ]
+    } else {
+        vec![("home", paths.home.clone())]
+    };
+    folders
+        .into_iter()
+        .map(|(what, dir)| {
+            let mode = std::fs::metadata(&dir)
+                .ok()
+                .map(|m| m.permissions().mode() & 0o7777);
+            (what, dir, mode)
+        })
+        .collect()
+}
+
+/// Whether the config says nothing sure of where its archive is: the paths
+/// at hand are then a guess, and no layout is reported.
+fn layout_is_unknown(startup: &crate::startup::Startup) -> bool {
+    use crate::config::LayoutRefusal::{StateMissing, StateNotAFolder};
+    startup.require_layout().is_err()
+        && !matches!(
+            startup.layout_fault,
+            Some(StateMissing { .. } | StateNotAFolder { .. })
+        )
+}
+
+/// `config check`'s lines on where the archive is (2.6.0): one folder, or
+/// the folders of the config, the state and the logs, each with its mode;
+/// then a state folder that is not there. What is wrong with the file itself
+/// is in the verdict's own list.
+pub(crate) fn layout_lines(startup: &crate::startup::Startup) -> Vec<String> {
+    use crate::config::LayoutRefusal;
+    if layout_is_unknown(startup) {
+        return vec!["layout: unknown until the config is mended".to_string()];
+    }
+    let mode = |mode: Option<u32>| match mode {
+        Some(mode) => format!("mode {mode:04o}"),
+        None => "not there, or closed to this account".to_string(),
+    };
+    let folders = layout_folders(&startup.paths);
+    let mut lines = if startup.paths.is_split() {
+        let mut lines = vec!["layout: split by [paths]".to_string()];
+        lines.extend(
+            folders
+                .iter()
+                .map(|(what, dir, m)| format!("  {what}: {} ({})", dir.display(), mode(*m))),
+        );
+        lines
+    } else {
+        vec![format!("layout: one folder ({})", mode(folders[0].2))]
+    };
+    if let Some(
+        fault @ (LayoutRefusal::StateMissing { .. } | LayoutRefusal::StateNotAFolder { .. }),
+    ) = &startup.layout_fault
+    {
+        lines.push(format!("error: {fault}"));
+    }
+    lines
+}
+
+/// [`layout_lines`] for `--json`: `kind` (`single`, `split`, or `null` when
+/// it is not known), each folder's path and mode, and `problem`, why the layout could not be settled.
+fn layout_json(startup: &crate::startup::Startup) -> serde_json::Value {
+    let kind = match startup.paths.is_split() {
+        _ if layout_is_unknown(startup) => None,
+        true => Some("split"),
+        false => Some("single"),
+    };
+    let mut doc = serde_json::json!({
+        "kind": kind,
+        "problem": startup.layout_fault.as_ref().map(|f| f.to_string()),
+    });
+    if kind.is_none() {
+        return doc;
+    }
+    for (what, dir, mode) in layout_folders(&startup.paths) {
+        doc[what] = serde_json::json!({
+            "path": dir.display().to_string(),
+            "mode": mode.map(|m| format!("{m:04o}")),
+        });
+    }
+    doc
+}
+
+/// Whether a member of `gid` has `bits` (as the group's `rwx`) on `path`, by
+/// its own mode: as the group it belongs to, else as anyone.
+fn group_may(path: &std::path::Path, gid: nix::unistd::Gid, bits: u32) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    std::fs::metadata(path).is_ok_and(|m| {
+        let mode = m.permissions().mode();
+        let given = if m.gid() == gid.as_raw() {
+            mode >> 3
+        } else {
+            mode
+        };
+        given & bits == bits
+    })
+}
+
 /// `config check`'s lines on the `[ops] group` (issue #393): what the group
 /// can see, and every way the home is not yet as that needs. Advisory: an
 /// ops group that is not set up only hides the logs from it, so nothing
@@ -1068,11 +1191,21 @@ pub(crate) fn describe_ops(
              {name}) and add the service user and the operator's account to it"
         )];
     };
-    let mut lines = vec![format!(
-        "ops: group \"{name}\" may read the session logs (`tapectl --home {} status`), \
+    let split = paths.is_split();
+    let mut lines = vec![if split {
+        format!(
+            "ops: group \"{name}\" may read the session logs in {} (`tapectl status`), and \
+             nothing in the state folder {}",
+            paths.logs_dir.display(),
+            paths.home.display()
+        )
+    } else {
+        format!(
+            "ops: group \"{name}\" may read the session logs (`tapectl --home {} status`), \
          and nothing else in the home",
-        paths.home.display()
-    )];
+            paths.home.display()
+        )
+    }];
     let gid = group.gid;
     let member = nix::unistd::getegid() == gid
         || nix::unistd::getgroups()
@@ -1080,11 +1213,42 @@ pub(crate) fn describe_ops(
             .unwrap_or(false);
     if !member {
         lines.push(format!(
-            "warning: ops: this user is not a member of \"{name}\", so it cannot give the home \
-             and logs/ that group — usermod -aG {name} <service user>, then log in again"
+            "warning: ops: this user is not a member of \"{name}\", so it cannot give {} \
+             that group — usermod -aG {name} <service user>, then log in again",
+            if split {
+                "the logs folder"
+            } else {
+                "the home and logs/"
+            }
         ));
     }
-    for (dir, want) in [(&paths.home, 0o710u32), (&paths.logs_dir, 0o2750)] {
+    // A split layout's state folder is closed to everyone, so only the logs
+    // folder is the group's to have; and a member finds it by the config.
+    let wanted: &[(&std::path::PathBuf, u32)] = if !split {
+        &[(&paths.home, 0o710), (&paths.logs_dir, 0o2750)]
+    } else if paths.logs_in_state_folder() {
+        lines.push(format!(
+            "warning: ops: the logs folder {} is in the state folder, which is closed to \
+             everyone, so \"{name}\" cannot read the session logs: name a folder outside it \
+             with `[paths] logs`",
+            paths.logs_dir.display()
+        ));
+        &[]
+    } else {
+        &[(&paths.logs_dir, 0o2750)]
+    };
+    if split {
+        let folder = crate::config::folder_of(&paths.config_file);
+        if !(group_may(&folder, gid, 0o1) && group_may(&paths.config_file, gid, 0o4)) {
+            lines.push(format!(
+                "warning: ops: \"{name}\" cannot read {}, where a member's `tapectl status` \
+                 learns where the logs are: chgrp {name} the file and its folder, then chmod \
+                 0640 the file and 2750 the folder",
+                paths.config_file.display()
+            ));
+        }
+    }
+    for &(dir, want) in wanted {
         match std::fs::metadata(dir) {
             Ok(m) => {
                 let mode = m.permissions().mode() & 0o7777;

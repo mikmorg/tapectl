@@ -13,6 +13,7 @@ pub mod export;
 pub mod host;
 pub mod key;
 pub mod location;
+pub mod rehearse;
 /// Test support for remedy strings (#468): a message that tells the operator
 /// to run a command is only right if the CLI's own definition accepts that
 /// command line, and a substring pin cannot say so.
@@ -75,7 +76,8 @@ pub struct Cli {
 
     /// No live progress on stderr
     ///
-    /// Long operations still write their session log under <home>/logs/:
+    /// Long operations still write their session log under <home>/logs/, or
+    /// the folder that `[paths] logs` in config.toml names:
     /// stage create, stage for-location, collection run, volume init, write,
     /// resume, verify, read-slices, compact-read, restore (not a dry run),
     /// and cartridge erase.
@@ -99,22 +101,27 @@ pub struct Cli {
     /// That is how every test harness gets an isolated home, so it still
     /// works, but it is surprising enough that it now warns. Use --home
     /// when you mean "operate on a different archive", and --config only
-    /// to point at a config file inside that home.
+    /// to point at a config file inside that home. A config file with a
+    /// [paths] table names its own archive: nothing is relocated.
     #[arg(long, global = true, help_heading = GLOBAL_OPTIONS)]
     pub config: Option<String>,
 
     /// tapectl home directory: database, keys, catalogs, stage-reports, logs
     ///
     /// The home is the first of: --home; TAPECTL_HOME; the directory of
-    /// --config; this account's ~/.tapectl, when it exists; the home named by
-    /// the home pointer /etc/tapectl/home (TAPECTL_HOME_POINTER names another
-    /// file), when the account has no ~/.tapectl of its own; else
+    /// --config; this account's ~/.tapectl, when it exists; when the account
+    /// has none of its own, the archive of the system config
+    /// /etc/tapectl/config.toml (TAPECTL_SYSTEM_CONFIG names another file),
+    /// then the home named by the home pointer /etc/tapectl/home
+    /// (TAPECTL_HOME_POINTER names another file); else
     /// ~/.tapectl, where `tapectl init` makes a new one. The config file is
-    /// <home>/config.toml unless --config names another. `tapectl status`
+    /// <home>/config.toml unless --config names another. A `[paths]` table in
+    /// it puts the database, keys and stage reports in the folder `state`
+    /// names, and the logs in the one `logs` names. `tapectl status`
     /// and `tapectl config check` name the home in use and the rule that
     /// chose it.
     ///
-    /// As root the home pointer is never read, and on a host that has one
+    /// As root neither of those two files is read, and on a host that has one
     /// tapectl refuses unless --home or TAPECTL_HOME names the home: the
     /// service user's commands run through `tapectl-op`.
     #[arg(long, global = true, help_heading = GLOBAL_OPTIONS)]
@@ -258,6 +265,7 @@ pub const HELP_GROUPS: &[(&str, &[&str])] = &[
             "archive-set",
             "config",
             "host",
+            "rehearse",
         ],
     ),
     ("Sources", &["collection", "unit", "snapshot"]),
@@ -288,6 +296,21 @@ pub fn command() -> clap::Command {
         .before_long_help(format!("{everyday}{}", groups.trim_end()))
         .help_template(template)
         .mut_subcommands(|sub| hide_global_options(split_rare(sub)))
+}
+
+/// The command line the completion scripts are made from: [`Cli`] without
+/// its hidden commands, which clap_complete would offer.
+pub fn completions_command() -> clap::Command {
+    use clap::CommandFactory;
+    let full = Cli::command();
+    clap::Command::new("tapectl")
+        .version(crate::build_info::VERSION)
+        .args(full.get_arguments().cloned())
+        .subcommands(
+            full.get_subcommands()
+                .filter(|sub| !sub.is_hide_set())
+                .cloned(),
+        )
 }
 
 /// The global options are listed once, in `tapectl --help` (UX-16, ADR-0012
@@ -459,9 +482,8 @@ fn split_rare(group: clap::Command) -> clap::Command {
 pub enum Commands {
     /// Set up tapectl for one drive on your own account, step by step
     ///
-    /// For one person with one tape drive on their own Linux account (a host
-    /// with a service user is set up by scripts/first-run.sh instead). Each
-    /// step says what it is about to do, then what it did: the home
+    /// For one person with one tape drive on their own Linux account; with
+    /// --system, for a host with a service user, below. Each step says what it is about to do, then what it did: the home
     /// (~/.tapectl unless --home names another; a config.toml already there
     /// is kept, never replaced); a staging directory; the
     /// drive, found under /dev/tape/by-id/ with its generation read from its
@@ -481,8 +503,40 @@ pub enum Commands {
     /// question that has none, naming its flag; --dry-run says what each step
     /// would do and changes nothing. Without a terminal, setup needs --yes or
     /// --dry-run.
+    ///
+    /// --system sets up this host's one system archive instead, on a host the
+    /// tapectl package is installed on: its config is
+    /// /etc/tapectl/config.toml, the service user `tapectl` owns it, and the
+    /// members of the group `tapectl-ops` use it through `tapectl-op`. Run it
+    /// as yourself, never as root: it shows each command root has to run,
+    /// asks, and runs it with sudo. --answers FILE answers the questions from
+    /// a file, and a flag given beside it wins.
     #[command(after_long_help = setup::SETUP_AFTER_LONG_HELP)]
-    Setup(setup::SetupArgs),
+    Setup(Box<setup::SetupArgs>),
+
+    /// The service user's half of `setup --system`: not for a person to type
+    #[command(hide = true)]
+    SetupService {
+        #[command(subcommand)]
+        action: setup::ServiceAction,
+    },
+
+    /// Prove this build on a test cartridge, which it ERASES
+    ///
+    /// Runs the rehearsal suite with this very program: a year of writing,
+    /// verifying and restoring in throwaway homes, on one cartridge that is
+    /// erased. The cartridge is named by its serial, which you type and its
+    /// own chip must report; one that this host's archive has ever used is
+    /// refused, and so is every cartridge while the archive's catalog cannot
+    /// be read.
+    ///
+    /// On a host with the system archive you run it as yourself, never as
+    /// root: the drive poll's timer is stopped through sudo and started again
+    /// however the rehearsal ends, and the suite runs as the service user. A
+    /// pass is recorded for this build on this host. The throwaway homes are
+    /// removed after a pass and kept, and named, after a failure.
+    #[command(after_long_help = rehearse::REHEARSE_AFTER_LONG_HELP)]
+    Rehearse(rehearse::RehearseArgs),
 
     /// Make a new archive: catalog, config, operator tenant, keys, escrow
     ///
@@ -675,6 +729,14 @@ pub enum Commands {
     /// and at most three next commands: an interrupted write to resume,
     /// pending units, staged or under-copied units, a volume to verify.
     ///
+    /// Under the home it says what `setup` or an upgrade left to finish: an
+    /// upgrade by package that is not finished, an escrow secret no one has
+    /// said is on paper, and, on a host with the system config, a build that
+    /// has not passed `tapectl rehearse` there. In JSON these are
+    /// `upgrade_pending` (`null`, or its `from` and `to`),
+    /// `escrow_not_confirmed` and `rehearsed`, each `null` where it is not
+    /// known or does not apply.
+    ///
     /// An account in the home's `[ops] group` reads the session logs but not
     /// the catalog: it is shown the home and the sessions, and is told that
     /// the overview needs the service user (`tapectl-op status`).
@@ -702,7 +764,7 @@ Examples:
     /// Print a shell completion script
     ///
     /// `tapectl completions bash` prints the script bash-completion loads;
-    /// scripts/install-systemd.sh installs it for `tapectl` and `tapectl-op`.
+    /// the package installs it for `tapectl` and `tapectl-op`.
     /// The script is the whole of stdout: `--json` does not wrap it.
     Completions {
         /// Shell to generate completions for
@@ -1264,11 +1326,12 @@ mod tests {
 
     /// `tapectl completions SHELL`'s script, as `main` generates it.
     fn completion_script(shell: clap_complete::Shell) -> String {
+        script_of(shell, completions_command())
+    }
+
+    fn script_of(shell: clap_complete::Shell, mut cmd: clap::Command) -> String {
         let mut script = Vec::new();
-        {
-            use clap::CommandFactory;
-            clap_complete::generate(shell, &mut Cli::command(), "tapectl", &mut script);
-        }
+        clap_complete::generate(shell, &mut cmd, "tapectl", &mut script);
         String::from_utf8(script).unwrap()
     }
 
@@ -1333,12 +1396,35 @@ mod tests {
         }
     }
 
-    /// No command of the tree is hidden (1.x's stubs of removed spellings
-    /// are gone, ADR-0012 item 258(d)), and completion offers the live
-    /// commands in every shell.
+    /// 2.6.0 T3.4: a command that prints the escrow secret opens no session
+    /// log, so there is none its tracing could be copied to.
     #[test]
-    fn completions_offer_the_live_commands_and_nothing_is_hidden() {
-        assert_eq!(hidden_paths(), Vec::<Vec<String>>::new());
+    fn a_command_that_shows_the_escrow_secret_has_no_session_log() {
+        let name = |args: &[&str]| {
+            let args = std::iter::once("tapectl").chain(args.iter().copied());
+            progress_session_name(&Cli::try_parse_from(args).unwrap().command)
+        };
+        for args in [
+            &["init"][..],
+            &["key", "generate", "--escrow"],
+            &["setup"],
+            &["setup", "--system"],
+        ] {
+            assert_eq!(name(args), None, "{args:?}");
+        }
+        assert_eq!(
+            name(&["stage", "create", "photos"]).as_deref(),
+            Some("stage create photos")
+        );
+    }
+
+    /// One command of the tree is hidden, `setup --system`'s own half
+    /// (2.6.0, plan 5.1; 1.x's stubs of removed spellings are gone, ADR-0012
+    /// item 258(d)), and completion offers the live commands in every shell
+    /// and never that one.
+    #[test]
+    fn completions_offer_the_live_commands_and_not_the_hidden_one() {
+        assert_eq!(hidden_paths(), [["setup-service"]]);
         let live: &[&[&str]] = &[
             &["drive"],
             &["status"],
@@ -1358,6 +1444,10 @@ mod tests {
             for path in live {
                 assert!(offers(shell, &script, path), "{shell} lacks {path:?}");
             }
+            assert!(!script.contains("setup-service"), "{shell}");
+            // The control: from the whole tree it would be offered.
+            let whole = script_of(shell, <Cli as clap::CommandFactory>::command());
+            assert!(offers(shell, &whole, &["setup-service"]), "{shell}");
         }
     }
 

@@ -519,7 +519,7 @@ pub fn import(paths: &TapectlPaths, import_path: &str, globals: Globals) -> Resu
             keys,
         } => {
             let mut faults = crate::db::maintenance::db_import_fault_lines(&faults);
-            faults.extend(crate::db::maintenance::db_import_key_lines(&keys));
+            faults.extend(crate::db::maintenance::db_import_key_lines(paths, &keys));
             if json_output {
                 // No key says it: said beside the document, on stderr.
                 for fact in crate::db::maintenance::db_import_untold_facts(import_path, &untold) {

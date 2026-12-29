@@ -29,10 +29,10 @@ fn read(rel: &str) -> String {
     std::fs::read_to_string(repo().join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"))
 }
 
-/// The ten scripts that take the tape lock (#603's list).
-const LOCK_SCRIPTS: [&str; 10] = [
-    "first-run.sh",
-    "first-run-reentry-mhvtl.sh",
+/// The scripts that take the tape lock, or ask whether it is free.
+/// (`upgrade-mhvtl.sh` asks as the service user, whose folder it is by then.)
+const LOCK_SCRIPTS: [&str; 8] = [
+    "package-mhvtl.sh",
     "lbp-acceptance.sh",
     "span-acceptance.sh",
     "short-seal-acceptance.sh",
@@ -40,7 +40,6 @@ const LOCK_SCRIPTS: [&str; 10] = [
     "shaping-drive-phase.sh",
     "mhvtl-verify-gate.sh",
     "lifecycle-suite.sh",
-    "upgrade-mhvtl.sh",
 ];
 
 /// `bash -c PROG` with the library sourced first, `die` exiting 7 with its
@@ -98,18 +97,11 @@ fn every_tape_script_sources_the_library_and_names_no_tmp_lock() {
             "{name} does not source lib/tape-lock.sh"
         );
         for (i, line) in s.lines().enumerate() {
-            if line.contains("/tmp/tapectl-tape.lock") {
-                // The upgrade's word to the operator that the old lock is gone, and
-                // the upgrade harness's check of it: never a lock taken there.
-                assert!(
-                    (name == "first-run.sh" || name == "upgrade-mhvtl.sh")
-                        && (line.contains("no longer used")
-                            || line.contains("the old /tmp/tapectl-tape.lock")
-                            || line.contains("from /tmp/tapectl-tape.lock to")),
-                    "{name}:{}: still names /tmp/tapectl-tape.lock: {line}",
-                    i + 1
-                );
-            }
+            assert!(
+                !line.contains("/tmp/tapectl-tape.lock"),
+                "{name}:{}: still names /tmp/tapectl-tape.lock: {line}",
+                i + 1
+            );
         }
         // Nothing opens a lock by hand any more: every flock goes through the library.
         assert!(
@@ -147,16 +139,12 @@ fn the_default_lock_is_in_run_tapectl_and_the_tmpfiles_line_makes_that_directory
         lib.contains("TAPE_LOCK=\"${TAPECTL_TAPE_LOCK:-$TAPE_LOCK_DIR_DEFAULT/tape.lock}\""),
         "{lib}"
     );
-    let conf = read("contrib/tmpfiles.d/tapectl.conf");
+    let conf = read("packaging/tree/usr/lib/tmpfiles.d/tapectl.conf");
     let lines: Vec<&str> = conf
         .lines()
         .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
         .collect();
-    assert_eq!(
-        lines,
-        ["d /run/tapectl 0700 @OPERATOR@ @OPERATOR_GROUP@ -"],
-        "{conf}"
-    );
+    assert_eq!(lines, ["d /run/tapectl 0700 tapectl tapectl -"], "{conf}");
     // Without the seam, the library's lock is /run/tapectl/tape.lock.
     let o = Command::new("bash")
         .arg("-c")
@@ -351,113 +339,4 @@ fn tape_lock_mkdir_makes_only_the_default_directory() {
     );
     assert_refused(&o, "does not exist");
     assert!(!calls2.exists(), "sudo was asked for a seam's directory");
-}
-
-/// first-run.sh's own half: step 13's lock goes through the library, and
-/// step 6 and --upgrade's step 6 install the tmpfiles.d file before anything
-/// takes the lock (step 12's rehearsal, step 13; --upgrade's step 9).
-#[test]
-fn first_run_takes_the_lock_through_the_library_and_installs_the_directory_early() {
-    let s = read("scripts/first-run.sh");
-    assert!(s.contains(
-        "tape_lock() { tape_lock_take 9 \"$TAPE_LOCK\" \"a gate, a rehearsal or a fill is using the drive; wait for it\"; }"
-    ));
-    let step = |n: u32| {
-        let start = s.find(&format!("\nhdr {n} ")).unwrap();
-        let end = s.find(&format!("\nhdr {} ", n + 1)).unwrap();
-        &s[start..end]
-    };
-    assert!(step(6).contains("\ninstall_tape_lock_dir\n"), "step 6");
-    for n in [12, 13] {
-        assert!(!step(n).contains("install_tape_lock_dir"), "step {n}");
-    }
-    assert!(
-        step(13).contains("\n  tape_lock\n"),
-        "step 13 takes the lock"
-    );
-    let u6 = &s[s.find("\nuhdr 6 ").unwrap()..s.find("\nuhdr 7 ").unwrap()];
-    let inst = u6
-        .find("\ninstall_tape_lock_dir\n")
-        .expect("upgrade step 6 installs it");
-    let child = u6.find("upgrade_child 14").unwrap();
-    assert!(inst < child, "{u6}");
-    assert!(
-        u6.contains("/tmp/tapectl-tape.lock is no longer used"),
-        "{u6}"
-    );
-}
-
-/// `install_tape_lock_dir` run for real, with `sudo` and `systemd-tmpfiles`
-/// stubbed and the tmpfiles.d directory and /run/tapectl pointed into the rig.
-#[test]
-fn install_tape_lock_dir_renders_the_operator_into_the_tmpfiles_file() {
-    let s = read("scripts/first-run.sh");
-    let f = &s[s.find("\nTMPFILES_DIR=").unwrap() + 1..];
-    let f = &f[..f.find("\n}\n").unwrap() + 3];
-    let tmp = TempDir::new().unwrap();
-    let (bin, _calls) = sudo_stub(&tmp);
-    let fake_run = tmp.path().join("run-tapectl");
-    let tmpfiles = tmp.path().join("bin/systemd-tmpfiles");
-    stub::executable(
-        &tmpfiles,
-        &format!(
-            "#!/bin/sh\necho \"systemd-tmpfiles $*\" >> {c}\nmkdir -p -m 0700 {d}\n",
-            c = tmp.path().join("tmpfiles-calls").display(),
-            d = fake_run.display()
-        ),
-    );
-    let etc = tmp.path().join("etc-tmpfiles.d");
-    let run = |home_dir: &str, seam: bool| {
-        let prog = format!(
-            "die() {{ echo \"$*\" >&2; exit 7; }}\n. {lib}\nTAPE_LOCK_DIR_DEFAULT={d}\n\
-             run() {{ \"$@\"; }}\nconfirm() {{ return 0; }}\nok() {{ echo \"ok: $*\"; }}\nnote() {{ echo \"note: $*\"; }}\n\
-             REPO={repo}\nHOME_DIR='{home_dir}'\n{f}install_tape_lock_dir\necho done\n",
-            lib = repo().join("scripts/lib/tape-lock.sh").display(),
-            d = fake_run.display(),
-            repo = repo().display(),
-        );
-        let mut c = Command::new("bash");
-        c.arg("-c").arg(&prog).env("USER", "fr-operator").env(
-            "PATH",
-            format!(
-                "{}:{}",
-                bin.display(),
-                std::env::var("PATH").unwrap_or_default()
-            ),
-        );
-        if seam {
-            c.env("TAPECTL_TMPFILES_DIR", &etc);
-        } else {
-            c.env_remove("TAPECTL_TMPFILES_DIR");
-        }
-        c.output().unwrap()
-    };
-    // Under --home without the seam, /etc is the host's: nothing installed.
-    let o = run("/scratch/throwaway", false);
-    assert!(stdout(&o).contains("nothing installed for --home"), "{o:?}");
-    assert!(!fake_run.exists());
-
-    let o = run("", true);
-    assert!(stdout(&o).contains("done"), "{o:?}");
-    let grp = Command::new("id").arg("-gn").output().unwrap();
-    let grp = String::from_utf8_lossy(&grp.stdout).trim().to_string();
-    // The account running it, never $USER (the rig sets USER=fr-operator to show it is not read).
-    let me = Command::new("id").arg("-un").output().unwrap();
-    let me = String::from_utf8_lossy(&me.stdout).trim().to_string();
-    let conf = std::fs::read_to_string(etc.join("tapectl.conf")).unwrap();
-    let line: Vec<&str> = conf.lines().filter(|l| l.starts_with("d ")).collect();
-    assert_eq!(line, [format!("d /run/tapectl 0700 {me} {grp} -").as_str()]);
-    assert!(!conf.contains('@'), "a placeholder was left: {conf}");
-    let tc = std::fs::read_to_string(tmp.path().join("tmpfiles-calls")).unwrap();
-    assert_eq!(
-        tc.trim(),
-        format!(
-            "systemd-tmpfiles --create {}",
-            etc.join("tapectl.conf").display()
-        )
-    );
-    assert!(fake_run.is_dir());
-    // Again: the same file is not installed twice, and the directory is made again.
-    let o = run("", true);
-    assert!(stdout(&o).contains("is installed already"), "{o:?}");
 }

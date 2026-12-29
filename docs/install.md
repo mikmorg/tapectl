@@ -1,18 +1,27 @@
 # Installing tapectl — the runbook
 
 > [!NOTE]
-> **Who reads what.** One tape drive on your own Linux account: read the
-> [Quick start](quick-start.md) and run `tapectl setup` (ADR-0012 item 227). This
-> runbook is the service-user layout `scripts/first-run.sh` installs (a `tapectl`
-> service user, `tapectl-op`, the home pointer, the rehearsal): home2's path, and
-> that of hosts like it (item 228).
+> **Who reads what.** There are two ways to run tapectl.
+>
+> - **A single-user home.** One tape drive on your own Linux account: read the
+>   [Quick start](quick-start.md) and run `tapectl setup` (ADR-0012 item 227).
+>   Everything lives in one folder, `~/.tapectl`, and nothing runs as root.
+> - **A host with a service user.** A `tapectl` account owns the catalog and the
+>   keys, operators work through `tapectl-op`, and three timers run the audit, the
+>   daily backup and the drive poll. This page is that install: the package, then
+>   `tapectl setup --system`. It is home2's path, and that of hosts like it.
 
 Written for a **reinstall from a bare machine** (ADR-0012, 2026-09-24 amendment,
 item 6: "installation is a formal, repeatable procedure, so a reinstall is
-easy"). It says what the one entry point creates on the host, how to resume it,
-how to re-run it over a home that already exists, how to get the catalog back,
-how to move to another host, how to upgrade in place (§10), and how to take it
-all off again.
+easy"). It says how to get the package, what installing it does, what each step
+of the guided setup asks and leaves, every path made on the host and how to
+remove it (§6), how to get the catalog back, how to move to another host, how to
+upgrade (§10), and how to take it all off again.
+
+From 2.6.0 the package and `tapectl setup --system` are the one entry point. They
+replace the shell installer of earlier releases, its host profiles and its prep
+scripts. A host that the old script installed is moved by hand, once (§10, "A
+host the old script installed").
 
 It does not repeat the operator's manual: `docs/operator-guide.md` is what to
 do *with* an installed tapectl, and [Keys and recovery](keys-and-recovery.md) is
@@ -20,44 +29,771 @@ the authority on catalog and data recovery (the operator guide's "Disaster
 Recovery" section is its short form) — this document points at them rather than
 restating them. `CONTEXT.md` is the vocabulary.
 
+Two placeholders below are yours to fill in: `<X.Y.Z>`, a version, and
+`<SERIAL>`, your drive's serial. `/path/to/myhost.toml` is your answers file
+(§4); a host without one leaves `--answers` out.
+
 Every `tapectl …` line in a shell block below is checked against the binary by
 `scripts/check-docs.py`: its subcommands and long flags must exist. Every path
-below is the default; `first-run.sh --tapectl-home`, `--user` and `--backup-dir` move the
-ones they name (`--home` names a throwaway home for a rehearsal), and the script prints the
-effective values at its start.
-
-Facts specific to one machine live in its **host profile** (§2, "Host profiles"),
-a file of shell assignments such as `contrib/hosts/<host>.profile`. A host that
-needs preparing first has a prep script beside it. The profiles in
-`contrib/hosts/` are examples of both.
-
-> [!IMPORTANT]
-> **A host with a profile passes it on every run** of `scripts/first-run.sh`, a
-> one-step re-run such as `--from 9 --to 9` included. The host remembers its
-> profile and refuses a run without it (§2, "The profile is remembered"; ADR-0012
-> item 187). Without it, a run would fall back to the script's own defaults: a
-> second Heir Kit in `~/heir-kit`, and the daily catalog backup moved to the
-> default directory, which may be the catalog's own disk (#502). Where an example
-> below has no `--profile`, it is the form for a host without one; on a host
-> with one, add `--profile contrib/hosts/<host>.profile`.
+below is the default. A host names its own state, logs, staging and backup
+folders at step 3 of the setup, on the command line or in its answers file (§4).
+`tapectl-op config check` reports the folders in use, and `/etc/default/tapectl`
+names the backup folder.
 
 ---
 
-## 1. Prerequisites
+## 1. What you need
 
 | you need | why | how it is checked |
 |---|---|---|
-| a Debian/Ubuntu host with `sudo` | only steps 1 and 4 run without it. Root: packages (2), `/usr/local/bin` (3), the service user (5), group membership (6, and 12 for you), the staging directory (7), ACLs (11), the drive's MAM read (12), systemd (14), and handing the kit directory to the service user and back (9, 13). Steps 5–11 and 13 run every `tapectl` command through `sudo -u tapectl -H`, and the pre-step-1 config check reads the home that way once the service user exists; step 12 runs the installed binary as you | the script uses `sudo` per command, never runs as root itself |
-| the tape drive attached, visible under `/dev/tape/by-id/` | step 6 finds it **by serial**; `/dev/nstN` numbers move across reboots on any host with more than one SCSI device (`docs/lto6-drive-passthrough.md`) | `ls -l /dev/tape/by-id/` |
-| a clone of this repository, on a filesystem the build can use | tapectl is built from source; the toolchain is pinned in `rust-toolchain.toml` (1.94.1) | step 1 |
-| `rustup` (installed by step 1 if absent) | the distro `cargo` cannot build this crate | step 1 |
-| GNU `tar` 1.35 or later **built with ACL support** (the writer's floor, below), `mt-st`, `sg3-utils`, `acl`, `attr`, `gzip`, `xz-utils`, `zstd`, `python3`, `lsscsi` | the archive stream, drive control, MAM and health pages, the drive's Logical Block Protection page, ACL grants, the scripts' JSON parsing, device discovery; `attr`, `gzip`, `xz-utils` and `zstd` (with `acl`) are what step 4's `cargo test` runs to check the stream's ACLs and extended attributes and read compressed slices back. Of sg3-utils, tapectl runs `sg_read_attr` (the cartridge's MAM), `sg_logs` (health pages), `sg_raw` (every contact's log-page read, READ POSITION and TEST UNIT READY), `sg_inq` (the drive's identity) and, from 1.7.2, `sg_modes` and `sg_wr_mode` (it reads and sets the Logical Block Protection page; without them it writes without LBP and says so) | step 2 checks for `mt`, `sg_read_attr`, `sg_logs`, `sg_raw`, `sg_modes`, `sg_wr_mode`, `setfacl`, `getfacl`, `setfattr`, `getfattr`, `gzip`, `xz`, `zstd`, `python3` and `lsscsi`, reads the version of the `tar` it would use and refuses one below the floor, and offers `sudo apt install tar mt-st sg3-utils acl attr gzip xz-utils zstd python3 lsscsi` where the distribution's tar is at the floor |
-| `age` and `age-keygen` (the CLI) 1.3.0 or newer | not used by the binary (it uses the `age` crate, 0.13); needed by the on-tape `RESTORE.sh` and so by the step-12 rehearsal, by the Heir Kit (step 9 copies the pinned v1.3.2 into it), and to check an escrow paper (`age-keygen -y`). Every key 2.2.0 makes is post-quantum, which only age 1.3.0 or newer reads; the 1.2.1 that Ubuntu 26.04 and Debian 13 ship cannot | step 2 reads both versions, and when either is absent or older offers the upstream v1.3.2 release (its tarball checked against a pinned sha256) into `/usr/local/bin`; declined, the step stops |
-| **paper and a pen** | step 7 prints the escrow *secret* exactly once and stores it nowhere (ADR-0005) | the script asks "paper ready?" before `init` |
-| on a **reinstall**: the original heir kit's cover sheet, with the secret | so `init` adopts the original escrow public key (`escrow.pub`, derived from the secret with `age-keygen -y`) instead of minting a new one — no command replaces a registered escrow identity. Only a post-quantum escrow, from a kit of 2.2.0 or later, is adopted; a 2.0 or 2.1 home is not reinstalled but started afresh (§10) | step 7 asks for it without `--auto`; with `--auto` it reads the profile's `ESCROW_PUBLIC_KEY` or `--escrow-public-key`, and when neither is set it refuses unless `--mint-escrow` is passed (§6) |
-| a second disk for catalog backups | the ruling says "a timer-driven `db backup` to a second disk" (ADR-0012, item 5) | step 14 warns when the backup dir shares a filesystem or a disk with the home |
-| a test cartridge you are willing to erase | the step-12 rehearsal is required before the first production write (ADR-0012, 2026-09-23) | step 12 reads the loaded cartridge's chip first and refuses an empty drive before it asks anything; then it asks for the medium serial and refuses any other cartridge |
-| free space for staging | a tape is written in one session, so staging must hold everything one tape will carry (2.5 TB for a full LTO-6) | step 7 asks for the directory, then shows what is free there |
+| a Debian or Ubuntu host on x86_64, with systemd, and an account with `sudo` | the package is a `.deb` for `amd64`; the setup runs as you and borrows root for one command at a time | `tapectl setup --system` refuses to run as root |
+| the tape drive attached, visible under `/dev/tape/by-id/` | step 4 finds it **by serial**; `/dev/nstN` numbers move across reboots on any host with more than one SCSI device (`docs/lto6-drive-passthrough.md`) | `ls -l /dev/tape/by-id/` |
+| GNU `tar` 1.35 or later **built with ACL support** | the writer's floor. Debian 13 and Ubuntu 24.04 and later ship one; an older host builds it (§5) | step 2 reads the version and proves a real ACL through it |
+| **paper and a pen** | step 5 prints the escrow *secret* exactly once and stores it nowhere (ADR-0005) | the step waits until you type `written`; under `--yes` it does not wait |
+| on a **reinstall**: the original Heir Kit's cover sheet, with the secret | so the archive adopts the original escrow public key (`escrow.pub`, derived from the secret with `age-keygen -y`) instead of minting a new one — no command replaces a registered escrow identity. Only a post-quantum escrow, from a kit of 2.2.0 or later, is adopted | step 5 takes it from `--escrow-public-key` or the answers file |
+| a second disk for catalog backups | the ruling says "a timer-driven `db backup` to a second disk" (ADR-0012, item 5) | step 3 refuses a backup folder inside the state folder, and warns and asks once about one on the state folder's filesystem |
+| a test cartridge you are willing to erase | a build is rehearsed on this host before it writes a production tape (ADR-0012, 2026-09-23) | step 12 reads the loaded cartridge's chip, asks you to type its serial, and refuses a cartridge the archive has used |
+| free space for staging | a unit's encrypted slices stay there until its tapes are written. The most a tape can need is a whole tape (2.5 TB for a full LTO-6) | step 3 asks for the folder |
+| `tmux` or `screen` | the rehearsal runs for minutes and a write for hours or days; a dropped SSH session stops both | nothing checks it |
+
+---
+
+## 2. Getting the package
+
+Each release has six files on its
+[release page](https://github.com/mikmorg/tapectl/releases/latest). There is no
+apt repository.
+
+| File | What it is |
+|---|---|
+| `tapectl_<X.Y.Z>_amd64.deb` | the package, for Debian and Ubuntu |
+| `tapectl-<X.Y.Z>-x86_64-linux.tar.gz` | the same files, with an `install.sh` and an `uninstall.sh`, for a host without dpkg |
+| `tapectl-<X.Y.Z>-x86_64-linux-musl` | the program alone: what a single-user home installs ([Quick start](quick-start.md)), and what the Heir Kit names |
+| `tapectl_<X.Y.Z>_amd64.deb.sha256` | the sha256 of the package |
+| `tapectl-<X.Y.Z>-x86_64-linux.tar.gz.sha256` | the sha256 of the tarball |
+| `SHA256SUMS` | the sha256 of the program alone: one line, as on every release before, because the Heir Kit's paper says `sha256sum -c SHA256SUMS` |
+
+The program in all three is the same static build. It needs no library, compiler
+or git checkout on the host.
+
+Download the package and its `.sha256` into one folder:
+
+```bash
+V=2.6.0
+U=https://github.com/mikmorg/tapectl/releases/download/v$V
+curl -fLO "$U/tapectl_${V}_amd64.deb"
+curl -fLO "$U/tapectl_${V}_amd64.deb.sha256"
+```
+
+Check the package against it:
+
+```bash
+sha256sum -c "tapectl_${V}_amd64.deb.sha256"
+```
+
+It must say `tapectl_2.6.0_amd64.deb: OK`. That line is the only check a download
+has; do not install a file it does not name as `OK`.
+
+Install it. `apt` also installs what the package depends on: `tar`, `mt-st`,
+`sg3-utils`, `acl`, `attr`, `gzip`, `xz-utils`, `zstd`, `lsscsi`, `sudo` (or
+`sudo-rs`), `systemd`, `util-linux` and `passwd`. It recommends `mtx` and `python3`, which the
+rehearsal needs.
+
+```bash
+sudo apt install ./tapectl_2.6.0_amd64.deb
+```
+
+**A host without dpkg** takes the tarball. Check it against its own `.sha256`,
+unpack it, and run its `install.sh` as root. The tarball unpacks to one folder,
+`tapectl-<X.Y.Z>-x86_64-linux/`, with `install.sh` and `uninstall.sh` at its
+top. `install.sh` does what the package's own scripts do, and it installs none
+of the tools above: install those with your distribution's own package manager
+first. Keep the unpacked folder: its `uninstall.sh` is how the install is taken
+off again (§11). The two forms do not mix: on a host installed from one, the
+other refuses and says how to take the first off.
+
+```bash
+curl -fLO "$U/tapectl-${V}-x86_64-linux.tar.gz"
+curl -fLO "$U/tapectl-${V}-x86_64-linux.tar.gz.sha256"
+sha256sum -c "tapectl-${V}-x86_64-linux.tar.gz.sha256"
+tar -xzf "tapectl-${V}-x86_64-linux.tar.gz"
+cd "tapectl-${V}-x86_64-linux"
+sudo ./install.sh
+```
+
+### What installing does, and does not do
+
+The package's scripts never ask a question, never touch a tape, and never delete
+a key, a catalog or a backup. Installing:
+
+- puts the program, the wrapper `tapectl-op`, the three timers with their
+  services, the man pages, the bash completion and the docs in place (§6 lists
+  each path);
+- makes the group `tapectl-ops`, and the service user `tapectl` with its own
+  group: a system account with no login shell, whose home is `/var/lib/tapectl`.
+  An account that already exists is left as it is, its home too;
+- adds `tapectl` to the group `tape`, when the host has that group;
+- makes the folders `/etc/tapectl`, `/var/lib/tapectl`, `/var/log/tapectl` and
+  `/var/cache/tapectl`, and leaves one that is already there as it is;
+- makes `/run/tapectl` now, and at every boot;
+- reloads systemd, and prints one line: `next: tapectl setup --system`. A host
+  with an answers file adds `--answers FILE` to it.
+
+It does **not**:
+
+- make an archive. There is no `config.toml`, no catalog and no key until the
+  setup has run;
+- enable or start a timer. The setup enables them at step 10, once the archive
+  exists;
+- install a sudoers line, or raise any limit. Whether operators may run tapectl
+  as the service user without a password is a question the setup asks you
+  (step 1, §7);
+- open the tape drive;
+- carry a `tar` (§5).
+
+**It refuses to install beside a script-made install.** When
+`/usr/local/bin/tapectl`, `/usr/local/bin/tapectl-op`, `/usr/local/lib/tapectl/`,
+a `/etc/systemd/system/tapectl-*.service` or `.timer`, or
+`/etc/tmpfiles.d/tapectl.conf` is on the host, the old files would be used in
+place of the package's. So the install stops, changes nothing, lists what it
+found and names §10, "A host the old script installed". What else an older
+install left, the setup's step 1 names and puts right (§3).
+
+---
+
+## 3. `tapectl setup --system`
+
+Run it as an operator who has `sudo`, never as root, inside tmux:
+
+```bash
+tmux new -s tapectl
+tapectl setup --system
+```
+
+It asks one question at a time, in thirteen steps, and each step says what it is
+about to do, then what it did. A host that always gives the same answers keeps
+them in an answers file (§4):
+
+```bash
+tapectl setup --system --answers /path/to/myhost.toml
+```
+
+**Who does what.** The setup is your process. It never opens the catalog, the
+keys or `config.toml` itself.
+
+- For a host action it borrows root: `sudo COMMAND`. The root lines of a step
+  are printed whole, and it asks before it runs them. A thing it would remove
+  or correct is asked about by itself.
+- For an archive action it borrows the service user:
+  `sudo -u tapectl -H /usr/bin/tapectl --config /etc/tapectl/config.toml COMMAND`.
+  Most are the public commands (`init`, `config set`, `location add`,
+  `tenant add`, `collection add`, `collection sync`, `key escrow-kit`,
+  `config check`, `db fsck`). A few are parts of the setup itself, run as
+  `tapectl setup-service`: they look at the archive, write `[paths]` and record
+  the drive. You never type that one.
+
+Some questions about the host need root to answer, such as what a sudoers file
+says. So sudo may ask for your password before the first question, and in a dry
+run too.
+
+So no file in the state folder is ever root's, and "can the service user reach
+this folder" is asked as the service user.
+
+**Running it again.** A step already done is skipped with a line that says so. A
+run that stopped is finished by running the setup again. A run on a finished
+host changes nothing and says so. There is no file of remembered answers: a step
+reads what the earlier steps left in `config.toml`, the catalog and
+`/etc/default/tapectl`.
+
+**Flags you will want.**
+
+- `--dry-run` changes nothing and prints what each step would do, its root lines
+  included.
+- `--yes` takes the default of every question and runs sudo as `sudo -n`, so it
+  never waits at a password prompt: run `sudo -v` first. A question that has no
+  safe default is refused, naming its flag. The ones a first unattended install
+  must answer are the sudo question (`--operator-sudo` or `--no-operator-sudo`)
+  and the escrow (`--mint-escrow` or `--escrow-public-key`).
+- Every question has a flag; `tapectl setup --help` lists them, and each step
+  below names its own.
+
+```bash
+tapectl setup --system --dry-run --answers /path/to/myhost.toml
+```
+
+Three things only the command line may give, never an answers file (ADR-0012
+items 188 and 320):
+
+- **`--mint-escrow`**: consent to mint a new escrow identity. A minted identity
+  can never be replaced (ADR-0005), so under `--yes` step 5 mints one only with
+  this flag, and refuses before anything is made without it or
+  `--escrow-public-key`. On a reinstall adopt the original instead.
+- **`--no-escrow`**: an archive made with no escrow identity yet, for the one case
+  of §8c: you hold the operator key and not the escrow public key. Nothing is
+  staged or written until a key is registered (`key import --escrow`, or
+  `key generate --escrow`).
+- **`--rehearse-serial SERIAL`**: the medium serial of the test cartridge that
+  step 12 erases. Without it the step asks you to type the serial.
+
+**Stopping after a step.** `--through STEP` runs the steps up to and including
+the one named, then stops and says what is next. The names, in order: `host`,
+`tools`, `places`, `drive`, `keys`, `host-values`, `locations`, `tenants`,
+`kit`, `timers`, `check`, `rehearsal`, `next`. It is how a host being recovered
+stops before locations and tenants are made, so that `db import` or
+`catalog rebuild` brings them back (§8b).
+
+**Values are checked before the first step makes anything.** These values go
+into systemd units, `/etc/default/tapectl` and sudo command lines, so a folder
+you name:
+
+- is an absolute path, with no `.` or `..` in it;
+- holds no whitespace, control character, quote or `%`;
+- holds no `|`, `&` or backslash, and nothing else a shell reads (`$`, `;`, `*`,
+  a backtick, a bracket).
+
+A backup folder inside the state folder is refused: a backup in the folder that
+holds the original is not a backup. `--tape-nice` is an integer from -20 to 19,
+and `--tape-nice ""` turns the raise off. `--tape-ionice` takes `-c 1` or `-c 2`
+with a level `-n 0` to `-n 7`, or `-c 3` alone, written `-c2 -n0` or `-c 2 -n 0`.
+`--backup-keep` is 1 or more. A key that starts `AGE-SECRET-KEY-` is refused
+wherever it is given, and is not shown. Each refusal names the value and the
+reason.
+
+**The log** is `/var/log/tapectl/setup.log`, the service user's, wherever the
+session logs go. Each run's first line names its arguments, the answers file and
+the build. It holds what the setup printed and ran, and never the escrow secret.
+Until step 1 is done the service user cannot be reached, and the setup says so.
+
+### The thirteen steps
+
+Each step: what it does, what it asks, what it leaves, and when it counts as
+done already.
+
+**Step 1, the host.** Checks that the package's user, two groups, folders and
+units are there, and names what is missing. It never makes an account; that is
+the package's work. It adds your login to `tapectl-ops`. That counts from your
+next login; this run goes on without it. Then it asks whether operators may run
+tapectl as the service user without a password ("Let them?"). Enter is no. On yes it installs
+`/etc/sudoers.d/tapectl-ops` (§7).
+
+It also names what an older install left behind, and asks about each by itself:
+
+- an `/etc/tapectl` that is root's: it is given to the service user, after a yes.
+  When it already holds a `config.toml` that is not the service user's, the step
+  stops and prints the `chown` and `chmod` lines for you to run;
+- the pointer `/etc/tapectl/home`, which 2.6.0 does not need: it is removed after
+  a yes when the folder it names holds no archive. When that folder **does** hold
+  one, the step stops: that host is moved first (§10, "A host the old script
+  installed"). When the folder is **not there**, or the pointer cannot be read as
+  the path of a folder, the step says so, and Enter and `--yes` leave the pointer:
+  the folder's filesystem may only be unmounted. Mount it and run again. When you
+  know that the old home is gone, type `y`, or remove the pointer later with
+  `sudo rm /etc/tapectl/home`;
+- an older sudoers rule, `/etc/sudoers.d/tapectl-operator`: removed after a yes.
+  Under `--yes` it is removed only when it says nothing but the rule the old
+  script wrote.
+
+- Flags: `--operator-login NAME` (default: the account running the setup),
+  `--operator-sudo` or `--no-operator-sudo`. Under `--yes` the sudo question has
+  no default: one of the two is needed the first time.
+- Done when: all are present, the login is a member, nothing of an older
+  install is left, and the sudo question is answered (`/etc/default/tapectl`
+  records it: `TAPECTL_OPERATOR_SUDO=yes` or `no`).
+
+**Step 2, tools.** Checks the `tar` against the writer's floor and proves a real
+ACL through it (§5); checks that `age` and `age-keygen` in `/usr/lib/tapectl` are
+the pinned build; and checks that the service user finds the programs tapectl
+runs: `mt`, the `sg_` programs, `setfacl` and `getfacl`, `setfattr` and
+`getfattr`, `lsscsi`, `gzip`, `xz` and `zstd`. One that is missing stops the step
+with the `apt-get install` line that brings it. `mtx` and `python3` are only
+named: the rehearsal alone needs them.
+
+- Flags: `--tar PATH`, for a tar that is not the first on `PATH`.
+- Done when: all of it is there. It is looked at on every run.
+
+**Step 3, places.** Asks for the state, logs, staging and backup folders, each one
+that no flag, answers file or config names yet. For each one:
+
+- a folder whose **parent** is missing is refused: the parent may be a
+  filesystem that is not mounted, and making the whole path would put the
+  archive on the filesystem below. An answers file may name the filesystems
+  that must be mounted (`requires-mount`, §4). Below one of those that is
+  mounted, the missing folders on the way are made too, root's, 0755;
+- a missing last component is made, the service user's, mode 0700 (the logs
+  folder 2750, with the group `tapectl-ops`);
+- a folder that exists with another owner or mode is refused, with the `chown`
+  and `chmod` lines that would correct it. It is never changed for you;
+- a folder this host already uses that is gone is refused, and never made again
+  empty;
+- a folder above it that the service user cannot enter gets a traverse-only ACL
+  (`u:tapectl:x`), and above the logs one for the operators too
+  (`g:tapectl-ops:x`), after one yes.
+
+The staging folder it offers is `<state>/staging`. It says how much room that
+folder needs: as much as the largest unit you archive, a whole tape's at most.
+
+The backup folder belongs on a second disk. One **inside** the state folder is
+refused. One on the state folder's **filesystem or disk** is warned about and
+asked once, "Keep the copies there all the same?". Enter is yes, and so is
+`--yes`: a host with one disk has no other place, and its copies are then lost
+with the catalog. The default, `/var/backups/tapectl`, is such a folder on most
+hosts with one disk.
+
+It writes `[paths]`, `[staging] directory` and `[ops] group` into
+`/etc/tapectl/config.toml`, the drop-in `10-paths.conf` for each of the three
+services, and `/etc/default/tapectl` (§7). It never moves an archive: a state
+folder other than the one the config names is refused.
+
+- Flags: `--state DIR` (default `/var/lib/tapectl`), `--logs DIR` (default
+  `/var/log/tapectl`), `--staging DIR` (default `<state>/staging`),
+  `--backup-dir DIR` (default `/var/backups/tapectl`).
+- Done when: `config.toml` names them and they pass the same checks.
+
+**Step 4, the drive.** Finds the drive under `/dev/tape/by-id/` (a virtual mhvtl
+drive is left out of the default), adds the service user to the group that owns
+the drive's nodes, proves that the service user may open them, and registers the
+drive, its generation read from its model. The tape is never
+opened. With `--post-warning-bytes` it records the drive's measured room past
+its early warning, a size such as `99008M`
+([Profiling an LTO drive](lto-profiling.md)), and never replaces a value the
+drive already has. A host with no drive attached goes on without one, and the
+step is owed.
+
+- Flags: `--device PATH` (needed under `--yes` when several drives are
+  attached), `--generation GEN`, `--post-warning-bytes SIZE`.
+- Done when: `config.toml` has a drive and the service user may open its nodes.
+
+**Step 5, keys.** Runs `init` as the service user: the operator tenant and its
+keys, and the escrow identity. The escrow is adopted from
+`--escrow-public-key`, or minted: the step asks, and Enter means no. With
+`--no-escrow` the archive has none (§8c).
+
+The question is "Paper ready? Mint a new escrow identity now (its secret is shown
+once)". A no is followed by "Adopt the public key of an escrow identity you
+already hold?". A no to both stops the step, with nothing made.
+
+A minted secret goes to your terminal alone, once. Then the step asks "Is the
+escrow secret on paper, and the paper read back against the screen?" and waits
+until you type the word `written`. Copy the secret onto paper, check the copy
+against the screen, and only then type it.
+
+Before the secret is printed the step leaves a mark, `<state>/escrow-not-confirmed`,
+and removes it when you have typed the word. A run that ended in between is asked
+again by the next `tapectl setup --system`, and `tapectl-op status` says so until
+then. After five answers that are not the word the step stops. **If the secret was
+never written down**, no command shows it again, and the archive has to be made
+afresh: the step prints the one command that moves the catalog, the keys and the
+mark into a folder `set-aside-<time>` inside the state folder. It deletes
+nothing. Run it, then run the setup again. An adopted key shows no secret and
+leaves no mark.
+
+Under `--yes` nobody is there to type the word, so the step behaves this way:
+
+- with `--escrow-public-key` it adopts the key;
+- with `--mint-escrow` it mints, prints the secret once with a line that says to
+  copy it onto paper now, and goes on: it leaves no mark and does not wait;
+- with neither, on an archive that has no escrow key, the setup refuses before
+  its first step. `--no-escrow` is an answer too (§8c), and is needed on every
+  `--yes` run until a key is registered;
+- when an earlier run left the mark, it refuses: run the setup without `--yes`
+  and answer the question.
+
+`--mint-escrow`, `--escrow-public-key` and `--no-escrow` contradict each other:
+two of them together are refused. So is an escrow key other than the one the
+archive already has.
+
+- Flags: `--operator NAME` (default: the login; the step asks),
+  `--escrow-public-key KEY_OR_FILE`, `--mint-escrow`, `--no-escrow`,
+  `--adopt-keys-from DIR` (a folder of `<name>.key` files the operator and the
+  tenants adopt instead of minting:
+  [Keys and recovery, runbook F](keys-and-recovery.md#f-keeping-existing-keys-on-a-fresh-home)).
+- Done when: an operator tenant exists, the escrow question is settled (a key,
+  or `--no-escrow`), and there is no mark.
+
+Never run this step under `script` or `tee`, which would write the secret into a
+file. With you there to answer, the step refuses to mint while its error output
+goes to a file or a pipe. Check the paper in a second tmux window with the command
+the screen prints (`/usr/lib/tapectl/age-keygen -y | sha256sum`; the package's
+programs are not on `PATH`). When the paper is checked, clear the terminal's scrollback
+(`tmux clear-history`).
+
+**Step 6, host values.** Writes the values that belong to this host:
+`[staging] jobs`, `[defaults] verify_interval_days`,
+`[host_check] contender_processes`, `[tar] binary`, the priority the tape
+commands run at, and how many daily catalog copies are kept. The scheduled
+jobs' ping URLs are not among them: they stay your own drop-ins (§7).
+
+- Flags: `--staging-jobs N`, `--verify-interval-days N`, `--contender-process
+  NAME` (repeat it; the list replaces the built-in one, `cargo rustc docker
+  Runner.Worker`, so repeat those when adding one), `--tar PATH`, `--tape-nice N`
+  (default `-10`), `--tape-ionice ARGS` (default `-c2 -n0`), `--backup-keep N`
+  (default 14).
+- Done when: they are set as asked.
+
+**Step 7, locations.** Asks for the two places cartridges are kept, unless a flag
+or the answers file names them, and adds them. The defaults are `home` and
+`offsite`. When this run added them and `config.toml` names no
+`[defaults] copies_at`, it writes one copy at each of the first two, so `audit`
+holds every unit to both places.
+
+- Flags: `--location NAME`, twice; in an answers file, `[[location]]` tables.
+- Done when: two locations exist.
+
+**Step 8, tenants and collections.** Adds each tenant, with new keys or with the
+ones in `--adopt-keys-from` (every key file is checked before the first tenant
+is added). Then, for each collection:
+
+1. it prints, whole, the read grants the service user needs on the source tree
+   (`setfacl`: access and default entries on the tree, write on each unit folder
+   for the unit's dotfile, traverse on each folder above), and applies them
+   after one yes. No file changes its owner, and no account loses or gains a
+   right but the service user. `ls -l` shows a `+` on such a file, and an ACL's
+   mask where the group's rights were. A file made in the tree later takes its
+   group's and others' access from its folder, and no longer from its maker's
+   umask (that is what a default entry does). Where a grant would turn on another
+   account's entry that a mask holds back now, the step says so and asks again:
+   Enter is no, and `--yes` refuses;
+2. it runs `collection add`;
+3. it shows a dry run of `collection sync`, and runs the sync after one yes. The
+   sync puts a `.tapectl-unit.toml` in each unit folder.
+
+A collection that already exists is not added again, but its grants are proven
+again: the service user probes the collection's root, and when the probe fails
+the step offers the grants once more. That is what a moved or rebuilt host
+needs, since ACLs do not travel with a copied tree.
+
+A fresh install configures **no** collection unless a flag or the answers file
+names one (ADR-0012 item 204). `tapectl-op collection add NAME ROOT --tenant
+TENANT` adds one at any time.
+
+- Flags: `--tenant NAME`, `--collection-root DIR`, `--collection NAME`,
+  `--adopt-keys-from DIR`; in an answers file, `[[tenant]]` and `[[collection]]`
+  tables. A flag's collection and the file's are not joined: the flag wins.
+- Done when: each one named exists and the service user can read its root.
+
+**Step 9, the Heir Kit.** Runs `key escrow-kit` as the service user, into
+`/var/cache/tapectl/heir-kit`, and asks whether members of `tapectl-ops` may read
+the files, to print and copy them. The kit carries the running program, which is
+static, and the package's `age` and `age-keygen`. An archive with no escrow key
+has no kit yet. The step then prints what to print and seal
+([Keys and recovery, "The Heir Kit"](keys-and-recovery.md#the-heir-kit)).
+
+- Flags: `--kit-out DIR`.
+- Done when: a kit of this version exists.
+
+**Step 10, timers.** Enables and starts the three timers, and says what each
+does and when (§7).
+
+- Flags: `--no-timers`.
+- Done when: they are enabled. A timer you turned off by hand, beside one that is
+  on, is left off and named.
+
+**Step 11, check.** Runs `config check` and `db fsck`, and then `status` as
+yourself, a member of `tapectl-ops`. It runs on every run.
+
+**Step 12, the rehearsal.** Asks "Is a test cartridge loaded, and may it be erased
+now?" and on yes runs `tapectl rehearse` (below). Enter is no. Under `--yes` it
+runs only with `--rehearse-serial`. Skipped, it stays owed, and
+`tapectl-op status` says so.
+
+- Flags: `--rehearse-serial SERIAL`, on the command line only;
+  `--rehearse-work DIR`, the folder for the rehearsal's throwaway homes, which
+  the setup records in `/etc/default/tapectl` (`TAPECTL_REHEARSE_WORK`) so that
+  a bare `tapectl rehearse` uses it too.
+- Done when: this build has a green rehearsal on this host.
+
+**Step 13, next.** Prints the commands for this host's first tape, and the
+reminder to copy the private keys off this machine (§12). It runs on every run.
+
+Nothing is written to a tape before step 12, and step 12 erases only the
+cartridge whose serial you typed.
+
+A minimal first install on a host with nothing on it, unattended but for the
+paper, is:
+
+```bash
+sudo -v
+tapectl setup --system --yes --mint-escrow --no-operator-sudo
+```
+
+It prints the escrow secret once and does not wait: copy it before anything
+else.
+
+### The rehearsal: `tapectl rehearse`
+
+A build is rehearsed on a test cartridge, on this host, before it writes a
+production tape. A different build is a different artifact, so the rehearsal is
+owed again after every upgrade (ADR-0012, 2026-09-23 item 7 and 2026-09-30
+item 3).
+
+Load the test cartridge, and run it as an operator, as you ran the setup:
+
+```bash
+tapectl rehearse --device /dev/tape/by-id/scsi-<SERIAL>-nst
+```
+
+It is not run through `tapectl-op`. It asks the service user and root for what
+they have to do. What it does, in order:
+
+1. It checks, as the service user, that everything the suite needs is there: the
+   suite, the pinned `age`, the tar that `config.toml` names, the work folder,
+   and programs such as `mtx` and `python3`, which the package only recommends.
+   What is missing is named with its package, and nothing is erased.
+2. When `tapectl-drive-poll.timer` is running it shows the two root lines that
+   stop it and start it again, and asks "Go on?". The timer is started again on
+   every way out, passed or not. If that fails, it prints the line for you to
+   run.
+3. It reads the loaded cartridge's chip and prints its serial. Then it says
+   `EVERYTHING ON THIS CARTRIDGE WILL BE ERASED` and asks you to type the serial.
+   A serial that is not the chip's is refused. Under `--yes` the serial comes from
+   `--serial` on the command line.
+4. The second half runs as the service user. It is the program itself, so the
+   operators' sudo rule of §7 covers it. It reads the chip once more, and refuses
+   a cartridge the archive has ever used: one with a row in the catalog, or one a
+   write has touched. It refuses when it cannot read the catalog.
+5. It runs the lifecycle suite's `first-year` scenario
+   ([lifecycle-suite.md](lifecycle-suite.md)) with this program, the tar that
+   `config.toml` names and the package's `age`, in throwaway homes, about three
+   minutes on an LTO-6. They go
+   under `--work DIR`, else under the folder `/etc/default/tapectl` names
+   (`TAPECTL_REHEARSE_WORK`, from the setup's `--rehearse-work`), else under
+   `/var/cache/tapectl/rehearsal`. A green run removes them. A run that is not
+   green keeps them and prints where.
+6. A green run is recorded in `<state>/rehearsals/`, under the first 16 hex
+   digits of the program's sha256: the time, the serial, the version and this
+   host's name. The record lives with the archive, not in one operator's
+   account. A record that names another host does not count: an archive moved
+   to a new machine owes its rehearsal there.
+
+The last line of a green run is `tapectl rehearse: green. This build is recorded
+as rehearsed on this host:` and the record's path. A run that is not green says
+`tapectl rehearse: not green (exit N); no record was written`. It exits 0 when
+green, 1 when a check of the suite failed, and 2 when it could not run. When older
+rehearsals left folders behind, it lists them and removes them only when you type
+`remove`.
+
+Until this build has that record, `tapectl-op status` says
+`rehearsal: this build has not passed one on this host: tapectl rehearse --device
+DEVICE`.
+
+The suite is the package's, in `/usr/lib/tapectl/rehearsal`. `--suite DIR` names
+one that lies elsewhere, such as an unpacked tarball; without a suite `rehearse`
+says where it comes from.
+
+The test cartridge is one this archive has never used. Never `cartridge erase`,
+`volume init` or `cartridge register` it through the production catalog: once a
+row or a write records it, no rehearsal takes it again, and no command removes a
+cartridge's row. A drive poll that only saw it does no harm. Take it out of the
+drive when the rehearsal is done: `tapectl-op drive eject`.
+
+### The first tape is not the setup's
+
+The first production tape is written as every later one is: by `collection run`
+or `volume write`, through `tapectl-op`. Step 13 prints the commands for your
+host. In order:
+
+1. Unload the test cartridge and load a production one.
+2. See how the units pack into tapes:
+
+   ```bash
+   tapectl-op collection plan
+   ```
+
+3. Write copy 1, inside tmux. `--init` labels the cartridge, `--full-confirm`
+   reads the whole tape back, and `--move-to` records the shelf:
+
+   ```bash
+   tapectl-op collection run photos --label L6-0001 --init --full-confirm --move-to home
+   ```
+
+   The write checks that the host is quiet, as every write does
+   (`tapectl-op host check`), and asks before it goes on when it is not. If the
+   write stops, what comes next depends on where it stopped
+   (`tapectl-op volume info <label>` says):
+
+   - **initialised, nothing written**: run the write again;
+   - **an interrupted write** (a Ctrl-C, a dropped session, a crash):
+     `tapectl-op volume resume <label>` on the same cartridge. It keeps what the
+     write asked for, its full readback and its shelf (ADR-0012 item 215);
+   - **a session planned that never reached the tape**:
+     `tapectl-op volume abort <label>`, then re-run this step with the same label.
+     The new write replaces the aborted session (issue #401) and asks before it
+     overwrites the cartridge;
+   - **a sealed or foreign tape in the drive**: `volume init` refuses it and
+     names it. A tape of another catalog, or of an older layout, is erased by
+     hand with `tapectl-op cartridge erase`, which asks for the label the tape
+     carries. A sealed volume of **this** catalog is never erased: eject it and
+     load a blank cartridge.
+4. Refresh the Heir Kit, so its catalog lists the new tape, and print the new
+   `COVER.txt` (§7, "After a session").
+
+Until a build has a green rehearsal on this host, `tapectl-op status` says so.
+`audit` does not: its exit status is what the scheduled job reports. Nothing
+refuses the write: the rehearsal is yours to do first.
+
+### Setting up over an archive that already exists
+
+This is the reinstall case: the machine was rebuilt, or the state folder was put
+back from a copy (§9), and you run the setup again.
+
+**Step 5 finds `<state>/tapectl.db` and does not run `init`.** An initialised
+archive is known by that file.
+
+**A `config.toml` this version cannot load is never replaced.** The setup stops
+and names the key. `tapectl-op config check` names every problem at once; fix
+the key by hand (delete it, or rename it as the message says), and run the setup
+again.
+
+**A state folder with keys and no catalog is a lost catalog, not a new
+archive.** `init` and the setup refuse it. Put the newest backup back (§8a), or
+follow [runbook C](keys-and-recovery.md#c-the-catalog-is-gone-and-you-hold-the-operator-or-escrow-key).
+
+**A rebuilt host with no catalog at all adopts the original escrow identity.**
+Derive the public key from the secret on the paper,
+`age-keygen -y escrow.key > escrow.pub` (age 1.3 or later; the package's is
+`/usr/lib/tapectl/age-keygen`), check that `sha256sum escrow.pub` prints the
+cover sheet's FINGERPRINT, and give the file to step 5:
+
+```bash
+tapectl setup --system --escrow-public-key /path/to/escrow.pub
+```
+
+You must be able to read that file; the setup reads it as you and hands the key
+on. A kit made before 2.2.0 holds
+an X25519 escrow, which is refused by name. Never pass `--mint-escrow` on a
+reinstall: there is exactly one escrow identity per catalog and **no command
+replaces it** (ADR-0005). If a new one was minted by mistake on the rebuilt
+machine, move the new state folder's contents aside and start again, before
+importing or rebuilding anything into it (the catalog `tapectl.db*` and `keys/`,
+into a folder beside them). `docs/operator-guide.md`, "Disaster
+Recovery", step 1, has the full reasoning.
+
+**Step 4** finds the drive entry and leaves it. If the config's `device_tape` is
+not the drive this host has, change it:
+`tapectl-op config set 'backends.lto[NAME].device_tape' <dev>` (there is no
+`drive edit`). `device_sg` is derived from `device_tape` whenever the config has
+no `device_sg` line (issue #431), so a renumbering never matters.
+
+**Step 8** finds a collection that `config.toml` already has and does not add
+it again. It proves the collection's grants again, and offers them when the
+service user cannot read the root.
+
+**Step 12** must be earned again on a new host: a rehearsal is proof about one
+build on one host, and a record that names another host does not count.
+
+---
+
+## 4. The answers file
+
+`tapectl setup --system --answers FILE` reads a TOML file that answers the
+questions a host always answers the same way.
+
+- **Every key is a setup flag's long name, spelled as the flag is**: `--state`
+  is `state`, `--backup-dir` is `backup-dir`. A key the setup does not know is
+  refused by name, so a typo is not silently ignored.
+- **A switch is true or false**: `operator-sudo = false`, `no-timers = true`.
+- **A flag that may be given twice is a list under the flag's own name**:
+  `contender-process = ["cargo", "rustc"]`.
+- **A value is written as its flag takes it.**
+- **A flag on the command line wins** over the file. The file wins over what the
+  host has now, and that over the defaults. Under `--yes` a file does not
+  silently replace a value the host already has: the setup stops and asks for the
+  flag.
+- **It must be readable by the account that runs the setup.** `/etc/tapectl` is
+  open to members of `tapectl-ops` alone, so a file there cannot be read on the
+  first run, before your next login.
+- **It cannot carry consent.** `mint-escrow`, `no-escrow` and `rehearse-serial`
+  in a file are refused by name.
+- **It never holds a secret.** A file with an age secret key in it is refused,
+  and the key is not shown.
+- **`requires-mount`** is the one key with no flag: a list of the filesystems this
+  host's folders are on. Step 3 stops when one is not mounted.
+- **Locations, tenants and collections are tables**: `[[location]]` with `name`
+  and `description`; `[[tenant]]` with `name` and `description`;
+  `[[collection]]` with `name`, `root`, `tenant` and `unit-depth`.
+- **The escrow public key is given as a path**, so the key itself stays out of a
+  file you may keep in git (ADR-0012 item 50). A key written there itself is
+  refused.
+- **A file that names no collection configures none.**
+
+A whole example:
+
+```toml
+# This host's answers for `tapectl setup --system`.
+
+operator = "alice"                  # the operator tenant's name
+operator-login = "alice"            # the login added to tapectl-ops
+operator-sudo = true                # operators run tapectl as the service user without a password
+
+# Step 3: the places. Absolute paths. Each of these filesystems must be mounted.
+requires-mount = ["/srv/archive", "/srv/scratch", "/srv/backup"]
+state = "/srv/archive/tapectl"
+logs = "/srv/archive/tapectl-logs"
+staging = "/srv/scratch/tapectl/staging"
+backup-dir = "/srv/backup/tapectl"  # another disk than the state folder's
+rehearse-work = "/srv/scratch/tapectl/rehearsal"   # the rehearsal's throwaway homes
+
+# Step 4: the drive, by serial.
+device = "/dev/tape/by-id/scsi-<SERIAL>-nst"
+post-warning-bytes = "99008M"       # as scripts/lto-profile.sh measured it
+
+# Step 5: on a reinstall, the escrow public key to adopt. Leave it out on a
+# first install, and pass --mint-escrow on the command line.
+escrow-public-key = "/home/alice/escrow.pub"
+
+# Step 6: this host's values.
+tar = "/usr/local/bin/tar"
+staging-jobs = 2
+verify-interval-days = 365
+contender-process = ["cargo", "rustc", "docker", "Runner.Worker", "java"]
+tape-nice = -10
+tape-ionice = "-c2 -n0"
+backup-keep = 14                    # daily catalog copies kept
+
+# Step 7: the places cartridges are kept. Tape 1 goes to the first.
+[[location]]
+name = "home-rack"
+description = "the shelf beside the drive"
+
+[[location]]
+name = "offsite"
+description = "copy 2, away from this host"
+
+# Step 8: tenants, and the collections to register.
+[[tenant]]
+name = "family"
+description = "family photos and letters"
+
+[[collection]]
+name = "photos"
+root = "/media/family/photos"
+tenant = "family"
+unit-depth = 1
+```
+
+`post-warning-bytes` is a size, written as text or as a plain number of bytes.
+`tape-nice` is a number, or `""` to turn the raise off.
+
+**The host remembers its answers file** (ADR-0012 item 187). The first run with
+`--answers` records the file's path, made absolute, in `/etc/default/tapectl`
+(`TAPECTL_SETUP_ANSWERS=`). From then on a `tapectl setup --system` without
+`--answers` is refused and names the file: pass it again, or pass `--answers
+none` to run without it. A run given another file says which file the host was
+set up with, and records the new one. The reason is #502: a second run with
+other answers once moved the backups onto the catalog's own disk. So keep the
+file where it will stay.
+
+```bash
+tapectl setup --system --answers none
+```
+
+The package carries two examples in `/usr/share/tapectl/hosts/`
+(`contrib/hosts/` in the repository): `home2.toml`, the production host, and
+`vm-desk1-mhvtl.toml`, a rehearsal against a virtual tape library.
+
+---
+
+## 5. The two tools old distributions lack
 
 ### The writer's tar
 
@@ -70,17 +806,37 @@ be written into the stream, and a 1.35 built without ACL support writes no ACL a
 and say whether it meets the floor. The heir's `RESTORE.sh` does not need it: any tar
 reads a tape.
 
-An older host (Debian 10 and 11, Ubuntu 20.04 and 22.04) builds the release from
-upstream into `/usr/local`, which leaves the system's tar alone, then names it in
-`[tar] binary` (or has it first on `PATH`). The recipe, as proven on Debian 10
-(`docs/research/2026-11-17-t02-gnu-tar-built-on-debian-10.md`):
+The package carries no tar and does not depend on a version of one: the version
+is not the proof. Step 2 of the setup makes two proofs, the version, and a real
+ACL written through the tar and read back, since a tar built without ACL support
+prints the same version.
+
+An older host (Debian 10 to 12, Ubuntu 20.04 and 22.04) builds the release from
+upstream into `/usr/local`, which leaves the system's tar alone, then names it
+with `--tar /usr/local/bin/tar` (the setup writes it into `[tar] binary`). Where
+step 2's proofs fail, it names the script that does the build. Run it as
+yourself, not as root:
+
+```bash
+less /usr/share/tapectl/build-gnu-tar.sh     # read it first: it says what it will do
+sudo apt-get install build-essential libacl1-dev libattr1-dev xz-utils acl curl ca-certificates
+bash /usr/share/tapectl/build-gnu-tar.sh
+```
+
+It installs no package: when one is missing it stops and prints the line above. It
+fetches the source pinned by sha256, builds it under `~/.cache/tapectl` and proves
+the new tar there. Then it asks "Install it into /usr/local (sudo make …)?", runs
+sudo itself for that one step after your yes (`--yes` answers it), and proves
+`/usr/local/bin/tar` once more. The system's tar is untouched. A
+`/usr/local/bin/tar` that already passes is left as it is. By hand, as proven on Debian 10
+(`docs/research/2026-11-17-t02-gnu-tar-built-on-debian-10.md`), the same build
+is:
 
 ```bash
 sudo apt install build-essential libacl1-dev libattr1-dev xz-utils acl
 curl -fsSLO https://ftp.gnu.org/gnu/tar/tar-1.35.tar.xz
 echo "4d62ff37342ec7aed748535323930c7cf94acf71c3591882b26a7ea50f3edc16  tar-1.35.tar.xz" | sha256sum -c -
 tar -xf tar-1.35.tar.xz && cd tar-1.35
-export FORCE_UNSAFE_CONFIGURE=1
 ./configure --prefix=/usr/local --with-posix-acls --with-xattrs --with-selinux=no
 make -j"$(nproc)" && sudo make install
 /usr/local/bin/tar --version        # tar (GNU tar) 1.35
@@ -93,487 +849,215 @@ fail `configure` (tar 1.35's `configure.ac` sets `with_posix_acls=no` when `sys/
 proof; the proof is that ACL entries are written by number. On a file with
 `setfacl -m u:1:r,g:2:r f`, `/usr/local/bin/tar --format=pax --numeric-owner --xattrs --acls
 --xattrs-exclude='system.posix_acl_*' -cf t.tar f` stores `user:1:r--` and `group:2:r--` and
-no name. `contrib/hosts/home2-prep.sh` does all of this for home2, pinned by sha256.
+no name.
 
-Staging and backups need thought on any host whose root filesystem is small. Step 7
-proposes the directory `config.toml` already names when the service user can write
-it, and after a fresh `init` that is `<home>/staging`, on whatever filesystem holds
-the home. Only when that directory is missing or not writable (a regenerated config,
-a config written by hand) does it propose `/scratch/tapectl-staging`, if
-`/scratch` exists. Pass `--staging` (or set `STAGING_DIR` in a profile) to put it on
-a big disk; that wins over both. See §7 for `--backup-dir`.
+### `age`
+
+The `age` command-line tool is not used by tapectl itself, which encrypts with
+the `age` library. It is needed by the on-tape `RESTORE.sh`, and so by the
+rehearsal, by the Heir Kit, and to check an escrow paper (`age-keygen -y`).
+Every key tapectl makes is post-quantum, which only age 1.3 or later reads; the
+1.2.1 that Debian 13 and Ubuntu 26.04 ship cannot.
+
+So the package carries upstream's static `age` and `age-keygen` v1.3.2, with
+their licence, in `/usr/lib/tapectl/`. They are checked against the pin the
+program holds when the package is built. The Heir Kit and the rehearsal use
+those two files, and nothing is downloaded on the host. They are not on `PATH`.
+To check a paper against its fingerprint, run the package's by its path:
+
+```bash
+/usr/lib/tapectl/age-keygen -y | sha256sum
+```
+
+Type the secret from the paper without the spaces, press Enter, then Ctrl-D. It
+must print the FINGERPRINT.
 
 ---
 
-## 2. The one command
+## 6. What is on the host, and how to remove each
 
-```bash
-cd ~/git/tapectl
-scripts/first-run.sh                                           # a host without a profile
-scripts/first-run.sh --profile contrib/hosts/<host>.profile    # a host with one, on every run
-```
+Everything the package and the setup make, who owns it, and what removes it.
+`apt remove tapectl` stops and disables the three timers and takes the package's
+files; it is refused while one of the three jobs is running. It does not look for
+a write you started yourself: end that first. `apt purge tapectl`
+also takes what the setup generated. What holds your archive is never removed by
+either: those rows say "by hand", and §11 has the lines.
 
-Interactive, in fourteen steps, each explained before it runs. Every step
-detects whether it is already done and says so; every tape-touching command
-is confirmed by name; `--from N` resumes and `--to N` stops. Before step 1,
-on every run, the script prints the effective settings.
-`--help` prints the step list and every option.
+| Path | Holds | Owner, mode | Made by | Removed by |
+|---|---|---|---|---|
+| `/usr/bin/tapectl` | the static program | root 0755 | package | `apt remove` |
+| `/usr/bin/tapectl-op` | the operator's wrapper (§7) | root 0755 | package | `apt remove` |
+| `/usr/lib/tapectl/` | the three scheduled wrappers, the rehearsal suite (`rehearsal/`), the pinned `age` and `age-keygen` with their licence; on a tarball host also `VERSION` and `INSTALLED-FILES`, the record its `uninstall.sh` reads | root | package | `apt remove` |
+| `/usr/lib/systemd/system/tapectl-audit.{service,timer}`, `tapectl-backup.{service,timer}`, `tapectl-drive-poll.{service,timer}` | the three scheduled jobs (§7) | root 0644 | package | `apt remove` |
+| `/usr/lib/tmpfiles.d/tapectl.conf` | the rule that makes `/run/tapectl` at every boot | root 0644 | package | `apt remove` |
+| `/usr/share/man/man1/`, `/usr/share/bash-completion/completions/`, `/usr/share/doc/tapectl/` | the man pages, completion for `tapectl` and `tapectl-op`, these docs (a minimal Ubuntu leaves the man pages and the docs out) | root | package | `apt remove` |
+| `/usr/share/tapectl/` | the release notes (`releases/`), `build-gnu-tar.sh`, the example answers files (`hosts/`) | root | package | `apt remove` |
+| the user and group `tapectl`, the group `tapectl-ops` | the service user (no login shell, home `/var/lib/tapectl`; one that was there keeps its own) and the operators' group | — | package | by hand: `userdel`, `groupdel` |
+| `/run/tapectl/` | the tape lock every tape script takes | tapectl 0700 | package | `apt purge` |
+| `/var/cache/tapectl/` | the Heir Kit's files (`heir-kit/`), the rehearsal's throwaway homes (`rehearsal/`) | tapectl:tapectl-ops 2750 | package | `apt purge` |
+| `/etc/tapectl/` | `config.toml` | tapectl:tapectl-ops 2750; the file 0640 | package makes the folder, the setup the file | by hand |
+| `/etc/tapectl/upgrade-pending` | the old version, the new and the time, while an upgrade is not finished (§10) | root 0644 | package, at an upgrade | the setup, when the finish is done |
+| `/etc/tapectl/allow-downgrade`, `allow-unread-session` | root's word for one install that is refused otherwise (§10) | root | you | the package, at that install |
+| `/var/lib/tapectl/` | the state folder, and the service user's home: the catalog, **every private key**, stage reports, locks, the work folder | tapectl 0700 | package | by hand |
+| `/var/log/tapectl/` | the session logs, `setup.log` | tapectl:tapectl-ops 2750, each log 0640 | package | by hand |
+| `/etc/sudoers.d/tapectl-ops` | the operators' right to run tapectl as the service user (§7) | root 0440 | setup step 1, when you say yes | `apt purge` |
+| `/etc/default/tapectl` | host values the units, the wrapper and `rehearse` read (§7) | root 0644 | setup | `apt purge` |
+| `/etc/systemd/system/tapectl-<name>.service.d/10-paths.conf` | this host's folders, for each of the three services | root 0644 | setup step 3 | `apt purge` |
+| your own drop-ins beside them (a ping URL, another timer time) | your settings (§7) | root | you | by hand |
+| `/var/backups/tapectl/`, or the folder you named | the daily catalog copies | tapectl 0700 | setup step 3 | by hand |
+| the staging folder | encrypted slices | tapectl 0700 | setup step 3, where you said | by hand |
+| a rehearsal folder you named (`--rehearse-work`) | the throwaway homes of a run that was not green | tapectl 0700 | setup step 6 | by hand |
+| a kit folder you named (`--kit-out`) | the Heir Kit's files | tapectl 0700, and `tapectl-ops` reads it through an ACL | setup step 9 | by hand |
+| a state or logs folder you named elsewhere | as `/var/lib/tapectl` and `/var/log/tapectl` | as above | setup step 3 (its last component; below a `requires-mount` filesystem also the folders on the way, root 0755) | by hand |
+| a traverse-only ACL (`u:tapectl:x`) on folders above those | the service user's way in | — | setup step 3, after one yes | by hand: `setfacl -n -x u:tapectl DIR` |
+| a traverse-only ACL (`g:tapectl-ops:x`) on folders above the logs | the operators' way to the logs | — | setup step 3, in the same yes | by hand: `setfacl -n -x g:tapectl-ops DIR` |
+| your login and `tapectl` in `tapectl-ops`; `tapectl` in the drive nodes' group (`tape`) | group membership | — | setup steps 1, 3 and 4; the package adds `tape` | by hand: `gpasswd -d` |
+| ACL grants on each collection's source tree, and a `.tapectl-unit.toml` in each unit folder | the service user's read access; each unit's identity | files keep their owner | setup step 8, after one yes | by hand (§11) |
 
-**The profile is remembered.** The first run with `--profile` records the
-profile's absolute path in `~/.local/state/tapectl/profile`, beside
-`first-run.log`. From then on a run
-without `--profile` refuses and names the recorded one: pass it again, or pass
-`--profile none` to run on the script's own defaults, which the run then says
-it is doing. A profile variable the script does not know is refused by name, so
-a typo is not silently ignored (the variables are in "Host profiles", below).
+`/etc/tapectl` belongs to the service user because `config set`, `drive add` and
+`collection add` write `config.toml` as that user. A member of `tapectl-ops`
+reads `/etc/tapectl/config.toml` and `/var/log/tapectl`, and nothing in the
+state folder. In `setfacl -n -x`, the `-n` leaves the entry's mask as it is:
+without it `setfacl` works out a new mask, which could widen what another
+account's entry gives.
 
-Flags you will want, in the form for a host without a profile (on a host with
-one, add its `--profile`; it usually sets `DEVICE` and `BACKUP_DIR` already):
+Nothing here is in `/usr/local`, and nothing sensitive is in `/var/cache`: the
+work folder, which holds plaintext file names for the length of a write, stays
+in the state folder. (A `/usr/local/bin/tar` is one you built, §5.)
 
-```bash
-scripts/first-run.sh --device /dev/tape/by-id/scsi-<SERIAL>-nst   # skip the interactive pick
-scripts/first-run.sh --backup-dir /mnt/backup/tapectl               # the second disk (step 14)
-scripts/first-run.sh --from 7 --device /dev/tape/by-id/scsi-<SERIAL>-nst          # resume at step 7
-scripts/first-run.sh --from 12 --to 12 --device /dev/tape/by-id/scsi-<SERIAL>-nst  # just the rehearsal (it pauses the drive-poll timer)
-scripts/first-run.sh --no-service-user                              # run tapectl as yourself (single-user box)
-```
-
-A run that starts after step 6 and reaches step 8, 12 or 13 needs `--device`
-(or a profile that sets `DEVICE`): the drive is not remembered between runs (§5).
-
-`--auto` takes the default for every *non-destructive* prompt; a destructive
-prompt under `--auto` counts only when the word it asks for came from a flag
-(`--label`, `--barcode`) — a default is never consent to erase. Two things
-`--auto` never does on its own (ADR-0012 items 188 and 189):
-
-- **mint an escrow identity.** On a fresh home with no `ESCROW_PUBLIC_KEY`
-  (profile) or `--escrow-public-key`, step 7 refuses unless `--mint-escrow` is
-  on the command line. The flag is consent, so a profile cannot set it. A
-  minted identity can never be replaced (ADR-0005), so on a reinstall adopt the
-  original instead (§6).
-- **regenerate a `config.toml` it cannot load.** Regenerating drops the
-  `[[backends.lto]]` and `[[collections]]` tables, so under `--auto` step 7
-  refuses; run it interactively, or fix the key it names (§6).
-
-The script logs to `~/.local/state/tapectl/first-run.log` (yours, never inside
-the service user's home); each run's first line records its arguments, the
-profile and the commit. Step 7's `init` output is deliberately not logged.
-
-### Host profiles
-
-A host's answers — its drive, where the home, staging and backups go, which tar,
-its locations, tenants and collections — can live in a profile instead of on the
-command line:
-
-```bash
-scripts/first-run.sh --profile contrib/hosts/<host>.profile
-```
-
-The profile is a bash file of variables, sourced before the flags are parsed, so
-any flag still wins. Pass it on every run (§2, "The profile is remembered"). It
-can set the flags' own values: `DEVICE` (`--device`), `SG` (`--sg`), `DGEN`
-(`--generation`), `OPERATOR` (`--operator`), `LABEL` (`--label`), `TEST_BARCODE`
-(`--barcode`), `KIT_OUT` (`--kit-out`), `BACKUP_DIR` (`--backup-dir`),
-`LOCATION` (`--location`), `TENANT` (`--tenant`) and `UNIT_PATH`
-(`--unit-path`). Beyond those it can set:
-
-| Variable | Used in | What it does |
-|---|---|---|
-| `WORK_DIR` (`--work-dir`) | 3, 4, 12 | the build lock and the rehearsal's throwaway homes; default `/scratch` if it exists and is writable, else `~/.cache/tapectl` |
-| `STAGING_DIR` (`--staging`) | 7 | the default for `staging.directory` |
-| `STAGING_JOBS` | 7 | `[staging] jobs`, the units staged at once (#368); written with `config set staging.jobs`. Empty leaves the config's value (the code default is 1) |
-| `VERIFY_INTERVAL_DAYS` | 7 | `[defaults] verify_interval_days`, the full-readback clock `audit` keeps per unit and per volume (#453, #454); written with `config set defaults.verify_interval_days`. Empty leaves the config's value (absent, it is 365) |
-| `OPS_GROUP` | 7 | a group whose members run `tapectl status` and read the session logs without sudo (#393): step 7 creates it (`groupadd --system`), adds the service user and you, writes `[ops] group`, grants it traverse on the directories above the home, and writes the home pointer `/etc/tapectl/home` (§3, row 7). Empty: no group |
-| `CONTENDER_PROCESSES` | 7 | an array: `[host_check] contender_processes`, the processes `host check` names before a write. It replaces the built-in list (`cargo rustc docker Runner.Worker`), so repeat that when adding one |
-| `TAR_BIN` (`--tar`) | 2, 4, 7, 12 | the tar that is checked against the floor, tested against, and written into `[tar] binary` |
-| `SVC_HOME_WANT` | 5 | the service user's home; step 5 refuses if an existing account's home differs |
-| `POST_WARNING_BYTES` | 8 | the drive's `post_warning_bytes`: its room past the early warning, as `scripts/lto-profile.sh` measured it, in decimal units (`99008M` is 99,008,000,000 bytes; ADR-0012 item 200). Step 8 sets it with `config set` on the drive it registers, and on a re-run over a drive that has none. A drive that already has this value is left alone; one with a different value is refused, never overwritten, and the refusal names both values and the `config set` that takes the profile's. Empty: step 8 says once what a drive without it loses (planning past the fill ceiling, and the slice cap) and points to [Profiling an LTO drive](lto-profiling.md) |
-| `LOCATIONS=("name\|description" …)` | 10 | every shelf; tape 1 is recorded at the first. When step 10 adds them and the profile names two or more, the first two are written to `[defaults] copies_at`, one copy at each (as `tapectl setup` does), so `audit` holds every unit to both places; a `copies_at` that `config.toml` already names is kept as it is |
-| `TENANTS=("name\|description" …)` | 11 | non-operator tenants, created if missing |
-| `ESCROW_PUBLIC_KEY` (`--escrow-public-key`) | 7 | the original escrow public key (a `.pub` path, as `age-keygen -y escrow.key > escrow.pub` writes it, or the `age1pq1…` key itself). It must be post-quantum: step 7 runs `init --dry-run` first, which refuses an X25519 key (`age1…` without `pq1`) by name before the paper is asked for. `init` adopts it (`--escrow-public-key`) instead of minting a new escrow identity, so an existing Heir Kit stays valid. Empty: step 7 asks; under `--auto` it refuses on a fresh home unless `--mint-escrow` is on the command line (§2), which no profile can set |
-| `ADOPT_KEYS_FROM` (`--adopt-keys-from`) | 7, 11 | a directory of `<name>.key` post-quantum age identity files (`AGE-SECRET-KEY-PQ-1…`; an X25519 one is refused by name): `init` adopts `<operator>.key` (`--operator-key`) and each `TENANTS` entry still to be created adopts `<tenant>.key` (`tenant add --adopt-key`) instead of minting keys, each previewed with `--dry-run` first. A missing or unreadable file stops the step before anything is created. The copy-out is in [keys-and-recovery.md](keys-and-recovery.md#f-keeping-existing-keys-on-a-fresh-home) |
-| `COLLECTIONS=("name\|root\|tenant\|depth" …)` | 11 | each root granted by ACL, then added with `tapectl collection add` (it refuses a missing, relative or overlapping root, an unknown tenant, and access the service user lacks, then writes the `[[collections]]` table), then `collection sync`. A collection `config.toml` already has is left as it is. A host needs none here: `tapectl collection add NAME ROOT --tenant TENANT` adds one at any time (ADR-0012 items 204, 206) |
-| `CONTENDER_UNITS=(…)` | 13 | the systemd units `host check` treats as contenders; unset means the dev VM's homorg timers |
-| `TAPE_NICE` (`--tape-nice`), `TAPE_IONICE` (`--tape-ionice`) | 13, 14 | the priority the tape commands run at: default `-10` and `-c2 -n0` (best-effort, level 0) (#432, ADR-0012 2026-10-15 item 58). Step 13 raises `first-run.sh`'s own shell once with `sudo renice` and `sudo ionice`, and the write, resume and verify it starts inherit that; step 14 hands the same values to `install-systemd.sh` for [`tapectl-op` and the drive-poll unit](#7-the-timers-and-the-operator-wrapper). An empty `TAPE_NICE` never raises. A shape `install-systemd.sh` refuses (`-c2` with no `-n`, `-c3 -n7`, `-c0`) is refused before step 1 (§7) |
-| `ERASE_LABEL` | — | **never read from a profile**: it is consent to erase a sealed tape, so only `--erase-label` sets it (#469), and a profile's value is reported and ignored. `--mint-escrow` is a flag only for the same reason |
-
-**A host that needs preparing first** gets a one-time prep script beside its
-profile, dry-run by default: an account's home on another disk, a GNU `tar` built
-from source, a sudoers rule. `contrib/hosts/home2-prep.sh` is an example. A first
-install on such a host:
-
-```bash
-contrib/hosts/<host>-prep.sh            # prints what it would do
-contrib/hosts/<host>-prep.sh --apply    # does it, asking before each part
-tmux new -s tapectl
-scripts/first-run.sh --profile contrib/hosts/<host>.profile --to 6
-scripts/first-run.sh --profile contrib/hosts/<host>.profile --from 7 --to 12   # paper ready for the escrow secret
-tmux clear-history                      # the secret is in the scrollback
-# unload the test cartridge, load a production one
-scripts/first-run.sh --profile contrib/hosts/<host>.profile --from 13
-```
-
-The example prep's last part installs `/etc/sudoers.d/tapectl-operator`, which lets the
-operator run commands *as the service user* (and only as it) without a password.
-Every `tapectl` call in `first-run.sh` outside the step-12 rehearsal goes through
-`sudo -u tapectl`, and on a host whose sudo asks for a password the commands that
-follow a days-long write (the shelf, the audit, the Heir Kit) would otherwise wait at
-a prompt until sudo gives up.
-
-That rule does not cover the one thing that needs root: raising the tape
-commands' priority (`TAPE_NICE`, above). Nice and ionice are inherited across
-`fork`, `exec` and `sudo -u`, so step 13 asks for root's `sudo` **once**, at its
-start, to raise `first-run.sh`'s own shell (`sudo renice`, `sudo ionice`: one
-password prompt, or `sudo -n` under `--auto`); every command it starts after
-that, the write with its full readback and the resume branch included, runs at
-that priority without asking root again. No sudo ticket is kept alive. The
-raise also covers step 13's other commands and step 14, and it cannot be undone
-by the script. Step 12's rehearsal and everything before step 13 stay at normal
-priority. If sudo refuses, the step says so once and the run continues at
-normal priority: the priority helps the drive's feed and is never a reason to
-fail a write.
-
-
----
-
-## 3. What each step creates on the host
-
-Steps 1–4 run as you. Steps 5–11 and 13 run every `tapectl` command as the
-service user through `sudo -u tapectl -H`; the script has one seam for that
-(`as_svc`) and `--no-service-user` turns it off. Step 12 runs as you: the
-lifecycle suite needs your login to open the drive, and it runs the installed
-binary (`TAPECTL_BIN`), so what it proves is what step 13 uses.
-
-| step | creates | owner, mode | check |
-|---|---|---|---|
-| 1 Rust toolchain | `~/.cargo/` for **you** (rustup, default profile, `--no-modify-path`), the pinned toolchain on first `cargo` run | you | `rustup show active-toolchain` |
-| 2 runtime tools | apt packages `mt-st sg3-utils acl attr gzip xz-utils zstd python3 lsscsi` (and `tar` where the distribution's is at the floor); `/usr/local/bin/age` and `age-keygen` v1.3.2 when the ones found are absent or older than 1.3.0. Nothing builds tar: below the floor the step stops and names it | root, 0755 | `tar --version` against the floor, `age --version` and `age-keygen --version` against 1.3.0; `command -v` for `mt`, `sg_read_attr`, `sg_logs`, `sg_raw`, `sg_modes`, `sg_wr_mode`, `setfacl`, `getfacl`, `setfattr`, `getfattr`, `gzip`, `xz`, `zstd`, `python3`, `lsscsi` |
-| 3 build | `target/release/tapectl` in the repo, then **`/usr/local/bin/tapectl`** — the binary's home; the service user cannot execute anything under your home | root, 0755 | `tapectl --version` |
-| 4 tests | nothing on the host (`cargo test`, ~2–3 min, needs what step 2 checks for it: the tar at the floor, acl's `setfacl` and `getfacl`, attr's `setfattr` and `getfattr`, `gzip`, `xz` and `zstd`) | — | the script stops if red |
-| 5 service user | system account **`tapectl`**, home `/var/lib/tapectl`, shell `/usr/sbin/nologin`, comment "tapectl archival service"; the profile's `TAPECTL_HOME_DIR`, made with a plain `mkdir` and given to the account. An account that already exists without its home directory is refused ("Is its filesystem mounted?") and nothing is made, and so is a `TAPECTL_HOME_DIR` whose parent does not exist (Q112, the rule step 7 keeps for staging): making the whole path would put a second, empty home on the filesystem below an unmounted one | — | `id tapectl` |
-| 6 the drive | `tapectl` added to the group owning `/dev/nst*` and `/dev/sg*` (usually `tape`) via `usermod -aG` | — | `sudo -u tapectl -H mt -f <by-id> status` |
-| 7 the home | **`/var/lib/tapectl/.tapectl/`** (§4), the escrow identity (secret printed once; the step then waits until you type `written`, except under `--auto`; a run stopped there is asked again by the next one, whatever step it starts at, `--upgrade` too), the operator tenant and its keys (`init --operator <name>`: run as a system account such as the service user, `init` refuses to guess the operator name from the account); the staging directory (asked; the proposal is `--staging`/`STAGING_DIR` when set, else the directory `config.toml` names if the service user can write it — `<home>/staging` after a fresh `init` — else `/scratch/tapectl-staging` when `/scratch` exists), written into `[staging] directory`. Step 7 then walks that path as the service user (ADR-0012 item 199): a directory above it that the service user cannot traverse is named, with the one line that grants traverse only (`sudo setfacl -m u:tapectl:x <parent>`), and the step stops; a parent that does not exist is refused ("Is its filesystem mounted?"), because making the whole path would put staging on the filesystem below it; a staging directory missing under a parent that exists is created (`sudo mkdir -m 0700`) and given to the service user; one that exists but the service user cannot write is refused with the `setfacl -m u:tapectl:rwx` line. Nothing that exists is chowned. With `OPS_GROUP` in the profile: that group (`groupadd --system`), the service user and you added to it, and `[ops] group` in `config.toml` (issue #393: members run `tapectl status` without sudo; step 7 writes the pointer `/etc/tapectl/home`, root 0644, naming the home, issue #437) | home 0700 `tapectl` (0710, group `OPS_GROUP`, with an ops group; `logs/` 2750); staging `tapectl`, 0700 when step 7 creates it | `sudo -u tapectl -H tapectl config check`, `db fsck` |
-| 8 drive | a `[[backends.lto]]` table appended to `config.toml` by `drive add`: `device_tape` (by-id), `generation` (from the drive's INQUIRY product id, never from the loaded cartridge — ADR-0010); then `post_warning_bytes` from the profile's `POST_WARNING_BYTES` (ADR-0012 item 200) | in `config.toml` | `tapectl config show`, `tapectl config get post_warning_bytes` |
-| 9 heir kit | `~/heir-kit/` (**yours**; `--kit-out` moves it): `COVER.txt`, `escrow-kit.html`, `catalog.db.age`, `RESTORE.sh` (File 2 as this build writes it; its sha256 is on the sheet), `tapectl-<version>` (a copy of the installed binary; its sha256 is on the sheet), and from 2.2.0 `age`, `age-keygen` and `age-LICENSE` (the pinned static age v1.3.2, copied only when the pair found on the service user's PATH, sudo's `secure_path`, is that build; their sha256 are on the sheet) | you, 0700 | print `COVER.txt`, hand-write the secret on it, seal, two failure domains |
-| 10 location | a `locations` row for each place (e.g. `home-rack`); with two or more places added, `[defaults] copies_at` in `config.toml`, one copy at each of the first two (unless it already names one) | in the catalog; `config.toml` | `tapectl location list`, `tapectl config get defaults.copies_at` |
-| 11 tenants, units | tenant rows and keys under `keys/`; per unit: a POSIX ACL grant (`setfacl -R -m u:tapectl:rX` on the tree, the same as a default ACL so new files inherit it, `rwX` on the top directory only, `x` on each ancestor) and a **`.tapectl-unit.toml`** dotfile in the unit's top directory; a profile's `COLLECTIONS` added by `collection add` as `[[collections]]` tables in `config.toml` | files keep their owner and mode | `getfacl <dir>`, `tapectl unit list`, `tapectl collection status` |
-| 12 rehearsal | the lifecycle suite's run directories under `<work dir>/tapectl-lifecycle` (`--work-dir`: `/scratch` when it is writable, else `~/.cache/tapectl`; a profile's `WORK_DIR` sets another); on green, the marker **`~/.local/state/tapectl/rehearsal-ok-<sha256 of the binary, 16 hex>`**, which step 13 requires for that exact binary. The step reads the loaded cartridge's chip before it asks for the serial, and refuses an empty drive there, before anything is asked or erased. May add **you** to the `tape` group (the suite runs as you) | you | the marker exists |
-| 13 first tape | the volume, its cartridge row (registered from the chip serial, with the volume's label as its barcode: ADR-0012 item 219), the write record, whose full readback is the tape's first full verify (item 218), the volume's location, a refreshed heir kit; per-run capture files under `~/.local/state/tapectl/` | — | `tapectl volume list`, `report verify-status` |
-| 14 timers, wrapper | via `scripts/install-systemd.sh` (§7): `/etc/systemd/system/tapectl-audit.{service,timer}`, `/etc/systemd/system/tapectl-backup.{service,timer}`, `/etc/systemd/system/tapectl-drive-poll.{service,timer}`, `/usr/local/lib/tapectl/tapectl-scheduled-{audit,backup,drive-poll}.sh`, the backup dir (**`/var/backups/tapectl`** by default), **`/usr/local/bin/tapectl-op`**, the home pointer **`/etc/tapectl/home`**, bash completion for `tapectl` and `tapectl-op` in `/usr/local/share/bash-completion/completions/`, the man pages in `/usr/local/share/man/man1/` | units root 0644, pointer root 0644, scripts root 0755, backup dir `tapectl` 0700, wrapper root 0755, completion and man pages root 0644 | `systemctl list-timers 'tapectl-*'` |
-
-Nothing is written to a tape before step 12, and step 12 erases only the
-cartridge whose serial you typed.
-
----
-
-## 4. The tapectl home
-
-tapectl resolves its home from `$HOME` — `--home DIR` or `TAPECTL_HOME=DIR`
-override it (`src/startup.rs`; the operator guide's "Working on a different
-archive"). For the service user that is **`/var/lib/tapectl/.tapectl`**, mode
-0700, re-tightened on every run (issue #41):
-
-**A home that is not hidden.** A host may put its installed home elsewhere: the profile's
-`TAPECTL_HOME_DIR` (or `first-run.sh --tapectl-home DIR`) names it, such as home2's
-`/srv/archive_meta/tapectl/home` (ADR-0012 item 197). `first-run.sh` then passes it to every
-command as `--home`, step 5 creates it (the directory itself only: its parent must exist), step 14 installs the units with
-`install-systemd.sh --tapectl-home` (they set `TAPECTL_HOME=`, and `tapectl-op` runs tapectl
-under `env TAPECTL_HOME=...`), and the pointer `/etc/tapectl/home` names it. Unlike `--home`,
-which names a throwaway home and installs no timers, it is the host's own. A `.tapectl` in the
-service user's home is refused beside it: tapectl finds an account's own `~/.tapectl` before
-the pointer, so a plain `sudo -u tapectl -H tapectl` would open that one. The tree below is the
-same wherever the home is.
+### The archive's own folders
 
 ```
-/var/lib/tapectl/.tapectl/
-├── config.toml          [tar] binary, [[backends.lto]], [staging], [defaults], [discovery], [[collections]]
+/etc/tapectl/
+└── config.toml          [paths], [tar], [[backends.lto]], [staging], [defaults], [ops], [[collections]]
+
+/var/lib/tapectl/        the state folder: [paths] state
 ├── tapectl.db           the catalog (SQLite, WAL mode: tapectl.db-wal / -shm appear while open)
 ├── keys/                every PRIVATE key: <tenant>-<alias>.age.key, and the .age.pub beside it
 ├── stage-reports/       stage reports: one text file per stage set (slice sizes and hashes)
-├── staging/             created 0700 by init as the default [staging] directory; stays empty once step 7 points staging elsewhere
-├── logs/                created by ensure_dirs; may stay empty
 ├── tmp/                 0700: a write's catalog.db, removed once used (never under staging)
 ├── locks/               stage-<id>.lock: one lockfile per stage set, held while its stage create runs (`stage clean` reclaims them)
-└── config.toml.superseded-<stamp>   only after step 7 regenerated a config this version could not load
+├── rehearsals/          one record per build that has rehearsed green on this host
+├── escrow-not-confirmed only while no one has said that a minted secret is on paper (§3, step 5)
+├── upgrade-<version>    what the finish of that upgrade did (§10)
+├── set-aside-<time>/    only if you moved an archive aside (§3, step 5)
+└── tapectl.db.before-schema-<n>   only after an upgrade changed the catalog's schema (§10)
+
+/var/log/tapectl/        the session logs: [paths] logs; and setup.log, always here
 ```
 
-The home's 0700 is what keeps it private: `tapectl.db`, each private key
-(`.age.key`) and each stage report are 0600 as well, while `config.toml` and
-the `.age.pub` files take the creating process's umask.
+The state folder is 0700, always. `tapectl.db`, each private key (`.age.key`)
+and each stage report are 0600 as well.
 
-Outside the home: the **staging directory** (`[staging] directory` in
-`config.toml`; ephemeral encrypted slices, re-creatable by `stage create`;
-inside the home only when step 7 kept `<home>/staging`),
-the **heir kit** under your home, the **first-run state** under
-`~/.local/state/tapectl/` (log, rehearsal marker, capture files), and the
-**backups** (§7).
+Outside those: the **staging folder** (`[staging] directory` in `config.toml`;
+ephemeral encrypted slices, re-creatable by `stage create`), the **Heir Kit**
+under `/var/cache/tapectl/heir-kit`, and the **backups** (§7).
 
 The database holds public keys and fingerprints only; every secret is a file
 under `keys/` (ADR-0009). That is what makes `tapectl.db` safe to copy to a
 backup disk and safe to escrow — and it is why a database backup alone does
 not bring the keys back (§8).
 
----
-
-## 5. Resuming
-
-`--from N` starts at step N; `--to N` stops after it. Steps skipped by
-`--from` print `skipped (--from N)`. A step that finds its work done says so
-and moves on (`already initialised — not re-running init`, `a [[backends.lto]]
-entry already exists`, `location X already exists`, `keeping the existing
-kit`, `unchanged` from the installer). Facts a later step needs from an
-earlier one are recomputed, not remembered. Steps 8, 12 and 13 need the drive,
-so any run that reaches one of them without passing step 6 needs `--device`
-(or a profile that sets `DEVICE`), whatever its `--from`: `--from 7` gets as
-far as step 8 and stops there with `no device chosen — pass --device, or run
-with --from 6`. Every `--from 7`, `--from 12` and `--from 13` below assumes it.
-
-Where the script stops on purpose, the last line says why; most also name the
-re-entry, and this list gives it for each:
-
-- before `init` when you answered no ("Re-run with --from 7 and answer y
-  when the paper is ready");
-- on a config this version cannot load (`--from 7`, after fixing the key it
-  named, or let it regenerate — §6);
-- `✗ staging failed (see <file>) -- the units it staged stay staged, and
-  re-running this step skips them` in step 13. The error at the end of that
-  file names the unit that failed and why. When the staging directory *may*
-  be too small for a unit, `stage create` asks on your terminal; without a
-  terminal on stdin it refuses with the figures (`stage unit "<unit>"
-  refused: non-interactive session …`). Free space and re-run `--from 13`, or
-  accept the risk for that unit by hand and then re-run `--from 13`, which
-  skips a unit that is already staged:
-  ```bash
-  sudo -u tapectl -H tapectl --yes stage create <unit>
-  ```
-  When the figures prove the unit cannot fit (`not enough space in staging
-  directory …`), no flag overrides the refusal: free space first;
-- `volume init` refused in step 13. The script tells these kinds apart:
-  - a SEALED volume of **this** catalog, one it still counts: most likely the
-    previous copy still in the drive when the next should be loaded. It is
-    never erased, and nothing is offered (ADR-0012 item 216): eject it
-    (`tapectl drive eject`), load a blank cartridge, and re-run `--from 13`
-    with the same `--label`;
-  - a SEALED volume this catalog holds no live copy of (a tape from an old
-    catalog, as after a fresh start): `--force` does not reach it (ADR-0003).
-    The step shows what the tape holds (`cartridge erase --dry-run`) and
-    offers `cartridge erase`: type the label File 0 carries, and it erases,
-    reads the tape back, records the cartridge and runs `volume init` again.
-    Under `--auto` it erases only when `--erase-label` names that label;
-  - a reason no flag overrides: `device_sg` no longer bound to
-    `device_tape`, or anything else the refusal names (no cartridge loaded,
-    a generation the drive cannot write, a retired cartridge, …). The last
-    line names `--from 13`, to run after acting on the refusal;
-  - a stale or foreign tape (File 0 identifies a different volume that is
-    not sealed) or an empty File 0. These are the only refusals `--force`
-    overrides, and the script offers it where it stands: type the label to
-    overwrite the cartridge. Under `--auto` it stops instead, with `volume
-    init refused under --auto; not forcing`. Check the tape with `tapectl
-    volume identify`, then re-run `--from 13` without
-    `--auto`;
-  - no readable medium serial. An interactive run asks you to name the
-    cartridge (the barcode on its sticker) and carries on. Under `--auto` it
-    stops and says to re-run `--from 13` interactively;
-- the write refused before anything was written (exit 2) in step 13. One
-  refusal to expect: step 13 writes with `--move-to` the place the tape goes
-  (`--location`, else the profile's first `LOCATIONS` entry), and a place the
-  catalog has no row for is refused before any byte (`--move-to location "X"
-  not found (known locations: …). Nothing was written.`). `tapectl location
-  list` names the places; add the missing one (`tapectl location add X -d
-  "…"`; step 10 adds a profile's `LOCATIONS`), then re-run `--from 13 --label
-  <label>`, which finds the volume initialised and goes straight to the write;
-- a red rehearsal, which ends `✗ rehearsal RED — do not write real data until
-  this is understood` and names no re-entry: `--from 12` once understood.
-  Never write real data over a red rehearsal.
-
-Step 13 is re-entrant (issue #414). A unit that was already staged by hand is
-skipped, and re-running `--from 13 --label <label>` with the label of a volume
-an earlier run left behind picks up where that run stopped, by what the
-catalog says the volume is (`tapectl volume info <label>`). Without `--label` the
-step offers the profile's label, or L6-0001, but never one that is already sealed:
-then it asks, with no default (under `--auto` it stops). Give it the
-`--location` the first run had: without one the step takes its default place and
-moves the tape there in the catalog. The re-run commands the step prints carry
-it, with the profile and the other flags that run was given:
-
-- **initialised, nothing written** — straight to the write;
-- **an interrupted write** (a Ctrl-C, a dropped session, a crash) — the
-  snapshot and staging phases are skipped and the step offers `volume resume`
-  on the same cartridge, after the quiet-host check. The resume keeps what the
-  write asked for, its full readback and its shelf (ADR-0012 item 215). A tape
-  whose seal was written but whose confirm did not finish is re-confirmed,
-  never rewritten;
-- **sealed** — only what follows the write is left: the full readback, read
-  only when none is recorded (`report verify-status`: a write's
-  `--full-confirm` records one, as `volume verify --full` does), then the
-  move to the shelf, `audit` and the Heir Kit;
-- **a write in progress right now**, or **a session planned that never
-  reached the tape** — it stops and names the remedy (let the live writer
-  finish; `tapectl volume abort <label>`, then re-run this step with the
-  same label, `--from 13 --label <label>`: the new write replaces the aborted
-  session, issue #401, and asks before overwriting the cartridge);
-- anything else (quarantined, retired, erased) — it stops and asks for a new
-  label.
-
----
-
-## 6. Re-running over a home that already exists
-
-This is the reinstall case: the machine was rebuilt, or the home was restored
-from a copy (§9), and you run `scripts/first-run.sh` again. On a host with a
-profile, run it with that `--profile`, as every run: the state directory that
-remembers the profile is yours, not the home's, so on a rebuilt machine nothing
-is recorded until the first run with `--profile` records it again.
-
-**Step 7 detects `tapectl.db` and does not run `init`.** It then probes whether
-*this* binary can load the existing `config.toml` (`config show` must succeed;
-unknown keys are hard errors, ADR-0012). If it cannot, it prints `config check`'s
-message naming the key, and offers to back the file up as
-`config.toml.superseded-<stamp>` and write a fresh default one — generated
-through tapectl's own writer in a throwaway home (`init --no-escrow --operator
-config-template`, whose database is discarded), never a template. The
-database, keys, tenants and tapes are untouched; the `[[backends.lto]]` and
-`[[collections]]` tables are **not** carried over — step 8 re-adds the drive
-and step 11 the profile's `COLLECTIONS`; any other collection is re-added with
-`tapectl collection add NAME ROOT --tenant TENANT` (the superseded file keeps its
-table). The smallest fix is usually to edit the
-named key by hand instead (delete it, or rename it as the message says).
-Under `--auto` the step never regenerates: it refuses, naming the key, and
-leaves the file as it is (ADR-0012 item 189). Fix the key, or run step 7
-interactively to be asked.
-
-**A rebuilt home with no database — adopt the original escrow identity.** When
-step 7 does run `init` interactively, it asks for an existing escrow **public**
-key to adopt (a `.pub` path, as `age-keygen -y` writes it, or `age1pq1…`). Derive it
-from the secret on the paper, `age-keygen -y escrow.key > escrow.pub` (age 1.3 or
-later), check that `sha256sum escrow.pub` prints the cover sheet's FINGERPRINT, and
-answer with that path: `init` registers it instead of minting a new identity. A
-kit made before 2.2.0 holds an X25519 escrow, which 2.2.0 refuses by name. **Under
-`--auto` there is no such prompt**: the key comes from the profile's
-`ESCROW_PUBLIC_KEY` or from `--escrow-public-key`, and when
-neither is set step 7 refuses rather than mint one, unless `--mint-escrow` is on
-the command line (ADR-0012 item 188; never pass it on a reinstall). On a
-reinstall, set one of them, run step 7 without `--auto`, or run `init` by hand
-before step 7 (which then finds the database and leaves it alone):
-
-```bash
-sudo -u tapectl -H tapectl init --operator <name> --escrow-public-key /path/to/escrow.pub
-```
-
-(the service user must be able to read that file).
-
-There is exactly one escrow identity per catalog and **no command replaces
-it** (ADR-0005; `key import --escrow` and `init --escrow-public-key` both
-refuse while one is registered). If a plain `init` already minted a fresh one
-on the rebuilt machine, remove the empty home and start again — before
-importing or rebuilding anything into it. `docs/operator-guide.md`,
-"Disaster Recovery", step 1, has the full reasoning.
-
-**Step 8** finds the existing drive entry and only cross-checks it: if the
-config's `device_tape` is not the drive you chose in step 6, it says so and
-leaves the edit to you (`tapectl config set 'backends.lto[NAME].device_tape' <dev>`;
-there is no `drive edit`). It then applies the profile's `POST_WARNING_BYTES`
-as on a first run: set when the drive has none, never over a different value
-(§2, "Host profiles"). `device_sg` is derived
-from `device_tape` whenever the config has no `device_sg` line (issue #431), so a
-renumbering never matters. Only an explicit `device_sg` can go stale: `config check`
-warns about a tape/sg pairing that names two different drives, and `volume write`
-refuses it. The fix is to remove the line (`tapectl config remove
-'backends.lto[NAME].device_sg'`), then `config check`.
-
-**Step 11** finds a `.tapectl-unit.toml` already in a directory and adopts it
-instead of re-creating it — the dotfile carries the unit's uuid — by adding
-the path to `[discovery] watch_roots` and running `tapectl unit discover`. The
-ACL grant is re-applied first; ACLs are per host and do not travel with a
-copied tree. A profile's `COLLECTIONS` entry that `config.toml` already has is
-left as it is; a new one goes through `collection add`, which also removes the
-`collections = []` line an older `init` wrote (it cannot sit beside a
-`[[collections]]` table).
-
-**Step 12** must be earned again: the marker is per binary hash and lives in
-your state directory, not the home.
-
-**Step 14** is idempotent by construction (§7): run it again and it reports
-each installed file `unchanged`, or rewrites only what differs.
+A single-user home keeps all of it in one folder, as before:
+[Configuration, "Where the configuration lives"](configuration.md#where-the-configuration-lives)
+has both layouts and how the program finds its archive.
 
 ---
 
 ## 7. The timers and the operator wrapper
 
-`scripts/install-systemd.sh` is what step 14 runs; it can be run alone at any
-time, and it never touches a tape or a device node itself.
+### Who may do what
 
-```bash
-scripts/install-systemd.sh --dry-run                       # print the plan, change nothing
-scripts/install-systemd.sh --backup-dir /mnt/backup/tapectl # install (or re-render) for this host
-scripts/install-systemd.sh --uninstall                     # take the units and wrappers off again
+Three accounts, and no more:
+
+- **root** installs the package and runs the single lines the setup shows you.
+  tapectl is never run as root against an archive, and on a host with a system
+  config it refuses to be (ADR-0012 items 62 and 213).
+- **the service user `tapectl`** owns the catalog, the keys and the logs. It has
+  no login shell.
+- **operators** are the members of the group `tapectl-ops`. A member reads
+  `/etc/tapectl/config.toml` and the session logs, so a plain `tapectl status`
+  shows them what is running and how the last sessions ended. Everything else
+  goes through the wrapper.
+
+### The wrapper
+
+`/usr/bin/tapectl-op` runs tapectl as the service user, on this host's archive:
+
+```sh
+sudo -u tapectl -H /usr/bin/tapectl --config /etc/tapectl/config.toml "$@"
 ```
 
-Options: `--user NAME` (default `tapectl`; must already exist — the script
-refuses to create an account), `--home DIR` (that account's home), `--tapectl-home DIR`
-(a tapectl home that is not `<home>/.tapectl`; sets `TAPECTL_HOME=` in the
-units and in `tapectl-op`, and is refused while `<home>/.tapectl` exists; §4), `--backup-dir DIR`, `--keep N`, `--tapectl PATH` (default
-`/usr/local/bin/tapectl`), `--tape-nice N` and `--tape-ionice ARGS` (the tape
-commands' priority; below), `--no-wrapper`, `--no-start`, and `--render-dir DIR`
-(render the units and the wrapper into `DIR` and stop: nothing is installed and
-no sudo is needed).
+`tapectl-op audit`, `tapectl-op status`, and so on. It names the config file, so
+it never depends on which archive the account would otherwise find. Only when you
+name an archive yourself, with `--home` or `--config`, does it leave its own
+`--config` out. It drops a `TAPECTL_HOME` of yours.
 
-The installer refuses, by name and before it renders anything, a value it cannot
-carry into the units:
-- `--tapectl-home` and `--backup-dir` must be absolute paths (the units run from
-  `/`, and systemd ignores a relative path in `ReadWritePaths=`), and the backup
-  directory may not be inside the tapectl home (a backup on the disk that holds
-  the original is not a backup);
-- `--home`, `--tapectl-home` and `--backup-dir` may not contain whitespace
-  (systemd would split them in `Environment=` and `ReadWritePaths=`), a single or
-  double quote, or `%` (systemd reads quotes and expands `%` specifiers in those
-  lines, and the wrapper holds paths inside single quotes), nor `|`, `&` or a
-  backslash (the rendering substitutes with `sed`);
-- `--tapectl` and the service user may not contain whitespace, quotes, `%`,
-  backslashes, `$`, backticks, `|` or `&` (they are baked into the wrapper as
-  shell text);
-- `--tape-nice` must be an integer from -20 to 19, or empty; `--tape-ionice`
-  takes only `-c CLASS` and `-n LEVEL`, with class 1 (realtime) or 2
-  (best-effort) and a level 0-7, or class 3 (idle) and no level.
+A **tape command** is the exception: `volume write`, `resume`, `verify`,
+`read-slices`, `compact-read`, `init` and
+`identify`; `restore unit`, `file`, `volume` and `raw-volume`; `cartridge erase`;
+`collection run`; `catalog rebuild`; and `drive poll` and
+`eject` (ADR-0012 items 58 and 196). They move or read the tape. The drive wants
+an even feed, and a busy host starves it (a write once used 1.505 bytes of tape
+per byte of data, #426). A process cannot raise its own priority, so the wrapper raises
+it as root and then drops to the service user:
 
-The refusal names the value and the reason. Pick values without those
-characters. A tapectl home or backup directory that already exists under a
-refused name has to be moved to a clean path first, since no unit can name it;
-then name the new path (`TAPECTL_HOME_DIR`, `BACKUP_DIR`) and re-run.
+```sh
+sudo nice -n -10 ionice -c2 -n0 runuser -u tapectl -- env -u TAPECTL_HOME /usr/bin/tapectl --config /etc/tapectl/config.toml "$@"
+```
 
-`scripts/first-run.sh` asks the same question, by the same definition
-(`scripts/lib/install-values.sh`), before its step 1: of the tapectl home it
-will use (the profile's `TAPECTL_HOME_DIR` even under a `--home` rehearsal,
-which installs no timers itself), the service user and its home, `BACKUP_DIR`,
-the `--tapectl` binary when one is named, and `TAPE_NICE`/`TAPE_IONICE`. A value
-step 14 would refuse stops the run there with exit 2, before a home, a key, a
-kit or a tape is made with it, and before `--upgrade` touches the installed
-binary or the catalog. A `--from N` re-entry asks it again.
+`-10` and `-c2 -n0` are the defaults. The wrapper carries no values of its own:
+it reads `TAPECTL_TAPE_NICE` and `TAPECTL_TAPE_IONICE` from
+`/etc/default/tapectl`, which the setup writes at step 6, each time it runs a
+tape command. A value it cannot use reaches no command line: the command runs at
+normal priority, no password is asked, and one line on stderr says what is wrong
+with the file. An empty `TAPECTL_TAPE_NICE` means "never raise". The wrapper finds the command from the first two words that
+are not options (`--home X` and `--config X` skip their value), so
+`tapectl-op volume info write` — a volume *labelled* `write` — stays at normal
+priority, as does everything that is not in the list above. `runuser` gives
+tapectl the same user, groups and `HOME` that `sudo -u -H` does, so the command
+finds the same archive and the same drive.
 
-It renders `contrib/systemd/` for the host — `User=`, `HOME=`, `TAPECTL_BIN=`,
-`TAPECTL_BACKUP_DIR=`, `TAPECTL_BACKUP_KEEP=`, `ReadWritePaths=` — installs
-only the files whose bytes differ, creates the backup directory (0700, owned by
-the service user), `daemon-reload`s, enables and starts the three timers, restarts a
-timer whose unit changed, and prints `systemctl list-timers --all 'tapectl-*'`.
-**Never edit an installed unit by hand**: a re-run replaces any unit whose bytes
-differ from its render. Change what the script renders by re-running it with
-other options, and put every other setting in a drop-in ("Your own settings",
-below), which a re-run leaves alone.
+`tapectl-drive-poll.service` runs at the same default priority, which systemd
+gives it as root before it drops to the service user. systemd takes no priority
+from an `EnvironmentFile`, so a host's own values reach that unit through its
+generated `10-paths.conf`, which the setup writes together with
+`/etc/default/tapectl`. The audit and backup units run at normal priority.
 
-**Bash completion and the man pages** (ADR-0012 item 211). The script installs
-the installed binary's `tapectl completions bash` as
-`/usr/local/share/bash-completion/completions/tapectl`, and the same function
-bound to `tapectl-op` beside it (its words are tapectl's; not without the
-wrapper). It installs the checkout's `docs/man/` pages into
-`/usr/local/share/man/man1/`; `tapectl-op` has no page of its own. Each file is
-rewritten only when its bytes differ, and a page a later release no longer
-ships is removed. Run before the binary is installed (first-run step 3), the
-script skips the completion and says so. `TAPECTL_COMPLETION_DIR` and
-`TAPECTL_MAN_DIR` aim them elsewhere, as `TAPECTL_UNIT_DIR` aims the units;
-`--dry-run` prints a `would:` line for each file it would write, `--render-dir`
-also renders the completion (`tapectl.bash-completion`), and `--uninstall`
-removes them. A new login shell completes both commands; `man tapectl-volume-write`
-reads one page.
+### The sudo question
+
+The wrapper needs two rights, and they are different.
+
+**To run tapectl as the service user.** Step 1 of the setup asks whether
+operators may do that without a password. On yes it installs
+`/etc/sudoers.d/tapectl-ops`, checked by `visudo -cf`, mode 0440:
+
+```
+%tapectl-ops ALL=(tapectl) NOPASSWD: /usr/bin/tapectl
+```
+
+It gives the group one program, as one user. That is all of the archive: a member
+can run any tapectl command as the service user without a password, a restore, a
+key export and an erase included. In effect it is any program as that user, since tapectl
+starts the tar its config names and a member can change that. It gives nothing as root. Its reason: the verify that follows
+a days-long write must not wait at a password prompt nobody is there to answer.
+The package itself installs no sudoers line; on no, every `tapectl-op` command
+asks for your password as your host's sudo rules have it.
+
+**To raise a tape command's priority.** That needs **root's** sudo, which the
+file above does not give. So `tapectl-op` raises when `sudo -n` allows it, asks
+for your password when there is a terminal to ask on, and otherwise runs the
+command at normal priority and says so on stderr: `tapectl-op: this tape command
+runs at NORMAL priority: raising it (sudo nice ionice runuser) did not work here
+without a password`. A hand-typed
+`tapectl-op volume verify` therefore prompts for your password if your sudo
+ticket is not fresh; run `sudo -v` first when you want it unattended. The
+priority helps the drive's feed and is never a reason to fail a write.
+
+### The three scheduled jobs
+
+The package installs them; step 10 of the setup enables the timers. Only the
+timers are ever enabled, never a service.
 
 | unit | schedule | runs | exit status |
 |---|---|---|---|
@@ -581,25 +1065,53 @@ reads one page.
 | `tapectl-backup.timer` → `tapectl-backup.service` | **daily**, 03:00, `Persistent=true`, up to 15 min random delay | `tapectl-scheduled-backup.sh`: `tapectl db backup <dir>/tapectl-<UTC stamp>.db`, SQLite-header check on the copy, `tapectl db fsck` on the live catalog, prune to the newest **14** | nonzero if the copy is not a database or fsck found problems |
 | `tapectl-drive-poll.timer` → `tapectl-drive-poll.service` | **daily**, 06:30, `Persistent=true`, up to 30 min random delay | `tapectl-scheduled-drive-poll.sh`: `tapectl drive poll` — the drive's log pages and, when a cartridge is loaded, its chip, through `/dev/sg*` only ([operator guide](operator-guide.md#the-daily-drive-poll)) | 0 nothing reported, 1 a raised TapeAlert or an unrecovered error (failure), 75 a tapectl command holds the drive or is writing the catalog (success, nothing read, no ping), any other code no reading, or a reading the catalog could not record (failure) |
 
-The audit and backup services run as the service user with
-`PrivateDevices=true` (no device node at all), the drive poll's with
-`DevicePolicy=closed` and `DeviceAllow=char-sg rw` (every `/dev/sg*`, whatever
-its number after a reboot, and no `/dev/nst*`, ever); all three with
-`ProtectSystem=strict`, only the tapectl home and — for the backup — the
-backup directory writable, and `NoNewPrivileges=true`. The home must be
-writable even for a read: the database is in WAL mode. The poll needs the
-service user in the group that owns the sg node — step 6 (§3) already put it
-there. Its healthchecks.io-style ping is its own: set
-`TAPECTL_DRIVE_HEALTHCHECK_URL` in a drop-in for `tapectl-drive-poll.service`, a
-second check beside the audit's `TAPECTL_HEALTHCHECK_URL`, so a raised TapeAlert
-can go red on its own.
+The three wrappers are in `/usr/lib/tapectl/`. The audit and backup services run
+as the service user with `PrivateDevices=true` (no device node at all), the
+drive poll's with `DevicePolicy=closed` and `DeviceAllow=char-sg rw` (every
+`/dev/sg*`, whatever its number after a reboot, and no `/dev/nst*`, ever); all
+three with `ProtectSystem=strict` and `NoNewPrivileges=true`. The state folder
+must be writable even for a read: the database is in WAL mode. The poll needs
+the service user in the group that owns the sg node — step 4 (§3) already put it
+there.
+
+**The units are the package's, and are never edited.** An upgrade replaces them.
+What belongs to this host reaches them in three ways:
+
+- **`/etc/default/tapectl`**, root's, 0644, written by the setup and read by the
+  units and by `tapectl-op`:
+
+  ```
+  TAPECTL_BACKUP_DIR=/var/backups/tapectl
+  TAPECTL_BACKUP_KEEP=14
+  TAPECTL_TAPE_NICE=-10
+  TAPECTL_TAPE_IONICE=-c2 -n0
+  TAPECTL_OPERATOR_SUDO=yes
+  TAPECTL_REHEARSE_WORK=/var/cache/tapectl/rehearsal
+  TAPECTL_SETUP_ANSWERS=/home/alice/myhost.toml
+  ```
+
+  This file is the one place for these values. A drop-in cannot change one:
+  systemd lets an `EnvironmentFile=` win over a drop-in's `Environment=` for
+  the same name. Change a value by running the setup again with the flag that
+  sets it (with your `--answers`; `--backup-dir`, `--backup-keep`, `--tape-nice`, `--tape-ionice`,
+  `--operator-sudo` or `--no-operator-sudo`, `--rehearse-work`, `--answers`),
+  not by editing the file: the setup writes it again, and names each value it
+  would change before it writes (#502).
+- **`10-paths.conf`**, one generated drop-in per service in
+  `/etc/systemd/system/tapectl-<name>.service.d/`. It holds `ReadWritePaths=`
+  and `RequiresMountsFor=` for this host's state, logs, staging and backup
+  folders, and in the drive poll's the tape priority. `RequiresMountsFor=` keeps a timer from running against a volume that
+  is not mounted. The setup writes these too; do not edit them.
+- **your own drop-ins**, below, which neither the package nor the setup touches.
+
+While an upgrade is not finished the three services do not run at all (§10).
 
 **Your own settings go in a drop-in** (ADR-0012 item 191). The healthcheck URLs
 (`TAPECTL_HEALTHCHECK_URL` for the audit and the backup,
 `TAPECTL_WARNINGS_HEALTHCHECK_URL` for the audit's warnings,
-`TAPECTL_DRIVE_HEALTHCHECK_URL` for the drive poll), `TAPECTL_BACKUP_INCLUDE_KEYS=1`
-and a keep count other than 14 are settings of yours, not the script's. Put each
-in a drop-in for its service:
+`TAPECTL_DRIVE_HEALTHCHECK_URL` for the drive poll) and
+`TAPECTL_BACKUP_INCLUDE_KEYS=1` are settings of yours. Put each in a drop-in for
+its service:
 
 ```bash
 sudo systemctl edit tapectl-backup.service
@@ -608,71 +1120,89 @@ sudo systemctl edit tapectl-backup.service
 ```ini
 [Service]
 Environment=TAPECTL_HEALTHCHECK_URL=https://hc-ping.com/YOUR-UUID
-Environment=TAPECTL_BACKUP_KEEP=30
 ```
 
 `systemctl edit` writes `/etc/systemd/system/tapectl-backup.service.d/override.conf`
-and reloads systemd, and the service's next run uses it. A drop-in's
-`Environment=` line wins over the unit's for the same variable, and a re-run of
-the script leaves drop-ins alone (`--uninstall` removes them with the units).
-`--keep N` also sets the keep count, but `first-run.sh` step 14 passes none, so
-its re-run would render 14 again; the drop-in survives. When an installed unit
-holds an `Environment=` line that the script's render would drop (one set by hand
-in the unit, before drop-ins were the rule), the script names it as it replaces
-the unit. `scripts/install-systemd.sh --dry-run` names it without replacing
-anything, so you can move it into a drop-in first.
+and reloads systemd, and the service's next run uses it. An upgrade, a second
+run of the setup and `apt purge` all leave your drop-ins alone.
 
-**The backup directory.** Default `/var/backups/tapectl`; retention
-`TAPECTL_BACKUP_KEEP=14`; private keys **not** included (issue #40 — a key copy
-makes the destination a key-escrow point; `TAPECTL_BACKUP_INCLUDE_KEYS=1` in
-a drop-in for `tapectl-backup.service` turns it on for a destination you keep as
-secret as the home). The directory must be outside the tapectl home (refused) and should be
-on a **second disk** (warned, never refused — ADR-0012, item 5). The
-default, `/var/backups/tapectl`, is usually on the same filesystem as the home; the
-script says so at install time, and `--backup-dir` is how you move it to a second
-disk. It also warns when the two are different filesystems on the same disk, two
-LVM volumes on one disk for example: it follows each filesystem's source through
-LVM, dm-crypt and md to the whole disks (`findmnt`, `lsblk -s`) (#502).
+**The pings.** A scheduled job that fails tells nobody unless its ping is set:
+the units carry one, off by default (ADR-0012 item 250). Make four checks at a
+healthchecks.io-style service: one for the daily backup, two for the weekly
+audit (whether it ran and found no violation, and whether it is clean of
+warnings too) and one for the daily drive poll, each with that period and a day
+of grace, and give each check an alert that reaches you. Then give each job its
+URL in a drop-in of its own:
 
-**A re-run never moves the backups by itself** (#502). Over an installed
-`tapectl-backup.service` that names another directory, a run without `--backup-dir`
-refuses and names both: pass `--backup-dir` with the installed directory to keep it,
-or with the new one to move it. A move is announced, and the copies left in the old
-directory are no longer pruned. `first-run.sh` step 14 passes `--backup-dir` only when
-the profile or the flag names one. Without either it refuses on a host whose timers
-back up elsewhere: run it with the host's `--profile`.
+```bash
+command -v curl                        # without it a unit pings nothing, and does not say so
+ping_dropin() {
+  sudo install -d "/etc/systemd/system/tapectl-$1.service.d"
+  printf '[Service]\nEnvironment=%s=%s\n' "$2" "$3" \
+    | sudo tee "/etc/systemd/system/tapectl-$1.service.d/$2.conf" >/dev/null
+}
+ping_dropin backup     TAPECTL_HEALTHCHECK_URL          https://hc-ping.com/BACKUP-UUID
+ping_dropin audit      TAPECTL_HEALTHCHECK_URL          https://hc-ping.com/AUDIT-UUID
+ping_dropin audit      TAPECTL_WARNINGS_HEALTHCHECK_URL https://hc-ping.com/WARNINGS-UUID
+ping_dropin drive-poll TAPECTL_DRIVE_HEALTHCHECK_URL    https://hc-ping.com/DRIVE-UUID
+sudo systemctl daemon-reload
+```
+
+The drive poll's check is its own, a second check beside the audit's, so a
+raised TapeAlert can go red by itself. **A warning is not a failure:** an audit
+that only warns (a verify overdue, a stale Heir Kit) pings its first check as
+success, and turns the second red until it is clean. The URLs are kept out of an
+answers file that is in git. Check that each fired once, with no cartridge you
+mean to rehearse on in the drive:
+
+```bash
+for u in backup audit drive-poll; do sudo systemctl start "tapectl-$u.service"; done
+systemctl list-timers 'tapectl-*'      # three timers, each with a NEXT
+```
+
+Each check's page must now show a start and an end. A check that shows only a
+start is a job that found the catalog or the drive busy; start it again.
+
+**The backup folder.** Default `/var/backups/tapectl`; the newest 14 copies are
+kept. Both are values of `/etc/default/tapectl`: change the folder with
+`tapectl setup --system --backup-dir DIR` and the count with `--backup-keep N`
+(add your `--answers FILE`, §4).
+Private keys are **not** included (issue #40 — a key copy makes the
+destination a key-escrow point; `TAPECTL_BACKUP_INCLUDE_KEYS=1` in a drop-in for
+`tapectl-backup.service` turns it on for a destination you keep as secret as the
+state folder). It belongs on a **second disk** (ADR-0012, item 5): step 3
+refuses a folder inside the state folder, and warns and asks once about one on
+the state folder's filesystem or disk. The backup job never
+makes the folder: one that is missing is most often a disk that is not mounted,
+and the job fails and says so.
+
+**The setup never moves the backups by itself** (#502). When a run would change
+the backup folder a host already uses, it names both folders first. After a
+change, the copies in the old folder stay there, and nothing deletes the oldest
+of them any more.
 
 **After a session.** A timer cannot know when a write session ended, and the
-ruling asks for a backup "after every session":
+ruling asks for a backup "after every session". Start the backup, then write the
+Heir Kit again, so that its catalog lists the new tape:
 
 ```bash
 sudo systemctl start tapectl-backup.service && journalctl -u tapectl-backup.service -n 30
-scripts/first-run.sh --profile contrib/hosts/<host>.profile --from 9 --to 9   # regenerate the heir kit (answer y); then reprint COVER.txt
+tapectl-op key escrow-kit /var/cache/tapectl/heir-kit --age-dir /usr/lib/tapectl
+sudo cp -r /var/cache/tapectl/heir-kit /media/usb/      # the medium that goes in the envelope
+sudo cat /var/cache/tapectl/heir-kit/COVER.txt          # the sheet to print
 ```
 
-Step 9 on its own is the kit refresh; it needs no `--device`. On a host without a
-profile, leave `--profile` out. On a host with one it is required, and a run
-without it refuses (§2): the profile says where the kit goes (`KIT_OUT`), and a
-run without it would write a second kit to the default, `~/heir-kit`. Step 9 does what a
-bare `sudo -u tapectl -H tapectl key
-escrow-kit ~/heir-kit` cannot: the kit directory is **yours**, 0700
-(§3, row 9), so the service user cannot write into it and that command fails
-with `Permission denied`. The step hands the directory to the service user for
-the write and takes it back afterwards. By hand, the same thing is:
+`--age-dir` is where the package's `age` is; it is not on `PATH`, and without it
+the command refuses rather than make a kit with no `age`. The command closes the
+folder to all but the service user each time, so the copy is made with `sudo`. To
+let members of `tapectl-ops` read it as step 9 does:
 
 ```bash
-mkdir -p ~/heir-kit                                          # as you; the service user cannot create it
-sudo chown -R tapectl ~/heir-kit
-sudo -u tapectl -H tapectl key escrow-kit ~/heir-kit
-sudo chown -R "$USER" ~/heir-kit
+sudo runuser -u tapectl -- setfacl -R -m g:tapectl-ops:rX /var/cache/tapectl/heir-kit
 ```
 
-This relies on the traverse-only ACL (`u:tapectl:x`) that step 9 put on each
-ancestor of the kit directory the service user could not already enter. A kit
-directory somewhere new is created by the `mkdir` above, and each of its
-ancestors the service user cannot enter needs `sudo setfacl -m u:tapectl:x
-<ancestor>` before the `chown`. Under `--no-service-user` it is plain `tapectl
-key escrow-kit ~/heir-kit`.
+`tapectl-op audit` names a kit that is older than the last sealed tape
+(`escrow_kit_stale`).
 
 **During a write session.** A backup may land in the middle of an overnight
 `volume write`. Opening the database runs the startup sweep, which leaves
@@ -685,53 +1215,14 @@ backup this run" instead of a failure. To move the time, use a drop-in for the
 timer, as for the services above: `sudo systemctl edit tapectl-backup.timer`,
 then under `[Timer]` an empty `OnCalendar=` line (it clears the unit's own) and
 your `OnCalendar=` after it, then `sudo systemctl restart tapectl-backup.timer`.
-An edit of `contrib/systemd/tapectl-backup.timer` in the checkout would be lost at
-the next `git checkout` of a release.
 
-**The wrapper.** `/usr/local/bin/tapectl-op` runs tapectl as the service user:
-`sudo -u tapectl -H /usr/local/bin/tapectl "$@"`. It is installed by
-`install-systemd.sh` (so by step 14), rendered with the user and binary you gave
-it, and skipped when the service user is the account running the installer.
-`tapectl-op audit`, `tapectl-op status`, and so on.
-
-A **tape command** is the exception: `volume write`, `resume`, `verify`,
-`read-slices`, `compact-read`, `init` and
-`identify`; `restore unit`, `file`, `volume` and `raw-volume`; `cartridge erase`;
-`collection run`; `catalog rebuild`; and `drive poll` and
-`eject` (ADR-0012 items 58 and 196). They move or read the tape. The drive wants
-an even feed, and a busy host starves it (a write once used 1.505 bytes of tape
-per byte of data, #426). A process cannot raise its own priority, so the wrapper raises
-it as root and then drops to the service user:
-
-```sh
-sudo nice -n -10 ionice -c2 -n0 runuser -u tapectl -- /usr/local/bin/tapectl "$@"
-```
-
-`-10` and `-c2 -n0` are the defaults of `--tape-nice` and `--tape-ionice`
-(`TAPE_NICE` and `TAPE_IONICE` in the environment or a profile); the values are
-baked into the wrapper when the installer renders it, and an empty `--tape-nice`
-turns the raise off. The wrapper finds the command from the first two words that
-are not options (`--home X` and `--config X` skip their value), so
-`tapectl-op volume info write` — a volume *labelled* `write` — stays at normal
-priority, as does everything that is not in the list above. `runuser` gives
-tapectl the same user, groups and `HOME` that `sudo -u -H` does, so the command
-finds the same home and the same drive. `tapectl-drive-poll.service` carries the same priority as
-`Nice=`, `IOSchedulingClass=` and `IOSchedulingPriority=`; systemd applies it as
-root before it drops to `User=`. The audit and backup units are unchanged.
-
-The raise needs **root's** sudo, which is not the rule a prep script such as
-`home2-prep.sh` installs (that one lets you run commands *as the service user*
-without a password). So
-`tapectl-op` raises when `sudo -n` allows it, asks for your password when there
-is a terminal to ask on, and otherwise runs the command at normal priority and
-says so on stderr. A hand-typed `tapectl-op volume verify` therefore prompts for
-your password if your sudo ticket is not fresh; run `sudo -v` first when you
-want it unattended. `scripts/check-tapectl-op.sh` proves all of this without a
-tape, against a probe in place of tapectl.
+**Bash completion and the man pages** (ADR-0012 item 211) come with the package,
+for `tapectl` and for `tapectl-op`, whose words are tapectl's. A new login shell
+completes both commands; `man tapectl-volume-write` reads one page.
 
 Checking: `systemctl list-timers --all 'tapectl-*'`,
 `systemctl status tapectl-backup.service`, `journalctl -u tapectl-audit.service -n 50`,
-`sudo ls -l /var/backups/tapectl` (the directory is the service user's, 0700, so
+`sudo ls -l /var/backups/tapectl` (the folder is the service user's, 0700, so
 a plain `ls` as you is refused).
 
 ---
@@ -744,19 +1235,24 @@ what you hold, not on how bad the loss is. [Keys and recovery](keys-and-recovery
 procedure; where they differ, the runbooks hold. This is the short form for a
 host run by a service user, with the ordering trap spelled out.
 
-**Rule for all three: the home first, then the keys, then the rows.** `db
+**Rule for all three: the archive first, then the keys, then the rows.** `db
 import` replaces the *entire* live database, so anything you rebuilt or
 registered before importing is gone afterwards.
 
+On a host with a service user the three parts live in two places: the catalog
+and `keys/` in the state folder (`/var/lib/tapectl`), and `config.toml` in
+`/etc/tapectl`.
+
 ### 8a. From a `db backup` copy (the daily timer, §7)
 
-The home still exists and holds the keys; only the catalog is damaged or lost.
+The state folder still exists and holds the keys; only the catalog is damaged or
+lost.
 
 ```bash
-sudo ls -l /var/backups/tapectl/                                # newest tapectl-<stamp>.db (the dir is 0700, the service user's)
-sudo -u tapectl -H tapectl db import /var/backups/tapectl/tapectl-20260924T030000Z.db
-sudo -u tapectl -H tapectl db fsck                              # every import is followed by this
-sudo -u tapectl -H tapectl audit                                # what the restored catalog says is overdue
+sudo ls -l /var/backups/tapectl/                                # newest tapectl-<stamp>.db (the folder is 0700, the service user's)
+tapectl-op db import /var/backups/tapectl/tapectl-20260924T030000Z.db
+tapectl-op db fsck                                              # every import is followed by this
+tapectl-op audit                                                # what the restored catalog says is overdue
 ```
 
 `db import` is an ADR-0008 Tier-2 gate: it states that it overwrites the live
@@ -772,8 +1268,8 @@ backup is copied as it is, with no foreign key checked — hence the `fsck`. If
 `fsck` reports the integrity check failing, `db fsck --repair` refuses and
 deletes nothing: import an older backup instead. A
 copy made with `TAPECTL_BACKUP_INCLUDE_KEYS=1` has a `tapectl-<stamp>.keys/`
-directory beside it; copy its files into `keys/` (owner `tapectl`, mode 0600)
-if the home's own `keys/` is what was lost.
+folder beside it; copy its files into `/var/lib/tapectl/keys/` (owner `tapectl`,
+mode 0600) if the state folder's own `keys/` is what was lost.
 
 **An older backup forgets what happened after it.** A volume retired, erased or
 quarantined since the backup counts as a live copy again: the import lists those
@@ -788,25 +1284,27 @@ verify <label>` for one that had been quarantined). The steps, and how the
 kept `tapectl-replaced-<UTC stamp>.db` lists those volumes, are in
 [Keys and recovery, runbook D](keys-and-recovery.md#d-restore-the-catalog-from-a-db-backup-copy).
 
-### 8b. From the heir kit
+### 8b. From the Heir Kit
 
-The home is gone. You hold the printed cover sheet (escrow public key, the
+The host is gone. You hold the printed cover sheet (escrow public key, the
 hand-written secret) and the kit's `catalog.db.age`. In this order:
 
-1. Build a home that carries the **original** escrow identity: run
-   `scripts/first-run.sh --to 8` (with the host's `--profile`, if it has one),
-   interactively (under `--auto` there is no adoption prompt, and step 7 refuses
-   without `ESCROW_PUBLIC_KEY` or `--escrow-public-key`, §6), and answer step 7's
-   adoption prompt with `escrow.pub`, derived from the hand-written secret
-   (`age-keygen -y escrow.key > escrow.pub`; its `sha256sum` is the sheet's
-   FINGERPRINT) — or by hand, `init --operator <name> --escrow-public-key
-   escrow.pub` (§6; as the service user `init` refuses without `--operator`). Stop after step 8. Step 9 writes a new kit, by
-   default into `~/heir-kit`, and overwrites the `catalog.db.age` you are
-   about to decrypt if it is there (the step asks first only when a
-   `COVER.txt` is there too). Steps 10–13 would register locations, tenants,
-   units and a first tape in a database that step 3's import replaces. Step
-   8's drive entry is in `config.toml`, which the import leaves alone.
-2. Put the private keys back into `keys/` from a copy of the home (§9). The
+1. Make an archive that carries the **original** escrow identity. Install the
+   package (§2), put `config.toml` back as `/etc/tapectl/config.toml` if a copy
+   survived (§9, step 2: change its folders to this host's), and run the setup with the public key derived from the
+   hand-written secret (`age-keygen -y escrow.key > escrow.pub`; its `sha256sum`
+   is the sheet's FINGERPRINT):
+
+   ```bash
+   tapectl setup --system --escrow-public-key /path/to/escrow.pub --through host-values
+   ```
+
+   `--through host-values` stops the setup after step 6 and says what is next.
+   Steps 7 and 8 would add locations and tenants, and mint tenant keys, in a
+   catalog that the import of step 3 replaces. The setup is finished by running
+   it again without `--through`, which step 5 below does.
+2. Put the private keys back into `/var/lib/tapectl/keys/` (owner `tapectl`,
+   mode 0600) from a copy of the state folder (§9). The
    kit does **not** contain them: the database stores public halves only. If
    no copy exists, the escrow secret still opens every tape (it is a recipient
    of every slice), so the data is recoverable — through `RESTORE.sh --key`
@@ -814,24 +1312,23 @@ hand-written secret) and the kit's `catalog.db.age`. In this order:
    file>` — but the tenants' own key
    files are not, and new tapes for those tenants will be encrypted to keys
    you generate afresh.
-3. Decrypt and import the bundle, then fsck. Run this in the directory that
-   holds the kit's `catalog.db.age`. The service user cannot read a kit
-   directory (yours, 0700, §3 row 9), and usually not your home either, and
+3. Decrypt and import the bundle, then fsck. Run this in the folder that holds
+   the kit's `catalog.db.age`. The service user cannot read your home, and
    `db import` reports a file it cannot reach as `import source not found`,
-   so the decrypted copy goes to it through its own home:
+   so the decrypted copy goes to it through its own folder:
    ```bash
-   age -d -i escrow.key -o catalog.db catalog.db.age      # escrow.key: the secret, alone on one line
-   sudo install -o tapectl -m 0600 catalog.db /var/lib/tapectl/catalog-import.db
-   sudo -u tapectl -H tapectl db import /var/lib/tapectl/catalog-import.db
-   sudo -u tapectl -H tapectl db fsck
+   /usr/lib/tapectl/age -d -i escrow.key -o catalog.db catalog.db.age      # escrow.key: the secret, alone on one line
+   sudo install -o tapectl -g tapectl -m 0600 catalog.db /var/lib/tapectl/catalog-import.db
+   tapectl-op db import /var/lib/tapectl/catalog-import.db
+   tapectl-op db fsck
    sudo rm /var/lib/tapectl/catalog-import.db
    shred -u catalog.db                                          # the whole catalog, in the clear
    ```
    The import names the kit's volumes as ones it cannot judge: the catalog step 1
    made has no record of them, so whether one was retired, erased or quarantined
    since the kit was made only your own record says. Each counts as a copy. After
-   step 4, give up again what is gone (`tapectl volume retire <label>`), then say
-   that you have looked: `sudo -u tapectl -H tapectl db settle-import`. `audit`
+   step 4, give up again what is gone (`tapectl-op volume retire <label>`), then say
+   that you have looked: `tapectl-op db settle-import`. `audit`
    warns until then.
 4. Rebuild the tapes sealed after the kit was made. The imported catalog has
    no row for them, so neither `volume list` nor `audit` can name them; the
@@ -847,40 +1344,45 @@ hand-written secret) and the kit's `catalog.db.age`. In this order:
    at generation time" counts the sealed ones), `volume identify --device
    <by-id>` prints the label of the cartridge that is loaded, and only the
    cartridges missing from the list need the rebuild.
-5. Regenerate the kit and finish the install: `scripts/first-run.sh --from 9
-   --device /dev/tape/by-id/scsi-<SERIAL>-nst`, or on a host with a profile
-   `scripts/first-run.sh --profile contrib/hosts/<host>.profile --from 9` (the
-   profile names the device). Step 9 is the kit refresh of
-   §7, "After a session" (answer y), and §6 says what the later steps do over
-   a home that already has rows. Until the kit is regenerated, what `audit` says
-   about the kit on this catalog (`escrow_kit_stale`, `escrow_kit_missing`) is
-   not a list of tapes to rebuild: the kit's catalog was copied before the kit
-   recorded its own generation, so the imported catalog measures against the
-   kit *before* this one (or, for a first kit, against none), and its stale
-   count can include tapes it already lists.
+5. Finish the install: run `tapectl setup --system` again, with the host's
+   answers file if it has one. It finds the locations, tenants and collections
+   of the imported catalog and `config.toml`, writes a new Heir Kit (step 9),
+   enables the timers and offers the rehearsal. Until the kit is regenerated,
+   what `audit` says about the kit on this catalog (`escrow_kit_stale`,
+   `escrow_kit_missing`) is not a list of tapes to rebuild: the kit's catalog
+   was copied before the kit recorded its own generation, so the imported
+   catalog measures against the kit *before* this one (or, for a first kit,
+   against none), and its stale count can include tapes it already lists.
 6. Destroy the typed secret: `shred -u escrow.key`. The escrow secret must not
    stay on a machine; keep `escrow.pub`, its public half (runbook C, step 10).
 
 ### 8c. From the tapes alone
 
-No home, no kit, but a key that opens the operator envelope — the operator's
-or the escrow secret — and the cartridges. The rebuild does not recover the
-escrow *identity* from the tape; it compares what it finds against the one
-the catalog has registered, so register it first:
+No state folder, no kit, but a key that opens the operator envelope — the
+operator's or the escrow secret — and the cartridges. The rebuild does not
+recover the escrow *identity* from the tape; it compares what it finds against
+the one the catalog has registered, so register it first:
 
 - you hold the escrow **secret**: its public half is
   `age-keygen -y escrow.key > escrow.pub` (age 1.3 or later);
-  `init --operator <name> --escrow-public-key escrow.pub`, as in 8b;
-- you hold only the operator key and do not know the escrow public key:
-  `init --operator <name> --no-escrow` now, and `key import --escrow escrow.pub`
-  the day you find it (it refuses only while one is already registered). Until then escrow
+  give it to the setup with `--escrow-public-key`, as in 8b, step 1;
+- you hold only the operator key and do not know the escrow public key: the
+  archive is made without an escrow identity, `tapectl setup --system
+  --no-escrow --through host-values` (the flag is taken on the command line
+  only), and `tapectl-op key import --escrow escrow.pub` adopts it the day you
+  find it (it refuses only while one is already registered; so does a later run of
+  the setup with `--escrow-public-key`). Until then nothing is staged or written,
+  and escrow
   coverage cannot be confirmed for anything, and `audit` does **not** say so:
   with no escrow identity registered it skips its escrow checks, so a clean
   `audit` says nothing about escrow, and `catalog locate` shows `-` in its Escrow
   column ([Keys and recovery](keys-and-recovery.md), runbook C, step 3).
 
+Either way stop the setup after step 6 (`--through host-values`), as in 8b:
+the rebuild brings the tenants and locations back.
+
 Then `catalog rebuild --from-volume --device <by-id> --key <key>` per
-cartridge. A tenant with only their tenant key needs no catalog at all:
+cartridge, and `tapectl setup --system` once more to finish the install. A tenant with only their tenant key needs no catalog at all:
 `tapectl volume identify --device <by-id>` and the tape's own `RESTORE.sh`
 (operator guide, "If you hold a tenant key").
 
@@ -891,57 +1393,72 @@ into one: it must not stay on a machine.
 
 ## 9. Moving to a new host
 
-What travels is the **home**, the **keys** (inside it) and the **config**
-(inside it). What does not travel is everything that is a fact about the old
-host.
+What travels is the **state folder** (the catalog and the keys) and
+**`config.toml`**. What does not travel is everything that is a fact about the
+old host.
 
-**Copy** — with no tapectl running (WAL sidecars; check `systemctl list-timers
-'tapectl-*'` and that no `volume write` is in flight), preserving ownership:
+**Copy** — with no tapectl running (WAL sidecars; stop the timers and check that
+no `volume write` is in flight), preserving ownership:
 
 ```bash
 # old host
-sudo tar -C /var/lib/tapectl -cpf /media/usb/tapectl-home.tar --exclude='.tapectl/staging/*' .tapectl
-sudo -u tapectl -H tapectl db backup /var/lib/tapectl/tapectl-catalog.db   # a second, independent copy of the catalog (refused if the file exists: a backup never overwrites one)
-sudo mv /var/lib/tapectl/tapectl-catalog.db /media/usb/
-# the heir kit directory (~/heir-kit) and the paper stay yours either way
+sudo systemctl stop tapectl-audit.timer tapectl-backup.timer tapectl-drive-poll.timer
+sudo tar -C /var/lib -cpf /media/usb/tapectl-state.tar --exclude='tapectl/staging/*' tapectl
+sudo cp -p /etc/tapectl/config.toml /media/usb/config.toml
+# the Heir Kit's media and the paper stay yours either way
 ```
 
-The `--exclude` keeps the empty `staging/` directory and leaves out its
-contents: after a fresh `init` the staging directory is `<home>/staging`
-(§4), and after a write it still holds that tape's encrypted slices, up to a
-full tape's worth. A staging directory outside the home is not in the tarball
-at all. The catalog copy is written into the service user's home first and
-moved onto the medium as root, because a stick mounted by root is not
-writable by the service user.
+A host that names its own state folder (`[paths] state`) gives `tar` that
+folder's parent and name in place of `/var/lib` and `tapectl`. The `--exclude`
+leaves out the contents of a staging folder inside the state folder: after a
+write it holds that tape's encrypted slices, up to a full tape's worth. A
+staging folder elsewhere is not in the tarball at all.
 
 Treat that tarball as the keys themselves: it is every private key in the
 archive. Wipe the medium when the move is done.
 
-**Do not copy**: the staging directory (ephemeral; re-stage), the first-run
-state under `~/.local/state/tapectl/` (the rehearsal marker is proof about one
-binary on one host — earn it again), the systemd units (re-render them for the
-new host), the ACLs (per filesystem; step 11 re-grants), the `tape` group
-membership (step 6), and `device_sg` (derived; nothing to copy).
+**Do not copy**: the staging folder (ephemeral; re-stage), the logs,
+`/etc/default/tapectl` and the drop-ins (the setup writes them for the new
+host), the ACLs (per filesystem), the group memberships, and `device_sg`
+(derived; nothing to copy).
 
-**On the new host** (a profile names one host's drive and paths, so a new host
-needs its own; if it has one, add `--profile contrib/hosts/<new host>.profile` to
-steps 1 and 3 and to every run after them):
+**On the new host:**
 
-1. `scripts/first-run.sh --to 5` — toolchain, tools, binary, tests, the
-   service user (its uid may differ; ownership is fixed in the next step).
-2. Put the home in place:
+1. Install the package (§2). It makes the service user (its uid may differ;
+   ownership is fixed in the next step) and the empty folders.
+2. Put the state folder and the config in place, before the setup runs:
    ```bash
-   sudo tar -C /var/lib/tapectl -xpf /media/usb/tapectl-home.tar
-   sudo chown -R tapectl:tapectl /var/lib/tapectl/.tapectl
-   sudo chmod 0700 /var/lib/tapectl/.tapectl
+   sudo tar -C /var/lib -xpf /media/usb/tapectl-state.tar      # over the empty folder the package made
+   sudo chown -R tapectl:tapectl /var/lib/tapectl
+   sudo chmod 0700 /var/lib/tapectl
+   sudo install -o tapectl -g tapectl-ops -m 0640 /media/usb/config.toml /etc/tapectl/config.toml
    ```
-3. `scripts/first-run.sh --from 6` — the drive by serial; step 7 finds the
-   home initialised and probes the config (§6); step 8 cross-checks the
-   drive entry; step 9 asks before regenerating the
-   kit; step 11 re-grants the ACLs and adopts the dotfiles; step 12 rehearses
-   this host's binary; step 14 installs the timers with `--backup-dir` on the
-   new host's second disk.
-4. `sudo -u tapectl -H tapectl config check && sudo -u tapectl -H tapectl db fsck && sudo -u tapectl -H tapectl audit`.
+   `config.toml` still names the old host's places. If the new host's state,
+   logs or staging folders are elsewhere, change `[paths]` and
+   `[staging] directory` in the file now, by hand, to where you put them. Make a
+   logs or staging folder that is named there and is not on this host:
+   the setup does not make a folder again that the host already names.
+   ```bash
+   sudo install -d -m 0700 -o tapectl -g tapectl /srv/scratch/tapectl/staging
+   ```
+3. Run `tapectl setup --system`, with this host's answers file if it has one.
+   Step 1 adds you to the group and asks the sudo
+   question; step 3 checks the folders and writes the drop-ins and
+   `/etc/default/tapectl`, with `--backup-dir` on the new host's second disk;
+   step 4 adds the service user to the drive's group; step 5 finds the archive
+   initialised; step 8 proves each collection's grants again and offers them
+   where the service user cannot read the root (ACLs do not travel with a copied
+   tree); step 9 writes a kit; step 10 enables the timers; step 12 offers the
+   rehearsal.
+4. Check it, and rehearse on this host:
+   ```bash
+   tapectl-op config check
+   tapectl-op db fsck
+   tapectl-op audit
+   tapectl rehearse --device /dev/tape/by-id/scsi-<SERIAL>-nst
+   ```
+   A rehearsal record that came inside the state folder names the old host, so
+   it does not count here. This host's drive and tools have proved nothing yet.
 
 The escrow identity travels inside `tapectl.db` and needs nothing from you;
 the escrow *secret* is on paper only and is not in the tarball.
@@ -950,198 +1467,378 @@ the escrow *secret* is on paper only and is not in the tarball.
 
 ## 10. Upgrading in place
 
-An upgrade keeps the home, the keys, the catalog and the tapes. The binary is
-replaced, and the catalog moves forward at the new binary's first open.
-`scripts/first-run.sh --upgrade` runs the whole of it (ADR-0012 item 192), on a
-host `first-run.sh` installed, from a checkout of the release:
+An upgrade keeps the state folder, the keys, the catalog, `config.toml` and the
+tapes. The package is replaced, and you finish the upgrade with `tapectl setup
+--system`. Three parts share the work (ADR-0012 item 192, as 2.6.0 recasts it):
 
-```bash
-git fetch --tags
-git checkout v<new>
-scripts/first-run.sh --profile contrib/hosts/<host>.profile --upgrade
-```
+- **the package refuses** an upgrade that is not safe to begin;
+- **the program copies its catalog** before it changes the catalog's schema;
+- **the setup finishes**: the checks, the rehearsal, the Heir Kit, the timers.
 
-On a host installed without a profile, leave `--profile` out. `<old>` and `<new>`
-below are the two versions, such as `2.2.0` and `2.2.1`.
-
-**Upgrades start from 2.2.0.** There is no upgrade from a release before 2.0.0
-(ADR-0012 item 258(c)): 2.0.0 reads and writes Layout 3 and one baseline schema
-only. A Layout 2 tape is read with 1.9.2 or with its own `RESTORE.sh`. And there is
-no upgrade from 2.0 or 2.1 to 2.2.0 or later (item 337): their homes hold X25519
-tenant, operator and escrow keys, 2.2.0 writes only to post-quantum keys, and no
-command replaces an escrow identity. 2.2.0 opens such a home and reads it, but
-refuses every write from it by name. `--upgrade` refuses an installed tapectl below
-2.0.0, and an installed 2.0.x or 2.1.x, by name, before it changes anything. The way
-from either is a fresh start: a new catalog, new keys (the escrow included), new
-units and new cartridges ([2.2.0's notes](releases/2.2.0.md)). 2.2.0 still reads
-every tape 2.0 and 2.1 wrote, and so does each tape's own `RESTORE.sh`.
-
-**A fresh start over a 1.x, 2.0 or 2.1 install** (ADR-0012 items 244, 245, 269, 337), in this order:
-
-1. `scripts/install-systemd.sh --uninstall`, and check that nothing of tapectl is running.
-2. Build the host's tar if its own is below the floor ("The writer's tar", §1).
-3. Move the old home, the old backups and the old staging aside: a 1.x catalog is refused,
-   a 2.0 or 2.1 one is read but never written from, and step 7 runs `init` only when the
-   home has no catalog. Keep tapectl 1.9.2 for as long as a Layout 2 tape of yours is
-   unread.
-4. Every key is new, the escrow included: 2.2.0 adopts only post-quantum keys, and every
-   key 1.x, 2.0 and 2.1 made is X25519 (item 336 retires the old escrow paper; keep it with
-   the old tapes, which it still opens). Leave `ESCROW_PUBLIC_KEY` empty and pass
-   `--mint-escrow` (or run step 7 without `--auto`), with paper ready for the new secret.
-   Delete the units' `.tapectl-unit.toml` dotfiles first, so that `collection sync` mints
-   new unit identities.
-5. Run `scripts/first-run.sh` from step 1 (§2). A cartridge of Layout 2 in the drive is
-   refused at step 13's `volume init` and `cartridge erase` offers to erase it: type its
-   label. Nothing of it is read.
-
-`docs/handoff.md` is this path on home2. The harness
-that proves this procedure on mhvtl, `scripts/upgrade-mhvtl.sh`, installs the
-previous release tag and upgrades it, so it needs a v2.x tag to start from: while
-the newest tag before HEAD is below `v2.0.0` it exits at once with a message
-saying so. 2.2.0 has no predecessor it upgrades from (item 337), so the harness is
-not part of 2.2.0's chain; it runs again from 2.2.1, upgrading from `v2.2.0`.
+`<old>` and `<new>` below are the two versions, such as `2.6.0` and `2.6.1`.
 
 **Before you start.**
 
-- **Work inside tmux.** The rehearsal (step 9) runs for minutes, and a dropped
-  session stops the upgrade there. Running `--upgrade` again resumes it.
+- **Work inside tmux.** The rehearsal runs for minutes, and a dropped session
+  stops the finish there. Running the setup again goes on from where it stopped.
 - **Have a test cartridge at hand** for the rehearsal: one this catalog has never
-  seen, which it erases. Step 12 refuses a cartridge whose chip serial, claimed
-  serial or barcode the catalog knows, and names it. So never `cartridge erase`,
-  `volume init` or `cartridge register` the test cartridge through the production
-  catalog: once a row records it, no rehearsal takes it again, and no command
-  removes a cartridge's row.
-- **Have the Heir Kit's media at hand** for step 10's new kit.
-- **There is no downgrade past a migration.** An older binary refuses a catalog
-  that is ahead of its migration list. The way back is the binary and the backup
-  the upgrade keeps (step 13).
-- You can skip releases from 2.2.0 on: a release contains the ones before it, and
-  step 7 shows the "Upgrading" notes of every release after yours.
+  seen, which it erases (§3, "The rehearsal").
+- **Have the Heir Kit's media at hand** for the new kit.
+- **Read the notes** of the new release, and keep the old release's `.deb`: it
+  is the way back.
+- **Finish every write first**, with the old program: `tapectl-op volume resume
+  <label>`, or `tapectl-op volume abort <label>`. `tapectl-op status` names an
+  interrupted one.
+- You can skip releases from 2.6.0 on: a release contains the ones before it,
+  and the finish shows the "Upgrading" notes of every release after yours.
 
-**The steps.** Each one checks what an earlier run already did and does not do
-it twice, so a run that stopped is resumed by running `--upgrade` again;
-`--from N` and `--to N` take these numbers. A step that fails stops the run.
+**1. Download and check the new package** (§2).
 
-| Step | What it does | By hand, for reference |
-|---|---|---|
-| 1 | Preflight, always run: no tapectl command or tapectl unit running; the installed tapectl not a 2.0.x or 2.1.x (item 337), before the checkout is looked at; the checkout exactly an annotated `v<new>` tag, with no change to a tracked file; `<new>` newer than the installed tapectl, which is not below 2.0.0; release notes for `<new>`; no write session interrupted (a crash or a Ctrl-C left one owed a `volume resume`): finish it with the installed binary, `volume resume <label>` (or end it with `volume abort <label>`), first. A `status` that cannot tell (the catalog busy, say with the backup timer, or unreadable) refuses too, naming why | `tapectl-op status` (it names any interrupted write session), `git describe --exact-match` |
-| 2 | Back up the catalog with the OLD binary to `<backup dir>/tapectl-pre-<new>.db` and check the copy (schema and SQLite's integrity check, read-only). A backup an earlier run took is reused only with its age stated, and, while the old binary is still installed, only if it is under an hour old (`TAPECTL_UPGRADE_BACKUP_MAX_AGE`, in seconds); an older one is replaced by a new copy | `tapectl-op db backup <backup dir>/tapectl-pre-<new>.db` |
-| 3 | Keep the old binary as `/usr/local/bin/tapectl-<old>` | `sudo cp -p /usr/local/bin/tapectl /usr/local/bin/tapectl-<old>` |
-| 4 | Build the release binary from the tag and install it; refuse a binary that is not a build of the tag. Steps 4 and 5 refuse to run without step 2's backup and step 3's kept binary (`--from 4` after a run that skipped them is refused) | `scripts/first-run.sh --from 3 --to 3` |
-| 5 | `config check`, the new binary's first open: it applies the migrations, and the schema is printed before and after | `tapectl-op config check` |
-| 6 | Step 14 again: the units, the wrapper and the timers. Each installed file it leaves alone is reported `unchanged` | `scripts/first-run.sh --from 14 --to 14` |
-| 7 | Stop at the "Upgrading" notes of every release after `<old>` up to `<new>`: what only that release asks (a config key, a tool), done by you. Enter goes on | `docs/releases/` |
-| 8 | Look: `status`, `audit`, `report failed-stages` | |
-| 9 | Step 12 again: the rehearsal of the installed binary on the test cartridge, with the drive-poll timer stopped for it and started again | `scripts/first-run.sh --from 12 --to 12` |
-| 10 | Step 9 again: regenerate the Heir Kit, and check that its `tapectl-<new>` is the installed binary and that `COVER.txt` names its sha256 | `scripts/first-run.sh --from 9 --to 9` |
-| 11 | Start `tapectl-backup.service` once, so a copy made by `<new>` lands in the backup directory. The step says whether a copy was written, or that the service exited 75 (catalog busy) and wrote none | `sudo systemctl start tapectl-backup.service` |
-| 12 | Tidy: list what earlier runs left behind, by group with its size (candidate build directories `~/tapectl-<version>-<commit>`, older rehearsal homes under the work directory, another Heir Kit under your home, catalog copies in a backup directory the daily backup no longer uses, rollback binaries older than the newest). A group is removed only when you type `remove`, never under `--auto`. The home, the kit directory, the backup directory, the checkout, the installed binary and the newest kept one are never listed | |
-| 13 | Print the rollback | |
-
-The backup goes where the daily backup goes: the profile's `BACKUP_DIR` or
-`--backup-dir`, else the directory the installed `tapectl-backup.service` names.
-With neither, the upgrade refuses before anything changes.
-
-What the script does not know stays in each release's notes: the migration
-numbers, config keys to set, new tool dependencies, which releases may be
-skipped, and what an older reader of the tapes refuses. After step 10, print the
-new `COVER.txt`, put the new `catalog.db.age`, `RESTORE.sh`, `tapectl-<new>` (and the
-kit's `age`, `age-keygen` and `age-LICENSE`) on the media in each envelope ([Keys and recovery, "The Heir Kit"](keys-and-recovery.md#the-heir-kit)),
-and destroy the sheets they replace: an older kit's tapectl may refuse the tapes
-the new one writes.
-
-**Rolling back.** Step 13 prints the commands. With the timers stopped, import
-the backup from step 2 while the NEW binary is still installed, then put the
-kept binary back and check the catalog with it. The order matters: an older binary
-opens the catalog before every command, its `db import` included, and refuses a
-catalog a newer one has migrated, so the old binary's own `db import` would be
-refused. (This one's `db import` runs whatever state the catalog is in, §8a.) Whatever
-the catalog recorded after step 2 is lost, and the old binary may refuse a tape
-the new one wrote in between. If a tape was written, or a volume retired, erased or
-quarantined, in between, §8a's "An older backup forgets" applies before anything else
-is run.
-
-The binary alone is not the whole rollback. Step 6 installed `<new>`'s wrappers
-(`/usr/local/lib/tapectl/`, among them the daily backup's), and a wrapper may call
-a spelling `<old>` does not have, as a release that renamed a flag did. After a rollback to `<old>` with `<new>`'s wrapper in place
-every nightly backup fails, in the journal only. So `<old>`'s own step 14 puts its
-wrappers back, from a checkout of `<old>`'s tag, before the timers start again.
-Step 13 prints the commands with your arguments.
+**2. Install it:**
 
 ```bash
-sudo systemctl stop tapectl-audit.timer tapectl-backup.timer tapectl-drive-poll.timer
-tapectl-op db import <backup dir>/tapectl-pre-<new>.db
-sudo cp -p /usr/local/bin/tapectl-<old> /usr/local/bin/tapectl
-tapectl-op db fsck
-git checkout v<old>
-bash scripts/first-run.sh <your usual arguments> --tapectl /usr/local/bin/tapectl --skip-build --skip-tests --from 14 --to 14
-sudo systemctl start tapectl-audit.timer tapectl-backup.timer tapectl-drive-poll.timer
+sudo apt install ./tapectl_<new>_amd64.deb
 ```
+
+Before anything is replaced, while the old program is still installed, the
+package checks the host. It refuses, with a message that says why and what to
+type, and leaves the host as it was (the timers running again):
+
+- **a downgrade**: `<new>` is older than what is installed. The way back below
+  is the one exception, and it is asked for by name;
+- **a tapectl job running**: a tapectl process of the service user, or one of
+  the three services active. Wait for it, and install again;
+- **an interrupted write session.** It asks the old program, as the service
+  user. Finish the session first: nothing gets past this one;
+- **the catalog busy.** Another command is writing it. Install again when it is
+  done;
+- **the old program cannot say** whether a session is open, a damaged catalog
+  most often. Better no upgrade than one over an open session. When you know that
+  none is open, root's word lets this one install go on:
+
+  ```bash
+  sudo touch /etc/tapectl/allow-unread-session
+  ```
+
+  The install takes the word back.
+
+A host whose setup never made its archive has no session to finish, and is
+upgraded without the word.
+
+When all pass, it stops the three timers, leaves the file
+`/etc/tapectl/upgrade-pending` (the old version, the new, the time), and
+installs. While that file is there no scheduled job runs, so none of them is the
+first to open the catalog with the new program. It asks no question, makes no
+backup and touches no tape. It names each of its unit files that somebody
+changed by hand, since those changes are gone. It ends with
+`upgrade not finished: run tapectl setup --system`. Installing the version that is
+already there again leaves no mark and asks nothing of you.
+
+**3. Finish it:**
+
+```bash
+tapectl setup --system --answers /path/to/myhost.toml
+```
+
+On a host installed without an answers file, leave `--answers` out. On a host
+with `upgrade-pending` the setup does these nine parts instead of its thirteen
+steps, each skipped when an earlier run already did it. A part that fails stops
+the run, and the next run goes on there. An escrow secret that is not confirmed
+on paper is asked about before the first part.
+
+| Part | What it does |
+|---|---|
+| 1 | Shows the "Upgrading" section of every release after `<old>` up to `<new>`, from `/usr/share/tapectl/releases/`: what only that release asks (a config key, a tool), done by you. It asks whether that is done; Enter goes on |
+| 2 | The first open, on purpose: `config check`, then `db fsck`. The schema must be this release's, and the copy from before the schema change is named. A config key this version refuses stops the run here, with the notes named: fix the key and run the setup again |
+| 3 | Writes the drop-ins and `/etc/default/tapectl` again for this host's values. A value it would change is named first (#502) |
+| 4 | Look: `status`, `audit`, `report failed-stages` |
+| 5 | Offers the rehearsal on a test cartridge (§3, "The rehearsal"). A rehearsal that is not green stops the finish. One you decline does not: the finish says at its end that this build has no green rehearsal on this host, and `tapectl-op status` goes on saying so |
+| 6 | The Heir Kit again, with this version's program |
+| 7 | A catalog backup made by the new program, into the backup folder. The part says whether a copy was really written. The copy from before a schema change goes there too, as `tapectl-pre-<new>.db`, which the daily job never removes |
+| 8 | Prints the way back for this host |
+| 9 | Removes `upgrade-pending` and starts the timers |
+
+The record of what each part did is `<state>/upgrade-<new>`. Until the finish is
+done, `tapectl-op status` says that the upgrade from `<old>` to `<new>` is not
+finished, that no scheduled job runs until it is, and names the command. The run
+ends after part 9. Run the setup once more, when you like, to have its thirteen
+steps checked.
+
+After part 6, print the new `COVER.txt`, put the new `catalog.db.age`,
+`RESTORE.sh`, `tapectl-<new>` (and the kit's `age`, `age-keygen` and
+`age-LICENSE`) on the media in each envelope
+([Keys and recovery, "The Heir Kit"](keys-and-recovery.md#the-heir-kit)), and
+destroy the sheets they replace: an older kit's tapectl may refuse the tapes the
+new one writes.
+
+**The copy before a schema change.** When a release changes the catalog's
+schema, the new program's first open of the catalog first writes a whole copy
+beside it, `tapectl.db.before-schema-<n>` (`<n>` is the schema version the
+catalog had), and says so on stderr and in the session log. It is the same copy
+`db backup` makes. If the copy cannot be written, the command stops before it
+changes anything. One that is there already and less than an hour old is kept,
+and its age is said; an older or damaged one is taken again. So an upgrade by
+package, by tarball or by hand has the same way back. Each release's notes say
+whether it changes the schema.
+
+**There is no downgrade past a schema change, except by that copy.** An older
+program refuses a catalog that is ahead of its own.
+
+**Rolling back.** The way back is the previous release's package, from its
+release page. It brings the old units and the old wrapper back with the old
+program, so no scheduled job is left calling a spelling the old program does not
+have. Part 8 prints these lines with your host's paths. Get the old package and its
+`.sha256` from its release page first:
+
+```bash
+sha256sum -c tapectl_<old>_amd64.deb.sha256
+sudo touch /etc/tapectl/allow-downgrade
+sudo apt install ./tapectl_<old>_amd64.deb
+tapectl-op db import /var/lib/tapectl/tapectl.db.before-schema-<n>   # only if <new> changed the schema
+tapectl-op db fsck
+tapectl setup --system --answers /path/to/myhost.toml
+```
+
+`allow-downgrade` is the word that lets the package go back one time. It counts
+only when root made it, and the install removes it. When `apt` itself refuses to
+go back a version, give it `--allow-downgrades`. On a tarball host the third line
+is `sudo ./tapectl-<old>-x86_64-linux/install.sh`. Import the copy only if the schema changed: whatever the
+catalog recorded after that copy is lost, and the old program may refuse a tape
+the new one wrote in between. If a tape was written, or a volume retired, erased
+or quarantined, in between, §8a's "An older backup forgets" applies before
+anything else is run. The setup at the end finishes the install of `<old>` as it
+finishes an upgrade, and starts the timers. 2.6.0 is the first package, so there
+is no older one to go back to from it.
+
+**A tarball host** upgrades the same way: unpack the new tarball and run its
+`install.sh`, which makes the checks above, then finish with the setup.
+
+**A single-user home** is not upgraded this way: it has no package. Its route is
+[Quick start, "Upgrading"](quick-start.md#upgrading).
+
+### A host the old script installed
+
+2.6.0 does not take over a host that the shell installer of 2.5.0 or earlier
+set up. The package refuses to install beside that installer's files and names
+this section. Which of the two ways below applies depends on the version that is
+installed.
+
+**From 2.2.0 to 2.5.0: move the host by hand, once.** The archive, its keys and
+its tapes are kept. Read all of it before you type the first line. The lines
+assume the old script's own places: the program in `/usr/local/bin`, the archive
+in `/var/lib/tapectl/.tapectl`. For a host with other places, change `OLD` and
+the backup folder in them.
+
+1. End every write, and back up the catalog, with the installed program:
+
+   ```bash
+   tapectl-op status                              # names an interrupted write: resume or abort it first
+   tapectl-op db backup /var/backups/tapectl      # the folder the daily backup uses on this host
+   ```
+
+2. Write down your own unit settings. The old uninstall removes the units' drop-ins
+   with them, a ping URL among them:
+
+   ```bash
+   systemctl cat tapectl-audit.service tapectl-backup.service tapectl-drive-poll.service
+   ```
+
+3. Stop the timers, and check that nothing of tapectl is running. The last line
+   must print nothing:
+
+   ```bash
+   sudo systemctl disable --now tapectl-audit.timer tapectl-backup.timer tapectl-drive-poll.timer
+   pgrep -a -u tapectl
+   ```
+
+4. Remove the old units, wrappers and programs, with their man pages and
+   completion. The first five are what the package refuses to install beside. The
+   others would be found before the package's:
+
+   ```bash
+   sudo rm -f /usr/local/bin/tapectl /usr/local/bin/tapectl-op
+   sudo rm -rf /usr/local/lib/tapectl
+   sudo rm -rf /etc/systemd/system/tapectl-audit.* /etc/systemd/system/tapectl-backup.* /etc/systemd/system/tapectl-drive-poll.*
+   sudo rm -f /etc/tmpfiles.d/tapectl.conf
+   sudo rm -f /usr/local/share/man/man1/tapectl.1 /usr/local/share/man/man1/tapectl-*.1
+   sudo rm -f /usr/local/share/bash-completion/completions/tapectl /usr/local/share/bash-completion/completions/tapectl-op
+   sudo systemctl daemon-reload
+   hash -r
+   ```
+
+   The archive, the backups, the account and the groups stay. So do the old
+   sudoers rule `/etc/sudoers.d/tapectl-operator`, which step 1 of the setup
+   offers to remove, and an `age` in `/usr/local/bin`, which is yours to keep.
+
+   The programs the old script replaced stay too, each as
+   `/usr/local/bin/tapectl-<version>`; the package installs beside them. List them
+   with `ls /usr/local/bin/tapectl-*`, and remove by its full name each one you no
+   longer want. Keep `tapectl-1.9.2` for as long as a Layout 2 tape of yours is
+   unread: no 2.x release reads one.
+5. Install the package (§2).
+6. Give `/etc/tapectl` to the service user, and move `config.toml` there with a
+   `[paths]` table that names the old home as the state folder and
+   `/var/log/tapectl` as the logs folder. Then remove the old home pointer: the
+   setup refuses to touch a pointer that names an archive, so this one is yours
+   to remove:
+
+   ```bash
+   OLD=/var/lib/tapectl/.tapectl
+   sudo chown tapectl:tapectl-ops /etc/tapectl
+   sudo chmod 2750 /etc/tapectl
+   sudo install -o tapectl -g tapectl-ops -m 0640 "$OLD/config.toml" /etc/tapectl/config.toml
+   printf '\n[paths]\nstate = "%s"\nlogs = "/var/log/tapectl"\n' "$OLD" | sudo tee -a /etc/tapectl/config.toml >/dev/null
+   sudo rm "$OLD/config.toml" /etc/tapectl/home
+   ```
+
+7. Close the old home. The old script left it open to `tapectl-ops`, for the
+   logs; the state folder is the service user's alone now:
+
+   ```bash
+   sudo chown tapectl:tapectl "$OLD"
+   sudo chmod 0700 "$OLD"
+   tapectl-op config check
+   tapectl-op db fsck
+   ```
+
+   `config check` begins with `home:` and the old home's path, and says that
+   `/etc/tapectl/config.toml` places it. The old home is the service user's own
+   `~/.tapectl`. The program refuses an account that has both a `~/.tapectl` of its
+   own and the system config, but not when the two are one folder, as here. The
+   session logs written from now on go to `/var/log/tapectl`; the old ones stay in
+   `$OLD/logs`.
+8. Run the setup, first as a dry run. Give it the backup folder the old install
+   used, so the copies there go on being pruned:
+
+   ```bash
+   tapectl setup --system --backup-dir /var/backups/tapectl --dry-run
+   tapectl setup --system --backup-dir /var/backups/tapectl
+   ```
+
+   It finds the archive, its drive, its locations, tenants and collections done,
+   and writes the drop-ins and `/etc/default/tapectl`. A folder whose owner or mode
+   is not what the package gives is named with the lines that correct it: type
+   them, and run the setup again. Put your ping drop-ins back (§7), and rehearse:
+   this is a new build. The Heir Kit is written again with this version's program.
+9. Check it (§12). Delete the old checkout when you no longer want its history.
+
+There is no way back in place from this move. What there is, is the backup of
+step 1, the untouched keys in the old home, and the old release's program, which
+opens the catalog: 2.6.0 changes no schema.
+
+**From 1.x, 2.0 or 2.1: a fresh start.** There is no upgrade from a release
+before 2.0.0 (ADR-0012 item 258(c)): 2.0.0 reads and writes Layout 3 and one
+baseline schema only. And there is none from 2.0 or 2.1 (item 337): their homes
+hold X25519 tenant, operator and escrow keys, every release from 2.2.0 writes
+only to post-quantum keys, and no command replaces an escrow identity. A Layout 2
+tape is read with tapectl 1.9.2 or with its own `RESTORE.sh`; every later tape
+is still read by this release and by its own `RESTORE.sh`. In this order
+(ADR-0012 items 244, 245, 269, 337):
+
+1. Do steps 3 and 4 above, and remove the old pointer:
+   `sudo rm -f /etc/tapectl/home`. The setup refuses while it names a folder with
+   an archive in it.
+2. Build the host's tar if its own is below the floor (§5).
+3. Move the old home, the old backups and the old staging aside, to names the
+   setup will not use: a 1.x catalog
+   is refused, a 2.0 or 2.1 one is read but never written from. Keep tapectl
+   1.9.2 for as long as a Layout 2 tape of yours is unread.
+4. Every key is new, the escrow included (item 336 retires the old escrow paper;
+   keep it with the old tapes, which it still opens). Delete the units'
+   `.tapectl-unit.toml` dotfiles, so that `collection sync` mints new unit
+   identities.
+5. Install the package and run the setup, at a terminal, with paper ready for the
+   new secret:
+
+   ```bash
+   tapectl setup --system --mint-escrow
+   ```
+
+   A cartridge of an older layout in the drive is refused by `volume init` when
+   you write the first tape. `tapectl-op cartridge erase` erases it: type its
+   label. Nothing of it is read.
+
+`docs/handoff.md` is this path on home2.
+
+`scripts/upgrade-mhvtl.sh`, the harness that proves an upgrade on a virtual tape
+library, installs one package and upgrades it to the next. 2.6.0 has no
+predecessor it upgrades from, as 2.0.0 and 2.2.0 had none, so the harness runs
+from release to release again from 2.6.1.
 
 ---
 
 ## 11. Uninstall
 
-Two layers. `install-systemd.sh --uninstall` removes what step 14 added and
-nothing else; the rest is deliberate, by hand, in this order.
+Two layers. The package takes off what the package and the setup put on; the
+rest holds your archive and is deliberate, by hand, in this order.
 
 ```bash
-# 1. the timers, their wrappers and tapectl-op (disables and stops the timers,
-#    removes the six units and any drop-ins, /usr/local/lib/tapectl/, the wrapper,
-#    the bash completion and the man pages, daemon-reloads)
-scripts/install-systemd.sh --uninstall
+# 1. the package: stops and disables the three timers, removes the program, the
+#    wrapper, the units, the scheduled wrappers, the man pages and the completion.
+#    Refused while one of the three jobs is running.
+sudo apt remove tapectl
 
-# 2. the binary, the older ones an upgrade kept (tapectl-<version>), the home
-#    pointer (with the home it names; --uninstall keeps it) and its directory
-sudo rm -f /usr/local/bin/tapectl /usr/local/bin/tapectl-[0-9]*
-sudo rm -f /etc/tapectl/home
-sudo rmdir /etc/tapectl
-#    the tape lock's directory, and the tmpfiles.d rule that makes it again at
-#    every boot (step 6)
-sudo rm -f /etc/tmpfiles.d/tapectl.conf
-sudo rm -f /run/tapectl/tape.lock && sudo rmdir /run/tapectl
+# 2. what the setup generated: /etc/default/tapectl, the 10-paths.conf drop-ins,
+#    /etc/sudoers.d/tapectl-ops, /var/cache/tapectl (the Heir Kit's files on disk
+#    and the rehearsal's homes) and /run/tapectl. It prints the lines below.
+sudo apt purge tapectl
+```
 
-# 3. the ACL grants on every unit tree (per tree; -b strips ALL ACLs from the
-#    tree — use -x u:tapectl to remove only tapectl's entries)
-sudo setfacl -R -x u:tapectl /data/alice/photos
-sudo setfacl -R -d -x u:tapectl /data/alice/photos
-#    ancestors got a traverse-only entry:
-sudo setfacl -x u:tapectl /data/alice /data
-#    so did each ancestor of the kit directory the service user could not enter
-#    (step 9) — for ~/heir-kit, your home. Do this before step 6: once the user
-#    is gone the entry shows as a bare uid and u:tapectl no longer names it.
-sudo setfacl -x u:tapectl ~
-#    the ops group (OPS_GROUP, step 7), where the profile named one: its
-#    traverse entries on each directory above the home first, for the same
-#    reason, then the group (here tapectl-ops, home /srv/archive_meta/tapectl)
-sudo setfacl -x g:tapectl-ops /srv/archive_meta
-sudo groupdel tapectl-ops
+On a tarball host the unpacked tarball's `sudo ./uninstall.sh` does the first, and
+`sudo ./uninstall.sh --purge` both.
+
+A write or a restore you started yourself is not looked for: end it first.
+
+`apt purge` **leaves** `/etc/tapectl`, `/var/lib/tapectl`, `/var/log/tapectl`,
+the backups, the staging folder, the user and the groups. The state folder holds
+the only private keys.
+
+```bash
+# 3. your own drop-ins (a ping URL, a timer time)
+sudo rm -rf /etc/systemd/system/tapectl-*.service.d /etc/systemd/system/tapectl-*.timer.d
+sudo systemctl daemon-reload
+
+# 4. the ACL grants on every unit tree (per tree; -b strips ALL ACLs from the
+#    tree — use -x u:tapectl to remove only tapectl's entries). Do this before
+#    step 8: once the user is gone the entry shows as a bare uid and u:tapectl
+#    no longer names it.
+sudo setfacl -R -n -x u:tapectl /data/alice/photos
+sudo setfacl -R -n -d -x u:tapectl /data/alice/photos
+#    folders above got a traverse-only entry, and so did each folder above a
+#    state, logs, staging or backup folder the service user could not enter, and
+#    above the logs one for the operators. -n leaves the masks as they are:
+sudo setfacl -n -x u:tapectl /data/alice /data
+sudo setfacl -n -x g:tapectl-ops /srv/archive       # the folders above the logs, where step 3 set it
 #    the unit dotfiles, if the trees are leaving tapectl for good:
 sudo find /data -name .tapectl-unit.toml -delete
 
-# 4. the staging directory (encrypted slices only; nothing here is the sole copy
-#    of anything). [staging] directory names it; when that is inside the home
-#    (a fresh init's <home>/staging), step 6 removes it and there is nothing to do
-sudo sed -n '/^\[staging\]/,/^\[/s/^directory *= *//p' /var/lib/tapectl/.tapectl/config.toml
-sudo rm -rf /scratch/tapectl-staging  # the directory printed above, when it is outside the home
+# 5. the staging folder (encrypted slices only; nothing here is the sole copy
+#    of anything). [staging] directory names it
+sudo sed -n '/^\[staging\]/,/^\[/s/^directory *= *//p' /etc/tapectl/config.toml
+sudo rm -rf /srv/scratch/tapectl/staging   # the folder printed above
 
-# 5. the backups — ONLY once you hold a heir kit or another catalog copy you trust
+# 6. the logs
+sudo rm -rf /var/log/tapectl
+
+# 7. the backups — ONLY once you hold a Heir Kit or another catalog copy you trust
 sudo rm -rf /var/backups/tapectl
 
-# 6. the operator's sudoers rule, where a prep script installed one (home2-prep.sh does),
-#    then the service user and its home — the home holds every private key; the
-#    heir kit and the paper are what remain of the archive's identity after this
-sudo rm -f /etc/sudoers.d/tapectl-operator
-sudo userdel --remove tapectl          # removes /var/lib/tapectl
+# 8. the config, then the state folder — it holds every private key; the Heir
+#    Kit and the paper are what remain of the archive's identity after this —
+#    then the service user and the groups
+sudo rm -rf /etc/tapectl
+sudo rm -rf /var/lib/tapectl
+sudo userdel tapectl          # out of tape and tapectl-ops with it
+sudo groupdel tapectl-ops
 
-# 7. your own state (log, rehearsal markers) and the kit files on disk
-rm -rf ~/.local/state/tapectl
-rm -rf ~/heir-kit                      # the PRINTED, sealed kit is the artifact; this was the source
-
-# optional, and left alone by everything above: rustup (~/.cargo), age
-# (/usr/local/bin/age, age-keygen), the apt packages, your membership of the
-# tape group (sudo gpasswd -d $USER tape)
+# optional, and left alone by everything above: a tar you built
+# (/usr/local/bin/tar), the packages apt installed with tapectl
 ```
+
+A host that names its own state or logs folder removes those in place of
+`/var/lib/tapectl` and `/var/log/tapectl`, and still removes those two: the
+package made them, and `setup.log` is in the second. The PRINTED, sealed Heir Kit is the
+artifact; the files under `/var/cache/tapectl/heir-kit` were its source.
 
 Tapes are not affected by any of this. A sealed volume is self-describing: with
 `mt`, `dd`, `age` (1.3 or later for a tape 2.2.0 wrote), `tar`, a few more coreutils (File 1 lists them; `gzip`, `xz` or `zstd` for a unit stored compressed) and a key,
@@ -1152,24 +1849,29 @@ Tapes are not affected by any of this. A sealed volume is self-describing: with
 ## 12. After an install — the five-minute check
 
 ```bash
-tapectl --version                                   # note it; the rehearsal marker is per binary
-sudo -u tapectl -H tapectl config check             # config loads; the two device nodes name one drive
-sudo -u tapectl -H tapectl db fsck
-sudo -u tapectl -H tapectl audit                    # 0 clean, 1 warnings, 2 violations — all fine on day one
+tapectl --version                                   # note it; a rehearsal is per build
+tapectl-op config check                             # config loads; the layout and its folders; the two device nodes name one drive
+tapectl-op db fsck
+tapectl-op audit                                    # 0 clean, 1 warnings, 2 violations — all fine on day one
+tapectl-op status                                   # what is owed: a rehearsal, an escrow secret not confirmed, an upgrade not finished
+tapectl status                                      # as a member of tapectl-ops, without sudo: the sessions
 systemctl list-timers --all 'tapectl-*'             # the three timers, next elapse shown
 sudo systemctl start tapectl-drive-poll.service && journalctl -u tapectl-drive-poll.service -n 20
 sudo systemctl start tapectl-backup.service && sudo ls -l /var/backups/tapectl
-ls -l ~/.local/state/tapectl/rehearsal-ok-*         # the step-12 marker for THIS binary
 ```
-
-If `tapectl-op` is installed, the three `sudo -u tapectl -H tapectl` lines are
-`tapectl-op …`.
 
 Then one copy that neither the daily backup nor the Heir Kit makes: the private
-keys, off this machine. Write it to a medium the service user can write and that
-you keep as safe as the escrow paper, and again after each `key rotate` or
-`tenant add` ([What your backups contain](keys-and-recovery.md#what-your-backups-contain)):
+keys, off this machine, with the config beside them. Write it to a medium that you
+keep as safe as the escrow paper, and again
+after each `key rotate` or `tenant add`
+([What your backups contain](keys-and-recovery.md#what-your-backups-contain)). The
+medium is ext4 or xfs, so that it keeps owners and modes, and is mounted by root,
+here at `/media/usb`. The service user needs a folder of its own on it:
 
 ```bash
-sudo -u tapectl -H tapectl db backup /media/usb/tapectl.db --include-keys
+sudo install -d -m 0700 -o tapectl -g tapectl /media/usb/tapectl
+tapectl-op db backup /media/usb/tapectl/tapectl.db --include-keys
+sudo cp /etc/tapectl/config.toml /media/usb/tapectl/
 ```
+
+An existing backup file is never overwritten: the next time, give it another name.

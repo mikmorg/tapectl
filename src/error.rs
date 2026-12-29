@@ -38,8 +38,8 @@ pub const EXIT_ERROR: i32 = 2;
 ///
 /// CTO ruling, 2026-09-28 (issue #356): exit codes are an interface, and a
 /// failed verify has two outcomes with opposite remedies. Until then both
-/// exited 2, and a script — the systemd timers' health ping, `first-run.sh`
-/// step 13 — could tell them apart only by parsing `--json`. Now 2 is
+/// exited 2, and a script — the systemd timers' health ping, the installer
+/// of the time — could tell them apart only by parsing `--json`. Now 2 is
 /// reachable from `volume verify` ONLY through a quarantine; every other
 /// failure is [`EXIT_VERIFY_INCONCLUSIVE`] — every error the command
 /// returns, and a command line that does not parse, whose usage error clap
@@ -418,12 +418,31 @@ pub enum TapectlError {
     )]
     DatabaseNeedsRepair(String),
 
+    /// 2.6.0 (`docs/design/v2.6-install-plan.md` 7.1, T1.5): the copy
+    /// `db::open` makes of an existing catalog before it changes its schema
+    /// could not be written, or failed its check, so no migration ran. A
+    /// busy catalog is not this: it stays a busy error, exit 75.
+    #[error(
+        "the catalog was not changed: this tapectl brings its schema from {from} to {to}, \
+         makes a copy of it first, and could not: {why}"
+    )]
+    CatalogNotCopied { from: i64, to: i64, why: String },
+
     // Configuration
     #[error("configuration error: {0}")]
     Config(String),
 
     #[error("configuration file not found: {0}")]
     ConfigNotFound(String),
+
+    /// Where an archive's files are could not be settled, or its config
+    /// could not be written where it is (2.6.0: ADR-0012 item 372,
+    /// `docs/design/v2.6-install-plan.md` 3.1, 3.3 and T1.4). The refusal is
+    /// [`crate::config::LayoutRefusal`], which a caller branches on; its
+    /// text is the whole message, with no prefix and no source, so nothing
+    /// prints twice.
+    #[error("{0}")]
+    Layout(crate::config::LayoutRefusal),
 
     // Tenant
     #[error("tenant not found: {0}")]
@@ -1202,11 +1221,17 @@ impl PolicyLayer {
     /// Takes the unit path because only the dotfile remedy is unit-scoped;
     /// the other two point at shared state, which is itself worth conveying —
     /// a `[defaults]` fault is not one unit's problem.
-    pub fn remedy(&self, unit_path: Option<&str>) -> String {
+    /// `config_file` is the config's own path where the layout is split
+    /// ([`crate::config::Config::split_file`]); `None` keeps the words of a
+    /// single folder.
+    pub fn remedy(&self, unit_path: Option<&str>, config_file: Option<&std::path::Path>) -> String {
         match self {
             PolicyLayer::Defaults => {
-                "fix the [defaults] section in ~/.tapectl/config.toml (it affects every unit)"
-                    .to_string()
+                let file = config_file.map_or_else(
+                    || "~/.tapectl/config.toml".to_string(),
+                    |f| f.display().to_string(),
+                );
+                format!("fix the [defaults] section in {file} (it affects every unit)")
             }
             PolicyLayer::ArchiveSet => {
                 "fix the unit's archive set — `tapectl archive-set list` to find it, \
@@ -1250,7 +1275,7 @@ pub fn exit_reporting_with(
     }
     // The `error:` line goes to stderr under `--json` too: item 212 puts the
     // error on stdout as JSON for a program, and the person (and every script
-    // that reads a refusal from stderr, first-run.sh among them) still sees
+    // that reads a refusal from stderr) still sees
     // it where it always was.
     eprintln!("error: {text}");
     process::exit(code);
@@ -1932,5 +1957,20 @@ mod tests {
         let shown = as_operator_sees_it(err);
         assert_eq!(shown, format!("database error: {text}"));
         assert_eq!(shown.matches("no_such_table").count(), 1, "{shown}");
+    }
+
+    /// The `[defaults]` remedy: the words of every release for a single
+    /// folder, and the config's own path for a split layout.
+    #[test]
+    fn the_defaults_remedy_names_a_split_layout_s_config() {
+        let remedy = |file: Option<&std::path::Path>| PolicyLayer::Defaults.remedy(None, file);
+        assert_eq!(
+            remedy(None),
+            "fix the [defaults] section in ~/.tapectl/config.toml (it affects every unit)"
+        );
+        assert_eq!(
+            remedy(Some("/etc/tapectl/config.toml".as_ref())),
+            "fix the [defaults] section in /etc/tapectl/config.toml (it affects every unit)"
+        );
     }
 }

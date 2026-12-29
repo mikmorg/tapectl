@@ -1,73 +1,147 @@
 #!/usr/bin/env bash
-# check-tapectl-op.sh — issue #432's proof for the tapectl-op wrapper, with NO
-# tape, no mhvtl and no real tapectl: it renders the wrapper exactly as
-# scripts/install-systemd.sh would (--render-dir), points it at a probe script
-# that reports its own CPU and I/O priority, and runs it through the real sudo.
+# check-tapectl-op.sh: issue #432's proof for the tapectl-op wrapper, with NO
+# tape, no mhvtl and no real tapectl: it copies the installed wrapper, changes
+# the one line that names the program to a probe that reports its own CPU and I/O
+# priority, and runs the copy through the real sudo.
 #
 # What it proves, each with its own PASS/FAIL line:
 #
+#   copy       the copy differs from the installed wrapper in that one line
 #   raised     every tape command (volume write/resume/verify/..., restore ...,
-#              cartridge erase, collection run, drive poll) runs
-#              at the knobs' nice value and best-effort/realtime/idle I/O class,
-#              wherever the global options stand (--home X, --home=X, -qy,
-#              --json after the subcommand)
+#              cartridge erase, collection run, drive poll) runs at the host
+#              file's nice value and I/O class, wherever the global options stand
 #   plain      every other command, and a LABEL that merely equals a tape
-#              subcommand's name (`volume info write`, `volume init write`,
-#              `--home write status`), runs at the caller's own priority. This
-#              is the positive control for "raised": the same probe, the same
-#              sudo, a different verdict
-#   parity     a raised command runs as the same user with the same HOME,
-#              USER, LOGNAME and supplementary groups as the old
-#              `sudo -u USER -H` form (the groups open /dev/nst*), so tapectl
-#              finds the same home and the same drive
-#   fallback   with root's sudo unavailable (a shim that refuses `sudo -n nice`
-#              and `sudo -v`, as home2's sudoers rule does without a password)
-#              a tape command still RUNS, at normal priority, and says so on
-#              stderr
-#   off        --tape-nice '' renders a wrapper that never raises
-#   home       --tapectl-home DIR renders a wrapper whose tapectl, raised or plain,
-#              runs with TAPECTL_HOME=DIR and the operator's words unchanged
-#              (ADR-0012 item 197); without it the variable is not set at all,
-#              which is the positive control
-#   names      with --tapectl BIN: every tape subcommand the wrapper names
-#              exists in that binary, and the only global options that take a
-#              value are --config and --home (a new one must be added to the
-#              wrapper's skip list)
+#              subcommand's name (`volume info write`), runs at the caller's own
+#              priority. This is the positive control for "raised"
+#   off        an empty TAPECTL_TAPE_NICE in the host's file never raises
+#   config     every command, raised or plain, is given --config
+#              /etc/tapectl/config.toml, unless the operator names an archive
+#              with --home or --config; and the caller's TAPECTL_HOME reaches none
+#   parity     a raised command runs as the same user with the same HOME, USER,
+#              LOGNAME and groups as `sudo -u tapectl -H` (the groups open the drive)
+#   fallback   with root's sudo unavailable a tape command still RUNS, at normal
+#              priority, and says so on stderr
+#   names      every tape subcommand the wrapper names exists in the installed
+#              tapectl, and --config and --home are its only global options that
+#              take a value
 #
-# Needs: sudo that runs without a password (the probe is run as the service
-# user), the service user (default: tapectl), util-linux's runuser, ionice.
-# It writes only under a temporary directory it removes.
+# Needs: the tapectl package (or --wrapper and --tapectl), sudo without a
+# password, the service user `tapectl`, runuser and ionice (util-linux). It
+# writes only under a temporary directory it removes.
 #
-# Usage: scripts/check-tapectl-op.sh [--user NAME] [--tape-nice N]
-#            [--tape-ionice ARGS] [--tapectl BINARY] [--keep]
-# Run it from a shell at NORMAL priority (it refuses otherwise: a caller
-# already at the raised priority would make "plain" and "raised" the same).
+# Usage: scripts/check-tapectl-op.sh [--wrapper FILE] [--tapectl BINARY] [--keep]
+#        scripts/check-tapectl-op.sh --list    print each command it would run
+# Run it from a shell at NORMAL priority (it refuses otherwise: "plain" and
+# "raised" would be the same).
 # Exit: 0 all pass, 1 a check failed, 2 a precondition failed.
 set -uo pipefail
 
-REPO="$(cd "$(dirname "$0")/.." && pwd)"
 SVC_USER=tapectl
+WRAPPER=/usr/bin/tapectl-op
+BIN=/usr/bin/tapectl
+CONFIG=/etc/tapectl/config.toml
 NICE=-10
 IONICE="-c2 -n0"
-BIN=""
-KEEP=0
+KEEP=0 LIST=0
 die() { echo "check-tapectl-op: PRECONDITION FAILED: $*" >&2; exit 2; }
 while [ $# -gt 0 ]; do
   case "$1" in
-    --user) SVC_USER="${2:-}"; shift 2 ;;
-    --tape-nice) NICE="${2:-}"; shift 2 ;;
-    --tape-ionice) IONICE="${2:-}"; shift 2 ;;
+    --wrapper) WRAPPER="${2:-}"; shift 2 ;;
     --tapectl) BIN="${2:-}"; shift 2 ;;
     --keep) KEEP=1; shift ;;
+    --list) LIST=1; shift ;;
     -h|--help) sed -n '2,/^set -uo pipefail/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown argument: $1 (--help lists them)" ;;
   esac
 done
 
-[ -n "$NICE" ] || die "--tape-nice must be set: this script proves the raise"
+# Every command line the checks give the wrapper, and what each must come out as.
+RAISED=(
+  "volume write L1 --device /dev/x --yes"
+  "volume resume L1"
+  "volume verify L1 --full --json"
+  "volume read-slices u --from L1"
+  "volume compact-read L1"
+  "volume init L1 --device /dev/x"
+  "volume init write"
+  "volume identify --device /dev/x"
+  "restore unit u"
+  "restore file u f"
+  "restore volume L1"
+  "restore raw-volume L1 /out"
+  "cartridge erase --device /dev/x"
+  "collection run keepsake"
+  "drive poll"
+  "drive eject"
+  "catalog rebuild --from-volume --key /k --device /dev/x"
+  "--home /x --quiet volume write L1"
+  "--home=/x volume write L1"
+  "-qy volume write L1"
+  "--json --home /x -v volume verify L1"
+  "--config /c/config.toml volume resume L1"
+  "volume --json write L1"
+  "volume -q verify L1"
+  "--dry-run collection run c"
+)
+PLAIN=(
+  "status"
+  "unit list"
+  "unit info u"
+  "stage list"
+  "stage list --owing"
+  "stage clean"
+  "drive add"
+  "catalog list u"
+  "collection add c /x"
+  "audit"
+  "catalog stats"
+  "tenant list"
+  "volume info write"
+  "volume info resume"
+  "volume list"
+  "volume plan"
+  "volume abort verify"
+  "volume retire write"
+  "volume move run"
+  "drive status"
+  "drive cleaned"
+  "catalog locate eject"
+  "collection sync"
+  "collection status"
+  "collection plan"
+  "cartridge list"
+  "cartridge info erase"
+  "restore --help"
+  "stage create write"
+  "snapshot create volume"
+  "tenant add run"
+  "catalog search volume write"
+  "location add poll"
+  "key list"
+  "host check"
+  "db backup"
+  "--home write status"
+  "--home volume --quiet status"
+  "--config volume volume list"
+  "-q volume info write"
+  "help volume write"
+  "volume --help"
+  "--version"
+  "write"
+  "run"
+  "quick-archive vol /some/path"
+)
+if [ "$LIST" = 1 ]; then
+  printf 'raised: tapectl-op %s\n' "${RAISED[@]}"
+  printf 'plain: tapectl-op %s\n' "${PLAIN[@]}"
+  exit 0
+fi
+
+[ -r "$WRAPPER" ] || die "$WRAPPER is not here: install the tapectl package, or name a wrapper with --wrapper"
+[ -x "$BIN" ] || die "$BIN is not a program: install the tapectl package, or name one with --tapectl"
 command -v sudo >/dev/null || die "sudo is required"
 sudo -n true 2>/dev/null || die "sudo needs a password here; the probe runs through sudo non-interactively"
-id "$SVC_USER" >/dev/null 2>&1 || die "no '$SVC_USER' user (--user)"
+id "$SVC_USER" >/dev/null 2>&1 || die "no '$SVC_USER' user: the package makes it"
 command -v runuser >/dev/null || [ -x /usr/sbin/runuser ] || die "runuser (util-linux) is required"
 command -v ionice >/dev/null || die "ionice is required"
 REAL_SUDO="$(command -v sudo)"
@@ -94,14 +168,13 @@ EOF
 chmod 0755 "$WORK/probe"
 sudo -u "$SVC_USER" -H /bin/bash -c 'test -x "$1"' _ "$WORK/probe" || die "$SVC_USER cannot execute $WORK/probe (is TMPDIR traversable?)"
 
-render() { # render DIR [installer args...]
-  local d="$1"; shift
-  "$REPO/scripts/install-systemd.sh" --render-dir "$d" --user "$SVC_USER" --tapectl "$WORK/probe" "$@" >"$WORK/render.out" 2>&1 \
-    || { cat "$WORK/render.out" >&2; die "install-systemd.sh --render-dir failed"; }
-}
-render "$WORK/on" --tape-nice "$NICE" --tape-ionice "$IONICE"
-render "$WORK/off" --tape-nice ""
-render "$WORK/home" --tape-nice "$NICE" --tape-ionice "$IONICE" --tapectl-home "$WORK/thome"
+# The copy: the installed wrapper with its one TAPECTL= line naming the probe.
+sed "s#^TAPECTL=/usr/bin/tapectl\$#TAPECTL=$WORK/probe#" "$WRAPPER" >"$WORK/tapectl-op" && chmod 0755 "$WORK/tapectl-op" \
+  || die "cannot copy $WRAPPER"
+printf 'TAPECTL_TAPE_NICE=%s\nTAPECTL_TAPE_IONICE="%s"\n' "$NICE" "$IONICE" >"$WORK/on"
+printf 'TAPECTL_TAPE_NICE=\nTAPECTL_TAPE_IONICE="%s"\n' "$IONICE" >"$WORK/off"
+# op FILE ARGS...: the copy, reading the priorities of $WORK/FILE.
+op() { local f="$1"; shift; TAPECTL_OP_DEFAULTS="$WORK/$f" "$WORK/tapectl-op" "$@"; }
 
 # Expected I/O field for the knobs: ionice prints '<class>: prio <n>', which
 # the probe reports with its spaces as underscores.
@@ -117,9 +190,9 @@ want_io() {
 }
 WANT_IO="$(want_io)"
 
-# The caller's own priority, measured the way the plain cases are: the old
-# wrapper form, the same probe. Also the baseline of the 'parity' check.
-BASE="$(sudo -u "$SVC_USER" -H "$WORK/probe")" || die "the legacy 'sudo -u $SVC_USER -H probe' failed"
+# The caller's own priority, measured the way the plain cases are: `sudo -u`, the
+# same probe. Also the baseline of the 'parity' check.
+BASE="$(sudo -u "$SVC_USER" -H "$WORK/probe")" || die "'sudo -u $SVC_USER -H probe' failed"
 field() { printf '%s\n' "$2" | tr ' ' '\n' | sed -n "s/^$1=//p" | head -1; }
 BASE_NICE="$(field nice "$BASE")"
 BASE_IO="$(field io "$BASE")"
@@ -132,11 +205,15 @@ FAILED=0; N=0
 pass() { N=$((N + 1)); printf '  [PASS] %s\n' "$1"; }
 fail() { N=$((N + 1)); FAILED=$((FAILED + 1)); printf '  [FAIL] %s\n' "$1"; shift; [ $# -eq 0 ] || printf '         %s\n' "$@"; }
 
-# expect KIND WRAPPER_DIR ARGS...: run the wrapper, judge its one line.
+changed="$(diff "$WRAPPER" "$WORK/tapectl-op" | grep '^[<>]')"
+want="$(printf '< TAPECTL=/usr/bin/tapectl\n> TAPECTL=%s/probe' "$WORK")"
+if [ "$changed" = "$want" ]; then pass "copy: the installed wrapper but for the program it names"; else fail "copy: more or less than one line differs" "$changed"; fi
+
+# expect KIND FILE ARGS...: run the wrapper, judge its one line.
 expect() {
-  local kind="$1" dir="$2" out err line n io label; shift 2
+  local kind="$1" file="$2" out err line n io label; shift 2
   label="$kind: tapectl-op $*"
-  out="$("$dir/tapectl-op" "$@" 2>"$WORK/err")"; err="$(cat "$WORK/err")"
+  out="$(op "$file" "$@" 2>"$WORK/err")"; err="$(cat "$WORK/err")"
   line="$out"; n="$(field nice "$line")"; io="$(field io "$line")"
   case "$kind" in
     raised)
@@ -147,67 +224,50 @@ expect() {
 }
 
 echo "raised: every tape command, with global options anywhere before the subcommand"
-for args in \
-  "volume write L1 --device /dev/x --yes" \
-  "volume resume L1" "volume verify L1 --full --json" \
-  "volume read-slices u --from L1" "volume compact-read L1" \
-  "volume init L1 --device /dev/x" "volume init write" "volume identify --device /dev/x" \
-  "restore unit u" "restore file u f" "restore volume L1" "restore raw-volume L1 /out" \
-  "cartridge erase --device /dev/x" "collection run keepsake" "drive poll" "drive eject" \
-  "catalog rebuild --from-volume --key /k --device /dev/x" \
-  "--home /x --quiet volume write L1" "--home=/x volume write L1" "-qy volume write L1" \
-  "--json --home /x -v volume verify L1" "--config /c/config.toml volume resume L1" \
-  "volume --json write L1" "volume -q verify L1" "--dry-run collection run c" ; do
+for args in "${RAISED[@]}"; do
   # shellcheck disable=SC2086
-  expect raised "$WORK/on" $args
+  expect raised on $args
 done
 
 echo "plain: everything else, and labels that equal a tape subcommand's name"
-for args in \
-  "status" "unit list" "unit info u" "stage list" "stage list --owing" "stage clean" "drive add" "catalog list u" "collection add c /x" "audit" "catalog stats" "tenant list" \
-  "volume info write" "volume info resume" "volume list" "volume plan" \
-  "volume abort verify" "volume retire write" "volume move run" "drive status" "drive cleaned" \
-  "catalog locate eject" \
-  "collection sync" "collection status" "collection plan" "cartridge list" "cartridge info erase" \
-  "restore --help" "stage create write" "snapshot create volume" "tenant add run" \
-  "catalog search volume write" "location add poll" "key list" "host check" "db backup" \
-  "--home write status" "--home volume --quiet status" "--config volume volume list" \
-  "-q volume info write" "help volume write" "volume --help" "--version" "write" "run" \
-  "quick-archive vol /some/path" ; do
+for args in "${PLAIN[@]}"; do
   # shellcheck disable=SC2086
-  expect plain "$WORK/on" $args
+  expect plain on $args
 done
-expect plain "$WORK/on"   # no arguments at all
+expect plain on   # no arguments at all
 
-echo "off: --tape-nice '' never raises"
-expect plain "$WORK/off" volume write L1
-expect plain "$WORK/off" drive poll
+echo "off: an empty TAPECTL_TAPE_NICE never raises"
+expect plain off volume write L1
+expect plain off drive poll
 
-echo "home: --tapectl-home is carried to tapectl, raised or plain; without it nothing is set"
-# home_expect KIND DIR WANT_THOME ARGS...: the verdict of expect, plus the home and the words.
-home_expect() {
-  local kind="$1" dir="$2" want="$3" out th a; shift 3
-  out="$("$dir/tapectl-op" "$@" 2>/dev/null)"
+echo "config: the host's config, unless the operator names an archive; never the caller's TAPECTL_HOME"
+# config_expect KIND given|named ARGS...: the verdict of expect, plus the words
+# tapectl got and the TAPECTL_HOME it saw.
+config_expect() {
+  local kind="$1" how="$2" out th a want=""; shift 2
+  [ "$how" = named ] || want="--config,$CONFIG,"
+  want="$want$(printf '%s,' "$@")"
+  out="$(TAPECTL_HOME=/nowhere op on "$@" 2>/dev/null)"
   th="$(field thome "$out")"; a="$(field args "$out")"
-  if [ "$th" = "$want" ] && [ "$a" = "$(printf '%s,' "$@")" ]; then pass "home ($kind): tapectl-op $* -> TAPECTL_HOME=$th"
-  else fail "home ($kind): tapectl-op $*" "got thome=$th args=$a (want $want, $(printf '%s,' "$@"))" "stdout: $out"; fi
-  expect "$kind" "$dir" "$@"
+  if [ "$th" = unset ] && [ "$a" = "$want" ]; then pass "config ($kind, $how): tapectl-op $*"
+  else fail "config ($kind, $how): tapectl-op $*" "got thome=$th args=$a (want unset, $want)" "stdout: $out"; fi
+  expect "$kind" on "$@"
 }
-home_expect raised "$WORK/home" "$WORK/thome" volume write L1
-home_expect raised "$WORK/home" "$WORK/thome" --home /x volume verify L1 --full
-home_expect plain "$WORK/home" "$WORK/thome" status
-home_expect plain "$WORK/home" "$WORK/thome" --home /x volume info write
-home_expect raised "$WORK/on" unset volume write L1
-home_expect plain "$WORK/on" unset status
+config_expect raised given volume write L1
+config_expect plain given status
+config_expect raised named --home /x volume verify L1 --full
+config_expect plain named --home /x volume info write
+config_expect raised named volume write L1 --config=/c/config.toml
+config_expect plain named status --config /c/config.toml
 
-echo "parity: a raised command runs as the same user, groups and home as the old sudo -u -H form"
-RAISED="$("$WORK/on/tapectl-op" volume write L1 2>/dev/null)"
+echo "parity: a raised command runs as the same user, groups and home as the sudo -u -H form"
+GOT="$(op on volume write L1 2>/dev/null)"
 parity_ok=1
 for f in uid gid groups home user logname; do
-  if [ "$(field "$f" "$RAISED")" != "$(field "$f" "$BASE")" ]; then parity_ok=0; fail "parity: $f differs" "raised: $RAISED" "legacy: $BASE"; fi
+  if [ "$(field "$f" "$GOT")" != "$(field "$f" "$BASE")" ]; then parity_ok=0; fail "parity: $f differs" "raised: $GOT" "sudo -u: $BASE"; fi
 done
-[ "$parity_ok" = 1 ] && pass "parity: uid, gid, groups ($(field groups "$RAISED")), HOME ($(field home "$RAISED")), USER, LOGNAME match the legacy form"
-[ "$(field uid "$RAISED")" = "$(id -u "$SVC_USER")" ] && pass "parity: it runs as $SVC_USER, not root" || fail "parity: it does not run as $SVC_USER" "$RAISED"
+[ "$parity_ok" = 1 ] && pass "parity: uid, gid, groups ($(field groups "$GOT")), HOME ($(field home "$GOT")), USER, LOGNAME match"
+[ "$(field uid "$GOT")" = "$(id -u "$SVC_USER")" ] && pass "parity: it runs as $SVC_USER, not root" || fail "parity: it does not run as $SVC_USER" "$GOT"
 
 echo "fallback: root's sudo unavailable -> the command still runs, at normal priority, and says so"
 mkdir -p "$WORK/shim"
@@ -219,44 +279,41 @@ case "\$1" in -n | -v) exit 1 ;; esac
 exec $REAL_SUDO "\$@"
 EOF
 chmod 0755 "$WORK/shim/sudo"
-out="$(PATH="$WORK/shim:$PATH" "$WORK/on/tapectl-op" volume write L1 2>"$WORK/err")"; err="$(cat "$WORK/err")"
+out="$(PATH="$WORK/shim:$PATH" op on volume write L1 2>"$WORK/err")"; err="$(cat "$WORK/err")"
 n="$(field nice "$out")"
 if [ "$n" = "$BASE_NICE" ] && [ "$(field uid "$out")" = "$(id -u "$SVC_USER")" ]; then pass "fallback: ran as $SVC_USER at the caller's priority (nice $n)"; else fail "fallback: did not run plain as $SVC_USER" "stdout: $out" "stderr: $err"; fi
 case "$err" in *"NORMAL priority"*) pass "fallback: said so on stderr" ;; *) fail "fallback: no notice on stderr" "stderr: $err" ;; esac
-out="$(PATH="$WORK/shim:$PATH" "$WORK/on/tapectl-op" status 2>"$WORK/err")"; err="$(cat "$WORK/err")"
+out="$(PATH="$WORK/shim:$PATH" op on status 2>"$WORK/err")"; err="$(cat "$WORK/err")"
 if [ -z "$err" ] && [ "$(field nice "$out")" = "$BASE_NICE" ]; then pass "fallback: a non-tape command says nothing"; else fail "fallback: a non-tape command was noisy or raised" "stdout: $out" "stderr: $err"; fi
-out="$(PATH="$WORK/shim:$PATH" "$WORK/home/tapectl-op" volume write L1 2>/dev/null)"
-if [ "$(field thome "$out")" = "$WORK/thome" ] && [ "$(field uid "$out")" = "$(id -u "$SVC_USER")" ]; then pass "fallback: the home is carried at normal priority too"; else fail "fallback: the home was lost at normal priority" "stdout: $out"; fi
+out="$(TAPECTL_HOME=/nowhere PATH="$WORK/shim:$PATH" op on volume write L1 2>/dev/null)"
+if [ "$(field thome "$out")" = unset ] && [ "$(field args "$out")" = "--config,$CONFIG,volume,write,L1," ]; then pass "fallback: the host's config at normal priority too"; else fail "fallback: the config was lost at normal priority" "stdout: $out"; fi
 
-if [ -n "$BIN" ]; then
-  echo "names: the wrapper's words against $BIN"
-  [ -x "$BIN" ] || die "--tapectl $BIN is not executable"
-  # commands_of ARGS...: the subcommands `tapectl ARGS --help` lists, under every
-  # heading after the Usage line that is not an option, argument or example one
-  # (the top level groups its commands by job, ADR-0012 item 211).
-  commands_of() {
-    "$BIN" "$@" --help 2>&1 | awk '
-      /^Usage:/ { usage = 1; next }
-      usage && /^[A-Z][A-Za-z ,]*:$/ { on = ($0 != "Arguments:" && $0 != "Options:" && $0 != "Global options:" && $0 != "Examples:"); next }
-      on && /^  [a-z]/ { print $1 }'
-  }
-  top="$(commands_of)"
-  # The top level lists every option, global ones included, under its option headings.
-  valued="$("$BIN" --help 2>&1 | awk '/^(Global options|Options):$/ { on = 1 } on' | sed -n 's/^ *\(-[a-zA-Z], \)\{0,1\}--\([a-z-]*\) <.*/\2/p' | sort | tr '\n' ' ')"
-  [ "$valued" = "config home " ] && pass "names: --config and --home are the only global options that take a value" \
-    || fail "names: global options that take a value are '$valued', the wrapper skips only 'config home'"
-  # quick-archive was removed (ADR-0012 item 365, Q23): the wrapper no longer
-  # raises it, and the binary must not list it. The positive control: the same
-  # parse finds a command that is there, so an empty list cannot pass.
-  printf '%s\n' "$top" | grep -x volume >/dev/null && pass "names: volume is a top-level command (the parse's positive control)" || fail "names: no top-level volume: the command list did not parse"
-  printf '%s\n' "$top" | grep -x quick-archive >/dev/null && fail "names: quick-archive is still a top-level command" || pass "names: quick-archive is not a command"
-  for pair in "volume write" "volume resume" "volume verify" "volume read-slices" "volume compact-read" \
-              "volume init" "volume identify" "restore unit" "restore file" "restore volume" "restore raw-volume" "cartridge erase" "collection run" \
-              "catalog rebuild" "drive poll" "drive eject"; do
-    set -- $pair
-    if commands_of "$1" | grep -x "$2" >/dev/null; then pass "names: $1 $2 exists"; else fail "names: '$1 $2' is not a subcommand of $BIN"; fi
-  done
-fi
+echo "names: the wrapper's words against $BIN"
+# commands_of ARGS...: the subcommands `tapectl ARGS --help` lists, under every
+# heading after the Usage line that is not an option, argument or example one
+# (the top level groups its commands by job, ADR-0012 item 211).
+commands_of() {
+  "$BIN" "$@" --help 2>&1 | awk '
+    /^Usage:/ { usage = 1; next }
+    usage && /^[A-Z][A-Za-z ,]*:$/ { on = ($0 != "Arguments:" && $0 != "Options:" && $0 != "Global options:" && $0 != "Examples:"); next }
+    on && /^  [a-z]/ { print $1 }'
+}
+top="$(commands_of)"
+# The top level lists every option, global ones included, under its option headings.
+valued="$("$BIN" --help 2>&1 | awk '/^(Global options|Options):$/ { on = 1 } on' | sed -n 's/^ *\(-[a-zA-Z], \)\{0,1\}--\([a-z-]*\) <.*/\2/p' | sort | tr '\n' ' ')"
+[ "$valued" = "config home " ] && pass "names: --config and --home are the only global options that take a value" \
+  || fail "names: global options that take a value are '$valued', the wrapper skips only 'config home'"
+# quick-archive was removed (ADR-0012 item 365, Q23): the wrapper no longer
+# raises it, and the binary must not list it. The positive control: the same
+# parse finds a command that is there, so an empty list cannot pass.
+printf '%s\n' "$top" | grep -x volume >/dev/null && pass "names: volume is a top-level command (the parse's positive control)" || fail "names: no top-level volume: the command list did not parse"
+printf '%s\n' "$top" | grep -x quick-archive >/dev/null && fail "names: quick-archive is still a top-level command" || pass "names: quick-archive is not a command"
+for pair in "volume write" "volume resume" "volume verify" "volume read-slices" "volume compact-read" \
+            "volume init" "volume identify" "restore unit" "restore file" "restore volume" "restore raw-volume" "cartridge erase" "collection run" \
+            "catalog rebuild" "drive poll" "drive eject"; do
+  set -- $pair
+  if commands_of "$1" | grep -x "$2" >/dev/null; then pass "names: $1 $2 exists"; else fail "names: '$1 $2' is not a subcommand of $BIN"; fi
+done
 
 echo
 echo "check-tapectl-op: $N checks, $FAILED failed"

@@ -471,6 +471,10 @@ fn init_ends_with_the_next_steps() {
         .split("next steps:\n")
         .nth(1)
         .unwrap_or_else(|| panic!("no next steps: {text}"));
+    // Each names the archive just made: without it, it is about another one.
+    let home = format!("tapectl --home {} ", tmp.path().join("h").display());
+    assert_eq!(steps.matches(&home).count(), 7, "{steps}");
+    let steps = &steps.replace(&home, "tapectl ");
     let order = [
         "tapectl tenant add",
         "tapectl drive add",
@@ -642,4 +646,50 @@ fn a_home_that_lost_its_catalog_comes_back_by_the_ways_the_error_names() {
         "{}",
         stderr(&out)
     );
+}
+
+/// 2.6.0 (ADR-0012 item 372): the system config is read before the pointer,
+/// and where there is none the pointer is read as in 2.5.0. The location
+/// comes from `TAPECTL_SYSTEM_CONFIG`; this is the one test here that sets
+/// it (`.cargo/config.toml` switches the rung off for the others, pinned in
+/// `tests/system_config.rs`).
+#[test]
+fn the_system_config_is_read_before_the_pointer() {
+    if is_root() {
+        eprintln!("skipped: as root neither is read (see the root tests)");
+        return;
+    }
+    let host = Host::new();
+    // A system config for the same archive: the service home's own config
+    // with a `[paths]` that names that home as its state folder.
+    let system = host.pointer.with_file_name("etc-tapectl-config.toml");
+    let text = std::fs::read_to_string(host.svc.join("config.toml")).unwrap();
+    std::fs::write(
+        &system,
+        format!("[paths]\nstate = \"{}\"\n\n{text}", host.svc.display()),
+    )
+    .unwrap();
+    let status = |system_config: &Path| -> serde_json::Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_tapectl"))
+            .args(["status", "--json"])
+            .env("HOME", &host.op_home)
+            .env_remove("TAPECTL_HOME")
+            .env("TAPECTL_HOME_POINTER", &host.pointer)
+            .env("TAPECTL_SYSTEM_CONFIG", system_config)
+            .output()
+            .expect("spawn tapectl");
+        assert!(out.status.success(), "{}", stderr(&out));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let json = status(&system);
+    assert_eq!(json["home_source"], "system_config", "{json}");
+    assert_eq!(json["home"], host.svc.display().to_string());
+    assert_eq!(json["home_pointer"], serde_json::Value::Null);
+
+    let json = status(&system.with_file_name("no-such-config.toml"));
+    assert_eq!(json["home_source"], "pointer", "{json}");
+    assert_eq!(json["home"], host.svc.display().to_string());
+    assert_eq!(json["home_pointer"], host.pointer.display().to_string());
+    assert!(!host.own_home().exists(), "the operator got no ~/.tapectl");
 }

@@ -1398,7 +1398,7 @@ pub fn escrow_secret_warning_lines(public_key: &str, secret_key: &str) -> Vec<St
         // may take it first).
         "  Check the paper copy without putting it in a file: run (age 1.3 or later)".into(),
         String::new(),
-        "    age-keygen -y | sha256sum".into(),
+        format!("    {}", crate::crypto::heir_age::paper_check_command()),
         String::new(),
         "  type the secret from the paper, without the spaces, press Enter, then".into(),
         "  Ctrl-D. It must print this FINGERPRINT.".into(),
@@ -1714,7 +1714,9 @@ mod tests {
         );
         // KEY-1 (item 341): the check reads the secret typed on stdin; the
         // box never asks for it in a file.
-        assert!(text.contains("    age-keygen -y | sha256sum\n"), "{text}");
+        // The packaged program's path, on a host that has the package.
+        let check = crate::crypto::heir_age::paper_check_command();
+        assert!(text.contains(&format!("    {check}\n")), "{text}");
         assert!(text.contains("press Enter, then\n  Ctrl-D"), "{text}");
         assert!(!text.contains("escrow.key"), "{text}");
         assert!(!text.contains("line of a file"), "{text}");

@@ -163,8 +163,9 @@ pub fn refuse_stray_key_files(paths: &TapectlPaths, name: &str, aliases: &[&str]
             if p.exists() {
                 return Err(TapectlError::Other(format!(
                     "refused: {} already exists — tenant \"{name}\" has no row, so that file \
-                     is left over from an earlier home; move it out of keys/ first",
-                    p.display()
+                     is left over from an earlier home; move it out of {}/ first",
+                    p.display(),
+                    paths.keys_shown()
                 )));
             }
         }

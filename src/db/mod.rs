@@ -28,6 +28,11 @@ use crate::error::{Result, TapectlError};
 
 /// Open (or create) the database and run migrations.
 ///
+/// An existing catalog of an older schema is copied beside itself, and the
+/// copy checked, before the first migration
+/// ([`maintenance::copy_before_schema_change`]); without that copy no
+/// migration runs. A catalog that is current, or new, costs nothing more.
+///
 /// Issue #41: `tapectl.db` holds every filename, path, size, mtime, sha256,
 /// and tenant/unit name tapectl has recorded — precisely the plaintext
 /// content-metadata index the on-tape format works hard to keep out of
@@ -42,9 +47,15 @@ use crate::error::{Result, TapectlError};
 pub fn open(path: &Path) -> Result<Connection> {
     let mut conn = Connection::open(path)?;
     refuse_another_catalog(&conn, path)?;
-    refuse_a_newer_catalog(&conn, path)?;
+    let latest = refuse_a_newer_catalog(&conn, path)?;
     configure(&conn)?;
     let before = schema_version(&conn)?;
+    // 0 is a new catalog: there is nothing to copy.
+    if before > 0 && before < latest {
+        if let Some(line) = maintenance::copy_before_schema_change(&conn, path, before, latest)? {
+            crate::progress::say(&format!("NOTE: {line}"));
+        }
+    }
     migrate(&mut conn)?;
     for line in left_by_the_migration(&conn, before)? {
         crate::progress::say(&format!("NOTE: {line}"));
@@ -78,12 +89,13 @@ fn newer_than_this(schema_version: i64, latest: i64) -> String {
 /// Refuse a catalog a newer tapectl migrated (review 15 SC1-2), before
 /// anything writes to it: the migration runner would refuse it in its own
 /// words ("a migration number that is too high"). Read as a plain pragma, so
-/// an open still never needs the write lock (issue #377).
-fn refuse_a_newer_catalog(conn: &Connection, path: &Path) -> Result<()> {
+/// an open still never needs the write lock (issue #377). Returns this
+/// tapectl's newest schema version.
+fn refuse_a_newer_catalog(conn: &Connection, path: &Path) -> Result<i64> {
     let schema_version = schema_version(conn)?;
     let latest = latest_schema_version()?;
     if schema_version <= latest {
-        return Ok(());
+        return Ok(latest);
     }
     Err(TapectlError::Other(format!(
         "cannot open {}: {}. Run that tapectl, or `tapectl db import` the backup taken before \
@@ -1118,6 +1130,12 @@ mod tests {
                 .expect("after repair, ordinary open must migrate the now-clean database to head");
             assert!(schema_is_current(&conn).unwrap());
             assert_eq!(user_version(&conn), 3, "the pending migration ran");
+            // The copy the refused open made is from before the repair.
+            let copy = maintenance::before_schema_path(&db_path, 2);
+            assert_eq!(
+                version_and_units(&copy),
+                (2, vec!["orphan-unit".to_string()])
+            );
         });
     }
 
@@ -1591,6 +1609,291 @@ mod tests {
         migrate_to(&mut conn, Some(2)).unwrap();
     }
 
+    // --- T1.5 of 2.6.0: the catalog copied before a schema change ---
+
+    /// The names in `dir` that hold `needle`.
+    fn names_with(dir: &Path, needle: &str) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.contains(needle))
+            .collect();
+        names.sort();
+        names
+    }
+
+    const COPY: &str = "tapectl.db.before-schema-1";
+
+    /// The schema version and unit names of a catalog file, read only.
+    fn version_and_units(path: &Path) -> (i64, Vec<String>) {
+        with_read_only(path, |c| {
+            let units = c
+                .prepare("SELECT name FROM units ORDER BY id")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok((schema_version(c)?, units))
+        })
+        .unwrap()
+    }
+
+    /// Set `path`'s time of writing `secs` back.
+    fn backdate(path: &Path, secs: u64) {
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(then)
+            .unwrap();
+    }
+
+    /// An older catalog is copied and then migrated, and the copy holds the
+    /// old schema and every old row, those still only in the `-wal` included.
+    #[test]
+    fn an_older_catalog_is_copied_whole_before_it_is_migrated() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = tmp.path().join("tapectl.db");
+        let writer = v1_catalog(&db, V1_ROWS);
+        let (v1, before) = {
+            let t = tables(&writer);
+            let r = rows_of(&writer, &t);
+            (t, r)
+        };
+        // Control: a copy of the main file alone would lack the rows.
+        let plain = tmp.path().join("plain");
+        std::fs::copy(&db, &plain).unwrap();
+        let plain_has_rows = Connection::open(&plain)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM units", [], |r| r.get::<_, i64>(0))
+            .is_ok_and(|n| n == 2);
+        assert!(!plain_has_rows, "the rows are not only in the -wal");
+
+        let (conn, said) = crate::progress::heard::during(|| open(&db).unwrap());
+        assert_eq!(user_version(&conn), 2);
+        assert_eq!(names_with(tmp.path(), "before-schema"), [COPY]);
+        let copy = tmp.path().join(COPY);
+        with_read_only(&copy, |c| {
+            assert_eq!(user_version(c), 1);
+            assert_eq!(rows_of(c, &v1), before);
+            Ok(())
+        })
+        .unwrap();
+        let mode = std::fs::metadata(&copy).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(said.stderr.len(), 1, "{:?}", said.stderr);
+        for needle in ["from 1 to 2", copy.to_str().unwrap(), "checked"] {
+            assert!(said.stderr[0].contains(needle), "{:?}", said.stderr);
+        }
+
+        // Once: the catalog is current now.
+        std::fs::remove_file(&copy).unwrap();
+        let (_, said) = crate::progress::heard::during(|| open(&db).unwrap());
+        assert!(said.stderr.is_empty(), "{:?}", said.stderr);
+        assert!(names_with(tmp.path(), "before-schema").is_empty());
+
+        // The next schema change makes its own copy, from 2.
+        with_pending_test_migration(|| open(&db).unwrap());
+        assert_eq!(
+            names_with(tmp.path(), "before-schema"),
+            ["tapectl.db.before-schema-2"]
+        );
+    }
+
+    #[test]
+    fn a_new_and_a_current_catalog_are_not_copied() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = tmp.path().join("tapectl.db");
+        for _ in 0..2 {
+            let (_, said) = crate::progress::heard::during(|| open(&db).unwrap());
+            assert!(said.stderr.is_empty(), "{:?}", said.stderr);
+            assert!(names_with(tmp.path(), "before-schema").is_empty());
+        }
+    }
+
+    /// A good copy under an hour old is kept and its age said; one that is
+    /// older, from the future, damaged, or of another schema is taken again.
+    #[test]
+    fn a_copy_already_there_is_kept_only_while_it_is_fresh_and_good() {
+        // `there` makes what stands at the copy's name; the copy it stands
+        // in for holds the unit "earlier".
+        type There<'a> = &'a dyn Fn(&Path);
+        let run = |there: There| {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let db = tmp.path().join("tapectl.db");
+            let copy = tmp.path().join(COPY);
+            drop(v1_catalog(
+                &copy,
+                "INSERT INTO tenants (id, name, is_operator) VALUES (1, 'op', 1);
+                 INSERT INTO units (uuid, name, tenant_id) VALUES ('u', 'earlier', 1);",
+            ));
+            there(&copy);
+            drop(v1_catalog(&db, V1_ROWS));
+            let (conn, said) = crate::progress::heard::during(|| open(&db).unwrap());
+            assert_eq!(user_version(&conn), 2);
+            assert_eq!(said.stderr.len(), 1, "{:?}", said.stderr);
+            assert_eq!(names_with(tmp.path(), "before-schema"), [COPY]);
+            (version_and_units(&copy), said.stderr[0].clone())
+        };
+        let kept = (1, vec!["earlier".to_string()]);
+        let taken = (1, vec!["photos/2019".to_string(), "music".to_string()]);
+
+        let (copy, said) = run(&|p| backdate(p, 30 * 60 + 5));
+        assert_eq!(copy, kept);
+        assert!(said.contains("30 minutes ago is kept"), "{said}");
+
+        let bad: [(&str, There); 6] = [
+            ("older", &|p| backdate(p, 61 * 60)),
+            ("from the future", &|p| {
+                std::fs::File::options()
+                    .write(true)
+                    .open(p)
+                    .unwrap()
+                    .set_modified(
+                        std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+                    )
+                    .unwrap()
+            }),
+            ("damaged", &|p| std::fs::write(p, "not a catalog").unwrap()),
+            ("empty", &|p| std::fs::write(p, "").unwrap()),
+            ("another schema", &|p| {
+                let mut conn = Connection::open(p).unwrap();
+                migrate_to(&mut conn, Some(2)).unwrap();
+            }),
+            ("a symlink", &|p| {
+                let real = p.with_file_name("elsewhere");
+                std::fs::rename(p, &real).unwrap();
+                std::os::unix::fs::symlink(real, p).unwrap();
+            }),
+        ];
+        for (what, there) in bad {
+            let (copy, said) = run(there);
+            assert_eq!(copy, taken, "{what}");
+            assert!(said.contains("in place of an older"), "{what}: {said}");
+        }
+    }
+
+    /// A `-wal` someone left beside an old copy is not replayed into the new
+    /// one that takes its name.
+    #[test]
+    fn a_wal_left_beside_an_old_copy_goes_with_it() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = tmp.path().join("tapectl.db");
+        let copy = tmp.path().join(COPY);
+        std::fs::write(&copy, "old").unwrap();
+        backdate(&copy, 2 * 60 * 60);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            std::fs::write(sidecar_path(&copy, suffix), "left").unwrap();
+        }
+        drop(v1_catalog(&db, V1_ROWS));
+        drop(open(&db).unwrap());
+        assert_eq!(names_with(tmp.path(), "before-schema"), [COPY]);
+        assert_eq!(version_and_units(&copy).1.len(), 2);
+    }
+
+    /// `open` refuses with the typed error, and the catalog is as it was.
+    fn assert_not_copied(db: &Path, v1: &Connection) -> String {
+        let t = tables(v1);
+        let before = rows_of(v1, &t);
+        let err = open(db).expect_err("no migration without the copy");
+        assert!(
+            matches!(err, TapectlError::CatalogNotCopied { from: 1, to: 2, .. }),
+            "{err:?}"
+        );
+        assert_eq!(user_version(v1), 1);
+        assert_eq!(tables(v1), t);
+        assert_eq!(rows_of(v1, &t), before);
+        let dir = db.parent().unwrap();
+        assert!(names_with(dir, ".partial-").is_empty());
+        let text = err.to_string();
+        assert!(text.contains("was not changed"), "{text}");
+        text
+    }
+
+    #[test]
+    fn a_folder_that_takes_no_copy_refuses_and_leaves_the_catalog() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let db = home.join("tapectl.db");
+        // Held open, so its `-wal` and `-shm` are there and the catalog
+        // itself still opens in a folder that takes no new file.
+        let held = v1_catalog(&db, V1_ROWS);
+        let mode = |m| std::fs::set_permissions(&home, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o500);
+        // Root writes there all the same: nothing to show.
+        if std::fs::write(home.join("probe"), "").is_ok() {
+            mode(0o700);
+            return;
+        }
+        let text = assert_not_copied(&db, &held);
+        mode(0o700);
+        assert!(text.contains(home.to_str().unwrap()), "{text}");
+        assert!(names_with(&home, "before-schema").is_empty());
+
+        // The control: the same catalog in a folder that can be written.
+        assert_eq!(user_version(&open(&db).unwrap()), 2);
+    }
+
+    /// The last step failing (the name is a folder) leaves no partial copy.
+    #[test]
+    fn a_copy_that_cannot_take_its_name_leaves_nothing_behind() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = tmp.path().join("tapectl.db");
+        let held = v1_catalog(&db, V1_ROWS);
+        std::fs::create_dir(tmp.path().join(COPY)).unwrap();
+        let text = assert_not_copied(&db, &held);
+        assert!(text.contains(COPY), "{text}");
+    }
+
+    /// A copy that fails its check is no way back: nothing is migrated, and
+    /// an older copy that was good is still there.
+    #[test]
+    fn a_copy_that_fails_its_check_refuses_and_keeps_the_older_one() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = tmp.path().join("tapectl.db");
+        let copy = tmp.path().join(COPY);
+        drop(v1_catalog(&copy, V1_ROWS));
+        backdate(&copy, 2 * 60 * 60);
+        // Two indexes on each other's pages: every page reads, and the
+        // integrity check fails.
+        {
+            let conn = v1_catalog(&db, V1_ROWS);
+            conn.execute_batch(
+                "CREATE TABLE zz_a (x); CREATE INDEX zz_ai ON zz_a (x);
+                 INSERT INTO zz_a VALUES (1), (2), (3);
+                 CREATE TABLE zz_b (y); CREATE INDEX zz_bi ON zz_b (y);
+                 INSERT INTO zz_b VALUES ('p'), ('q');
+                 PRAGMA writable_schema = ON;
+                 CREATE TEMP TABLE roots AS
+                     SELECT name, rootpage FROM sqlite_master WHERE name IN ('zz_ai', 'zz_bi');
+                 UPDATE sqlite_master SET rootpage =
+                     (SELECT rootpage FROM roots WHERE roots.name <> sqlite_master.name)
+                  WHERE name IN ('zz_ai', 'zz_bi');",
+            )
+            .unwrap();
+        }
+        let held = Connection::open(&db).unwrap();
+        let text = assert_not_copied(&db, &held);
+        assert!(text.contains("integrity check"), "{text}");
+        assert!(text.contains("tapectl db import"), "{text}");
+        assert_eq!(version_and_units(&copy).1.len(), 2, "the older copy stands");
+    }
+
+    /// Another command brought the catalog forward between this one's look
+    /// at the version and its copy: the copy would be of the new schema, so
+    /// none is made or said, and what stands there is left alone.
+    #[test]
+    fn a_catalog_another_command_migrated_meanwhile_is_not_copied() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = tmp.path().join("tapectl.db");
+        let conn = open(&db).unwrap();
+        let said = maintenance::copy_before_schema_change(&conn, &db, 1, 2).unwrap();
+        assert_eq!(said, None);
+        assert!(names_with(tmp.path(), "before-schema").is_empty());
+    }
+
     /// Two commands can be the first to open a catalog after an upgrade: the
     /// second waits for the first and opens what it left.
     #[test]
@@ -1626,6 +1929,13 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(told, 1, "round {round}: the migration ran once");
+            // Whoever published last, the copy is whole and of schema 1.
+            assert_eq!(
+                names_with(tmp.path(), "before-schema"),
+                ["v1.db.before-schema-1"]
+            );
+            let copy = version_and_units(&tmp.path().join("v1.db.before-schema-1"));
+            assert_eq!((copy.0, copy.1.len()), (1, 2), "round {round}");
         }
     }
 
@@ -1676,7 +1986,14 @@ mod tests {
         ] {
             assert!(details.contains(needle), "{needle:?} not in: {details}");
         }
-        assert_eq!(said.stderr, [format!("NOTE: {details}")]);
+        // Since 2.6.0 the copy made before the migration is said first.
+        assert_eq!(said.stderr.len(), 2, "{:?}", said.stderr);
+        assert!(
+            said.stderr[0].contains("v1.db.before-schema-1"),
+            "{:?}",
+            said.stderr
+        );
+        assert_eq!(said.stderr[1], format!("NOTE: {details}"));
         drop(conn);
         let (_, said) = crate::progress::heard::during(|| open(&db).unwrap());
         assert!(said.stderr.is_empty(), "said once: {:?}", said.stderr);
@@ -1909,8 +2226,8 @@ mod tests {
     }
 
     /// `db import` puts a schema 1 backup in place at schema 1, so the build
-    /// that wrote it can still open it (`first-run.sh --upgrade`'s way back
-    /// is this import): the record is its event alone, in a table schema 1
+    /// that wrote it can still open it (an upgrade's way back is this
+    /// import): the record is its event alone, in a table schema 1
     /// has. The next open by this build migrates it and raises the marks
     /// from that event; and a second import, over a catalog that still has
     /// only the event, carries them on from it.

@@ -288,6 +288,170 @@ fn backup_check_failure(file: &Path) -> Option<String> {
     }
 }
 
+/// The whole catalog `src` is open on, written into `file` by SQLite's
+/// online backup, so rows still only in its `-wal` are in the copy. `file`'s
+/// connection is closed on return.
+fn copy_catalog_into(src: &Connection, file: &Path) -> Result<()> {
+    let mut dst = Connection::open(file)?;
+    copy_database_in_one_step(src, &mut dst)
+}
+
+/// The oldest a copy from before a schema change may be and still be kept
+/// ([`copy_before_schema_change`]): an hour, the bound the retired
+/// installer's upgrade had on its backup.
+const SCHEMA_COPY_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Where the catalog at `db_file` is copied before it leaves schema `from`:
+/// beside it, `tapectl.db.before-schema-<from>`.
+pub fn before_schema_path(db_file: &Path, from: i64) -> std::path::PathBuf {
+    with_sidecar(db_file, &format!(".before-schema-{from}"))
+}
+
+/// Copy the catalog at `db_file`, which `conn` is open on, before its schema
+/// goes from `from` to `to` (`docs/design/v2.6-install-plan.md` 7.1, T1.5;
+/// `docs/design/v2.6-guarantees.md` G2): the way back to the release before.
+/// [`crate::db::open`] calls it, and runs no migration when it fails.
+///
+/// The copy is [`before_schema_path`]. One already there is kept when it is
+/// no older than [`SCHEMA_COPY_MAX_AGE`] and passes the check (SQLite's
+/// integrity check, and schema version `from`); any other is taken again. A
+/// new copy is written under a name of its own, checked and synced, and only
+/// then renamed to the final name, so what stands there is always whole and
+/// an older copy is lost to nothing but a good one.
+///
+/// Returns the line that tells the operator, or `None` when another command
+/// brought the catalog forward in the meantime: that one made the copy.
+pub(crate) fn copy_before_schema_change(
+    conn: &Connection,
+    db_file: &Path,
+    from: i64,
+    to: i64,
+) -> Result<Option<String>> {
+    let file = before_schema_path(db_file, from);
+    let shown = file.display();
+    let changes = format!("the catalog's schema goes from {from} to {to}");
+
+    // `symlink_metadata`: only a file of this name's own is a copy to keep.
+    let there = file.symlink_metadata().ok();
+    let age = there
+        .as_ref()
+        .filter(|m| m.is_file())
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.elapsed().ok());
+    if let Some(age) = age.filter(|age| *age <= SCHEMA_COPY_MAX_AGE) {
+        if schema_copy_fault(&file, from).is_none() {
+            return Ok(Some(format!(
+                "{changes}: the copy made of it {} ago is kept, {shown} (checked); what was \
+                 recorded since then is not in it",
+                in_minutes(age)
+            )));
+        }
+    }
+
+    match write_schema_copy(conn, &file, from, to) {
+        Ok(true) => Ok(Some(format!(
+            "{changes}: it was copied first, to {shown} (checked){}",
+            if there.is_some() {
+                ", in place of an older or damaged copy"
+            } else {
+                ""
+            }
+        ))),
+        Ok(false) => Ok(None),
+        // A busy catalog is not a copy that failed (exit 75, `db::busy`).
+        Err(e) if crate::db::busy::is_busy_error(&e) => Err(e),
+        Err(e) => Err(TapectlError::CatalogNotCopied {
+            from,
+            to,
+            why: e.to_string(),
+        }),
+    }
+}
+
+/// `age` in whole minutes, for the operator.
+fn in_minutes(age: std::time::Duration) -> String {
+    match age.as_secs() / 60 {
+        0 => "less than a minute".to_string(),
+        1 => "1 minute".to_string(),
+        n => format!("{n} minutes"),
+    }
+}
+
+/// Why `file` is no copy of a catalog of schema `from`, or `None` when it is:
+/// SQLite's integrity check, then its schema version.
+fn schema_copy_fault(file: &Path, from: i64) -> Option<String> {
+    if let Some(why) = backup_check_failure(file) {
+        return Some(format!(
+            "the copy fails SQLite's integrity check ({why}), so the catalog itself is \
+             probably damaged: put an earlier backup back with `tapectl db import`"
+        ));
+    }
+    match crate::db::with_read_only(file, crate::db::schema_version) {
+        Ok(v) if v == from => None,
+        Ok(v) => Some(format!("the copy is of schema {v}, not {from}")),
+        Err(e) => Some(format!("the copy cannot be read: {e}")),
+    }
+}
+
+/// Write [`copy_before_schema_change`]'s copy to `file`. `false`, with
+/// nothing written there, when another command has brought the catalog to
+/// `to` already, so no migration is left to run.
+fn write_schema_copy(conn: &Connection, file: &Path, from: i64, to: i64) -> Result<bool> {
+    let dir = match file.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let mut prefix = file.file_name().unwrap_or_default().to_os_string();
+    prefix.push(".partial-");
+    // Created 0600, under a name no other command (or thread) has; removed
+    // when dropped, unless it is renamed. Its file is closed before SQLite
+    // opens it: a close later would drop SQLite's own locks on it.
+    let partial = tempfile::Builder::new()
+        .prefix(&prefix)
+        .tempfile_in(dir)
+        .map_err(|e| {
+            TapectlError::Other(format!(
+                "cannot create a file in the catalog's folder {}: {e}",
+                dir.display()
+            ))
+        })?
+        .into_temp_path();
+
+    let made = (|| {
+        copy_catalog_into(conn, &partial)?;
+        if let Some(why) = schema_copy_fault(&partial, from) {
+            // The copy is of whatever the catalog was when it was read: two
+            // commands can be the first to open it after an upgrade.
+            if crate::db::schema_version(conn)? >= to {
+                return Ok(false);
+            }
+            return Err(TapectlError::Other(why));
+        }
+        fs::File::open(&partial)?.sync_all()?;
+        // A `-wal` or `-journal` left beside an older copy (someone opened
+        // it) would be replayed into the new one.
+        for suffix in ["-wal", "-shm", "-journal"] {
+            match fs::remove_file(with_sidecar(file, suffix)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        Ok(true)
+    })();
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let _ = fs::remove_file(with_sidecar(&partial, suffix));
+    }
+    if !made? {
+        return Ok(false);
+    }
+    partial
+        .persist(file)
+        .map_err(|e| e.error)
+        .at("move the copy to", file)?;
+    sync_parent_dir(file)?;
+    Ok(true)
+}
+
 /// DB backup using SQLite backup API.
 ///
 /// `dry_run` (issue #247) is checked before EITHER `Connection::open` call
@@ -332,10 +496,7 @@ pub fn db_backup(
     // the same command again is not refused as "exists" by what the failure
     // left. The connection is closed with the closure, before the file is
     // measured, so the size is the finished file's.
-    let copied = rusqlite::Connection::open(&file)
-        .map_err(TapectlError::from)
-        .and_then(|mut dst_conn| copy_database_in_one_step(&src_conn, &mut dst_conn));
-    if let Err(e) = copied {
+    if let Err(e) = copy_catalog_into(&src_conn, &file) {
         if created {
             let _ = fs::remove_file(&file);
         }
@@ -670,6 +831,8 @@ fn db_import_stepping(
             "import source not found: {import_path}"
         )));
     }
+    // A split layout's state folder: "is its filesystem mounted?", typed.
+    paths.require_state_folder()?;
     if !paths.home.is_dir() {
         return Err(TapectlError::Other(format!(
             "db import refuses: there is no tapectl home at {}. It puts a catalog back into a \
@@ -692,7 +855,12 @@ fn db_import_stepping(
         let sealed_to = |key: &str| crate::policy::tenancy::a_tape_may_be_sealed_to(&written, key);
         Ok((
             faults_of(conn, checked.index_damaged)?,
-            crate::crypto::keys::key_file_findings(conn, &paths.keys_dir, &sealed_to)?,
+            crate::crypto::keys::key_file_findings(
+                conn,
+                &paths.keys_dir,
+                &paths.keys_shown(),
+                &sealed_to,
+            )?,
         ))
     })?;
     let live_exists = live.symlink_metadata().is_ok();
@@ -916,14 +1084,17 @@ pub fn db_import_fault_lines(faults: &[String]) -> Vec<String> {
 
 /// The closing lines for the keys whose files did not come back with the
 /// catalog, as `tapectl audit` says them from now on.
-pub fn db_import_key_lines(keys: &[crate::crypto::keys::KeyFileFinding]) -> Vec<String> {
+pub fn db_import_key_lines(
+    paths: &TapectlPaths,
+    keys: &[crate::crypto::keys::KeyFileFinding],
+) -> Vec<String> {
     if keys.is_empty() {
         return Vec::new();
     }
-    let mut lines = vec![
-        "its keys and the files under keys/ do not agree; `tapectl audit` says so until they do:"
-            .to_string(),
-    ];
+    let mut lines = vec![format!(
+        "its keys and the files under {}/ do not agree; `tapectl audit` says so until they do:",
+        paths.keys_shown()
+    )];
     for k in keys {
         lines.push(format!("  {}: {}", k.message, k.action));
     }
@@ -4839,7 +5010,7 @@ mod tests {
         };
         let said: Vec<_> = keys.iter().map(|k| (k.alias.as_str(), k.wrong)).collect();
         assert_eq!(said, [("op-backup", false), ("op-primary", true)]);
-        let lines = db_import_key_lines(&keys);
+        let lines = db_import_key_lines(&paths, &keys);
         assert!(lines[0].contains("`tapectl audit`"), "{lines:?}");
         assert!(lines[1].contains("is not on this host"), "{lines:?}");
         assert!(
@@ -4859,7 +5030,7 @@ mod tests {
         else {
             panic!("an import");
         };
-        assert!(db_import_key_lines(&keys).is_empty(), "{keys:?}");
+        assert!(db_import_key_lines(&paths, &keys).is_empty(), "{keys:?}");
     }
 
     /// `photos` v1 and v2 on the sealed volume V1, one slice each at two tape

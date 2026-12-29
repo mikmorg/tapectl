@@ -1,0 +1,117 @@
+#!/bin/sh
+# postrm: what is left when the package's files are gone.
+#
+# docs/design/v2.6-install-plan.md 4.2. A purge removes what the setup can
+# write again and nothing else. The config, the state folder (the only private
+# keys), the logs, the backups, the staging folder and the accounts stay, and
+# the lines that remove them by hand are printed.
+#
+# TAPECTL_PKG_ROOT goes in front of every path, for a test or a staged install.
+set -eu
+
+ROOT=${TAPECTL_PKG_ROOT:-}
+ETC=$ROOT/etc/tapectl
+PENDING=$ETC/upgrade-pending
+DEFAULTS=$ROOT/etc/default/tapectl
+
+reload() {
+	[ -d "$ROOT/run/systemd/system" ] || return 0
+	systemctl daemon-reload || echo "tapectl: systemctl daemon-reload failed" >&2
+}
+
+# plain VALUE DEFAULT: VALUE when it is an absolute path that can stand in a
+# printed command as it is, else DEFAULT. Nothing here is ever removed.
+plain() {
+	case $1 in
+	/ | *[!A-Za-z0-9/._@+-]*) echo "$2" ;;
+	/*) echo "$1" ;;
+	*) echo "$2" ;;
+	esac
+}
+
+# config_value TABLE KEY: a quoted string of config.toml, read as text.
+config_value() {
+	[ -f "$ETC/config.toml" ] || return 0
+	sed -n "/^[[:space:]]*\[$1\]/,/^[[:space:]]*\[[^]]*\]/s/^[[:space:]]*$2[[:space:]]*=[[:space:]]*[\"']\([^\"']*\)[\"'].*/\1/p" \
+		"$ETC/config.toml" | head -n 1
+}
+
+# `preinst upgrade` wrote the mark and the unpack then failed. An older upgrade
+# that was never finished gets its own mark back.
+withdraw_pending() {
+	[ -f "$PENDING" ] || return 0
+	to=''
+	read -r _ to _ <"$PENDING" || :
+	if [ -n "$to" ] && [ "$to" = "${1:-}" ]; then
+		if [ -f "$PENDING.previous" ]; then
+			mv -f "$PENDING.previous" "$PENDING"
+		else
+			rm -f "$PENDING"
+		fi
+	fi
+	rm -f "$PENDING.previous"
+}
+
+purge() {
+	# Read before the files that name them go.
+	backups=''
+	if [ -f "$DEFAULTS" ]; then
+		backups=$(sed -n "s/^[[:space:]]*TAPECTL_BACKUP_DIR=[\"']\{0,1\}\([^\"']*\).*/\1/p" "$DEFAULTS" | tail -n 1)
+	fi
+	backups=$(plain "$backups" /var/backups/tapectl)
+	state=$(plain "$(config_value paths state)" /var/lib/tapectl)
+	# A config that places the state and not the logs keeps them in the state.
+	logs=/var/log/tapectl
+	[ -z "$(config_value paths state)" ] || logs=$state/logs
+	logs=$(plain "$(config_value paths logs)" "$logs")
+	home=''
+	[ "$state" = /var/lib/tapectl ] || home=/var/lib/tapectl
+	staging=$(plain "$(config_value staging directory)" "$state/staging")
+
+	rm -f "$DEFAULTS" "$ROOT/etc/sudoers.d/tapectl-ops"
+	for s in audit backup drive-poll; do
+		d=$ROOT/etc/systemd/system/tapectl-$s.service.d
+		rm -f "$d/10-paths.conf"
+		# A person's own drop-in keeps the folder.
+		if [ -d "$d" ]; then rmdir "$d" 2>/dev/null || :; fi
+	done
+	rm -rf "$ROOT/var/cache/tapectl" "$ROOT/run/tapectl"
+	reload
+
+	cat <<LINES
+tapectl: the package is gone. These are left, because they are the archive:
+  $state   the catalog and THE ONLY PRIVATE KEYS
+  $ETC   the config
+  $logs   the session logs
+  $backups   the catalog backups
+  $staging   the staging folder (encrypted slices)
+  the user tapectl, the groups tapectl and tapectl-ops
+WARNING: without the keys in $state no tape can be read, except with the
+escrow secret on paper. Remove them only when the archive is given up:
+  sudo rm -rf $staging
+  sudo rm -rf $logs
+  sudo rm -rf $backups
+  sudo rm -rf $ETC
+  sudo rm -rf $state${home:+ $home}
+  sudo userdel tapectl
+  sudo groupdel tapectl-ops
+Your own drop-ins (/etc/systemd/system/tapectl-*.d) and the ACLs on the source
+folders are left too: docs/install.md, "Uninstall".
+LINES
+}
+
+case ${1:-} in
+remove) reload ;;
+purge) purge ;;
+abort-upgrade)
+	# The same version again wrote no mark: one that is there is an earlier
+	# upgrade's, still unfinished, and it holds the timers.
+	[ "${2:-}" = "${3:-}" ] || withdraw_pending "${3:-}"
+	;;
+upgrade | failed-upgrade | disappear | abort-install) ;;
+*)
+	echo "tapectl: postrm called with an argument it does not know: ${1:-none}" >&2
+	exit 1
+	;;
+esac
+exit 0

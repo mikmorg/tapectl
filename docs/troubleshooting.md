@@ -9,8 +9,8 @@ entry gives the message as the code prints it, what it means, and the fix.
 
 A few conventions:
 
-- Commands are written `tapectl …`. On a host installed with
-  `scripts/first-run.sh`, tapectl runs as a service user, so the same command is
+- Commands are written `tapectl …`. On a host installed from the package and set up
+  with `tapectl setup --system`, tapectl runs as a service user, so the same command is
   `tapectl-op …` (or `sudo -u tapectl -H tapectl …`). See
   [install.md](install.md#7-the-timers-and-the-operator-wrapper).
 - Messages are quoted from the source, with placeholders shown as `<label>`,
@@ -42,7 +42,7 @@ A few conventions:
 - [Restoring](#restoring)
 - [Audit findings](#audit-findings)
 - [What staging holds: `status` and `stage list`](#what-staging-holds-status-and-stage-list)
-- [first-run.sh stopped](#first-runsh-stopped)
+- [The setup stopped](#the-setup-stopped)
 - [Related pages](#related-pages)
 
 ---
@@ -178,7 +178,8 @@ Older builds exited 2 for every one of these failures.
 
 70 is sysexits' `EX_SOFTWARE`. Older builds exited 2 for an error too, so a
 script could not tell "fix the policy" from "fix the run".
-`contrib/systemd/tapectl-scheduled-audit.sh` logs 70 as "no verdict" and pings
+The scheduled audit's wrapper, `tapectl-scheduled-audit.sh` (`/usr/lib/tapectl/` on an
+installed host), logs 70 as "no verdict" and pings
 `/fail`; it never reports it as violations.
 
 ### `volume verify`: 0, 2 or 3
@@ -390,8 +391,9 @@ check that it names the directory holding tapectl.db.
 
 tapectl found no catalog in the home it resolved. The message names that home
 and the rule that chose it: `--home`, `TAPECTL_HOME`, the directory of
-`--config`, this account's `~/.tapectl`, the home pointer `/etc/tapectl/home`, or
-the default `~/.tapectl` ([configuration.md](configuration.md#where-the-configuration-lives)).
+`--config`, this account's `~/.tapectl`, the system config `/etc/tapectl/config.toml`
+(its `[paths]` table says where the catalog is), the home pointer `/etc/tapectl/home` of a
+host an older release installed, or the default `~/.tapectl` ([configuration.md](configuration.md#where-the-configuration-lives)).
 Its last sentence says what to do:
 
 - **`… but the home holds keys (keys/) and a config.toml, so it is an archive's home
@@ -420,8 +422,13 @@ Its last sentence says what to do:
   **`This host has a home pointer (…), so its archive is meant to exist
   already`**: tapectl offers no `init`, because one would make a second archive
   beside the real one. Check the variable or the pointer, or run the command as
-  the service user (`tapectl-op <command>`): on a first-run install the archive
+  the service user (`tapectl-op <command>`): on a host with a service user the archive
   belongs to it.
+
+- **`If this archive exists already, check [paths] in FILE and that the state folder's
+  filesystem is mounted`**: the config places the catalog in a folder that holds none. On a
+  host with a service user the usual cause is a volume not mounted after a reboot. Mount it
+  and run the command again.
 
 An account that cannot see into the home at all is told so instead
 (`cannot reach the catalog … permission denied. The home belongs to another
@@ -430,14 +437,14 @@ account …`). `tapectl status` shows the home in use and its rule even then.
 ### `refusing to run as root`
 
 ```text
-error: refusing to run as root: the home pointer /etc/tapectl/home names this host's tapectl home
-(/srv/archive_meta/tapectl/home), which belongs to the service user, and as root tapectl would open
+error: refusing to run as root: the system config /etc/tapectl/config.toml places this host's archive
+(/var/lib/tapectl), which belongs to the service user, and as root tapectl would open
 /root/.tapectl instead. Run it as the service user: tapectl-op <command>, e.g. `tapectl-op status`. To act on a
 home as root on purpose, name it with --home <dir> or TAPECTL_HOME.
 ```
 
-From 1.9.0, on a host with a home pointer, root is refused unless `--home` or
-`TAPECTL_HOME` names the home: as root the pointer is never read, so the command
+On a host with a system config (or, from an older release, a home pointer), root is refused
+unless `--home` or `TAPECTL_HOME` names the home: as root neither is read, so the command
 would otherwise open an archive nobody chose. Use `tapectl-op`. `host check`,
 `--help`, `--version` and `completions` still run.
 
@@ -806,11 +813,11 @@ command still meets the kernel's "busy". The file `/run/tapectl/tape.lock`
 belongs to the test harnesses (`scripts/mhvtl-verify-gate.sh`,
 `scripts/lifecycle-suite.sh`, `scripts/lto-profile.sh` and the wrappers
 `scripts/lto6-measure.sh` and `scripts/lto6-fill.sh`, and the acceptance
-scripts) and to `first-run.sh` step 13 (the step-12 rehearsal
-takes it through `lifecycle-suite.sh`); a plain `tapectl` command neither
-takes nor checks it. Its directory, `/run/tapectl`, is the operator's alone
-(mode 0700), so no other account can take the lock first; `first-run.sh` step 6
-installs `/etc/tmpfiles.d/tapectl.conf`, which makes it at every boot. A script
+scripts); `tapectl rehearse` takes it through `lifecycle-suite.sh`. A plain
+`tapectl` command neither takes nor checks it. Its directory, `/run/tapectl`, is
+one account's alone (mode 0700), so no other account can take the lock first: on
+an installed host it is the service user's, and the package's
+`/usr/lib/tmpfiles.d/tapectl.conf` makes it at every boot. A script
 refuses, naming the remedy, when the directory is missing, a symbolic link, not
 the operator's, or writable by group or others. Before 2.1.1 the lock was
 `/tmp/tapectl-tape.lock`; nothing takes that file now. The
@@ -922,8 +929,8 @@ tapectl 2.0.0's catalog is one baseline schema that carries tapectl's own SQLite
 is written to it. There is no upgrade and no migration. Either use tapectl 1.9.2 on that
 home (for reading its Layout 2 tapes), or start a new home with `tapectl setup` or
 `tapectl init`, with new keys and new units: the way is [install.md](install.md) §10.
-Every command that opens a catalog refuses, so move the old home aside first; `first-run.sh`
-runs `init` only when the home has no catalog.
+Every command that opens a catalog refuses, so move the old home aside first;
+`tapectl setup --system` runs `init` only when the state folder has no catalog.
 
 ### `it is a catalog of schema version N, newer than this tapectl's`
 
@@ -1157,7 +1164,7 @@ also names the directory and says whether it exists and is writable:
 staging: '<directory>' exists and is writable
 ```
 
-Fix the ownership (the service user must own it on a first-run install), or
+Fix the ownership (on a host with a service user, that user must own it), or
 point `[staging] directory` somewhere else. Staging must not live on a small
 root partition.
 
@@ -2076,10 +2083,11 @@ tapectl config set post_warning_bytes 99008M
 tapectl config check
 ```
 
-`99008M` is home2's HP LTO-6 figure; use your own drive's. On a host installed
-by `scripts/first-run.sh`, put the figure in the host profile's
-`POST_WARNING_BYTES` instead, and step 8 writes it onto the drive
-([install.md](install.md)).
+`99008M` is home2's HP LTO-6 figure; use your own drive's. On a host with a
+service user the command is `tapectl-op config set post_warning_bytes 99008M`. A
+host that is still to be set up gives the figure to `tapectl setup --system` as
+`--post-warning-bytes`, or in its answers file, and step 4 writes it onto the
+drive ([install.md](install.md) §3).
 
 ### A span would continue onto another LTO generation
 
@@ -2174,12 +2182,11 @@ again.
 - `has no write sessions at all` / `its write sessions are all resolved`: use
   `volume write`.
 
-Under `scripts/first-run.sh`, re-run step 13 with the same label
-(`--from 13 --label <label>`, and the `--location` it had, as the command the
-stopped step printed carries them): it finds the interrupted session, offers the
-resume, which keeps the write's full readback and move, and then runs the
-audit, shelf and Heir Kit steps the first run never reached (`docs/install.md`,
-§5).
+On a host with a service user the resume is `tapectl-op volume resume <label>`,
+on the same cartridge. It keeps what the write asked for, its full readback and
+its shelf. When it has sealed the tape, do what follows every session by hand:
+the catalog backup and a new Heir Kit ([install.md](install.md) §7, "After a
+session").
 
 After a power cut the same holds: resume first, never re-initialise the
 cartridge. A cut after the seal leaves the seal on the medium (it is written
@@ -2326,7 +2333,7 @@ did not run: <why>)`, and `report verify-status` shows `write check: no LBP
 | `<why>` begins | Means | Fix |
 |---|---|---|
 | `no SCSI generic node is bound to <device>` | the kernel's `sg` module is not loaded | `sudo modprobe sg` (and add it to `/etc/modules`) |
-| `sg_modes could not be run` or `sg_wr_mode could not be run` | sg3-utils is not installed | `sudo apt install sg3-utils` (`scripts/first-run.sh` step 2 checks for both tools) |
+| `sg_modes could not be run` or `sg_wr_mode could not be run` | sg3-utils is not installed | `sudo apt install sg3-utils` (the package depends on it) |
 | `READ POSITION (short form, service action 00h) on <sg>: sg_raw could not be run` | sg3-utils is not installed (`sg_raw` is in it); asked only after the drive refused a block | `sudo apt install sg3-utils`, then `tapectl volume resume <label>` |
 | `sg_wr_mode could not open <sg> for writing` | the user tapectl runs as cannot write the drive's sg node | add it to the node's group (usually `tape`, as for the `nst` node) and log in again |
 | `the drive has no Control Data Protection page` or `the drive refused Reed-Solomon LBP (method 01h)` | the drive has no LBP, or not the Reed-Solomon kind tapectl arms (LTO-5 and later do; mhvtl's TD7 and later speak only CRC32C) | none: the write is as strong as one by 1.7.1 |
@@ -3062,8 +3069,8 @@ restored files are yours. tapectl prints no note about it.
 The contents are exact, and the files come back by the numeric ids the stream
 recorded; `restore` prints the unit's id map (each id with the name the writing host
 gave it, or none) and never acts on it. Only ownership differs. If the original owners
-matter, run the restore as root. The service user of a first-run install is
-not root. On a host with a home pointer, a command run as root is refused unless
+matter, run the restore as root. The service user of an installed host is
+not root. On a host with a system config or a home pointer, a command run as root is refused unless
 `--home` or `TAPECTL_HOME` names the home
 ([refusing to run as root](#refusing-to-run-as-root)).
 
@@ -4089,151 +4096,118 @@ operator guide lists every `--json` field that changed, under
 
 ---
 
-## first-run.sh stopped
+## The setup stopped
 
-[`scripts/first-run.sh`](install.md) stops at the first thing it cannot
-settle, usually with a `✗` line saying why. Only some of those lines name
-where to re-enter (`--from N`); most do not. The step that stopped is the last
-`== Step N — … ==` header above the stop.
+[`tapectl setup --system`](install.md#3-tapectl-setup---system) stops at the
+first thing it cannot settle, and says why. Nothing is remembered between runs
+except what the finished steps left on the host, so the way on is always the
+same: fix what the step named, and **run the same command again**. A step that
+is done is skipped with a line that says so. There is no step number to
+re-enter at.
 
-To re-enter, run the script again with **every option you first gave it**
-(`--profile`, `--device`, `--home`, `--no-service-user`, `--user`,
-`--tapectl`, …), plus `--from N`. Options are not remembered from one run to
-the next, except the profile: a run without `--profile` on a host that recorded
-one refuses and names it ([install.md §2](install.md#2-the-one-command)). Without `--profile` or
-`--device`, the drive is lost. Step 6 is the
-only step that asks for it, so a run that starts after step 6 stops at step 8,
-12 or 13 (whichever it reaches first) with `no device chosen — pass --device,
-or run with --from 6`. Without `--home` or `--no-service-user`, the run works
-on a different home. The first lines of every run print the `home:` and
-`service user:` it will use; check them before you answer anything. See
-[install.md §5](install.md#5-resuming).
+Give the second run the options of the first. The answers file is the one
+thing the host remembers: a run without `--answers` on a host that recorded
+one is refused and names the file
+([install.md §4](install.md#4-the-answers-file)). `--dry-run` shows what each
+step would do, its root lines included, and changes nothing.
 
-**Stops you can still meet.**
+The log of every run is `/var/log/tapectl/setup.log`.
 
-- **Step 2, age older than 1.3.** tapectl 2.2.0's keys are post-quantum, and only
-  age and age-keygen 1.3.0 or newer read them. Step 2 names each one it found with
-  its version and offers the pinned v1.3.2 into `/usr/local/bin`; declined, it stops
-  (`tapectl 2.2.0 needs age and age-keygen 1.3.0 or newer …`). After the install it
-  checks again: an older copy earlier on PATH is named, to remove or put after
-  `/usr/local/bin`.
-- **Step 7, `init refuses …`.** The dry run refused the escrow public key or the
-  operator's key file to adopt; the reason is above it. tapectl 2.2.0 adopts only
-  post-quantum keys: an escrow from a kit made before 2.2.0 is X25519 and cannot be
-  adopted ([above](#is-an-x25519-recipient)). Nothing was created.
-- **Step 9 or 13, `key escrow-kit exited …` after it refused the age.** The kit copies only
-  the pinned age v1.3.2, found on the PATH tapectl runs with (as the service user,
-  sudo's `secure_path`), where step 2 accepted any age 1.3 or newer on your own
-  PATH. Install v1.3.2 where that PATH reaches first (`/usr/local/bin`), from the
-  tarball the refusal names, checked against its sha256, and re-run the command the
-  step printed (`--from 9 --to 9`; after step 13's write, `--from 13` with that
-  run's label and place, which writes nothing more on the sealed tape); or make the kit by hand with `key escrow-kit KIT --age-dir DIR` (DIR: the unpacked tarball's `age` directory) or
-  `--without-age`.
-- **`--upgrade`, `there is no upgrade from 2.0 or 2.1 to 2.2.0 or later`.** The
-  installed tapectl is 2.0.x or 2.1.x, whose home holds X25519 keys (item 337).
-  Nothing was changed. The way is a fresh start, `first-run.sh` without
-  `--upgrade` ([install.md §10](install.md#10-upgrading-in-place)).
+**Stops you can meet.**
 
-- **Before step 1 (exit 2), at step 14, or `install-systemd.sh` run alone:
-  `the tapectl home '<path>' ...`, `the backup directory '<path>' ...`, `the
-  service user's home ...`, `the service user ...`, `the tapectl binary path ...`,
-  `TAPE_NICE / --tape-nice ...` or `TAPE_IONICE / --tape-ionice ...`.** A value
-  the installer cannot carry into the systemd units and the wrapper. One
-  definition (`scripts/lib/install-values.sh`) is asked by `install-systemd.sh`
-  before it renders anything and by `first-run.sh` before its step 1, so a run
-  stops before any home, key, kit or tape is made with the value, and `--upgrade`
-  stops before its step 1. The reasons:
-  - `must be an absolute path`: the tapectl home or the backup directory is
-    relative (the units run from `/`, and systemd ignores a relative
-    `ReadWritePaths=`, so the nightly backup would fail every night);
-  - `is inside the tapectl home`: the backup directory is in the home it backs up;
-  - `contains whitespace` (systemd would split it in `Environment=` and
-    `ReadWritePaths=`); `contains a quote or %` (systemd strips quotes and
-    expands `%` as a specifier); `contains | & or \` (the rendering substitutes
-    with `sed`); and, for the service user and the binary, `may not contain a
-    backslash, $, a backtick, | or &`;
-  - the priority knobs: `TAPE_NICE` an integer from -20 to 19 or empty;
-    `TAPE_IONICE` `-c 1` or `-c 2` with `-n 0`-`7`, or `-c 3` with no `-n`.
+- **The package will not install: an older install is in the way.** The
+  package refuses beside `/usr/local/bin/tapectl`, `/usr/local/bin/tapectl-op`,
+  `/usr/local/lib/tapectl/`, a `/etc/systemd/system/tapectl-*` unit or
+  `/etc/tmpfiles.d/tapectl.conf`: the old files would shadow its own. A host
+  that the shell installer of 2.5.0 or earlier set up is moved by hand, once
+  ([install.md §10](install.md#a-host-the-old-script-installed)). Nothing was installed.
+- **The package will not upgrade.** It refuses while a tapectl job runs or a write is
+  interrupted, and a version older than the one installed. Each refusal says what to do:
+  let the job end; `tapectl-op volume resume <label>` or `volume abort <label>` for an
+  open write; run it again when the catalog was only busy. If it could not say whether a
+  write is open, or if you go back a version on purpose, it names the file to `touch` in
+  `/etc/tapectl` ([install.md §10](install.md#10-upgrading-in-place)).
+- **Before the first step: the setup refuses to run as root.** Run it as an
+  operator who has `sudo`. It borrows root for one command at a time, and shows
+  each.
+- **Before the first step: a value is refused.** The values go into systemd
+  units, `/etc/default/tapectl` and sudo command lines, so they are checked
+  before anything is made. The refusal names the value and the reason:
+  - a folder that is not an absolute path (the units run from `/`, and systemd
+    ignores a relative `ReadWritePaths=`, so the nightly backup would fail
+    every night);
+  - a folder that holds whitespace, a quote, `%`, `|`, `&`, a backslash or anything
+    else a shell reads, or a `.` or `..` part;
+  - a backup folder inside the state folder it backs up;
+  - `--tape-nice` that is not an integer from -20 to 19, or a `--tape-ionice`
+    that is not `-c CLASS` with `-n LEVEL`;
+  - a secret key given where a public one belongs. It is not shown; treat it as seen.
 
-  The `✗` line (or, before step 1, the line on stderr) names the value and the
-  reason. Fix it in the profile or the flag (`TAPECTL_HOME_DIR`/`--tapectl-home`,
-  `BACKUP_DIR`/`--backup-dir`, `--user`, `--tapectl`, `TAPE_NICE`, `TAPE_IONICE`)
-  and re-run the same command (after a step-14 refusal: every option of your first
-  run plus `--from 14`). A home or backup directory that already exists
-  under a refused name has to be moved to a clean path first. See
-  [install.md §7](install.md#7-the-timers-and-the-operator-wrapper).
-- **Step 5, `<user> exists, but its home directory <dir> does not: <path> is
-  missing. Is its filesystem mounted?`** The service account exists and its home
-  is not there, most likely because the filesystem that holds it is not mounted
-  (an encrypted volume not yet unlocked after a reboot). Nothing was created:
-  making the home here would put an empty one on the filesystem below, and the
-  steps after it would build a second tapectl home in it. Mount the filesystem
-  and re-run with `--from 5`. If the account's home really belongs on this
-  filesystem, create it yourself first (`sudo mkdir -p <dir> && sudo chown
-  <user> <dir>`), then re-run.
-- **Step 5, `the tapectl home <dir> cannot be made: <path> does not exist. Is its
-  filesystem mounted?`** The profile's `TAPECTL_HOME_DIR` is missing and so is a
-  directory above it. Step 5 makes the home itself only, never a missing parent,
-  for the same reason (as step 7 does for staging, ADR-0012 item 199). Mount the
-  filesystem and re-run with `--from 5`; or, if the home belongs on this
-  filesystem, create its parent (`sudo mkdir -p <parent>`) and re-run.
-- **Step 13, `staging failed (see <file>)`.** Step 13 stages every unit still
-  to stage with one `stage create`, `[staging] jobs` at a time. The file it
-  names holds that command's output; the error at its end names the unit that
-  failed, the units staged before it stopped (they stay staged) and any not
-  started. When the staging directory may be too small for a unit
+  Fix the flag, or the key in the answers file, and run again. A folder that
+  already exists under a refused name has to be moved to a clean path first.
+- **Before the first step: an answers file is refused.** A key the setup does
+  not know is refused by name, and so are `mint-escrow`, `no-escrow` and
+  `rehearse-serial`: consent is given on the command line only.
+- **Step 1: `/etc/tapectl/home` names an archive.** An older install's pointer names a
+  folder that holds one. The setup does not take it over: that host is moved by hand first
+  ([install.md §10](install.md#a-host-the-old-script-installed)).
+- **Step 1 under `--yes`: the sudo question.** `--yes` does not decide who may run tapectl
+  as the service user without a password: pass `--operator-sudo` or `--no-operator-sudo`.
+- **Step 2: the tar is below the writer's floor,** or was built without ACL
+  support. The step names `/usr/share/tapectl/build-gnu-tar.sh`, which
+  builds GNU tar 1.35 into `/usr/local`; give the setup `--tar
+  /usr/local/bin/tar` ([install.md](install.md#the-writers-tar)).
+- **Step 3: "Is its filesystem mounted?"** A folder's parent is missing, or a folder
+  this host already uses is gone. The
+  step makes the last component of a new folder only, never a missing parent, and never
+  makes again a folder that the config names:
+  making the whole path would put the archive, or its staging, on the
+  filesystem below (ADR-0012 item 199). Most often an encrypted volume is not
+  yet unlocked after a reboot. Mount it and run again; or, if the folder
+  belongs on this filesystem, make its parent yourself (`sudo mkdir -p
+  <parent>`) and run again.
+- **Step 3: a folder exists with another owner or mode.** It is refused and
+  never changed in silence. Look at what it holds, then correct its owner and
+  mode yourself, with the `chown` and `chmod` lines it prints, or name another folder.
+- **Step 3: the state folder is another one.** The setup never moves an archive. It is
+  refused when the config, or an older archive found there, says the archive is elsewhere;
+  the refusal has the lines for a move by hand.
+- **Step 5: `init` refuses the key to adopt.** tapectl 2.2.0 and later adopt
+  only post-quantum keys: an escrow from a kit made before 2.2.0 is X25519 and
+  cannot be adopted ([above](#is-an-x25519-recipient)). Nothing was created.
+- **Step 5: there is no key file to adopt.** `--adopt-keys-from DIR` was given and the
+  folder has no `<operator>.key`. Nothing was made: a new key would not open the tapes the
+  old one does. Step 8 says the same of a tenant's `<tenant>.key`
+  ([runbook F](keys-and-recovery.md#f-keeping-existing-keys-on-a-fresh-home)).
+- **Step 5 under `--yes`: no escrow decision.** With none of
+  `--escrow-public-key`, `--mint-escrow` and `--no-escrow` the step refuses before
+  anything is made: `--yes` never decides about the escrow identity.
+- **Step 5: the escrow secret was not confirmed.** A run that ended between
+  the secret and the word `written` left a mark, and the next run asks again
+  before it goes on; `tapectl-op status` names it until then. If the secret was never
+  written down, answer with anything else: after five tries the setup stops and prints the
+  command that sets this archive aside, deleting nothing, so that you can start again
+  ([install.md §3](install.md#3-tapectl-setup---system), step 5).
+- **Step 12: the rehearsal refuses the cartridge.** The serial typed is not
+  the chip's, or the production catalog has used the cartridge. Load the test
+  cartridge, one this archive has never used. `mtx` and `python3`, which the
+  rehearsal needs, are packages the `.deb` only recommends: `sudo apt install
+  mtx python3`.
+- **After the setup: staging asks about space and nobody can answer.** When
+  the staging folder may be too small for a unit
   ([Staging space](#staging-space-asked-about)), `stage create` asks on your
-  terminal before it goes ahead; run without a terminal on stdin, the
-  question cannot be asked and the stage is refused, with the figures above
-  the stop. To accept them, stage that unit yourself, then re-enter with the
-  options of your first run. The `tapectl-op` wrapper is installed only at
-  step 14, so on a first run it does not exist yet; run tapectl as the service
-  user directly:
+  terminal before it goes ahead; run without a terminal on stdin, the question
+  cannot be asked and the stage is refused, with the figures above the stop.
+  To accept them, stage that unit yourself, then run the write again, which
+  skips a unit that is already staged:
   ```bash
-  sudo -u tapectl -H tapectl --yes stage create <unit>
-  scripts/first-run.sh --profile contrib/hosts/<host>.profile --from 13   # if the first run used a profile
-  scripts/first-run.sh --device "$TAPE" --from 13                          # if it named the drive instead
+  tapectl-op --yes stage create <unit>
   ```
-  Run one of the two `first-run.sh` lines, adding any other option the first
-  run had. If first-run was given `--home <dir>`, pass the same
-  `--home <dir>` to tapectl and to the script. Under `--no-service-user`, drop
-  the `sudo -u tapectl -H` and pass `--no-service-user` to the script again.
-  With `--user <name>`, put that name after `-u`.
-  Step 13 skips a unit that is already staged. If the unit is proven too big
-  for the staging directory, no flag helps: free space there, or point
-  `[staging] directory` at a larger filesystem.
-
-**Stops that have been fixed.** If you hit one of these, update to the current
-checkout and re-run from that step:
-
-- **Step 4, the test suite seemed to wait for input.** It happened when the
-  suite was run from a terminal: tests that exercise a consent prompt reached a
-  real one. Fixed. A test build never treats stdin as a terminal, and step 4
-  runs the suite with stdin from `/dev/null`.
-- **Step 6, `✗  does not exist` with no name shown.** The sg-node prompt
-  stored an arrow key's escape sequence as the answer. Fixed. Prompts now use
-  line editing and strip control bytes, and a node that does not exist is
-  shown with its real spelling and asked for again
-  (`<node> does not exist — press Enter for /dev/sgN, or type the node`).
-- **Step 7, `could not generate a fresh config; the original is untouched`.**
-  When step 7 offers to replace a config.toml tapectl cannot load, it builds
-  the new one with a throwaway `init` run as the service user. `init` now
-  refuses to run without `--operator` under a system account
-  ([above](#init---operator-is-required-when-run-as-a-system-account)), and
-  the throwaway run did not pass one. Fixed: it passes
-  `--operator config-template`.
-- **Step 12, `required binary missing: mtx`.** The rehearsal runs
-  `scripts/lifecycle-suite.sh`, which checks for `mtx` even on a real drive.
-  Debian installs `mtx` in `/usr/sbin`, which is not on a normal user's
-  `PATH`. Fixed: step 12 adds `/usr/sbin:/sbin`.
-- **A check that failed although the thing it checked was fine.** Checks of
-  the form `cmd | grep -q X` fail under `pipefail` when `grep` exits early:
-  `cmd` dies of SIGPIPE, and the pipeline reports failure. That is how a
-  correct tool version was reported as the wrong one. Fixed. Such checks now read
-  their whole input.
+  If the unit is proven too big for the staging folder, no flag helps: free
+  space there, or point `[staging] directory` at a larger filesystem.
 
 For anything else, the step that stopped says why, and
-[install.md](install.md) describes what each step does and how to re-enter.
+[install.md](install.md) describes what each step does.
 
 ---
 
@@ -4247,6 +4221,6 @@ For anything else, the step that stopped says why, and
   the catalog
 - [Operator guide](operator-guide.md): day-to-day operation and the quiet-host
   rule
-- [Install](install.md): the first-run runbook
+- [Install](install.md): the package and `tapectl setup --system`
 - [Walkthrough](walkthrough.md): a complete first archive, with real output
 - [Command reference](cli/README.md)

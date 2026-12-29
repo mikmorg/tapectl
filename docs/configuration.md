@@ -9,11 +9,11 @@ original design document. Where the two disagree, this page describes what the
 code does.
 
 > [!NOTE]
-> If tapectl was installed with `scripts/first-run.sh`, it runs as a service user,
-> and every `tapectl …` command on this page is written `tapectl-op …` there (or
-> `sudo -u tapectl -H tapectl …`). That install keeps its configuration at
-> `/var/lib/tapectl/.tapectl/config.toml`, in the service user's home. See
-> [Install](install.md).
+> On a host installed from the package and set up with `tapectl setup --system`, tapectl
+> runs as a service user, and every `tapectl …` command on this page is written
+> `tapectl-op …` there. That install keeps its configuration at
+> `/etc/tapectl/config.toml`, and the file's [`[paths]`](#paths) table says where the
+> catalog, the keys and the logs are. See [Install](install.md).
 
 ## Contents
 
@@ -21,7 +21,7 @@ code does.
 - [Rules for the whole file](#rules-for-the-whole-file)
 - [Editing from the command line: `config get`, `set`, `add`, `remove`](#editing-from-the-command-line-config-get-set-add-remove)
 - [`config.toml` reference](#configtoml-reference)
-  - [`[tar]`](#tar) · [`[staging]`](#staging) · [`[defaults]`](#defaults) ·
+  - [`[paths]`](#paths) · [`[tar]`](#tar) · [`[staging]`](#staging) · [`[defaults]`](#defaults) ·
     [`[[backends.lto]]`](#backendslto) · [`[[archive_sets]]`](#archive_sets) ·
     [`[[collections]]`](#collections) · [`[discovery]`](#discovery) ·
     [`[compaction]`](#compaction) · [`[logging]`](#logging) ·
@@ -31,29 +31,81 @@ code does.
 - [Example: collections, archive sets and a host check](#example-collections-archive-sets-and-a-host-check)
 - [The per-unit dotfile: `.tapectl-unit.toml`](#the-per-unit-dotfile-tapectl-unittoml)
 - [Policy resolution](#policy-resolution)
+- [Host values outside `config.toml`: `/etc/default/tapectl`](#host-values-outside-configtoml-etcdefaulttapectl)
 - [Environment variables](#environment-variables)
 - [Validating a configuration](#validating-a-configuration)
 - [Related pages](#related-pages)
 
 ## Where the configuration lives
 
-Everything tapectl keeps lives in one directory, the **home**: the database
-(`tapectl.db`), the keys, stage reports (`stage-reports/`), logs, and
-`config.toml`. The config file is always `<home>/config.toml`. tapectl picks the home
-in this order. The first rule that applies wins:
+tapectl keeps five things: `config.toml`, the catalog (`tapectl.db`), the keys (`keys/`),
+its working folders (`stage-reports/`, `locks/`, `tmp/`) and the session logs. There are
+two layouts, and the config file itself says which one an archive has.
+
+**One folder, the home.** A `config.toml` with no `[paths]` table has everything beside
+it. This is what `tapectl init` and `tapectl setup` make, in `~/.tapectl` by default, and
+it is every archive made before 2.6.0. Nothing about it changes in 2.6.0.
+
+**Standard places.** A `config.toml` with a [`[paths]`](#paths) table says where the rest
+is. `tapectl setup --system` makes this layout on a host with a service user
+([Install](install.md)).
+
+| | One folder (a single-user home) | Standard places (a host with a service user) |
+|---|---|---|
+| `config.toml` | `~/.tapectl/config.toml` | `/etc/tapectl/config.toml` |
+| the catalog, `keys/`, `stage-reports/`, `locks/`, `tmp/` | `~/.tapectl/` | `/var/lib/tapectl/`, or what `[paths] state` names |
+| the session logs | `~/.tapectl/logs/` | `/var/log/tapectl/`, or what `[paths] logs` names |
+| staging | `[staging] directory`, by default `~/.tapectl/staging/` | `[staging] directory`, where the setup was told |
+
+On this page **the home** is the folder that holds the catalog and the keys: the one
+folder of the first layout, the state folder of the second. Where an example on this page
+prints `~/.tapectl/config.toml`, a host with a service user prints
+`/etc/tapectl/config.toml`.
+
+### Which archive a command works on
+
+tapectl picks the config file, and with it the archive, in this order. The first rule
+that applies wins:
 
 | Order | Source | Notes |
 |---|---|---|
-| 1 | `--home <dir>` | Explicit, on any command. An empty value is refused. |
+| 1 | `--home <dir>` | Explicit, on any command. The config file is `<dir>/config.toml`. An empty value is refused. |
 | 2 | `TAPECTL_HOME=<dir>` | Same as `--home`. An empty value counts as unset. A value that is not valid UTF-8 is refused, so tapectl never silently falls back to `~/.tapectl`. |
-| 3 | `--config <file>` on its own | The home becomes the config file's **parent directory**, and tapectl prints a warning saying so. Use `--home` when you mean a different archive. Give `--config` together with `--home` only to pick a different file inside that home. |
+| 3 | `--config <file>` on its own | The config file is `<file>`. When it has no `[paths]` table the home becomes its **parent directory**, and tapectl prints a notice saying so; a file with a `[paths]` table prints none. Use `--home` when you mean a different archive. Give `--config` together with `--home` only to pick a different file for that home; when that file's `[paths] state` is another folder, two archives are named and the command is refused. `tapectl-op` and the scheduled jobs always pass `--config /etc/tapectl/config.toml`, so they never depend on the rules below. |
 | 4 | `$HOME/.tapectl`, when it exists | The account's own home. If `HOME` is unset or empty, tapectl refuses and tells you to use `--home` or `TAPECTL_HOME`. It never guesses `/root/.tapectl`. This matters for cron, systemd and container runs. |
-| 5 | the home pointer `/etc/tapectl/home` | Only for an account with no `~/.tapectl` of its own: the file holds one absolute path, the home of a service-user install ([install.md](install.md)). `TAPECTL_HOME_POINTER` names another file. As root the pointer is never read, and on a host that has one, root is refused unless `--home` or `TAPECTL_HOME` names the home (1.9.0): run `tapectl-op <command>` instead. `host check`, `--help`, `--version` and `completions` are not refused. |
-| 6 | `$HOME/.tapectl` | The default, where `tapectl init` makes a new archive. |
+| 5 | the system config `/etc/tapectl/config.toml`, when it exists (2.6.0) | Only for an account with no `~/.tapectl` of its own. It is how a member of the [`[ops]`](#ops) group runs a plain `tapectl status` on a host with a service user. As root it is never used: on a host that has one, root is refused unless `--home` or `TAPECTL_HOME` names the home, the state folder itself. Run `tapectl-op <command>` instead. `host check`, `--help`, `--version` and `completions` are not refused. |
+| 6 | the home pointer `/etc/tapectl/home` | As rule 5, for a host that a release before 2.6.0 installed: the file holds one absolute path, the home of that install. 2.6.0 reads it and never writes it, and step 1 of `tapectl setup --system` removes it after a yes, once it names no archive. `TAPECTL_HOME_POINTER` names another file. |
+| 7 | `$HOME/.tapectl` | The default, where `tapectl init` makes a new archive. |
+
+**After the config file is chosen, by any of these rules, its `[paths]` table is read**
+and places the state and the logs. So `--home`, `TAPECTL_HOME` and `--config` mean what
+they always meant for a file without the table, which is every file made before 2.6.0.
+
+### What it refuses, and what to do
+
+Each of these is a refusal that names the file or the folder. tapectl never falls through
+to another archive instead.
+
+| It says | Why | What to do |
+|---|---|---|
+| `the config file … is not valid TOML …, so tapectl cannot tell where this archive is`, or `[paths] is not a table of state and logs` | Without its `[paths]` table tapectl cannot tell where the archive is, and looking beside the file would be a guess. Every command stops, except `config check` and `setup`. A key at fault elsewhere in the file stops every command too, as before. | `tapectl-op config check` names every problem at once. Fix the key it names, by hand. |
+| `the config file … cannot be read` | The system config is open to the service user and to members of `tapectl-ops`. | Run `tapectl-op <command>`, or log in again when you were added to the group just now. An archive of your own is named with `--home <dir>`. |
+| `this host's system config … is not there` | A command named it with `--config`, as `tapectl-op` does, and it does not exist. | On a new host, `tapectl setup --system` writes it. On a host that was set up, the file is lost: put it back from a copy. |
+| `the state folder … does not exist …: is its filesystem mounted?` | tapectl never makes the state folder. A missing one is most often a disk that is not mounted, and a new folder there would put a second, empty archive on the disk below. | Mount the filesystem, or correct `[paths] state`. On a new host, `tapectl setup --system` makes the folder. |
+| `tapectl is not initialized at …: there is no catalog` | An archive is known by `<state>/tapectl.db`. | On a host with a service user, `tapectl setup --system`; in a single-user home, `tapectl init` or `tapectl setup`. If the folder holds `keys/` and no catalog, the catalog is lost, not new: see [Keys and recovery](keys-and-recovery.md#recovery-runbooks). |
+| `two archives answer for this account` | The account that owns the state folder (the service user) also has a `~/.tapectl`. It is checked only where the `~/.tapectl` would win, so `tapectl-op` never meets it, and not when the two are the same folder: a config whose `[paths] state` names that `~/.tapectl` is one archive ([install.md](install.md) §10, "A host the old script installed"). | Name the one you mean, as the message shows, and move the stray `~/.tapectl` out of that account's home once you have looked at what it holds. |
+| `this command names two archives` | `--home` (or `TAPECTL_HOME`) names one folder and the `[paths] state` of the file `--config` names is another. | Give one of the two. |
+| refusing to run as root | Root never acts on the service user's archive: files it made there would lock the service user out. | `tapectl-op <command>`. |
+| a `[paths]` value is not an absolute path, or `[paths]` has a key other than `state` and `logs` | The file does not load. | Give whole paths, starting with `/`. |
+| the home pointer cannot be read, is empty, holds more than one line, or names a path that is relative, missing, not a directory or out of reach | A pointer that is there must be right. | Fix or remove `/etc/tapectl/home`, or name the home with `--home` or `TAPECTL_HOME`. |
+| `HOME` is not set | There is no `~/.tapectl` to default to. | `--home <dir>` or `TAPECTL_HOME=<dir>`. |
 
 `tapectl status` and `tapectl config check` print the home in use and the rule that
-chose it (`home: /srv/tapectl (named by TAPECTL_HOME)`). A command that finds no catalog
-there says the same in its error:
+chose it (`home: /srv/tapectl (named by TAPECTL_HOME)`). On a host with a service user
+a member of `tapectl-ops` sees `home: /var/lib/tapectl (named by the system config
+/etc/tapectl/config.toml)`, and `tapectl-op`, which names the file itself, says `(placed by
+[paths] in /etc/tapectl/config.toml)`. `config check` also reports each folder and its
+mode. A command that finds no catalog there says the same in its error:
 
 ```text
 error: tapectl is not initialized at /srv/tapectl: there is no catalog /srv/tapectl/tapectl.db there. The home was chosen because TAPECTL_HOME named it. TAPECTL_HOME is set, so the archive is meant to be there already: check that it names the directory holding tapectl.db.
@@ -65,6 +117,11 @@ default. It also appends two commented-out examples: a `[[backends.lto]]` block 
 `[[backends.lto]]`, `[[archive_sets]]` and `[[collections]]` tables to the file as it
 stands. Every other command needs an initialised home. The two exceptions are
 `completions` and `host check`, which run without one. See [`init`](cli/init.md).
+
+On a host with a service user you do not run `init` yourself: `tapectl setup --system`
+writes `/etc/tapectl/config.toml` with its `[paths]` table, and runs `init` as the service
+user at its step 5, which makes the catalog and the keys in the state folder
+([Install](install.md#3-tapectl-setup---system)).
 
 ## Rules for the whole file
 
@@ -90,6 +147,7 @@ unknown field `slize_size`, expected one of `slice_size`, `compression`, `compre
   - unknown key: defaults.slize_size
   - ~/.tapectl/config.toml: defaults.compression: invalid compression "zip": accepted values are none, gzip, xz, zstd
 home: ~/.tapectl (this account's ~/.tapectl)
+layout: one folder (mode 0700)
 tar: tar (GNU tar) 1.35 at '/usr/bin/tar' (meets the writer's floor, GNU tar 1.35 with ACL support)
 staging: '~/.tapectl/staging' exists and is writable
 [defaults].slize_size is not a recognised setting — the config will not load while it is present; check the spelling, or remove it.
@@ -217,7 +275,7 @@ loads it. If it would not load, the edit is refused with one line naming the key
 what is wrong with it, and the file is left exactly as it was. That covers an unknown or renamed key, a bad
 value and a required key removed. The file is replaced in one step, through a
 temporary file next to it, so no command ever reads it half-written. It keeps its
-permissions, and a symlinked `config.toml` is written through to its target.
+permissions and its group, and a symlinked `config.toml` is written through to its target.
 
 A file that already fails to load can be repaired one key at a time: on such a file
 an edit that adds no new problem goes through and lists the problems that are left.
@@ -234,6 +292,39 @@ Every table is optional. A missing table, or a missing key inside one, takes the
 default shown. "Read
 by" names the commands whose behaviour the key changes.
 
+### `[paths]`
+
+Where the catalog, the keys and the logs are, when they are not beside this file (2.6.0).
+A file without the table has everything beside it, as every file made before 2.6.0 does.
+`init` writes no such table; `tapectl setup --system` writes it at its step 3
+([Install](install.md)).
+
+```toml
+[paths]
+state = "/var/lib/tapectl"     # tapectl.db, keys/, stage-reports/, locks/, tmp/
+logs  = "/var/log/tapectl"     # the session logs
+```
+
+| Key | Type | Default | What it does | Read by |
+|---|---|---|---|---|
+| `state` | string (absolute path) | the folder this `config.toml` is in | The state folder: the catalog `tapectl.db`, `keys/`, `stage-reports/`, `locks/` and the work folder `tmp/`. They always stay together. The locks are found from the catalog's own path, and `tmp/` holds plaintext file names for the length of a write, so it stays on the catalog's device and never goes to `/var/cache`. | every command |
+| `logs` | string (absolute path) | `<state>/logs` | The session logs, one file per long operation. (The setup's own log is always `/var/log/tapectl/setup.log`.) | every command that writes a session log, and [`status`](cli/status.md) |
+
+- Both keys are optional, and each must be an absolute path. A relative one is refused
+  when the file loads.
+- tapectl never creates the state folder. One that is missing is reported as a
+  filesystem that may not be mounted
+  ([above](#what-it-refuses-and-what-to-do)).
+- Changing a key moves nothing. To move an archive, stop every tapectl job, move the
+  folder, then change the key ([Install, "Moving to a new host"](install.md#9-moving-to-a-new-host)).
+- The file has no key for itself: where `config.toml` is, is decided by the rules of
+  [Which archive a command works on](#which-archive-a-command-works-on).
+- With `state` and no `logs` the session logs are inside the state folder, which is closed
+  to everyone else: an [`[ops]`](#ops) group cannot read them, and `config check` says so.
+- With `[paths]` the state folder is 0700 always, the logs folder is the one place an
+  [`[ops]`](#ops) group reads, and `config.toml` keeps the group and mode it has when a
+  command (`config set`, `drive add`, `collection add`) writes it.
+
 ### `[tar]`
 
 | Key | Type | Default | What it does | Read by |
@@ -248,12 +339,14 @@ to the floor: any tar reads a tape. An old `[dar]` table is refused as any unkno
 
 | Key | Type | Default | What it does | Read by |
 |---|---|---|---|---|
-| `directory` | string (path) | `<home>/staging` as written by `init` | Where `stage create` puts the encrypted slices waiting for tape, and where write sessions keep their working files. It must be writable and, ideally, big enough for a full cartridge. `config check` warns when it is not. | [`stage create`](cli/stage.md#tapectl-stage-create), [`volume write`](cli/volume.md#tapectl-volume-write), [`volume read-slices`](cli/volume.md#tapectl-volume-read-slices), [`volume compact-read`](cli/volume.md#tapectl-volume-compact-read), [`stage list/clean`](cli/stage.md), [`collection run`](cli/collection.md#tapectl-collection-run) |
-| `jobs` | integer, 1 to 16 | `1` | How many units are staged at once when several are staged together: `stage create` with several unit names, `collection run`, and first-run's staging step. `--jobs` on `stage create` and `collection run` overrides it for one run. The largest units start first, each prints a line as it starts and ends, and after a failure no further unit is started (the ones running finish). Each stage in flight keeps up to 128 MiB of its source in the page cache, so fewer run when the host's available memory cannot hold that many, and it says so. | [`stage create`](cli/stage.md#tapectl-stage-create), [`collection run`](cli/collection.md#tapectl-collection-run) |
+| `directory` | string (path) | `<home>/staging`, as written by `init` | Where `stage create` puts the encrypted slices waiting for tape, and where write sessions keep their working files. It must be writable and, ideally, big enough for a full cartridge. `config check` warns when it is not. | [`stage create`](cli/stage.md#tapectl-stage-create), [`volume write`](cli/volume.md#tapectl-volume-write), [`volume read-slices`](cli/volume.md#tapectl-volume-read-slices), [`volume compact-read`](cli/volume.md#tapectl-volume-compact-read), [`stage list/clean`](cli/stage.md), [`collection run`](cli/collection.md#tapectl-collection-run) |
+| `jobs` | integer, 1 to 16 | `1` | How many units are staged at once when several are staged together: `stage create` with several unit names and `collection run`. `--jobs` on `stage create` and `collection run` overrides it for one run. The largest units start first, each prints a line as it starts and ends, and after a failure no further unit is started (the ones running finish). Each stage in flight keeps up to 128 MiB of its source in the page cache, so fewer run when the host's available memory cannot hold that many, and it says so. | [`stage create`](cli/stage.md#tapectl-stage-create), [`collection run`](cli/collection.md#tapectl-collection-run) |
 
-`init` always writes the real path. If you delete the key while using a
-non-default home, the fallback is `$HOME/.tapectl/staging`, not `<home>/staging`,
-so keep the key.
+`init` always writes the real path, and `tapectl setup --system` writes the folder you
+gave it; the one it offers is `<state>/staging`, with a line on how much room a unit
+needs. If the key is missing, staging is `<home>/staging`, inside the home (the state
+folder, with a `[paths]` table). Before 2.6.0 the fallback was `$HOME/.tapectl/staging`
+whatever the home, which made a `~/.tapectl` in the account; it no longer is.
 
 `stage create` (and `collection run`, which calls it) checks this
 directory before it runs tar. A directory it cannot create or write to is refused by
@@ -397,7 +490,8 @@ Which commands read which keys:
   a drive that declares it may plan a tape past the fill ceiling, up to the cartridge's nominal
   capacity (ADR-0012 item 113). Without it the plan stops at the fill ceiling, and `config check`
   says so in a `note:` line. `Config::load` (every other command) does not refuse on it.
-  `scripts/first-run.sh` writes it from the host profile's `POST_WARNING_BYTES`.
+  `tapectl setup --system` writes it at its step 4, from `--post-warning-bytes` or the answers
+  file, and never replaces a value the drive already has.
 
 ### `[[archive_sets]]`
 
@@ -599,8 +693,8 @@ the table, every key takes its default. See
 ### `[ops]`
 
 Watching sessions from another account (issue #393). On a production host the
-catalog, the keys and the session logs belong to the service user, in a 0700
-home, so the operator's own account cannot see whether a write is running or
+catalog, the keys and the session logs belong to the service user, so the
+operator's own account cannot see whether a write is running or
 how the last one ended without sudo. `[ops] group` names a group whose members
 may read the session logs, and nothing else:
 
@@ -611,24 +705,45 @@ group = "tapectl-ops"
 
 | Key | Type | Default | What it does |
 |---|---|---|---|
-| `group` | group name | *(no table: the home stays private)* | Every command run as the service user keeps the home at 0710 and `logs/` at 2750 (setgid), both owned by this group, and writes each session log 0640. Every other entry of the home — `config.toml`, the catalog, the keys, `stage-reports/`, `locks/`, `tmp/`, a `staging/` inside it, whatever else is there — has its group and other bits removed on every command, so a member can open none of them even by name. |
+| `group` | group name | *(no table: the logs stay private)* | Members of this group may read the session logs. What that takes depends on the layout, below. |
+
+**With a [`[paths]`](#paths) table** (a host `tapectl setup --system` set up), the logs
+have their own folder. Every command run as the service user keeps that folder at 2750
+(setgid) with this group, and writes each session log 0640. The state folder stays 0700,
+with no door for the group at all, and `/etc/tapectl` is 2750 with the group, its
+`config.toml` 0640: a member reads the config to find the logs. The setup writes the
+table at its step 3 and adds your login to the group at its step 1.
+
+**In a single-folder home** the logs are inside the home, so every command run as the
+service user keeps the home at 0710 and `logs/` at 2750 (setgid), both owned by this
+group, and writes each session log 0640. Every other entry of the home — `config.toml`,
+the catalog, the keys, `stage-reports/`, `locks/`, `tmp/`, a `staging/` inside it,
+whatever else is there — has its group and other bits removed on every command, so a
+member can open none of them even by name.
 
 The service user must be a member of the group itself: giving a directory a
-group (`chgrp`) is limited to one's own groups, and until it can, the home and
-`logs/` stay 0700 rather than open to whatever group they already have. A
-member then runs
-`tapectl status` (the pointer `/etc/tapectl/home` names the home; `--home` and
-`TAPECTL_HOME` still override it): see
+group (`chgrp`) is limited to one's own groups, and until it can, the logs folder (and
+a single-folder home) stay 0700 rather than open to whatever group they already have. A
+member then runs a plain
+`tapectl status`. It finds the archive through the system config
+`/etc/tapectl/config.toml` (or, on an install from before 2.6.0, the pointer
+`/etc/tapectl/home`); `--home` and
+`TAPECTL_HOME` still override both: see
 [`status`](cli/status.md) and the operator guide's "Watching from another
 account". Logs written before the table was added stay 0600, and `status` names
 them unreadable. Removing the table takes the access back on the next command.
-`scripts/first-run.sh` sets all of this up in step 7 when the host profile sets
-`OPS_GROUP`. `config check` reports the group and anything not yet as it should
+`config check` reports the group and anything not yet as it should
 be:
 
 ```text
 ops: group "tapectl-ops" may read the session logs (`tapectl --home /srv/archive_meta/tapectl/home status`), and nothing else in the home
 warning: ops: this user is not a member of "tapectl-ops", so it cannot give the home and logs/ that group — usermod -aG tapectl-ops <service user>, then log in again
+```
+
+On a host with a `[paths]` table the line names both folders:
+
+```text
+ops: group "tapectl-ops" may read the session logs in /var/log/tapectl (`tapectl status`), and nothing in the state folder /var/lib/tapectl
 ```
 
 ### Keys that are accepted but do less than their name says
@@ -1108,19 +1223,74 @@ A unit is bound to an archive set when it is registered: with `unit init
 --archive-set`, a collection's `archive_set`, or the dotfile's `archive_set` when
 the unit is adopted.
 
+## Host values outside `config.toml`: `/etc/default/tapectl`
+
+A host with a service user has a few values that are not the archive's but the host's:
+where the daily backup goes and how many copies are kept, the priority the tape commands
+run at, and what the setup was told. They are in
+`/etc/default/tapectl`, root's, mode 0644. `tapectl setup --system` writes the file; the
+three scheduled jobs read it (`EnvironmentFile=-/etc/default/tapectl` in each unit), and
+so do `tapectl-op` and `tapectl rehearse`. tapectl itself does not read it, and a single-user home has no such
+file.
+
+```
+TAPECTL_BACKUP_DIR=/var/backups/tapectl
+TAPECTL_BACKUP_KEEP=14
+TAPECTL_TAPE_NICE=-10
+TAPECTL_TAPE_IONICE=-c2 -n0
+TAPECTL_OPERATOR_SUDO=yes
+TAPECTL_REHEARSE_WORK=/var/cache/tapectl/rehearsal
+TAPECTL_SETUP_ANSWERS=/home/alice/myhost.toml
+```
+
+| Variable | Default | What it does | Set with |
+|---|---|---|---|
+| `TAPECTL_BACKUP_DIR` | `/var/backups/tapectl` | Where the daily `tapectl-backup.service` writes its dated catalog copies. It belongs on another disk than the state folder's: the setup refuses one inside the state folder, and warns and asks once about one on the state folder's filesystem or disk. | `tapectl setup --system --backup-dir DIR` |
+| `TAPECTL_BACKUP_KEEP` | `14` | How many dated copies the backup job keeps. | `--backup-keep N` |
+| `TAPECTL_TAPE_NICE` | `-10` | The CPU priority (`nice`, -20 to 19) `tapectl-op` gives a tape command. Empty: never raised. The drive poll gets the same value through its drop-in, below. | `--tape-nice N` |
+| `TAPECTL_TAPE_IONICE` | `-c2 -n0` | The I/O priority of the same commands: `-c 1` or `-c 2` with `-n 0` to `-n 7`, or `-c 3`. | `--tape-ionice ARGS` |
+| `TAPECTL_OPERATOR_SUDO` | `yes` or `no`, as you answered | The answer to the setup's question whether operators may run tapectl as the service user without a password. On `yes` the setup installed `/etc/sudoers.d/tapectl-ops`. | `--operator-sudo`, `--no-operator-sudo` |
+| `TAPECTL_REHEARSE_WORK` | `/var/cache/tapectl/rehearsal` | Where `tapectl rehearse` makes its throwaway homes, when `--work DIR` names no other folder. | `--rehearse-work DIR` |
+| `TAPECTL_SETUP_ANSWERS` | *(not set)* | The answers file this host was set up with, as an absolute path. While it is set, a `tapectl setup --system` without `--answers` is refused and names the file (`--answers none` runs without it). A run given another file says which one the host was set up with, and records the new one. | `--answers FILE` |
+
+This file is the one place for these values. A drop-in for a unit cannot change one:
+systemd lets an `EnvironmentFile=` win over a drop-in's `Environment=` for the same
+name. Change a value by running `tapectl setup --system` again with its flag, not by
+editing the file: the setup writes the file again, and names each value it would change
+before it writes. `tapectl-op` checks a tape priority before it uses it: with one it cannot
+use, the command runs at normal priority and one line on stderr says what is wrong.
+
+Two more things reach the scheduled jobs from outside `config.toml`:
+
+- **One generated drop-in per service**,
+  `/etc/systemd/system/tapectl-<name>.service.d/10-paths.conf`, written by the setup. It
+  holds `ReadWritePaths=` and `RequiresMountsFor=` for the state, logs, staging and backup
+  folders of this host, so a job can write them inside its sandbox and never runs against
+  a volume that is not mounted. Run the setup again after you move one of those folders.
+  The drive poll's also holds this host's tape priority, as `Nice=` and `IOScheduling…=`
+  lines: systemd sets a unit's priority itself, before the program starts, and takes no
+  such setting from an `EnvironmentFile`. So the two priority values are in both files, and
+  the setup writes them together.
+- **Your own drop-ins** beside it (a healthcheck URL, another timer time). The package,
+  an upgrade and the setup leave them alone:
+  [Install, "The timers and the operator wrapper"](install.md#7-the-timers-and-the-operator-wrapper).
+
+The units themselves are the package's and are never edited.
+
 ## Environment variables
 
 | Variable | Read by | Effect |
 |---|---|---|
 | `TAPECTL_HOME` | every command | Selects the home, like `--home`. `--home` wins if both are given. An empty value counts as unset. A value that is not valid UTF-8 is refused. |
 | `HOME` | every command | The default home is `$HOME/.tapectl`. If `HOME` is unset or empty and no `--home`/`TAPECTL_HOME` is given, tapectl refuses to run. |
-| `TAPECTL_HOME_POINTER` | every command | Names the home pointer file in place of `/etc/tapectl/home` ([where the configuration lives](#where-the-configuration-lives)). |
+| `TAPECTL_SYSTEM_CONFIG` | every command | Names the system config file in place of `/etc/tapectl/config.toml` ([which archive a command works on](#which-archive-a-command-works-on)). A path that does not exist switches that rule off. It is there for tests; a host has no use for it. |
+| `TAPECTL_HOME_POINTER` | every command | Names the home pointer file in place of `/etc/tapectl/home` ([which archive a command works on](#which-archive-a-command-works-on)). |
 | `USER` | `init` | The default operator name when `--operator` is not given. Falls back to `operator`. Under a system account (a uid below `UID_MIN` from `/etc/login.defs`, or below 1000 if the file does not set it; this includes root and a `tapectl` service user), `init` refuses without `--operator` rather than name the operator after the account. |
 | `NO_COLOR` | every command | When it is set to a non-empty value, tapectl never colours its log lines on stderr. They are plain anyway whenever stderr is not a terminal. |
 | `PATH` | `stage create`, `init`, `config check`, … | Used to find a bare `[tar] binary` such as `tar`. `init` and `config check` print where it was found. |
 | `TAPECTL_PIPELINE_TRACE` | every command that writes a tape (`volume write`, `volume resume`, `collection run`) | When it is `1`, the write records a trace of its feed beside the session log, `<session>.pipeline.tsv`: one row every 250 ms with the queue, the threads' waits and CPU, the host's load and the staging disks' activity ([operator guide](operator-guide.md)). It changes nothing the write does. |
 | `TAPECTL_PROGRESS_INTERVAL` | every long operation | Whole seconds (at least 1) between the plain `progress:` lines printed when stderr is not a terminal, in place of 30 ([operator guide](operator-guide.md)). Any other value is ignored. |
-| `TAPECTL_SETUP_UNIT_DIR` | `setup` | Where `setup` writes its systemd user units, in place of `${XDG_CONFIG_HOME:-~/.config}/systemd/user`. |
+| `TAPECTL_SETUP_UNIT_DIR` | `setup` (single-user) | Where `setup` writes its systemd user units, in place of `${XDG_CONFIG_HOME:-~/.config}/systemd/user`. `setup --system` writes no unit: the package carries them. |
 
 That is the complete list an operator can use. The source also reads test hooks,
 every one named `TAPECTL_TEST_*`: `TAPECTL_TEST_PAUSE_AFTER_PLAN` and
@@ -1132,6 +1302,8 @@ reported its early warning, so the tape seals short where it says,
 `TAPECTL_TEST_SETUP_GROUPS` and `TAPECTL_TEST_SETUP_BY_ID_DIR` replace what `setup`
 reads of the account's groups and the drive listing. **Never set them.** A hook that
 is set says so on stderr and in the session log.
+`TAPECTL_SYSTEM_ROOT` is a seam of the same kind for `setup --system`'s own tests: it puts
+a folder in front of `/etc`, `/var`, `/usr/lib` and `/run`, and is empty on a host.
 A build with the cargo feature `research` (never a production build) also reads the
 `TAPECTL_EXP_*` experiment knobs of `docs/research/2026-10-20-write-shaping.md` §9.1;
 any other build ignores them and says so once.
@@ -1152,6 +1324,7 @@ home with no drive configured yet:
 $ tapectl config check
 config: valid
 home: /srv/tapectl (named by TAPECTL_HOME)
+layout: one folder (mode 0700)
 tar: tar (GNU tar) 1.35 at '/usr/bin/tar' (meets the writer's floor, GNU tar 1.35 with ACL support)
 staging: '/srv/staging' exists and is writable
 host check (defaults, no [host_check] table): units none; processes cargo, rustc, docker, Runner.Worker; max load 1.00/CPU; min available 2048 MiB; max memory pressure 10.00%; max I/O pressure 10.00% — `tapectl host check` runs it
@@ -1164,8 +1337,9 @@ How to read it:
 | Line | Meaning |
 |---|---|
 | `config: valid` / `config: INVALID` followed by `- …` lines | Whether every other command can load the file. With the slice cap's `error:` line below, it is what sets the exit code: **0** when valid, **2** when invalid. |
+| `layout: one folder (…)`, or `layout: split by [paths]` and the folders of the config, the state and the logs | Where the archive's files are, and each folder's mode (2.6.0). A folder that is `not there, or closed to this account` is said so. `layout: unknown until the config is mended` when the config cannot say. |
 | `error: … defaults.slice_size = … is too large for backends.lto["…"].post_warning_bytes = …` (after `config: valid`) | The file loads and every command runs, but a `slice_size` cannot be sealed after the drive's early warning (ADR-0012 item 100); `config check` exits non-zero. The line names the largest `slice_size` that fits (`Set slice_size = N`: a multiple of 512 that the check itself accepts; with a `compression` set, the check holds the slice to its packed bound, and `config check` applies the same bound as `stage create`); lower it (`config set defaults.slice_size 512M`) or correct a mis-measured `post_warning_bytes`. `stage create` and `config set` refuse the same value. |
-| `home: … (…)` | The home this checked, and the rule that chose it ([where the configuration lives](#where-the-configuration-lives)). |
+| `home: … (…)` | The home this checked, and the rule that chose it ([which archive a command works on](#which-archive-a-command-works-on)). With a [`[paths]`](#paths) table that placed the home, it names the file that holds the table. |
 | `tar: …` | The tar `stage create` would run was found and meets the writer's floor (GNU tar 1.35 with ACL support). Otherwise `warning: stage create would refuse this tar: …` names what was found and the floor. |
 | `staging: …` | The staging directory exists and is writable. |
 | `warning: staging … has N GB free; one LTO-6 cartridge is up to 2.5 TB — a tape filled in one session will not fit …` | Staging is smaller than one cartridge of the configured drive's generation, so you cannot stage a full tape's worth before a write. `stage create` checks each unit before it runs tar: it refuses when the space is certainly too small, and asks when it may be (see [`[staging]`](#staging)). A stage can run out of space partway only if you answer yes, or pass `--yes`, at that question. |
@@ -1182,11 +1356,24 @@ How to read it:
 | `note: collection "…" cannot run: …` | A collection's root, tenant or archive set is wrong, so its `sync`, `plan` and `run` would refuse. The line names the fix. |
 | `defaults: verify_interval_days = N (…)` | The full-readback clock in force: the file's value, or 365 when the key is absent (1.2.0). It is the last line of the report. |
 
+On a host with a service user the first lines of `tapectl-op config check` are:
+
+```text
+config: valid
+home: /var/lib/tapectl (placed by [paths] in /etc/tapectl/config.toml)
+layout: split by [paths]
+  config: /etc/tapectl (mode 2750)
+  state: /var/lib/tapectl (mode 0700)
+  logs: /var/log/tapectl (mode 2750)
+```
+
 Everything after the first line is advice (the `note:` lines are new in 1.9.0). It
-never changes the exit code, and
+never changes the exit code, except an `error:` line (the slice cap's, and from 2.6.0 a
+state folder that is not there), and
 `config check` never edits your files or touches a tape. `--json` gives the same
 report as one object, with fields such as `valid`, `problems`, `home`,
-`home_source`, `notes`, `tar`, `staging`, `staging_space`, `tape_devices` (each
+`home_source`, `layout` (from 2.6.0: `kind`, `single`, `split`, or `null` when it is not known; each folder's `path` and
+`mode`; and `problem`, why the archive could not be found, else `null`), `notes`, `tar`, `staging`, `staging_space`, `tape_devices` (each
 row names its drive as `drive`), `shadowing_dotfiles`, `unreadable_dotfiles` (one row per unit dotfile that cannot be
 read, with `unit`, `dotfile_path` and `reason`; `[]` when none), `unknown_keys`,
 `decorative_keys` (keys that do nothing, such as `dirty_on_metadata_change = true`),
@@ -1220,7 +1407,7 @@ tapectl --json config show
 - [Concepts](concepts.md): tenants, units, collections, copies and policy
 - [Walkthrough](walkthrough.md): one complete session with real output
 - [Operator guide](operator-guide.md): day-to-day operation, including the quiet host
-- [Install](install.md): the service-user install and where its home lives
+- [Install](install.md): the package, `tapectl setup --system`, and every path they make on a host
 - [Keys and recovery](keys-and-recovery.md)
 - [Troubleshooting](troubleshooting.md): exit codes and refusals
 - [Command reference](cli/README.md): [`config`](cli/config.md),

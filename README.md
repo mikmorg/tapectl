@@ -42,12 +42,15 @@ You do not need this repository to get the data back.
 
 tapectl 2.x writes **Layout Version 3** and is a new start: it reads and writes nothing
 else, opens no catalog of tapectl 1.x, and has no upgrade from it ([release
-notes](docs/releases/2.0.0.md)). 2.5.0 is the current release ([its
-notes](docs/releases/2.5.0.md)): it carries the fixes of every review since 2.3.0, `unit
+notes](docs/releases/2.0.0.md)). 2.6.0 is the current release ([its
+notes](docs/releases/2.6.0.md)): it changes how tapectl is installed and where its files
+live (a package on each release, a guided `tapectl setup --system`, standard places) and
+nothing that reaches a tape. 2.5.0 ([notes](docs/releases/2.5.0.md)) carries the fixes of
+every review since 2.3.0, `unit
 remove`, a catalog that records its own imports and checks itself, and tapes that say when a
-version was taken and what it left out. 2.3.0 ([notes](docs/releases/2.3.0.md)) and 2.4.0
-([notes](docs/releases/2.4.0.md)) are tagged and installed nowhere: 2.5.0 is the first 2.x for a
-production host. Since 2.2.0
+version was taken and what it left out. 2.3.0 ([notes](docs/releases/2.3.0.md)), 2.4.0
+([notes](docs/releases/2.4.0.md)) and 2.5.0 are tagged and hold no production archive: 2.6.0
+is the first 2.x for a production host. Since 2.2.0
 ([notes](docs/releases/2.2.0.md)) everything tapectl writes is
 post-quantum (age's `mlkem768x25519` keys, which an heir reads with age 1.3 or later), and
 2.2.0 was a fresh start again: a home of 2.0 or 2.1 is read, never written from, and has no
@@ -56,7 +59,7 @@ upgrade to it. 2.1.1
 fast; 2.1.0 ([notes](docs/releases/2.1.0.md)) brought the heir's new RESTORE.sh. It is young:
 its predecessors were in real use since 1.0.0
 (2026-10-01), proven on one drive model, an HP LTO-6, and other drives have been exercised
-only in a virtual tape library (mhvtl). The cartridges of the first 2.x install (2.5.0) count as
+only in a virtual tape library (mhvtl). The cartridges of the first 2.x install (2.6.0) count as
 production when the acceptance run's restore drill passes on the real drive
 ([docs/handoff.md](docs/handoff.md)); until then they are test articles.
 
@@ -66,8 +69,7 @@ Logical Block Protection (1.8.0, 2026-10-29). Before them, from the full real-dr
 validation of 2026-09-10 on, it was proven end to end on the same drive: writes,
 verification, every restore path including the heir's script off the tape, and catalog
 rebuild from tape. The on-tape format is pinned by byte-level tests, and a change to it
-is a decision recorded in the [ADRs](docs/adr/). The last full test run passed about
-4,600 tests. What each release changed is in [docs/releases/](docs/releases/).
+is a decision recorded in the [ADRs](docs/adr/). What each release changed is in [docs/releases/](docs/releases/).
 
 ## Why tapectl
 
@@ -136,22 +138,22 @@ output of every command.
   refuses a tar below it and names it; Debian 13 and Ubuntu 24.04 and later ship one,
   and [docs/install.md](docs/install.md) says how to build one on an older host),
   `mt-st`, `sg3-utils`, `acl`, `attr`, `gzip`, `xz-utils`, `zstd`, `python3`,
-  `lsscsi` (the installer checks for each; `attr` and the three compressors are what
-  its test step runs, and an heir needs the decompressor of a compressed staging). From `sg3-utils`, tapectl reads the cartridge's chip and the drive's health
+  `lsscsi` (the package depends on each but `python3`, which it recommends for the
+  rehearsal; an heir needs the decompressor of a compressed staging). From `sg3-utils`, tapectl reads the cartridge's chip and the drive's health
   pages, and uses `sg_modes` and `sg_wr_mode` for Logical Block Protection (without
   them it writes without LBP and says so).
 - **`age` 1.3 or later** (the command-line tool, with `age-keygen`) is not used by
   tapectl, which encrypts with the `age` library (0.13). It is needed for recovery — the
   on-tape `RESTORE.sh` (the heir's path), decrypting the Heir Kit's catalog, checking a
-  written-down escrow secret — by the installer's rehearsal, and by `key escrow-kit`,
+  written-down escrow secret — by the rehearsal, and by `key escrow-kit`,
   which copies the pinned static v1.3.2 into the kit. Every key is post-quantum, which no
-  age before 1.3 reads (Ubuntu 26.04's and Debian 13's package is 1.2.1).
+  age before 1.3 reads (Ubuntu 26.04's and Debian 13's package is 1.2.1), so tapectl's
+  package carries that build.
 - Staging space for one tape's worth of data (up to 2.5 TB for a full LTO-6).
-- Rust 1.94.1 to build (pinned in `rust-toolchain.toml`).
-- The guided installer expects a **Debian/Ubuntu host with `sudo`**. It checks for
-  a tar at the floor, `mt-st`, `sg3-utils`, `acl`, `python3` and `lsscsi` and offers to install
-  them with `apt`, and requires `age` and `age-keygen` 1.3 or later, offering v1.3.2 from
-  its upstream release.
+- Rust 1.94.1 to build (pinned in `rust-toolchain.toml`); a release needs no build.
+- The package is a `.deb` for a **Debian/Ubuntu host on x86_64 with `sudo` and systemd**
+  (a tarball with the same files serves a host without dpkg). The guided setup proves the
+  tar against the floor, and names the build script for a host whose own tar is older.
 
 ## Install
 
@@ -160,46 +162,50 @@ the release binary (or `cargo install --locked --git https://github.com/mikmorg/
 and run `tapectl setup`, which asks a question at a time and prints the few lines
 that need root.
 
-**A host with a dedicated service user:** the guided route builds a release binary, creates a dedicated `tapectl` service user
-to own the keys and catalog, finds the drive by serial, walks you through the escrow
-key and the Heir Kit, rehearses on a test cartridge, and writes your first tape:
+**A host with a dedicated service user:** install the package from the
+[release page](https://github.com/mikmorg/tapectl/releases/latest), then run the guided
+setup as an operator who has `sudo`, never as root:
 
 ```bash
-git clone https://github.com/mikmorg/tapectl && cd tapectl
-scripts/first-run.sh            # resumable: --from N / --to N; --help lists every step
+sudo apt install ./tapectl_2.6.0_amd64.deb
+tapectl setup --system
 ```
 
-**If you install from a [host profile](docs/install.md#host-profiles)**, a bash file of
-the installer's answers for one machine (`contrib/hosts/` has examples), pass it on every
-run, a one-step re-run included. The host remembers the profile it was installed with: a
-later run without `--profile` refuses and names it, and `--profile none` runs without one.
+The package brings the static program, the `tapectl-op` wrapper, three timers and a
+`tapectl` service user that owns the keys and the catalog; it asks nothing and enables
+nothing. The setup then checks the tools, asks where the archive's folders go, finds the
+drive by serial, walks you through the escrow key and the Heir Kit, turns the timers on
+and offers a rehearsal on a test cartridge. It shows every root command before it runs
+it, and a run that stopped is finished by running it again. The first tape is then an
+ordinary command, `tapectl-op collection run`. A host that always gives the same answers
+keeps them in a file, `tapectl setup --system --answers FILE` (the package carries
+examples in `/usr/share/tapectl/hosts/`).
 
-```bash
-scripts/first-run.sh --profile ~/myhost.profile
-```
-
-[docs/install.md](docs/install.md) is the runbook: what each step creates, how to
-resume, reinstall, upgrade, move to a new host, or uninstall. To build by hand:
+[docs/install.md](docs/install.md) is the runbook: how to check the download, what the
+package and each step make and how to remove it, and how to reinstall, upgrade, move to
+a new host, or uninstall. To build by hand:
 `cargo build --release --locked` (binary at `target/release/tapectl`).
 
 ## Upgrading
 
 A one-drive install made by `tapectl setup` is upgraded by replacing its binary in
 place, after a catalog backup with the old one: [docs/quick-start.md,
-"Upgrading"](docs/quick-start.md#upgrading). On a host `first-run.sh` installed, an
-upgrade in place is from 2.2.0 on, from a checkout of the new release tag:
-`scripts/first-run.sh --upgrade`. It backs the catalog up with the old binary and keeps
-that binary, installs the new one (there is no downgrade past a migration), stops at each
-newer release's own steps, rehearses on a test cartridge, regenerates the Heir Kit and
-prints the way back. [docs/install.md, "Upgrading in place"](docs/install.md#10-upgrading-in-place)
-has the steps.
+"Upgrading"](docs/quick-start.md#upgrading). On a host with a service user, install the
+new release's package and finish with `tapectl setup --system`. The package refuses to
+begin while a tapectl job runs or a write is interrupted; the program copies its catalog
+before it changes the schema; the setup shows each newer release's own steps, checks the
+archive, rehearses on a test cartridge, regenerates the Heir Kit and prints the way back,
+which is the previous release's package.
+[docs/install.md, "Upgrading in place"](docs/install.md#10-upgrading-in-place)
+has the steps, and the one-time move by hand of a host that the shell installer of 2.5.0
+or earlier set up: 2.6.0's package does not take such a host over.
 
 **There is no upgrade from 1.x, 2.0 or 2.1.** 2.0.0 reads and writes Layout 3 and one
 baseline schema only, and 2.2.0 writes only to post-quantum keys, where a 2.0 or 2.1 home
 holds X25519 ones and no command replaces an escrow identity (ADR-0012 item 337). From
 either, the way is a fresh start with a new catalog, new keys (the escrow included), new
 units and erased cartridges (the same section; [docs/handoff.md](docs/handoff.md) on
-home2); `--upgrade` refuses before it changes anything. A Layout 2 tape is read with
+home2). A Layout 2 tape is read with
 tapectl 1.9.2 or its own `RESTORE.sh`; 2.2.0 reads every tape 2.0 and 2.1 wrote.
 
 ## Documentation
@@ -249,7 +255,7 @@ envelopes' backup copies, the envelopes' index and the short seal are part of th
 
 ```bash
 cargo check --all-targets
-cargo test                      # about 4,600 tests; needs GNU tar 1.35 on PATH, no tape hardware
+cargo test                      # about 6,800 tests; needs GNU tar 1.35 on PATH, no tape hardware
 cargo clippy --all-targets      # must stay warning-clean
 cargo fmt --check
 scripts/check-docs.py           # `tapectl …` examples: subcommands and long flags must exist

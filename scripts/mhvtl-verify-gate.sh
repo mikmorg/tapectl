@@ -1705,20 +1705,34 @@ interrupt_write() { # interrupt_write <label> <sql-ready> <what> [signal=INT]
     start=$SECONDS
     "$BIN" --home "$HOME_DIR" --config "$CFG" volume write "$label" --device "$TAPE_DEV" --yes &
     pid=$!
-    # Wait for the condition, but never past the process exiting or 120s.
-    while kill -0 "$pid" 2>/dev/null; do
-        if [ "$(python3 -c "
-import sqlite3,sys
-c=sqlite3.connect('file:$HOME_DIR/tapectl.db?mode=ro',uri=True)
-print(1 if c.execute(\"\"\"$ready_sql\"\"\").fetchone()[0] else 0)
-" 2>/dev/null)" = "1" ]; then
+    # Wait for the condition, but never past the process exiting or 120s. ONE
+    # python does all the polling: the write lasts about half a second, and a
+    # python started per poll missed that window on a busy host (2.6.0's first
+    # gate run, 2026-12-28).
+    python3 - "$HOME_DIR/tapectl.db" "$pid" "$ready_sql" "$what" <<'PYW'
+import os, sqlite3, sys, time
+db, pid, sql, what = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+def running():
+    # A finished child is a zombie until the shell waits for it.
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+end, con = time.monotonic() + 120, None
+while running():
+    try:
+        if con is None:
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0)
+        if con.execute(sql).fetchone()[0]:
             break
-        fi
-        if [ $(( SECONDS - start )) -ge 120 ]; then
-            echo "interrupt_write: TIMEOUT waiting for: $what"; break
-        fi
-        sleep 0.1
-    done
+    except sqlite3.Error:
+        pass  # busy, or not there yet: ask again
+    if time.monotonic() > end:
+        print(f"interrupt_write: TIMEOUT waiting for: {what}")
+        break
+    time.sleep(0.005)
+PYW
     waited=$(( SECONDS - start ))
     kill -"$sig" "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
@@ -2577,9 +2591,9 @@ check st_stats_recorded step_st_stats_recorded
 # ---------- #444: cartridge erase, then volume init with no --force ----------
 # ADR-0012 2026-10-15 item 57 (#434): a short `cartridge erase` that this
 # catalog verified proves the EMPTY File 0 it leaves blank, so `volume init`
-# needs no --force; a catalog with no such record still refuses. first-run.sh
-# step 13 depends on exactly this (f54964c removed its --force retry), and until
-# #444 no repo harness ran it: the gate and the suites blank with `mt erase`.
+# needs no --force; a catalog with no such record still refuses. The way to use a
+# written cartridge again depends on exactly this, and until #444 no repo
+# harness ran it: the gate and the suites blank with `mt erase`.
 # Three throwaway homes on the gate's cartridge: P writes and seals a volume;
 # C, which knows nothing of it, erases it with typed consent; D, another
 # stranger, must still be refused at init (run BEFORE C's init writes File 0,

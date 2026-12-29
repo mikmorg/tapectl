@@ -7,9 +7,9 @@
 //! ACL counts as it will when `collection sync` and `snapshot create` run.
 //!
 //! Nothing is granted here: tapectl runs as the user that lacks the access.
-//! When something fails, [`Access::grant`] gives the `setfacl` lines, the
-//! shape `scripts/first-run.sh`'s `grant_collection` runs, and the command
-//! refuses.
+//! When something fails, [`Access::grant`] gives the `setfacl` lines, and the
+//! command refuses. `setup --system` runs the same ones
+//! ([`tree_grants`]).
 
 use std::path::{Path, PathBuf};
 
@@ -22,6 +22,41 @@ use crate::staging::exclude::Excludes;
 /// How many failures of one kind are named; the walk stops reading the tree
 /// after this many, since the grant covers the rest.
 const SHOWN: usize = 5;
+
+/// Root's commands that let `user` read the tree at `root`, what is added to
+/// it later too, and, with `write_at`, write each folder that deep under it.
+/// They are POSIX ACL entries: no owner or group is changed, and a mode only
+/// in its group bits, which then show the entries' mask.
+///
+/// The order matters twice. The pass over the whole tree would take the write
+/// on the unit folders away again. And **what opens the root is last**: when
+/// they stop partway the root is still closed to `user`, so the next look
+/// finds the access missing and asks for all of them again.
+pub(crate) fn tree_grants(user: &str, root: &str, write_at: Option<usize>) -> Vec<Vec<String>> {
+    let words = |argv: &[&str]| argv.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+    let read = format!("u:{user}:rX");
+    // What is in the root and not the root: `-P` passes over a link that is
+    // named to it, as `-R` does over one it meets.
+    let mut contents = words(&["find", root, "-mindepth", "1", "-maxdepth", "1", "-exec"]);
+    contents.extend(words(&["setfacl", "-R", "-P", "-m", &read, "{}", "+"]));
+    let mut commands = vec![contents];
+    commands.push(words(&["setfacl", "-R", "-d", "-m", &read, root]));
+    if let Some(depth) = write_at {
+        commands.push(write_grant(user, root, depth));
+    }
+    commands.push(words(&["setfacl", "-m", &read, root]));
+    commands
+}
+
+/// Root's command that lets `user` write each folder `depth` under `root`.
+/// find hands setfacl as many folders as one command line holds, and begins
+/// another, however many there are.
+fn write_grant(user: &str, root: &str, depth: usize) -> Vec<String> {
+    let (depth, write) = (depth.to_string(), format!("u:{user}:rwX"));
+    let find = ["find", root, "-mindepth", &depth, "-maxdepth", &depth];
+    let each = ["-type", "d", "-exec", "setfacl", "-m", &write, "{}", "+"];
+    find.iter().chain(&each).map(|w| w.to_string()).collect()
+}
 
 /// What the user tapectl runs as may not do under one collection root.
 #[derive(Debug, Clone)]
@@ -149,37 +184,40 @@ impl Access {
             return None;
         }
         let u = &self.user;
-        let root = crate::unit::shell_word(&self.root.display().to_string());
+        let root = self.root.display().to_string();
         // What cannot be reached cannot be checked: every grant below it is
         // printed. A tree not wholly read may hide unit folders too.
         let blind = !self.untraversable.is_empty();
         let read = blind || !self.unreadable.is_empty();
         let write = self.dotfiles && (read || !self.unwritable.is_empty());
 
-        let mut lines = Vec::new();
-        if blind {
-            let dirs: Vec<String> = self
-                .untraversable
-                .iter()
-                .map(|d| crate::unit::shell_word(&d.display().to_string()))
-                .collect();
-            lines.push(format!("sudo setfacl -m u:{u}:x {}", dirs.join(" ")));
-        }
+        let mut commands = Vec::new();
         if read {
-            lines.push(format!("sudo setfacl -R -m u:{u}:rX {root}"));
-            lines.push(format!("sudo setfacl -R -d -m u:{u}:rX {root}"));
+            commands = tree_grants(u, &root, write.then_some(self.unit_depth));
+        } else if write {
+            commands.push(write_grant(u, &root, self.unit_depth));
         }
-        if write {
-            let d = self.unit_depth;
-            lines.push(format!(
-                "sudo find {root} -mindepth {d} -maxdepth {d} -type d -exec setfacl -m \
-                 u:{u}:rwX {{}} +"
-            ));
+        // Last, as the root's own entry is: until then the tree stays closed.
+        if blind {
+            let mut way = vec!["setfacl".to_string(), "-m".into(), format!("u:{u}:x")];
+            let dirs = self.untraversable.iter();
+            way.extend(dirs.map(|d| d.display().to_string()));
+            commands.push(way);
         }
+        let shown = |word: &String| match word.as_str() {
+            "{}" => word.clone(),
+            word => crate::unit::shell_word(word),
+        };
+        let lines = commands.iter().map(|argv| {
+            let words: Vec<String> = argv.iter().map(shown).collect();
+            format!("sudo {}", words.join(" "))
+        });
 
         let mut msg = format!(
             "user {u} cannot {} under {}, and tapectl cannot grant that itself. Grant it as \
-             root (POSIX ACLs: owners and modes stay as they are):",
+             root, in this order (POSIX ACL entries: no owner or group is changed, and a mode \
+             only in its group bits, which then show the entries' mask; an entry of someone else \
+             that a mode held back takes effect again):",
             match (read, write) {
                 (true, true) => "read everything and write each unit folder's .tapectl-unit.toml",
                 (true, false) => "read everything",
@@ -187,7 +225,7 @@ impl Access {
             },
             self.root.display()
         );
-        for line in &lines {
+        for line in lines {
             msg.push_str(&format!("\n  {line}"));
         }
         msg.push_str("\nthen run `tapectl collection add` again.");
@@ -292,7 +330,7 @@ mod tests {
             )),
             "{grant}"
         );
-        assert!(!grant.contains("-R -m"), "nothing unreadable: {grant}");
+        assert!(!grant.contains("-R"), "nothing unreadable: {grant}");
         assert!(grant.contains(&format!("cannot write {}", root.join("a").display())));
         assert!(grant.contains("--no-dotfiles"), "{grant}");
         assert!(check(&root, &lib(&root, false)).grant().is_none());
@@ -303,7 +341,7 @@ mod tests {
             .expect("b is unreadable");
         assert!(
             grant.contains(&format!(
-                "sudo setfacl -R -m u:{user}:rX {}",
+                "sudo find {} -mindepth 1 -maxdepth 1 -exec setfacl -R -P -m u:{user}:rX {{}} +",
                 root.display()
             )),
             "{grant}"
@@ -313,7 +351,7 @@ mod tests {
             root.display()
         )));
         assert!(
-            !grant.contains("find"),
+            !grant.contains("rwX"),
             "--no-dotfiles: no write grant: {grant}"
         );
         let unreadable = format!("cannot read {}", root.join("b").display());
@@ -377,14 +415,47 @@ mod tests {
         chmod(&top.join("closed"), 0o600);
         let grant = check(&root, &lib(&root, true)).grant().expect("blind");
         chmod(&top.join("closed"), 0o755);
-        assert!(
-            grant.contains(&format!(
-                "sudo setfacl -m u:{user}:x {}",
-                top.join("closed").display()
-            )),
-            "{grant}"
+        // What opens the root comes after the whole tree, and the way to it
+        // last: lines that stop partway leave it closed, and are asked again.
+        let (root, closed) = (root.display(), top.join("closed"));
+        let lines: Vec<&str> = grant
+            .lines()
+            .filter_map(|line| line.strip_prefix("  sudo "))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                format!(
+                    "find {root} -mindepth 1 -maxdepth 1 -exec setfacl -R -P -m u:{user}:rX {{}} +"
+                ),
+                format!("setfacl -R -d -m u:{user}:rX {root}"),
+                format!(
+                    "find {root} -mindepth 1 -maxdepth 1 -type d -exec setfacl -m u:{user}:rwX \
+                     {{}} +"
+                ),
+                format!("setfacl -m u:{user}:rX {root}"),
+                format!("setfacl -m u:{user}:x {}", closed.display()),
+            ]
         );
-        assert!(grant.contains("-R -m"), "{grant}");
-        assert!(grant.contains("-exec setfacl"), "{grant}");
+        assert!(!grant.contains("modes stay as they are"), "{grant}");
+    }
+
+    /// The operator guide shows this refusal, and a person may copy its lines.
+    #[test]
+    fn the_operator_guide_shows_the_refusal_as_it_is() {
+        let root = Path::new("/media/movies");
+        let access = Access {
+            user: "tapectl".into(),
+            root: root.into(),
+            unit_depth: 1,
+            dotfiles: true,
+            untraversable: Vec::new(),
+            unreadable: vec![root.join("Alien.1979")],
+            unwritable: vec![root.join("Heat.1995")],
+        };
+        let guide = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/operator-guide.md");
+        let guide = std::fs::read_to_string(guide).unwrap();
+        let shown = format!("\nerror: {}\n```", access.grant().unwrap());
+        assert!(guide.contains(&shown), "the guide does not show: {shown}");
     }
 }

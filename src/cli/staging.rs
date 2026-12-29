@@ -500,7 +500,7 @@ pub fn clean(
             conn, config, scope,
         )?);
     }
-    clean::reclaim_session_dirs_and_lockfiles(conn, config, &paths.db_file, *force, &mut report)?;
+    clean::reclaim_session_dirs_and_lockfiles(conn, config, paths, *force, &mut report)?;
     if json_output {
         crate::render::print_json(&serde_json::json!({
                 "sets_cleaned": report.sets_cleaned,

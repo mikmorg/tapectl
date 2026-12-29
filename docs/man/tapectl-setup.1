@@ -4,19 +4,26 @@
 .SH NAME
 tapectl\-setup \- Set up tapectl for one drive on your own account, step by step
 .SH SYNOPSIS
-\fBtapectl setup\fR [\fB\-\-json\fR] [\fB\-\-staging\fR] [\fB\-\-device\fR] [\fB\-n\fR|\fB\-\-dry\-run\fR] [\fB\-\-generation\fR] [\fB\-v\fR|\fB\-\-verbose\fR] [\fB\-\-operator\fR] [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-\-escrow\-public\-key\fR] [\fB\-y\fR|\fB\-\-yes\fR] [\fB\-\-config\fR] [\fB\-\-mint\-escrow\fR] [\fB\-\-home\fR] [\fB\-\-location\fR] [\fB\-\-collection\-root\fR] [\fB\-\-collection\fR] [\fB\-\-tenant\fR] [\fB\-\-backup\-dir\fR] [\fB\-\-no\-timers\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+\fBtapectl setup\fR [\fB\-\-json\fR] [\fB\-\-system\fR] [\fB\-n\fR|\fB\-\-dry\-run\fR] [\fB\-\-staging\fR] [\fB\-\-device\fR] [\fB\-v\fR|\fB\-\-verbose\fR] [\fB\-\-generation\fR] [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-\-operator\fR] [\fB\-y\fR|\fB\-\-yes\fR] [\fB\-\-config\fR] [\fB\-\-escrow\-public\-key\fR] [\fB\-\-home\fR] [\fB\-\-mint\-escrow\fR] [\fB\-\-location\fR] [\fB\-\-collection\-root\fR] [\fB\-\-collection\fR] [\fB\-\-tenant\fR] [\fB\-\-backup\-dir\fR] [\fB\-\-no\-timers\fR] [\fB\-\-answers\fR] [\fB\-\-operator\-login\fR] [\fB\-\-state\fR] [\fB\-\-logs\fR] [\fB\-\-operator\-sudo\fR] [\fB\-\-no\-operator\-sudo\fR] [\fB\-\-adopt\-keys\-from\fR] [\fB\-\-tape\-nice\fR] [\fB\-\-tape\-ionice\fR] [\fB\-\-post\-warning\-bytes\fR] [\fB\-\-staging\-jobs\fR] [\fB\-\-verify\-interval\-days\fR] [\fB\-\-contender\-process\fR] [\fB\-\-tar\fR] [\fB\-\-kit\-out\fR] [\fB\-\-rehearse\-serial\fR] [\fB\-\-rehearse\-work\fR] [\fB\-\-backup\-keep\fR] [\fB\-\-no\-escrow\fR] [\fB\-\-through\fR] [\fB\-h\fR|\fB\-\-help\fR] 
 .SH DESCRIPTION
 Set up tapectl for one drive on your own account, step by step
 .PP
-For one person with one tape drive on their own Linux account (a host with a service user is set up by scripts/first\-run.sh instead). Each step says what it is about to do, then what it did: the home (~/.tapectl unless \-\-home names another; a config.toml already there is kept, never replaced); a staging directory; the drive, found under /dev/tape/by\-id/ with its generation read from its model (the tape is never opened); the operator\*(Aqs keys and a new escrow identity, whose secret is printed once on stderr, as `init` prints it, to copy onto paper, and stored nowhere (under \-\-yes, only with \-\-mint\-escrow; \-\-escrow\-public\-key adopts one you hold instead); two locations; a first collection, its units registered on yes; a daily catalog\-backup and a weekly audit timer as systemd user units (files only); `config check`. Then what needs root, as one block for you to run (setup never runs sudo), and the commands for the first two copies.
+For one person with one tape drive on their own Linux account; with \-\-system, for a host with a service user, below. Each step says what it is about to do, then what it did: the home (~/.tapectl unless \-\-home names another; a config.toml already there is kept, never replaced); a staging directory; the drive, found under /dev/tape/by\-id/ with its generation read from its model (the tape is never opened); the operator\*(Aqs keys and a new escrow identity, whose secret is printed once on stderr, as `init` prints it, to copy onto paper, and stored nowhere (under \-\-yes, only with \-\-mint\-escrow; \-\-escrow\-public\-key adopts one you hold instead); two locations; a first collection, its units registered on yes; a daily catalog\-backup and a weekly audit timer as systemd user units (files only); `config check`. Then what needs root, as one block for you to run (setup never runs sudo), and the commands for the first two copies.
 .PP
 A step already done is skipped, so a run that stopped is finished by running setup again, and a run on a finished home changes nothing. Each question has its flag; \-\-yes takes every default and refuses a question that has none, naming its flag; \-\-dry\-run says what each step would do and changes nothing. Without a terminal, setup needs \-\-yes or \-\-dry\-run.
+.PP
+\-\-system sets up this host\*(Aqs one system archive instead, on a host the tapectl package is installed on: its config is /etc/tapectl/config.toml, the service user `tapectl` owns it, and the members of the group `tapectl\-ops` use it through `tapectl\-op`. Run it as yourself, never as root: it shows each command root has to run, asks, and runs it with sudo. \-\-answers FILE answers the questions from a file, and a flag given beside it wins.
 .SH OPTIONS
+.TP
+\fB\-\-system\fR
+Set up this host\*(Aqs one system archive, with a service user
+
+For a host the tapectl package is installed on. The flags that say "with \-\-system" need it.
 .TP
 \fB\-\-staging\fR \fI<DIR>\fR
 Directory for staged slices: ideally a big disk that is not the source
 
-Created when it does not exist (setup asks first). Default: the staging directory config.toml already names, `<home>/staging` in a new home.
+Created when it does not exist (setup asks first). Default: the staging directory config.toml already names, `<home>/staging` in a new home. With \-\-system: `<state>/staging`.
 .TP
 \fB\-\-device\fR \fI<PATH>\fR
 The tape drive\*(Aqs node, preferably its /dev/tape/by\-id/…\-nst link
@@ -39,7 +46,7 @@ An age1pq1… literal, or a path to a .pub file, as for `init \-\-escrow\-public
 \fB\-\-mint\-escrow\fR
 Mint a new escrow identity; under \-\-yes, setup mints one only with this
 
-The escrow identity is permanent: no command replaces it (ADR\-0005), so an unattended run never mints one unasked (ADR\-0012 item 320, as `first\-run.sh \-\-auto \-\-mint\-escrow`, item 188). Minted as `init` does: its secret is printed once on stderr (terminal or not), to copy onto paper, and stored nowhere. Interactively it answers the question.
+The escrow identity is permanent: no command replaces it (ADR\-0005), so an unattended run never mints one unasked (ADR\-0012 items 188 and 320). Minted as `init` does: its secret is printed once on stderr (terminal or not), to copy onto paper, and stored nowhere. Interactively it answers the question.
 .TP
 \fB\-\-location\fR \fI<NAME>\fR
 A place cartridges are kept; give it twice (default: home, offsite)
@@ -60,13 +67,90 @@ Added when it does not exist.
 \fB\-\-backup\-dir\fR \fI<DIR>\fR
 Directory for the daily catalog backup, best on another disk
 
-Default: ~/tapectl\-backups (setup warns when it is on the home\*(Aqs disk).
+Default: ~/tapectl\-backups (setup warns when it is on the home\*(Aqs disk). With \-\-system: /var/backups/tapectl.
 .TP
 \fB\-\-no\-timers\fR
-Write no systemd user timers for the backup and the audit
+Set up no timers for the scheduled jobs (backup, audit)
+
+No systemd user timers are written; with \-\-system, the package\*(Aqs three timers (backup, audit, drive poll) are not turned on.
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help (see a summary with \*(Aq\-h\*(Aq)
+.SH "WITH --SYSTEM"
+.TP
+\fB\-\-answers\fR \fI<FILE>\fR
+Read the answers from this TOML file, or `none` for no file
+
+Each key is a flag\*(Aqs long name; a flag given beside it wins. The host records the file, and a later run must name one again, or `none`. A file cannot answer \-\-mint\-escrow, \-\-no\-escrow or \-\-rehearse\-serial.
+.TP
+\fB\-\-operator\-login\fR \fI<NAME>\fR
+The login to put in the group tapectl\-ops (default: yours)
+.TP
+\fB\-\-state\fR \fI<DIR>\fR
+Folder for the catalog and the keys (default: /var/lib/tapectl)
+
+The folder above it must be there: a missing one may be a filesystem that is not mounted.
+.TP
+\fB\-\-logs\fR \fI<DIR>\fR
+Folder for the session logs (default: /var/log/tapectl)
+.TP
+\fB\-\-operator\-sudo\fR
+Let operators run tapectl as the service user without a password
+
+It installs /etc/sudoers.d/tapectl\-ops: the members of tapectl\-ops may run /usr/bin/tapectl as the service user, and nothing as root. So a verify after a days\-long write does not wait at a password prompt.
+.TP
+\fB\-\-no\-operator\-sudo\fR
+Operators type their password for each tapectl\-op command
+.TP
+\fB\-\-adopt\-keys\-from\fR \fI<DIR>\fR
+Adopt DIR/<name>.key for the operator and each tenant, minting none
+.TP
+\fB\-\-tape\-nice\fR \fI<N>\fR
+Nice value of tape commands (default: \-10; "" never raises them)
+.TP
+\fB\-\-tape\-ionice\fR \fI<ARGS>\fR
+ionice arguments of tape commands (default: "\-c2 \-n0")
+.TP
+\fB\-\-post\-warning\-bytes\fR \fI<SIZE>\fR
+The drive\*(Aqs measured room past its early warning, e.g. 99008M
+
+As `drive add \-\-post\-warning\-bytes` takes it. A value the drive has already is never replaced.
+.TP
+\fB\-\-staging\-jobs\fR \fI<N>\fR
+How many units are staged at once ([staging] jobs)
+.TP
+\fB\-\-verify\-interval\-days\fR \fI<N>\fR
+Days after which a tape is due a verify
+.TP
+\fB\-\-contender\-process\fR \fI<NAME>\fR
+A program that must not run beside a tape write; repeat for more
+.TP
+\fB\-\-tar\fR \fI<PATH>\fR
+The GNU tar tapectl writes with (default: tar on the PATH)
+.TP
+\fB\-\-kit\-out\fR \fI<DIR>\fR
+Folder for the Heir Kit\*(Aqs files (default: /var/cache/tapectl/heir\-kit)
+.TP
+\fB\-\-rehearse\-serial\fR \fI<SERIAL>\fR
+Rehearse on the test cartridge with this serial, which is ERASED
+
+The medium serial of the cartridge in the drive. Under \-\-yes the rehearsal runs only with this.
+.TP
+\fB\-\-rehearse\-work\fR \fI<DIR>\fR
+The rehearsal\*(Aqs folder (default: /var/cache/tapectl/rehearsal)
+.TP
+\fB\-\-backup\-keep\fR \fI<N>\fR
+How many daily catalog copies are kept (default: 14)
+.TP
+\fB\-\-no\-escrow\fR
+Make the archive with no escrow key
+
+Nothing is staged or written until one is registered (`key import \-\-escrow`, `key generate \-\-escrow`).
+.TP
+\fB\-\-through\fR \fI<STEP>\fR
+Stop after this step, by name, and say what is next
+
+For a host being recovered: stop before the tenants and locations are made, and bring them back with `db import` or `catalog rebuild`.
 .SH "GLOBAL OPTIONS"
 .TP
 \fB\-\-json\fR
@@ -87,7 +171,7 @@ Raises the log level to DEBUG (never lowers a `[logging] level` set higher); it 
 \fB\-q\fR, \fB\-\-quiet\fR
 No live progress on stderr
 
-Long operations still write their session log under <home>/logs/: stage create, stage for\-location, collection run, volume init, write, resume, verify, read\-slices, compact\-read, restore (not a dry run), and cartridge erase.
+Long operations still write their session log under <home>/logs/, or the folder that `[paths] logs` in config.toml names: stage create, stage for\-location, collection run, volume init, write, resume, verify, read\-slices, compact\-read, restore (not a dry run), and cartridge erase.
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Answer yes to the confirmation prompts of risks you may accept
@@ -97,14 +181,14 @@ It never reaches a refusal: what is refused is a fact, not a risk to accept (ADR
 \fB\-\-config\fR \fI<CONFIG>\fR
 Path to config file
 
-NOTE: on its own this ALSO relocates the whole tapectl home to the config file\*(Aqs parent directory — database, keys, staging, stage reports. That is how every test harness gets an isolated home, so it still works, but it is surprising enough that it now warns. Use \-\-home when you mean "operate on a different archive", and \-\-config only to point at a config file inside that home.
+NOTE: on its own this ALSO relocates the whole tapectl home to the config file\*(Aqs parent directory — database, keys, staging, stage reports. That is how every test harness gets an isolated home, so it still works, but it is surprising enough that it now warns. Use \-\-home when you mean "operate on a different archive", and \-\-config only to point at a config file inside that home. A config file with a [paths] table names its own archive: nothing is relocated.
 .TP
 \fB\-\-home\fR \fI<HOME>\fR
 tapectl home directory: database, keys, catalogs, stage\-reports, logs
 
-The home is the first of: \-\-home; TAPECTL_HOME; the directory of \-\-config; this account\*(Aqs ~/.tapectl, when it exists; the home named by the home pointer /etc/tapectl/home (TAPECTL_HOME_POINTER names another file), when the account has no ~/.tapectl of its own; else ~/.tapectl, where `tapectl init` makes a new one. The config file is <home>/config.toml unless \-\-config names another. `tapectl status` and `tapectl config check` name the home in use and the rule that chose it.
+The home is the first of: \-\-home; TAPECTL_HOME; the directory of \-\-config; this account\*(Aqs ~/.tapectl, when it exists; when the account has none of its own, the archive of the system config /etc/tapectl/config.toml (TAPECTL_SYSTEM_CONFIG names another file), then the home named by the home pointer /etc/tapectl/home (TAPECTL_HOME_POINTER names another file); else ~/.tapectl, where `tapectl init` makes a new one. The config file is <home>/config.toml unless \-\-config names another. A `[paths]` table in it puts the database, keys and stage reports in the folder `state` names, and the logs in the one `logs` names. `tapectl status` and `tapectl config check` name the home in use and the rule that chose it.
 
-As root the home pointer is never read, and on a host that has one tapectl refuses unless \-\-home or TAPECTL_HOME names the home: the service user\*(Aqs commands run through `tapectl\-op`.
+As root neither of those two files is read, and on a host that has one tapectl refuses unless \-\-home or TAPECTL_HOME names the home: the service user\*(Aqs commands run through `tapectl\-op`.
 .SH EXTRA
 EXAMPLES:
   Answer the questions one at a time (Enter takes the default in brackets):
@@ -116,6 +200,9 @@ EXAMPLES:
 
   See what each step would do, and change nothing:
     tapectl setup \-\-dry\-run
+
+  A host with a service user (the tapectl package is installed):
+    tapectl setup \-\-system
 
 Exit status: 0 = setup ran to its end: each step is done, was already done, or
 says why it was not (skipped, or not registered; a second run on a finished home

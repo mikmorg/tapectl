@@ -79,6 +79,9 @@ fn main() {
     // exactly one place a bad `TAPECTL_HOME` or an
     // unset `HOME` is explained. Peeking just falls back to the defaults.
     let resolved = startup::resolve(cli.home.as_deref(), cli.config.as_deref()).ok();
+    // 2.6.0: `setup-service` is given `--config` on every call and settles
+    // its archive itself; what it says on stderr is its answer's alone.
+    let is_setup_service = matches!(cli.command, Commands::SetupService { .. });
     let logging = resolved
         .as_ref()
         .map(|r| startup::peek_logging_config(&r.paths))
@@ -98,6 +101,7 @@ fn main() {
     if let Some(home) = resolved
         .as_ref()
         .and_then(|r| r.ambiguous_config_home.as_ref())
+        .filter(|_| !is_setup_service)
     {
         eprintln!("{}", startup::ambiguous_config_notice(home));
     }
@@ -298,7 +302,7 @@ fn run(
     // systemd or container shell that lacks one must keep working — it
     // reads nothing and writes nothing but the script.
     if let Commands::Completions { shell } = cli.command {
-        let mut cmd = <cli::Cli as clap::CommandFactory>::command();
+        let mut cmd = cli::completions_command();
         // ADR-0012 item 220: `clap_complete` `expect`s its own writes, so
         // given stdout itself `completions zsh | head -3` panicked (exit 101)
         // once `head` had gone. Generated into memory, written once through
@@ -307,6 +311,31 @@ fn run(
         clap_complete::generate(shell, &mut cmd, "tapectl", &mut script);
         tapectl::output::stdout_bytes(&script);
         return Ok(());
+    }
+
+    // 2.6.0: the two halves of `setup --system` work on this host's one
+    // system archive and settle for themselves where it is and who may ask,
+    // so they come before the resolution below, which an older install's
+    // broken pointer stops, and before anything opens or makes an archive.
+    match &cli.command {
+        Commands::Setup(args) if args.system => {
+            let named = startup::named_source(
+                cli.home.as_deref(),
+                cli.config.as_deref(),
+                std::env::var_os("TAPECTL_HOME").as_deref(),
+            );
+            return cli::setup::run_system(args, &named, cli.globals());
+        }
+        Commands::SetupService { action } => {
+            exit_if_nonzero(cli::setup::run_service(
+                action,
+                cli.home.as_deref(),
+                cli.config.as_deref(),
+                cli.globals(),
+            )?);
+            return Ok(());
+        }
+        _ => {}
     }
 
     // ADR-0012 item 213 (OQ10): root on a host with a home pointer is
@@ -345,6 +374,35 @@ fn run(
         return Ok(());
     }
 
+    // 2.6.0, plan section 8: an operator who runs `rehearse` opens no archive
+    // (the service user's half does), so it is before the gates below, as
+    // `setup` is. In a home of one's own it asks for the layout itself.
+    if let Commands::Rehearse(ref args) = cli.command {
+        exit_if_nonzero(cli::rehearse::run(&home, args, globals)?);
+        return Ok(());
+    }
+
+    // 2.6.0, plan 3.3: where this archive is must be settled before a
+    // command acts on it. A `[paths]` that cannot be read, or a state folder
+    // that is not there, is refused by name here, before anything is made.
+    // `setup` asks for itself above.
+    if !answers_for_a_faulty_layout(&cli.command, &home) {
+        home.require_layout()?;
+    }
+
+    // `config check` is how a file at fault is mended, so it runs on one with
+    // no catalog to open. A catalog beside a file that cannot say where the
+    // archive is may be another archive's: it is not opened either.
+    if is_config_check(&cli.command)
+        && home.layout_fault.is_some()
+        && (!paths.is_initialized() || home.require_layout().is_err())
+    {
+        let no_catalog = rusqlite::Connection::open_in_memory()?;
+        let exit_code = cli::config::check(&no_catalog, &home, cli.json)?;
+        exit_if_nonzero(exit_code);
+        return Ok(());
+    }
+
     // Init is special — it creates everything from scratch
     if let Commands::Init {
         ref operator,
@@ -365,7 +423,7 @@ fn run(
 
     // `host check` reads /proc and systemd and nothing of the tapectl home
     // but its `[host_check]` table (ADR-0012, 2026-09-24 amendment, item
-    // 7), so it runs before the initialization gate: `first-run.sh` and an
+    // 7), so it runs before the initialization gate: a script and an
     // operator can ask whether the host is quiet on a machine not yet
     // `init`ed. A config that exists is still loaded with every check
     // `Config::load` makes but the backend-collision one, which guards
@@ -376,7 +434,8 @@ fn run(
         let cfg = if paths.config_file.exists() {
             Some(
                 Config::load_tolerating_backend_ambiguity(&paths.config_file)
-                    .context("failed to load config")?,
+                    .context("failed to load config")?
+                    .settle_on(&paths),
             )
         } else {
             None
@@ -387,7 +446,7 @@ fn run(
     }
 
     // Issue #393: `status` runs for an account that can only read
-    // `<home>/logs/` (a member of the `[ops] group`), so it is dispatched
+    // the session logs (a member of the `[ops] group`), so it is dispatched
     // before the initialization gate and `ensure_dirs` below, neither of
     // which such an account could pass. It opens the catalog itself when it
     // may (ADR-0012 item 213) and decides its own exit code: 0 when it read
@@ -482,12 +541,7 @@ fn run(
     // the raw file either way, so it does not need the lenient parser, and
     // issue #172's own acceptance test depends on `Config::load` actually
     // running for it (the "loaded config" DEBUG line only fires from there).
-    if matches!(
-        cli.command,
-        Commands::Config {
-            command: ConfigCommands::Check
-        }
-    ) {
+    if is_config_check(&cli.command) {
         let conn = db::open(&paths.db_file).context("failed to open database")?;
         // Item 213: it names the home it checked, and why that one.
         let exit_code = cli::config::check(&conn, &home, cli.json)?;
@@ -581,6 +635,7 @@ fn run(
         }
         Err(e) => return Err(e).context("failed to load config"),
     };
+    let cfg = cfg.settle_on(&paths);
     // Issue #172: a real, generically useful DEBUG-level log line — proof,
     // observable from `logging.level = "debug"` alone with no tape/write
     // path involved, that the wired keys actually reach the subscriber
@@ -722,6 +777,8 @@ fn run(
         }
         Commands::Init { .. }
         | Commands::Setup(_)
+        | Commands::Rehearse(_)
+        | Commands::SetupService { .. }
         | Commands::Completions { .. }
         | Commands::Host { .. }
         | Commands::Drive { .. }
@@ -731,6 +788,45 @@ fn run(
     }
 
     Ok(())
+}
+
+fn is_config_check(command: &Commands) -> bool {
+    matches!(
+        command,
+        Commands::Config {
+            command: ConfigCommands::Check
+        }
+    )
+}
+
+/// Whether `command` runs, or refuses in its own words, where the layout is
+/// at fault ([`startup::Startup::layout_fault`]): `config check`, which names
+/// the fault, unless the file is not there or cannot be read at all, when
+/// there is nothing to check, or the fault is root's own; `host check`, which
+/// opens no archive; and `init` on a config that is not TOML, which refuses
+/// that file itself before anything is made (`setup::existing_config`, issue
+/// #538). Not on this host's own config, which nobody is to be told to move
+/// aside.
+fn answers_for_a_faulty_layout(command: &Commands, home: &startup::Startup) -> bool {
+    use tapectl::config::LayoutRefusal;
+    let fault = home.layout_fault.as_ref();
+    match command {
+        Commands::Host { .. } => true,
+        Commands::Init { .. } => {
+            !home.is_system_config() && matches!(fault, Some(LayoutRefusal::ConfigNotToml { .. }))
+        }
+        other => {
+            is_config_check(other)
+                && !matches!(
+                    fault,
+                    Some(
+                        LayoutRefusal::ConfigUnreadable { .. }
+                            | LayoutRefusal::SystemConfigMissing { .. }
+                            | LayoutRefusal::RootNamedAnotherHome { .. }
+                    )
+                )
+        }
+    }
 }
 
 /// `tapectl init` — bootstrap everything.
@@ -800,7 +896,7 @@ fn cmd_init(
     // home), so this sits above `paths.ensure_dirs()`, the first side
     // effect, exactly the way #139's escrow-key parse above it stays pure.
     if dry_run {
-        let staging_dir = paths.home.join("staging");
+        let staging_dir = paths.default_staging_dir();
         let escrow_desc = if no_escrow {
             "not created (--no-escrow)".to_string()
         } else if let Some(ref value) = adopted_escrow_public_key {
@@ -962,8 +1058,9 @@ fn cmd_init(
                 );
                 println!(
                     "            (the SECRET was printed above — transcribe it now onto paper and \
-                     check it with `age-keygen -y | sha256sum`, typing the secret without the \
-                     spaces, then Enter and Ctrl-D; ADR-0005)"
+                     check it with `{}`, typing the secret without the \
+                     spaces, then Enter and Ctrl-D; ADR-0005)",
+                    tapectl::crypto::heir_age::paper_check_command()
                 );
             }
             None => println!(
@@ -980,7 +1077,7 @@ fn cmd_init(
                 tapectl::policy::depth_check::describe_tar(other)
             ),
         }
-        print!("{}", init_next_steps());
+        print!("{}", home.commands_for_this_home(&init_next_steps()));
     }
 
     Ok(())

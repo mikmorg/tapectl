@@ -41,6 +41,7 @@ use std::path::Path;
 
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, Value};
 
+use crate::config::LayoutRefusal;
 use crate::error::{Result, TapectlError};
 use crate::policy::lenient_config::{check_text, LenientReport};
 
@@ -455,6 +456,7 @@ enum Shape {
 /// Every table of config.toml, by its dotted name, and how it is written.
 const TABLES: &[(&str, Shape)] = &[
     ("", Shape::Table),
+    ("paths", Shape::Table),
     ("tar", Shape::Table),
     ("backends", Shape::Table),
     ("backends.lto", Shape::List),
@@ -2161,10 +2163,11 @@ pub fn toml_text_of(value: &serde_json::Value) -> String {
 // ------------------------------------------------------------------- write
 
 /// Replace the file at `path` with `new_text`, atomically: a temporary file
-/// beside it, with its mode (and, where allowed, owner), synced and renamed
-/// over it. A symlinked config is written through to its target. Refuses,
-/// writing nothing, when the file no longer holds `expected` — another edit
-/// got there first.
+/// beside it, with its group and mode (and, where allowed, owner), synced and
+/// renamed over it. A symlinked config is written through to its target.
+/// Refuses, writing nothing, when the file no longer holds `expected` —
+/// another edit got there first — and when the folder cannot take the new
+/// file ([`LayoutRefusal::ConfigFolderNotWritable`], 2.6.0 T1.4).
 pub fn replace_file(path: &Path, expected: &str, new_text: &str) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::MetadataExt;
@@ -2182,12 +2185,37 @@ pub fn replace_file(path: &Path, expected: &str, new_text: &str) -> Result<()> {
     let mut tmp = tempfile::Builder::new()
         .prefix(".config-edit-")
         .suffix(".tmp")
-        .tempfile_in(dir)?;
+        .tempfile_in(dir)
+        .map_err(|e| LayoutRefusal::ConfigFolderNotWritable {
+            config_file: path.to_path_buf(),
+            folder: dir.to_path_buf(),
+            // The kind alone: the error's own text names the temporary file.
+            why: e.kind().to_string(),
+        })?;
     tmp.write_all(new_text.as_bytes())?;
-    tmp.as_file().set_permissions(meta.permissions())?;
+    // The group first and by itself, while the file is still 0600: asked for
+    // together with an owner this account may not give, both are refused, and
+    // a 0640 config of the operators' group would come back closed to them
+    // and open to this account's own group. The mode opens it only then.
+    let mut group_kept = true;
+    if let Err(e) = std::os::unix::fs::fchown(tmp.as_file(), None, Some(meta.gid())) {
+        // A folder with the setgid bit may have given it the group already.
+        group_kept = tmp.as_file().metadata()?.gid() == meta.gid();
+        if !group_kept {
+            tracing::warn!(
+                "{}: its group (gid {}) could not be kept ({e}); the file now has the group a \
+                 new file gets in its folder, and that group is given no more than everyone is",
+                path.display(),
+                meta.gid()
+            );
+        }
+    }
     // Best effort, as `secure_path` is: only root may give a file away, and
     // a file already ours keeps its owner either way.
-    let _ = std::os::unix::fs::fchown(tmp.as_file(), Some(meta.uid()), Some(meta.gid()));
+    let _ = std::os::unix::fs::fchown(tmp.as_file(), Some(meta.uid()), None);
+    let mode = mode_for_group(meta.mode() & 0o7777, group_kept);
+    tmp.as_file()
+        .set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode))?;
     tmp.as_file().sync_all()?;
     tmp.persist(&target)
         .map_err(|e| TapectlError::Io(e.error))?;
@@ -2195,6 +2223,18 @@ pub fn replace_file(path: &Path, expected: &str, new_text: &str) -> Result<()> {
         let _ = d.sync_all();
     }
     Ok(())
+}
+
+/// The mode of a file that replaces one of `mode`: the same with the old
+/// group kept. With another group in its place, that group gets only what
+/// everyone gets, so a 0640 config comes back 0600, never open to a group
+/// nobody named.
+fn mode_for_group(mode: u32, group_kept: bool) -> u32 {
+    if group_kept {
+        mode
+    } else {
+        mode & (!0o070 | (mode & 0o007) << 3)
+    }
 }
 
 #[cfg(test)]
@@ -2335,6 +2375,102 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "a = 2\n");
         // And no temporary file is left behind.
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// 2.6.0 T1.4: the system config is 0640 with the operators' group, and
+    /// an edit must leave it so. Its new file is made in a folder of another
+    /// group, so the group is only right if the writer gives it. This needs a
+    /// second group of the account that runs the test (`id -G`); an account
+    /// with one group has nothing to tell the two apart, and then the mode
+    /// alone is asserted.
+    #[test]
+    fn replace_file_keeps_the_group_and_the_mode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("config.toml");
+        std::fs::write(&file, "a = 1\n").unwrap();
+        // What a new file in this folder gets, read off one.
+        let usual = std::fs::metadata(&file).unwrap().gid();
+        let second = nix::unistd::getgroups()
+            .unwrap()
+            .into_iter()
+            .map(|g| g.as_raw())
+            .find(|gid| *gid != usual && std::os::unix::fs::chown(&file, None, Some(*gid)).is_ok());
+        if second.is_none() {
+            eprintln!("no second group on this account: only the mode is asserted");
+        }
+        for mode in [0o640, 0o600, 0o664] {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            let text = std::fs::read_to_string(&file).unwrap();
+            let before = std::fs::metadata(&file).unwrap();
+            replace_file(&file, &text, &format!("a = {mode}\n")).unwrap();
+            let after = std::fs::metadata(&file).unwrap();
+            assert_ne!(before.ino(), after.ino(), "it is a new file");
+            assert_eq!(after.permissions().mode() & 0o7777, mode, "{mode:o}");
+            assert_eq!(after.gid(), second.unwrap_or(usual), "{mode:o}");
+        }
+    }
+
+    /// Review S1-10: the old mode is given only with the old group. A file
+    /// that got another group instead opens to it no more than to everyone.
+    #[test]
+    fn a_config_whose_group_could_not_be_kept_does_not_open_to_another() {
+        for (old, kept, not_kept) in [
+            (0o640, 0o640, 0o600),
+            (0o660, 0o660, 0o600),
+            (0o600, 0o600, 0o600),
+            (0o644, 0o644, 0o644),
+            (0o664, 0o664, 0o644),
+        ] {
+            assert_eq!(mode_for_group(old, true), kept, "{old:o}");
+            assert_eq!(mode_for_group(old, false), not_kept, "{old:o}");
+        }
+    }
+
+    /// 2.6.0 T1.4: a folder this account cannot write is a typed refusal
+    /// that names the folder (the real one, for a symlinked config), and the
+    /// config is as it was.
+    #[test]
+    fn replace_file_names_the_folder_it_cannot_write() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            eprintln!("skipped: root writes a folder of any mode");
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = std::fs::canonicalize(tmp.path()).unwrap();
+        let folder = dir.join("etc");
+        std::fs::create_dir(&folder).unwrap();
+        let file = folder.join("config.toml");
+        std::fs::write(&file, "a = 1\n").unwrap();
+        let link = dir.join("link.toml");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let chmod = |mode| {
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+
+        chmod(0o500);
+        for named in [&file, &link] {
+            let err = replace_file(named, "a = 1\n", "a = 2\n").unwrap_err();
+            let said = err.to_string();
+            match err {
+                TapectlError::Layout(LayoutRefusal::ConfigFolderNotWritable {
+                    config_file,
+                    folder: refused,
+                    ..
+                }) => {
+                    assert_eq!(&config_file, named);
+                    assert_eq!(refused, folder);
+                }
+                other => panic!("expected the typed refusal, got {other:?}"),
+            }
+            assert!(said.contains(&folder.display().to_string()), "{said}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "a = 1\n");
+        }
+        // Positive control: the same edit once the folder can be written.
+        chmod(0o700);
+        replace_file(&file, "a = 1\n", "a = 2\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a = 2\n");
     }
 
     fn remove(original: &str, key: &str) -> String {
@@ -2721,8 +2857,8 @@ mod tests {
         );
     }
 
-    /// The forms that worked before 1.9.0 resolve to themselves: first-run.sh
-    /// sets `backends.lto[NAME].post_warning_bytes`, the collection refusals
+    /// The forms that worked before 1.9.0 resolve to themselves: scripts
+    /// set `backends.lto[NAME].post_warning_bytes`, the collection refusals
     /// point at `collections[NAME].exclude`, and a whole table or list is
     /// still named by its own name.
     #[test]
